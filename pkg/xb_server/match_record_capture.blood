@@ -1,0 +1,610 @@
+/// Adaptive pose cadence, O(1) spatial proximity filtering, pre-match delta flush,
+/// bounded chunk-shadow fallback, final pose snapshots, and idle/active microbench
+/// helpers for `MatchRecorder` (`BCRP v8` / `v7`).
+namespace xb_server
+
+priv fn mr_sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > 4294967295u32 - b { 4294967295u32 } else { a + b }
+}
+
+priv fn mr_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 18446744073709551615u64 - b { 18446744073709551615u64 } else { a + b }
+}
+
+priv fn mr_max_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a } else { b }
+}
+
+priv fn mr_record_max_tick(mut rec: MrActiveRecording, tick: u32) {
+    if tick > rec.max_recorded_tick {
+        rec.max_recorded_tick = tick
+    }
+}
+
+/// Packs `(rdim, cell_x, cell_z)` into a collision-free `u64` spatial grid key.
+/// Supports signed cell coordinates in `[-536_870_912, 536_870_911]`.
+priv fn mr_pack_cell(rdim: u8, cx: i32, cz: i32) -> u64 {
+    let d = (rdim & 0x0Fu8).to_u64() << 60u64
+    let x = (cx.cast_unsigned() & 0x3FFFFFFFu32).to_u64() << 30u64
+    let z = (cz.cast_unsigned() & 0x3FFFFFFFu32).to_u64()
+    d | x | z
+}
+
+priv fn mr_mark_near_cells(mut cells: Set<u64>, rdim: u8, block_x: i32, block_z: i32) {
+    let base_cx = block_x >> MR_PROXIMITY_CELL_SHIFT
+    let base_cz = block_z >> MR_PROXIMITY_CELL_SHIFT
+    let dx = 0i32 - MR_PROXIMITY_CELL_RADIUS
+    while dx <= MR_PROXIMITY_CELL_RADIUS {
+        let dz = 0i32 - MR_PROXIMITY_CELL_RADIUS
+        while dz <= MR_PROXIMITY_CELL_RADIUS {
+            let _ = cells.insert(mr_pack_cell(rdim, base_cx + dx, base_cz + dz))
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+}
+
+priv fn mr_mark_combat_cells(mut cells: Set<u64>, rdim: u8, block_x: i32, block_z: i32) {
+    let base_cx = block_x >> MR_COMBAT_CELL_SHIFT
+    let base_cz = block_z >> MR_COMBAT_CELL_SHIFT
+    let dx = 0i32 - MR_COMBAT_CELL_RADIUS
+    while dx <= MR_COMBAT_CELL_RADIUS {
+        let dz = 0i32 - MR_COMBAT_CELL_RADIUS
+        while dz <= MR_COMBAT_CELL_RADIUS {
+            let _ = cells.insert(mr_pack_cell(rdim, base_cx + dx, base_cz + dz))
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+}
+
+/// Checks in O(1) whether `(rdim, x, z)` falls within the proximity grid populated
+/// from active recorded players on the current tick. When no players exist yet and
+/// the roster is empty, falls back to the recording's region bounds so standalone
+/// entity tests still capture within the arena.
+priv fn mr_is_near_any_player(rec: MrActiveRecording, rdim: u8, x: f64, z: f64) -> bool {
+    let bx = floor_to_i32(x)
+    let bz = floor_to_i32(z)
+    if !rec.scratch_near_cells.is_empty() {
+        return rec.scratch_near_cells.contains(
+            mr_pack_cell(rdim, bx >> MR_PROXIMITY_CELL_SHIFT, bz >> MR_PROXIMITY_CELL_SHIFT),
+        )
+    }
+    if rec.roster.is_empty() && rec.scratch_player_pos.is_empty() {
+        return bx >= rec.min_x && bx <= rec.max_x && bz >= rec.min_z && bz <= rec.max_z
+    }
+    false
+}
+
+/// Only real combat triggers extend a fighter's 20 Hz window. Bystanders
+/// sample at 20 Hz while a fighter remains nearby, without arming a timer.
+priv fn mr_activate_combat_burst(mut sh: MrPlayerShadow, rel_tick: u32) {
+    let until = mr_sat_add_u32(rel_tick, MR_COMBAT_BURST_TICKS)
+    sh.combat_until_tick = if sh.has_combat {
+        mr_max_u32(sh.combat_until_tick, until)
+    } else {
+        until
+    }
+    sh.has_combat = true
+}
+
+/// Adaptive pose emission predicate:
+/// - Always emits first pose (Begin, late join, reactivation).
+/// - Always emits on dimension transition, active combat burst (20 Hz), immediate
+///   combat events, vital/flag/equipment change, or when the 4 Hz calm interval elapses.
+priv fn mr_should_emit_pose(
+    sh: MrPlayerShadow,
+    rel_tick: u32,
+    rdim: u8,
+    flags: u16,
+    held_item: u16,
+    off_hand: u16,
+    armor: [u16; 4],
+    vitals_changed: bool,
+    immediate_event: bool,
+) -> bool {
+    if !sh.has_pose {
+        return true
+    }
+    if rdim != sh.last_rdim {
+        return true
+    }
+    if sh.has_combat && rel_tick <= sh.combat_until_tick {
+        return true
+    }
+    if vitals_changed || immediate_event {
+        return true
+    }
+    if flags != sh.last_pose_flags {
+        return true
+    }
+    if held_item != sh.last_held_item || off_hand != sh.last_off_hand {
+        return true
+    }
+    if armor[0u64] != sh.last_armor[0u64]
+        || armor[1u64] != sh.last_armor[1u64]
+        || armor[2u64] != sh.last_armor[2u64]
+        || armor[3u64] != sh.last_armor[3u64]
+    {
+        return true
+    }
+    rel_tick >= mr_sat_add_u32(sh.last_pose_tick, MR_CALM_POSE_INTERVAL)
+}
+
+/// Drains matching tick-0 pre-match block edits into a newly started recording,
+/// preserving edits targeting other dimensions that have not started recording yet.
+priv fn mr_flush_prematch_deltas(mut srv: ServerState, mut rec: MrActiveRecording) {
+    if srv.match_recorder.prematch_deltas.is_empty() {
+        return
+    }
+    let queued = std.mem.replace(mut srv.match_recorder.prematch_deltas, [])
+    let remaining: Vec<(u8, xb_replay.BcBlockDelta)> = []
+    for i in 0u64..queued.len() {
+        let (dim_code, d) = queued[i]
+        if mr_rec_world_for_dim(rec, dim_code) is .Some(w) {
+            if d.x >= rec.min_x && d.x <= rec.max_x
+                && d.y.to_i32() >= w.min_y && d.y.to_i32() <= w.max_y
+                && d.z >= rec.min_z && d.z <= rec.max_z
+            {
+                if rec.deltas.len() < MR_MAX_DELTAS {
+                    rec.deltas.push(xb_replay.BcBlockDelta {
+                        tick: 0u32,
+                        dim: w.rdim,
+                        x: d.x,
+                        y: d.y,
+                        z: d.z,
+                        old_state: d.old_state,
+                        new_state: d.new_state,
+                    })
+                } else if !rec.delta_overflow {
+                    rec.delta_overflow = true
+                    mr_push_marker(mut rec, 0u32, "archive.gap", "block delta cap reached")
+                }
+            }
+        } else {
+            remaining.push((dim_code, d))
+        }
+    }
+    srv.match_recorder.prematch_deltas = move remaining
+}
+
+/// Emits a final pose snapshot at `duration_ticks` for every active live player whose
+/// `last_pose_tick < duration_ticks` (or who joined on the finish tick without a pose).
+priv fn mr_finish_final_poses(srv: ServerState, mut rec: MrActiveRecording, duration_ticks: u32) {
+    let ids = srv.play_conns.items_view()
+    let limit = if ids.len() < MR_MAX_PLAYERS_PER_TICK { ids.len() } else { MR_MAX_PLAYERS_PER_TICK }
+    for i in 0u64..limit {
+        let cid = ids[i]
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) {
+            continue
+        }
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let dim_code = s8_dim_to_u8(dim)
+        let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else { continue }
+        let uuid_bytes = s.uuid.to_bytes()
+        let team_rgb = mr_team_color_rgb(srv, s.name)
+        let .Some(slot) = mr_intern_player(mut rec, uuid_bytes, s.name, team_rgb) else { continue }
+        let sh = match rec.player_shadows.remove(cid) {
+            .Some(prev) => move prev,
+            .None => mr_new_player_shadow(slot),
+        }
+        if sh.spectating {
+            rec.player_shadows.insert(cid, move sh)
+            continue
+        }
+        sh.slot = slot
+        let needs_pose = !sh.has_pose || sh.last_pose_tick < duration_ticks
+        if needs_pose {
+            let bx = floor_to_i32(s.x)
+            let bz = floor_to_i32(s.z)
+            mr_record_visited_chunk(mut rec, dim_code, bx >> 4i32, bz >> 4i32)
+            if !sh.has_inv || sh.last_inv_state_id != s.inventory.state_id {
+                let cur_inv = mr_extract_survival_inv(mut rec, s.inventory)
+                for si in 0u64..MR_INV_SLOTS {
+                    let old_it = sh.last_inv[si]
+                    let new_it = cur_inv[si]
+                    if !mr_item_eq(old_it, new_it) {
+                        sh.last_inv[si] = new_it
+                        if rec.inv_deltas.len() < MR_MAX_INV_DELTAS {
+                            mr_record_max_tick(mut rec, duration_ticks)
+                            rec.inv_deltas.push(xb_replay.BcInvDelta {
+                                tick: duration_ticks,
+                                player_slot: slot,
+                                inv_slot: si.to_u8(),
+                                old_item: old_it,
+                                new_item: new_it,
+                            })
+                        }
+                    }
+                }
+                sh.has_inv = true
+                sh.last_inv_state_id = s.inventory.state_id
+            }
+            let sel_hb = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+            let held_item = sh.last_inv[sel_hb.to_u64()].item_id
+            let off_hand = sh.last_inv[40u64].item_id
+            let armor: [u16; 4] = [
+                sh.last_inv[36u64].item_id,
+                sh.last_inv[37u64].item_id,
+                sh.last_inv[38u64].item_id,
+                sh.last_inv[39u64].item_id,
+            ]
+            let is_riding = srv.mounted_seats.contains(cid) || srv.stage8.rider_vehicle.contains(s.entity_id)
+            let flags = mr_compute_player_flags(
+                s.vitals.dead,
+                false,
+                s.sneaking,
+                s.sprinting,
+                false,
+                s.is_using_item,
+                s.shield_blocking,
+                s.use_item_hand != 0,
+                s.vitals.fire_ticks > 0,
+                s.on_ground,
+                s.hurt_invuln_ticks,
+                is_riding,
+                rdim,
+            )
+            let hp = mr_finite_f32(s.vitals.health)
+            let abs = mr_finite_f32(s.vitals.absorption)
+            mr_push_pose(mut rec, xb_replay.BcPoseSample {
+                tick: duration_ticks,
+                slot,
+                x: mr_f64_to_f32(s.x),
+                y: mr_f64_to_f32(s.y),
+                z: mr_f64_to_f32(s.z),
+                yaw: mr_finite_f32(s.yaw),
+                pitch: mr_finite_f32(s.pitch),
+                flags,
+                hp_half: mr_hp_to_half(hp),
+                absorption: mr_hp_to_half(abs),
+                held_item,
+                off_hand,
+                armor,
+            })
+            sh.has_pose = true
+            sh.last_pose_tick = duration_ticks
+            sh.last_rdim = rdim
+            sh.last_pose_flags = flags
+            sh.last_held_item = held_item
+            sh.last_off_hand = off_hand
+            sh.last_armor = armor
+        }
+        rec.player_shadows.insert(cid, move sh)
+    }
+}
+
+priv fn mr_snapshot_section_voxels(sec: xb_world_core.ChunkSection) -> Vec<u16> {
+    let vox: Vec<u16> = Vec.with_capacity(4096u64)
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                vox.push(mr_u32_to_u16_clamped(sec.get_block(x, y, z)))
+            }
+        }
+    }
+    vox
+}
+
+priv fn mr_push_delta_bounded(
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    rdim: u8,
+    min_y: i32,
+    max_y: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_st: u16,
+    new_st: u16,
+    emitted: u64,
+) -> u64 {
+    if old_st == new_st || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+        return emitted
+    }
+    if x < rec.min_x || x > rec.max_x || y < min_y || y > max_y || z < rec.min_z || z > rec.max_z {
+        return emitted
+    }
+    if rec.deltas.len() >= MR_MAX_DELTAS {
+        if !rec.delta_overflow {
+            rec.delta_overflow = true
+            mr_push_marker(mut rec, rel_tick, "archive.gap", "block delta cap reached")
+        }
+        return emitted
+    }
+    mr_record_max_tick(mut rec, rel_tick)
+    rec.deltas.push(xb_replay.BcBlockDelta {
+        tick: rel_tick,
+        dim: rdim,
+        x,
+        y: y.to_i16(),
+        z,
+        old_state: old_st,
+        new_state: new_st,
+    })
+    emitted + 1u64
+}
+
+priv fn mr_find_shadow_sec(secs: [MrShadowSection], sy: i8) -> Option<u64> {
+    for i in 0u64..secs.len() {
+        if secs[i].sy == sy {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mr_scan_chunk(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    dim_code: u8,
+    cpos: xb_math.ChunkPos,
+    rel_tick: u32,
+    count: u64,
+) -> u64 {
+    let emitted = count
+    if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
+        return emitted
+    }
+    let .Some(col) = mr_chunk_view_in_dim(srv, dim_code, cpos) else {
+        return emitted
+    }
+    mr_capture_arena_chunk_if_room(srv, mut rec, dim_code, col)
+
+    let .Some(w) = mr_rec_world_for_dim(rec, dim_code) else {
+        return emitted
+    }
+    let rdim = w.rdim
+    let world_min_y = w.min_y
+    let world_max_y = w.max_y
+    let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+    let base_x = cpos.x << 4i32
+    let base_z = cpos.z << 4i32
+
+    let existing_opt = rec.shadow_chunks.remove(key)
+    let is_new = existing_opt.is_none()
+    if is_new && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+        return emitted
+    }
+
+    let sh_chunk = match move existing_opt {
+        .Some(prev) => move prev,
+        .None => MrShadowChunk {
+            key: key.clone(),
+            dim_code,
+            cx: cpos.x,
+            cz: cpos.z,
+            sections: [],
+            last_scan_tick: srv.tick,
+        },
+    }
+
+    let next_secs: Vec<MrShadowSection> = []
+    let old_sec_count = sh_chunk.sections.len()
+    if rec.shadow_section_count >= old_sec_count {
+        rec.shadow_section_count -= old_sec_count
+    } else {
+        rec.shadow_section_count = 0u64
+    }
+
+    for si in 0u64..col.sections.len() {
+        let sec = col.sections[si]
+        let sec_world_y = col.min_y + (si * 16u64).to_i32()
+        let sy_i32 = sec_world_y >> 4i32
+        if sy_i32 < -128i32 || sy_i32 > 127i32 {
+            continue
+        }
+        let sy = sy_i32.to_i8()
+        let old_idx_opt = mr_find_shadow_sec(sh_chunk.sections.view_of(), sy)
+
+        if sec.non_empty_block_count == 0u16 {
+            if !is_new {
+                if old_idx_opt is .Some(oi) {
+                    let old_vox = sh_chunk.sections[oi].voxels
+                    for idx in 0u64..old_vox.len() {
+                        let ov = old_vox[idx]
+                        if ov != 0u16 {
+                            let ly = ((idx >> 8u64) & 15u64).to_i32()
+                            let lz = ((idx >> 4u64) & 15u64).to_i32()
+                            let lx = (idx & 15u64).to_i32()
+                            emitted = mr_push_delta_bounded(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + lx, sec_world_y + ly, base_z + lz, ov, 0u16, emitted,
+                            )
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if old_idx_opt is .Some(oi) {
+            let old_vox = sh_chunk.sections[oi].voxels
+            let updated: Vec<u16> = Vec.with_capacity(4096u64)
+            let idx: u64 = 0u64
+            for y in 0u64..16u64 {
+                for z in 0u64..16u64 {
+                    for x in 0u64..16u64 {
+                        let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                        let ov = if idx < old_vox.len() { old_vox[idx] } else { 0u16 }
+                        if ov != nv {
+                            emitted = mr_push_delta_bounded(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), ov, nv, emitted,
+                            )
+                        }
+                        updated.push(nv)
+                        idx += 1u64
+                    }
+                }
+            }
+            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                rec.shadow_section_count += 1u64
+                next_secs.push(MrShadowSection { sy, voxels: move updated })
+            }
+        } else {
+            if !is_new {
+                for y in 0u64..16u64 {
+                    for z in 0u64..16u64 {
+                        for x in 0u64..16u64 {
+                            let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                            if nv != 0u16 {
+                                emitted = mr_push_delta_bounded(
+                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), 0u16, nv, emitted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                rec.shadow_section_count += 1u64
+                next_secs.push(MrShadowSection { sy, voxels: mr_snapshot_section_voxels(sec) })
+            }
+        }
+    }
+
+    sh_chunk.sections = move next_secs
+    sh_chunk.last_scan_tick = srv.tick
+    rec.shadow_chunks.insert(key.clone(), move sh_chunk)
+    if is_new {
+        rec.shadow_order.push(move key)
+    }
+    emitted
+}
+
+priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    if rec.deltas.len() >= MR_MAX_DELTAS {
+        return
+    }
+    let cur_epoch = srv.block_mutation_epoch
+    let dirty_epoch = cur_epoch != rec.last_mutation_epoch
+    let scanned: u64 = 0u64
+    let emitted: u64 = 0u64
+
+    // First ensure chunks under online players in any recorded world are baselined.
+    let pids = srv.play_conns.items_view()
+    for i in 0u64..pids.len() {
+        if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+            break
+        }
+        let cid = pids[i]
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) { continue }
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let dim_code = s8_dim_to_u8(dim)
+        if !mr_rec_contains_dim(rec, dim_code) { continue }
+        let cx = floor_to_i32(s.x) >> 4i32
+        let cz = floor_to_i32(s.z) >> 4i32
+        let key = mr_chunk_key(dim_code, cx, cz)
+        if !dirty_epoch && rec.shadow_chunks.contains(key) {
+            continue
+        }
+        if rec.chunk_baseline_captured && !dirty_epoch && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+            continue
+        }
+        emitted = mr_scan_chunk(srv, mut rec, dim_code, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted)
+        scanned += 1u64
+    }
+
+    // If no mutation happened since the last full sweep, skip voxel scanning entirely.
+    if rec.chunk_baseline_captured && !dirty_epoch {
+        return
+    }
+    if dirty_epoch && cur_epoch != rec.scan_epoch_target {
+        rec.scan_epoch_target = cur_epoch
+        rec.scan_cursor = 0u64
+    }
+
+    // Baseline a few loaded chunks across the ordered recorded worlds when player count is 0.
+    if !rec.chunk_baseline_captured {
+        for wi in 0u64..rec.worlds.len() {
+            if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+                break
+            }
+            let dim_code = rec.worlds[wi].dim_code
+            let keys = mr_world_chunk_keys(srv, dim_code)
+            for i in 0u64..keys.len() {
+                if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+                    break
+                }
+                let cpos = xb_math.ChunkPos.unpack_long(keys[i])
+                if !mr_chunk_in_region(rec, cpos.x, cpos.z) { continue }
+                let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+                if rec.shadow_chunks.contains(key) { continue }
+                emitted = mr_scan_chunk(srv, mut rec, dim_code, cpos, rel_tick, emitted)
+                scanned += 1u64
+            }
+        }
+        rec.chunk_baseline_captured = true
+        if !dirty_epoch {
+            rec.last_mutation_epoch = cur_epoch
+            return
+        }
+    }
+
+    // Advance rolling sweep across shadowed chunks until every shadowed chunk has seen this epoch.
+    let total_shadow = rec.shadow_order.len()
+    if total_shadow == 0u64 {
+        rec.last_mutation_epoch = cur_epoch
+        return
+    }
+    while scanned < MR_MAX_CHUNKS_SCANNED_PER_TICK
+        && emitted < MR_MAX_SHADOW_DELTAS_PER_TICK
+        && rec.scan_cursor < total_shadow
+    {
+        let skey = rec.shadow_order[rec.scan_cursor].clone()
+        rec.scan_cursor += 1u64
+        let coords_opt: Option<(u8, i32, i32, u64)> = match rec.shadow_chunks.get_view(skey) {
+            .Some(sc) => .Some((sc.dim_code, sc.cx, sc.cz, sc.last_scan_tick)),
+            .None => .None,
+        }
+        if coords_opt is .Some((dc, cx, cz, last_st)) {
+            if last_st != srv.tick {
+                emitted = mr_scan_chunk(srv, mut rec, dc, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted)
+                scanned += 1u64
+            }
+        }
+    }
+    if rec.scan_cursor >= total_shadow {
+        rec.scan_cursor = 0u64
+        rec.last_mutation_epoch = rec.scan_epoch_target
+    }
+}
+
+/// Runs `ticks` idle calls to `match_record_tick` and returns elapsed monotonic
+/// nanoseconds (zero heap allocations when idle).
+pub fn match_record_bench_idle_ticks(mut srv: ServerState, ticks: u64) -> u64 needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let i: u64 = 0u64
+    while i < ticks {
+        match_record_tick(mut srv)
+        i += 1u64
+    }
+    timer.elapsed_ns()
+}
+
+/// Runs `ticks` active recording ticks (advancing `srv.tick` each iteration) and
+/// returns elapsed monotonic nanoseconds via `std.sys.Clock.now()`. When
+/// `trigger_combat_at` is `.Some(step)`, invokes `match_record_damage` between
+/// `actor_conn` and `target_conn` on that iteration to benchmark combat burst mode.
+pub fn match_record_bench_active_ticks(
+    mut srv: ServerState,
+    ticks: u64,
+    trigger_combat_at: Option<u64>,
+    actor_conn: u64,
+    target_conn: u64,
+) -> u64 needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let i: u64 = 0u64
+    while i < ticks {
+        if trigger_combat_at is .Some(ct) {
+            if i == ct && actor_conn != 0u64 && target_conn != 0u64 {
+                match_record_damage(mut srv, target_conn, actor_conn, 2.0f32, false, false)
+            }
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        i += 1u64
+    }
+    timer.elapsed_ns()
+}

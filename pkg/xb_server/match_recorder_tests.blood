@@ -510,12 +510,41 @@ test "match recorder clears stale receipt on reuse and blocks conflicting pendin
 
 priv fn mr_test_decode_archive(path: str) -> Option<xb_replay.BcReplayFile> needs { std.sys.Fs } {
     try {
-        let gz = std.sys.Fs.read(path)?
-        let raw = std.compress.gzip.decompress(gz.view_of(), 8388608u64)?
-        .Some(xb_replay.bc_decode_raw(raw.view_of())?)
+        let raw = std.sys.Fs.read(path)?
+        .Some(xb_replay.bc_decode_any(raw.view_of())?)
     } catch {
         _ => { assert false; .None },
     }
+}
+
+priv fn mr_test_assert_v8_archive(
+    path: str,
+    run_id: str,
+    mode: str,
+) -> Option<xb_replay.BcV8ArchiveInfo> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read(path)?
+        assert xb_replay.bc_is_v8_magic(raw.view_of())
+        .Some(xb_replay.bc_inspect_v8(raw.view_of(), .Some(run_id.clone()), .Some(mode.clone()))?)
+    } catch {
+        _ => { assert false; .None },
+    }
+}
+
+priv fn mr_test_decode_external_arena(path: str) -> Option<xb_replay.BcArenaSnapshot> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read(path)?
+        .Some(xb_replay.bc_decode_arena_any(raw.view_of())?)
+    } catch {
+        _ => { assert false; .None },
+    }
+}
+
+test "delayed finish preserves short game time and publishes the distinct recording duration" {
+    let raw = "{\"match_elapsed_ms\":4000,\"nested\":{\"elapsed_ms\":123}}"
+    let metadata = mr_align_meta_duration(raw, 301u32)
+    assert metadata == "{\"match_elapsed_ms\":4000,\"nested\":{\"elapsed_ms\":123},\"elapsed_ms\":15050}"
+    assert mr_align_meta_duration(metadata, 301u32) == metadata
 }
 
 test "match recorder aligns meta elapsed with recording ticks across accelerated game clock" {
@@ -573,6 +602,7 @@ test "match recorder aligns meta elapsed with recording ticks across accelerated
         )
         match_record_flush(mut srv)
         assert mr_test_read_receipt(mut srv, "rec_a", "clock-1") == "ok:rec_a/uhc/clock-1.bcreplay"
+        assert mr_test_assert_v8_archive("/mr_clock/replays/rec_a/uhc/clock-1.bcreplay", "clock-1", "uhc").is_some()
         let decoded_opt = mr_test_decode_archive("/mr_clock/replays/rec_a/uhc/clock-1.bcreplay")
         assert decoded_opt.is_some()
         if decoded_opt is .Some(decoded) {
@@ -695,6 +725,7 @@ test "match recorder excludes spectators and resumes poses across dimension tran
         match_record_action(mut srv, "rec_a", .Finish { id: "dim-1", meta_json: "{\"kind\":\"uhc\",\"players\":3}" })
         match_record_flush(mut srv)
         assert mr_test_read_receipt(mut srv, "rec_a", "dim-1") == "ok:rec_a/uhc/dim-1.bcreplay"
+        assert mr_test_assert_v8_archive("/mr_dim/replays/rec_a/uhc/dim-1.bcreplay", "dim-1", "uhc").is_some()
         let decoded_opt = mr_test_decode_archive("/mr_dim/replays/rec_a/uhc/dim-1.bcreplay")
         assert decoded_opt.is_some()
         if decoded_opt is .Some(decoded) {
@@ -874,14 +905,20 @@ test "match recorder runs concurrent same and different worlds preserves duplica
         } else {
             assert false
         }
+        assert mr_test_assert_v8_archive("/mr_conc/replays/rec_b/pve/nether-1.bcreplay", "nether-1", "pve").is_some()
         let n1 = mr_test_decode_archive("/mr_conc/replays/rec_b/pve/nether-1.bcreplay")
         if n1 is .Some(d) {
             assert d.header.roster.len() == 1u64
             assert d.header.roster[0u64].name == "Bob"
             assert d.deltas.len() == 1u64 && d.deltas[0u64].dim == 1u8
             assert d.markers.is_empty()
-            assert d.embedded_arena.is_some()
-            if d.embedded_arena is .Some(arena) {
+            // Oracle mode `pve` emits external `.bcarena` instead of embedding in every v8 segment.
+            assert d.embedded_arena.is_none()
+            assert !xb_replay.bc_is_zero_sha256(d.header.arena_sha256)
+            let arena_hex = xb_replay.bc_hex_sha256(d.header.arena_sha256)
+            let ext_arena = mr_test_decode_external_arena("/mr_conc/replays/arenas/$arena_hex.bcarena")
+            assert ext_arena.is_some()
+            if ext_arena is .Some(arena) {
                 assert arena.chunks.len() == 1u64
                 assert arena.chunks[0u64].dim == 1u8
             }
@@ -1136,6 +1173,7 @@ test "match recorder records ordered multi world journey excludes lobby and pres
         match_record_action(mut srv, "rec_a", .Finish { id: "multi-1", meta_json: "" })
         match_record_flush(mut srv)
         assert mr_test_read_receipt(mut srv, "rec_a", "multi-1") == "ok:rec_a/uhc/multi-1.bcreplay"
+        assert mr_test_assert_v8_archive("/mr_multi/replays/rec_a/uhc/multi-1.bcreplay", "multi-1", "uhc").is_some()
 
         let decoded_opt = mr_test_decode_archive("/mr_multi/replays/rec_a/uhc/multi-1.bcreplay")
         assert decoded_opt.is_some()
@@ -1163,8 +1201,44 @@ test "match recorder records ordered multi world journey excludes lobby and pres
             }
             assert saw_nether_death
 
-            assert d.embedded_arena.is_some()
-            if d.embedded_arena is .Some(arena) {
+            // Vanilla multi-world `uhc` preserves real [overworld, nether, end] seeds without .bcarena.
+            assert d.header.seeds[0u64] == 4455i64
+            assert d.header.seeds[1u64] == 4455i64
+            assert d.header.seeds[2u64] == 4455i64
+            assert xb_replay.bc_is_zero_sha256(d.header.arena_sha256)
+            assert d.embedded_arena.is_none()
+        }
+
+        // Fixed-arena `meetups` over the same ordered multi-world list emits external multi-dim `.bcarena`
+        // containing Overworld, Nether, and End chunks while strictly excluding Lobby.
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin {
+                id: "multi-meetup-1",
+                worlds: ["world", "lobby", "the_nether", "the_end"],
+                mode: "meetups",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 64u16,
+                meta_json: "",
+            },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_action(mut srv, "rec_a", .Finish { id: "multi-meetup-1", meta_json: "" })
+        match_record_flush(mut srv)
+        assert mr_test_read_receipt(mut srv, "rec_a", "multi-meetup-1") == "ok:rec_a/meetups/multi-meetup-1.bcreplay"
+        assert mr_test_assert_v8_archive("/mr_multi/replays/rec_a/meetups/multi-meetup-1.bcreplay", "multi-meetup-1", "meetups").is_some()
+        let mu_opt = mr_test_decode_archive("/mr_multi/replays/rec_a/meetups/multi-meetup-1.bcreplay")
+        assert mu_opt.is_some()
+        if mu_opt is .Some(md) {
+            assert md.embedded_arena.is_none()
+            assert !xb_replay.bc_is_zero_sha256(md.header.arena_sha256)
+            let arena_hex = xb_replay.bc_hex_sha256(md.header.arena_sha256)
+            let ext_arena = mr_test_decode_external_arena("/mr_multi/replays/arenas/$arena_hex.bcarena")
+            assert ext_arena.is_some()
+            if ext_arena is .Some(arena) {
                 let has_ow = false
                 let has_ne = false
                 let has_en = false

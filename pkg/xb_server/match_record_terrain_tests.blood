@@ -1,0 +1,126 @@
+/// Tests for archive/arena terrain strategy: multi-dim Vanilla seed-only preservation,
+/// buried-solid underground collapse (with neighbor cave safety), radial/path priority
+/// ordering, and per-dimension reserved quotas preventing Overworld starvation.
+namespace xb_server
+
+priv fn mrt_solid_voxels(primary: u16, secondary: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        out.push(if (i % 16u64) == 0u64 { secondary } else { primary })
+    }
+    out
+}
+
+priv fn mrt_hollow_cave_voxels(wall: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(4096u64)
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let is_air = x == 15u64 && y >= 4u64 && y <= 10u64 && z >= 4u64 && z <= 10u64
+                out.push(if is_air { 0u16 } else { wall })
+            }
+        }
+    }
+    out
+}
+
+test "mr_collapse_buried_solid_sections collapses sealed underground and preserves cave faces" {
+    let s_bot = xb_replay.BcArenaSection.from_voxels(-4i8, mrt_solid_voxels(2u16, 1u16).view_of())
+    let s_mid = xb_replay.BcArenaSection.from_voxels(-3i8, mrt_solid_voxels(2u16, 10u16).view_of())
+    let s_top = xb_replay.BcArenaSection.from_voxels(-2i8, mrt_solid_voxels(9u16, 10u16).view_of())
+    assert s_bot.is_some() && s_mid.is_some() && s_top.is_some()
+    let .Some(b0) = s_bot else { return }
+    let .Some(m0) = s_mid else { return }
+    let .Some(t0) = s_top else { return }
+
+    let chunks: Vec<xb_replay.BcArenaChunk> = [
+        xb_replay.BcArenaChunk {
+            dim: 0u8,
+            cx: 0,
+            cz: 0,
+            biomes_4x4: [1u16; 16],
+            sections: [move b0, move m0, move t0],
+        },
+    ]
+    let collapsed = mr_collapse_buried_solid_sections(move chunks, .None)
+    assert collapsed.len() == 1u64
+    // Bottom & middle underground sections sealed by top section collapse to uniform 1-entry palette (0 index bytes).
+    assert collapsed[0u64].sections[0u64].palette.len() == 1u64
+    assert collapsed[0u64].sections[0u64].palette[0u64] == 2u16
+    assert collapsed[0u64].sections[0u64].indices.is_empty()
+    assert collapsed[0u64].sections[1u64].palette.len() == 1u64
+    assert collapsed[0u64].sections[1u64].palette[0u64] == 2u16
+    assert collapsed[0u64].sections[1u64].indices.is_empty()
+    // Top exposed surface section MUST NOT be collapsed.
+    assert collapsed[0u64].sections[2u64].palette.len() == 2u64
+    assert collapsed[0u64].sections[2u64].indices.len() == 4096u64
+
+    // Neighbor chunk with cave air touching x=15 prevents collapsing adjacent chunk's sy=-3 section.
+    let .Some(nb0) = xb_replay.BcArenaSection.from_voxels(-4i8, mrt_solid_voxels(2u16, 1u16).view_of()) else { return }
+    let .Some(nm0) = xb_replay.BcArenaSection.from_voxels(-3i8, mrt_solid_voxels(2u16, 10u16).view_of()) else { return }
+    let .Some(nt0) = xb_replay.BcArenaSection.from_voxels(-2i8, mrt_solid_voxels(9u16, 10u16).view_of()) else { return }
+    let .Some(cb0) = xb_replay.BcArenaSection.from_voxels(-4i8, mrt_solid_voxels(2u16, 1u16).view_of()) else { return }
+    let .Some(cm0) = xb_replay.BcArenaSection.from_voxels(-3i8, mrt_hollow_cave_voxels(2u16).view_of()) else { return }
+    let .Some(ct0) = xb_replay.BcArenaSection.from_voxels(-2i8, mrt_solid_voxels(9u16, 10u16).view_of()) else { return }
+
+    let pair: Vec<xb_replay.BcArenaChunk> = [
+        xb_replay.BcArenaChunk { dim: 0u8, cx: -1, cz: 0, biomes_4x4: [1u16; 16], sections: [move cb0, move cm0, move ct0] },
+        xb_replay.BcArenaChunk { dim: 0u8, cx: 0, cz: 0, biomes_4x4: [1u16; 16], sections: [move nb0, move nm0, move nt0] },
+    ]
+    let pair_out = mr_collapse_buried_solid_sections(move pair, .None)
+    // Chunk (0,0) sy=-3 touches (-1,0)'s cave face at x=15 -> stays uncollapsed!
+    assert pair_out[1u64].sections[1u64].palette.len() == 2u64
+    assert pair_out[1u64].sections[1u64].indices.len() == 4096u64
+    // Chunk (0,0) sy=-4 is sealed on all sides -> collapses cleanly!
+    assert pair_out[1u64].sections[0u64].palette.len() == 1u64
+    assert pair_out[1u64].sections[0u64].indices.is_empty()
+}
+
+test "mr_candidate_tier and mr_compare_candidates prioritize player path and symmetric radial order" {
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(mr_pack_visited_chunk_key(0u8, 10, -10))
+
+    assert mr_candidate_tier(visited, 0u8, 10, -10) == 0u8
+    assert mr_candidate_tier(visited, 0u8, 11, -10) == 1u8
+    assert mr_candidate_tier(visited, 0u8, 9, -11) == 1u8
+    assert mr_candidate_tier(visited, 0u8, 12, -10) == 2u8
+    assert mr_candidate_tier(visited, 0u8, -20, 20) == 3u8
+    // Different dimension does not match Overworld visited set.
+    assert mr_candidate_tier(visited, 1u8, 10, -10) == 3u8
+
+    // Symmetric radial ordering: positive-X close to origin beats distant negative-X (NOT west-to-east cx!).
+    let c_pos_near = MrChunkCandidate { dim_code: 0u8, rdim: 0u8, cx: 4, cz: 0, tier: 3u8, dist_sq: mr_chunk_dist_sq(4, 0, 0, 0) }
+    let c_neg_far = MrChunkCandidate { dim_code: 0u8, rdim: 0u8, cx: -50, cz: 0, tier: 3u8, dist_sq: mr_chunk_dist_sq(-50, 0, 0, 0) }
+    assert mr_compare_candidates(c_pos_near, c_neg_far) == .Less
+}
+
+test "mr_decide_seed_only preserves multi-world vanilla uhc and bingo seeds while requiring arena for pve and meetups" {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = 777_888_999i64
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = 777_888_999i64
+
+    let worlds: Vec<MrRecordedWorld> = [
+        MrRecordedWorld { dim_code: 0u8, rdim: 0u8, world_key: "minecraft:overworld", min_y: -64, max_y: 319, seed: 777_888_999i64 },
+        MrRecordedWorld { dim_code: 1u8, rdim: 1u8, world_key: "minecraft:the_nether", min_y: 0, max_y: 255, seed: 777_888_999i64 },
+        MrRecordedWorld { dim_code: 2u8, rdim: 2u8, world_key: "minecraft:the_end", min_y: 0, max_y: 255, seed: 777_888_999i64 },
+    ]
+    let seeds: [i64; 3] = [777_888_999i64, 777_888_999i64, 777_888_999i64]
+
+    assert mr_decide_seed_only(srv, "uhc", worlds.view_of(), seeds)
+    assert mr_decide_seed_only(srv, "bingo", worlds.view_of(), seeds)
+    assert !mr_decide_seed_only(srv, "pve", worlds.view_of(), seeds)
+    assert !mr_decide_seed_only(srv, "meetups", worlds.view_of(), seeds)
+
+    // Zero seed forces arena mode instead of corrupting seed-only streaming.
+    let zero_seeds: [i64; 3] = [0i64, 0i64, 0i64]
+    assert !mr_decide_seed_only(srv, "uhc", worlds.view_of(), zero_seeds)
+
+    // Custom managed dimension forces arena mode.
+    let custom_worlds: Vec<MrRecordedWorld> = [
+        MrRecordedWorld { dim_code: MANAGED_SLOT_MIN, rdim: 0u8, world_key: "custom:uhc_map", min_y: -64, max_y: 319, seed: 777_888_999i64 },
+    ]
+    assert !mr_decide_seed_only(srv, "uhc", custom_worlds.view_of(), seeds)
+}

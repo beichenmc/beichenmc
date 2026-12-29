@@ -207,6 +207,10 @@ static int xb_wsa_ensure(void) {
 #define XB_MAX_DNS_HOST            253u
 #define XB_MAX_SERVICE_HEADER_NAME 128u
 #define XB_MAX_POST_BODY           262144u
+#define XB_MAX_REPLAY_UPLOAD_BODY  134217728u /* 128 MiB */
+#define XB_MAX_CA_PATH             4096u
+#define XB_REPLAY_MIN_TIMEOUT_MS   1000u
+#define XB_REPLAY_MAX_TIMEOUT_MS   120000u
 #define XB_MAX_AUTH_HEADER    2048u
 #define XB_MAX_GET_LIMIT      134217728u /* 128 MiB (fits 64,187,408-byte jar) */
 #define XB_GET_INIT_CAP       65536u
@@ -2596,6 +2600,459 @@ done:
     }
     xb_sigpipe_leave(&sg);
     return handle;
+}
+
+static int xb_configure_explicit_trust_file(SSL_CTX *ctx, const char *ca_file) {
+    if (!ca_file || ca_file[0] == '\0') {
+        return 0;
+    }
+    if (SSL_CTX_load_verify_file(ctx, ca_file) != 1) {
+        ERR_clear_error();
+        return 0;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) {
+        ERR_clear_error();
+        return 0;
+    }
+    STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+    int cert_count = 0;
+    if (objs) {
+        int n = sk_X509_OBJECT_num(objs);
+        for (int i = 0; i < n; i++) {
+            const X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
+            if (obj && X509_OBJECT_get_type(obj) == X509_LU_X509) {
+                cert_count++;
+            }
+        }
+    }
+    if (cert_count == 0) {
+        ERR_clear_error();
+        return 0;
+    }
+    return 1;
+}
+
+static int xb_connect_tls_replay(const char *host, uint16_t port,
+                                 const char *ca_file,
+                                 uint64_t overall_deadline_ms,
+                                 SSL_CTX **out_ctx, SSL **out_ssl,
+                                 xb_sock_t *out_fd) {
+    *out_ctx = NULL;
+    *out_ssl = NULL;
+    *out_fd = XB_INVALID_SOCK;
+    if (!xb_wsa_ensure() || port == 0u || !host || host[0] == '\0') {
+        return XB_ERR_INVALID;
+    }
+    int has_ca = (ca_file != NULL && ca_file[0] != '\0');
+    int is_loopback_ip = (strcmp(host, "127.0.0.1") == 0);
+    int is_localhost = (strcmp(host, "localhost") == 0);
+    if (is_loopback_ip || is_localhost) {
+        if (!has_ca) {
+            return XB_ERR_INVALID;
+        }
+    } else if (!xb_validate_dns_host_cstr(host)) {
+        return XB_ERR_INVALID;
+    }
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        return XB_ERR_TLS;
+    }
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) {
+        ERR_clear_error();
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    (void)SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    int trust_ok = has_ca ? xb_configure_explicit_trust_file(ctx, ca_file)
+                          : xb_configure_trust_store(ctx);
+    if (!trust_ok) {
+        SSL_CTX_free(ctx);
+        return XB_ERR_TRUST;
+    }
+
+    XbResolvedAddrs addrs;
+    memset(&addrs, 0, sizeof(addrs));
+    if (is_loopback_ip || is_localhost) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(port);
+        if (inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr) != 1) {
+            SSL_CTX_free(ctx);
+            return XB_ERR_CONNECT;
+        }
+        memcpy(&addrs.addrs[0], &sin, sizeof(sin));
+        addrs.lens[0] = (socklen_t)sizeof(sin);
+        addrs.count = 1u;
+    } else {
+        uint64_t now = 0u;
+        if (!xb_now_ms(&now) || now >= overall_deadline_ms) {
+            SSL_CTX_free(ctx);
+            return XB_ERR_DNS;
+        }
+        uint64_t dns_deadline = xb_min_u64(overall_deadline_ms,
+                                           xb_deadline_after(now, XB_DNS_TIMEOUT_MS));
+        int drc = xb_resolve_bounded(host, port, dns_deadline, 0, &addrs);
+        if (drc != 0) {
+            SSL_CTX_free(ctx);
+            return drc;
+        }
+    }
+
+    uint64_t now = 0u;
+    if (!xb_now_ms(&now) || now >= overall_deadline_ms) {
+        SSL_CTX_free(ctx);
+        return XB_ERR_CONNECT;
+    }
+    uint64_t connect_deadline = xb_min_u64(overall_deadline_ms,
+                                           xb_deadline_after(now, XB_CONNECT_TIMEOUT_MS));
+    xb_sock_t fd = XB_INVALID_SOCK;
+    int crc = xb_tcp_connect_addrs(&addrs, XB_INVALID_SOCK, connect_deadline, &fd);
+    if (crc != 0 || !xb_sock_valid(fd)) {
+        SSL_CTX_free(ctx);
+        return XB_ERR_CONNECT;
+    }
+#ifdef _WIN32
+    if ((uint64_t)fd > (uint64_t)INT_MAX) {
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+#endif
+
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        ERR_clear_error();
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    if (SSL_set_fd(ssl, (int)fd) != 1) {
+        ERR_clear_error();
+        SSL_free(ssl);
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    if (is_loopback_ip) {
+        X509_VERIFY_PARAM *vparam = SSL_get0_param(ssl);
+        if (!vparam || X509_VERIFY_PARAM_set1_ip_asc(vparam, "127.0.0.1") != 1) {
+            ERR_clear_error();
+            SSL_free(ssl);
+            xb_sock_close(fd);
+            SSL_CTX_free(ctx);
+            return XB_ERR_TLS;
+        }
+    } else {
+        if (SSL_set_tlsext_host_name(ssl, host) != 1 ||
+            SSL_set1_host(ssl, host) != 1) {
+            ERR_clear_error();
+            SSL_free(ssl);
+            xb_sock_close(fd);
+            SSL_CTX_free(ctx);
+            return XB_ERR_TLS;
+        }
+    }
+
+    if (!xb_now_ms(&now) || now >= overall_deadline_ms) {
+        SSL_free(ssl);
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    uint64_t hs_deadline = xb_min_u64(overall_deadline_ms,
+                                      xb_deadline_after(now, XB_HANDSHAKE_TIMEOUT_MS));
+    int hrc = xb_ssl_connect_wait(ssl, fd, XB_INVALID_SOCK, hs_deadline);
+    if (hrc != 0) {
+        SSL_free(ssl);
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return hrc;
+    }
+    if (SSL_get_verify_result(ssl) != X509_V_OK) {
+        ERR_clear_error();
+        SSL_free(ssl);
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (!peer) {
+        ERR_clear_error();
+        SSL_free(ssl);
+        xb_sock_close(fd);
+        SSL_CTX_free(ctx);
+        return XB_ERR_TLS;
+    }
+    X509_free(peer);
+
+    *out_ctx = ctx;
+    *out_ssl = ssl;
+    *out_fd = fd;
+    return 0;
+}
+
+/* Performs one verified TLS 1.2/1.3 HTTP/1.1 HEAD or binary POST for replay/arena
+ * publication up to 128 MiB.  TLS certificate and hostname/IP verification are
+ * always strictly enforced (never bypassed).  Secrets and paths are cleansed
+ * before release and never logged.  Returns HTTP status (100..599) or negative
+ * XB_ERR_* failure code. */
+int32_t xb_http_tls_replay_exchange(const uint8_t *host, size_t host_len,
+                                    uint32_t port,
+                                    const uint8_t *method, size_t method_len,
+                                    const uint8_t *path, size_t path_len,
+                                    const uint8_t *header_name, size_t header_name_len,
+                                    const uint8_t *header_value, size_t header_value_len,
+                                    const uint8_t *ca_bundle, size_t ca_bundle_len,
+                                    const uint8_t *body, size_t body_len,
+                                    uint32_t timeout_ms) {
+    if (port == 0u || port > 65535u) {
+        return XB_ERR_INVALID;
+    }
+    if (timeout_ms < XB_REPLAY_MIN_TIMEOUT_MS || timeout_ms > XB_REPLAY_MAX_TIMEOUT_MS) {
+        return XB_ERR_INVALID;
+    }
+    if (!host || host_len == 0u || host_len > XB_MAX_DNS_HOST) {
+        return XB_ERR_INVALID;
+    }
+    int is_post = 0;
+    if (xb_exact_eq(method, method_len, "HEAD")) {
+        is_post = 0;
+    } else if (xb_exact_eq(method, method_len, "POST")) {
+        is_post = 1;
+    } else {
+        return XB_ERR_INVALID;
+    }
+    if (!xb_validate_service_path(path, path_len)) {
+        return XB_ERR_INVALID;
+    }
+    if (is_post) {
+        if (!xb_validate_service_header_name(header_name, header_name_len) ||
+            !xb_validate_service_header_value(header_value, header_value_len)) {
+            return XB_ERR_INVALID;
+        }
+        if (body_len > XB_MAX_REPLAY_UPLOAD_BODY || (body_len > 0u && !body)) {
+            return XB_ERR_INVALID;
+        }
+    } else {
+        if (body_len != 0u) {
+            return XB_ERR_INVALID;
+        }
+        if (header_name_len > 0u || header_value_len > 0u) {
+            if (!xb_validate_service_header_name(header_name, header_name_len) ||
+                !xb_validate_service_header_value(header_value, header_value_len)) {
+                return XB_ERR_INVALID;
+            }
+        }
+    }
+    if (ca_bundle_len > XB_MAX_CA_PATH || (ca_bundle_len > 0u && !ca_bundle)) {
+        return XB_ERR_INVALID;
+    }
+    for (size_t i = 0u; i < ca_bundle_len; i++) {
+        uint8_t c = ca_bundle[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return XB_ERR_INVALID;
+        }
+    }
+
+    char host_s[XB_MAX_DNS_HOST + 1u];
+    char path_s[XB_MAX_PATH + 1u];
+    char hdr_name_s[XB_MAX_SERVICE_HEADER_NAME + 1u];
+    char hdr_val_s[XB_MAX_AUTH_HEADER + 1u];
+    char *ca_s = NULL;
+
+    memcpy(host_s, host, host_len);
+    host_s[host_len] = '\0';
+    memcpy(path_s, path, path_len);
+    path_s[path_len] = '\0';
+    if (header_name_len > 0u) {
+        memcpy(hdr_name_s, header_name, header_name_len);
+    }
+    hdr_name_s[header_name_len] = '\0';
+    if (header_value_len > 0u) {
+        memcpy(hdr_val_s, header_value, header_value_len);
+    }
+    hdr_val_s[header_value_len] = '\0';
+
+    if (ca_bundle_len > 0u) {
+        ca_s = (char *)malloc(ca_bundle_len + 1u);
+        if (!ca_s) {
+            OPENSSL_cleanse(path_s, path_len);
+            OPENSSL_cleanse(hdr_name_s, header_name_len);
+            OPENSSL_cleanse(hdr_val_s, header_value_len);
+            return XB_ERR_INVALID;
+        }
+        memcpy(ca_s, ca_bundle, ca_bundle_len);
+        ca_s[ca_bundle_len] = '\0';
+    }
+
+    uint64_t now = 0u;
+    if (!xb_now_ms(&now)) {
+        free(ca_s);
+        OPENSSL_cleanse(path_s, path_len);
+        OPENSSL_cleanse(hdr_name_s, header_name_len);
+        OPENSSL_cleanse(hdr_val_s, header_value_len);
+        return XB_ERR_IO;
+    }
+    uint64_t overall_deadline = xb_deadline_after(now, (uint64_t)timeout_ms);
+    uint64_t progress_ms = xb_min_u64((uint64_t)timeout_ms, 30000u);
+
+    XbSigpipeGuard sg;
+    xb_sigpipe_enter(&sg);
+
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    xb_sock_t fd = XB_INVALID_SOCK;
+    char *req_hdr = NULL;
+    size_t req_hdr_cap = 0u;
+    uint8_t *resp_hdr = NULL;
+    int32_t result_code = XB_ERR_INVALID;
+    int clean_done = 0;
+
+    int crc = xb_connect_tls_replay(host_s, (uint16_t)port, ca_s, overall_deadline, &ctx, &ssl, &fd);
+    if (crc != 0) {
+        result_code = crc;
+        goto done;
+    }
+
+    char host_hdr[XB_MAX_DNS_HOST + 16u];
+    if (port == 443u) {
+        int hhn = snprintf(host_hdr, sizeof(host_hdr), "%s", host_s);
+        if (hhn <= 0 || (size_t)hhn >= sizeof(host_hdr)) {
+            goto done;
+        }
+    } else {
+        int hhn = snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host_s, (unsigned)port);
+        if (hhn <= 0 || (size_t)hhn >= sizeof(host_hdr)) {
+            goto done;
+        }
+    }
+
+    char cl_line[48];
+    cl_line[0] = '\0';
+    if (is_post) {
+        int cn = snprintf(cl_line, sizeof(cl_line), "Content-Length: %zu\r\n", body_len);
+        if (cn <= 0 || (size_t)cn >= sizeof(cl_line)) {
+            goto done;
+        }
+    }
+
+    req_hdr_cap = method_len + path_len + strlen(host_hdr) + header_name_len + header_value_len + 320u;
+    req_hdr = (char *)malloc(req_hdr_cap);
+    if (!req_hdr) {
+        goto done;
+    }
+    int hn = 0;
+    if (header_name_len > 0u) {
+        hn = snprintf(req_hdr, req_hdr_cap,
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: %s\r\n"
+                      "User-Agent: xbeichen\r\n"
+                      "Accept: application/json, */*\r\n"
+                      "Accept-Encoding: identity\r\n"
+                      "%s%s"
+                      "%s: %s\r\n"
+                      "Connection: close\r\n\r\n",
+                      is_post ? "POST" : "HEAD", path_s, host_hdr,
+                      is_post ? "Content-Type: application/octet-stream\r\n" : "",
+                      cl_line,
+                      hdr_name_s, hdr_val_s);
+    } else {
+        hn = snprintf(req_hdr, req_hdr_cap,
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: %s\r\n"
+                      "User-Agent: xbeichen\r\n"
+                      "Accept: application/json, */*\r\n"
+                      "Accept-Encoding: identity\r\n"
+                      "%s%s"
+                      "Connection: close\r\n\r\n",
+                      is_post ? "POST" : "HEAD", path_s, host_hdr,
+                      is_post ? "Content-Type: application/octet-stream\r\n" : "",
+                      cl_line);
+    }
+    if (hn <= 0 || (size_t)hn >= req_hdr_cap) {
+        goto done;
+    }
+
+    int wrc = xb_ssl_write_all(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms,
+                               (const uint8_t *)req_hdr, (size_t)hn);
+    if (wrc != 0) {
+        result_code = wrc;
+        goto done;
+    }
+    if (is_post && body_len > 0u && body != NULL) {
+        wrc = xb_ssl_write_all(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms, body, body_len);
+        if (wrc != 0) {
+            result_code = wrc;
+            goto done;
+        }
+    }
+
+    resp_hdr = (uint8_t *)malloc(XB_MAX_HTTP_HEADER + 1u);
+    if (!resp_hdr) {
+        goto done;
+    }
+    XbHttpHead head;
+    int hrc = xb_http_read_headers(ssl, fd, XB_INVALID_SOCK, overall_deadline, progress_ms, resp_hdr, &head);
+    if (hrc != 0) {
+        result_code = hrc;
+        goto done;
+    }
+    if (head.status < 100 || head.status > 599) {
+        result_code = XB_ERR_HTTP;
+        goto done;
+    }
+
+    if (is_post) {
+        XbReader reader;
+        memset(&reader, 0, sizeof(reader));
+        reader.ssl = ssl;
+        reader.fd = fd;
+        reader.wake_fd = XB_INVALID_SOCK;
+        reader.overall_deadline_ms = overall_deadline;
+        reader.idle_timeout_ms = progress_ms;
+        reader.init = resp_hdr + head.header_end;
+        reader.init_len = head.hdr_len - head.header_end;
+        size_t drained = 0u;
+        int brc = xb_http_read_body(&reader, &head, XB_MAX_POST_RESP_BODY, 0, NULL, &drained);
+        if (brc != 0) {
+            result_code = brc;
+            goto done;
+        }
+    }
+
+    clean_done = 1;
+    result_code = (int32_t)head.status;
+
+done:
+    if (ssl) {
+        if (clean_done && !SSL_in_init(ssl)) {
+            (void)SSL_shutdown(ssl);
+        }
+        SSL_free(ssl);
+    }
+    if (ctx) {
+        SSL_CTX_free(ctx);
+    }
+    if (xb_sock_valid(fd)) {
+        xb_sock_close(fd);
+    }
+    if (req_hdr) {
+        OPENSSL_cleanse(req_hdr, req_hdr_cap);
+        free(req_hdr);
+    }
+    free(ca_s);
+    OPENSSL_cleanse(path_s, path_len);
+    OPENSSL_cleanse(hdr_name_s, header_name_len);
+    OPENSSL_cleanse(hdr_val_s, header_value_len);
+    free(resp_hdr);
+    xb_sigpipe_leave(&sg);
+    return result_code;
 }
 
 /* ------------------------------------------------------------------------- */

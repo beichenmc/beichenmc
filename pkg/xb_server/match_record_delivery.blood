@@ -1,0 +1,558 @@
+/// Mode classification, flat/owner staging policy, bounded memory estimation,
+/// testable HTTPS replay upload service, and rollback-safe artifact delivery.
+namespace xb_server
+
+/// Built, rewound, encoded replay artifact ready for off-tick staging or HTTPS delivery.
+priv struct MrBuiltArtifact {
+    owner: str,
+    safe_owner: str,
+    result_id: str,
+    safe_id: str,
+    safe_mode: str,
+    oracle_mode: bool,
+    stage_flat: bool,
+    replay_bytes: Vec<u8>,
+    external_arena_gz: Option<(str, Vec<u8>)>,
+    approx_bytes: u64,
+}
+
+/// Verified delivery outcome emitted only after all required stages/uploads succeed.
+priv struct MrDeliverySuccess {
+    rel_path: str,
+    uploaded: bool,
+    staged_flat: bool,
+}
+
+/// Internal delivery error carrying whether a remote HTTPS upload step failed.
+priv struct MrDeliveryError {
+    reason: str,
+    upload_failed: bool,
+}
+
+/// Returns `true` for modes encoded as segmented BCRP v8 with external `.bcarena`.
+pub fn mr_is_oracle_mode(mode: str) -> bool {
+    mode == "uhc" || mode == "bingo" || mode == "meetups" || mode == "pve"
+}
+
+priv fn mr_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn mr_is_lower_hex(b: u8) -> bool {
+    mr_is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+priv fn mr_is_oracle_id_byte(b: u8) -> bool {
+    mr_is_ascii_digit(b)
+        || (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || b == '_'
+        || b == '-'
+}
+
+/// Validates oracle run IDs: length `3..=96`, bytes strictly `[A-Za-z0-9_-]`.
+pub fn mr_is_valid_oracle_run_id(id: str) -> bool {
+    let n = id.len()
+    if n < 3u64 || n > 96u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !mr_is_oracle_id_byte(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` for private mini-match capability staging IDs (`uhc` or `bingo`, `mini-*`).
+pub fn mr_is_mini_stage_id(mode: str, id: str) -> bool {
+    (mode == "uhc" || mode == "bingo") && id.starts_with("mini-")
+}
+
+/// Standalone rounds use <mode>-<13-digit epoch ms>-<8 lowercase hex digits>.
+priv fn mr_is_round_id(mode: str, id: str) -> bool {
+    if mode != "uhc" && mode != "bingo" { return false }
+    let prefix = mode.len()
+    if id.len() != prefix + 23u64 || !id.starts_with(mode)
+        || id.byte(prefix) != '-' || id.byte(prefix + 14u64) != '-' {
+        return false
+    }
+    for i in (prefix + 1u64)..(prefix + 14u64) {
+        if !mr_is_ascii_digit(id.byte(i)) { return false }
+    }
+    for i in (prefix + 15u64)..id.len() {
+        if !mr_is_lower_hex(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn mr_should_stage_flat(srv: ServerState, safe_mode: str, safe_id: str) -> bool {
+    mr_is_mini_stage_id(safe_mode, safe_id)
+        || (srv.config.replay_flat_staging && mr_is_round_id(safe_mode, safe_id))
+}
+
+priv fn mr_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn mr_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Conservative saturating heap estimate for one queued/in-flight finish job.
+priv fn mr_estimate_finish_bytes(
+    deltas_len: u64,
+    poses_len: u64,
+    events_len: u64,
+    proj_len: u64,
+    mobs_len: u64,
+    inv_len: u64,
+    hud_len: u64,
+    arena_sections: u64,
+) -> u64 {
+    let total: u64 = 4096u64
+    total = mr_sat_add(total, mr_sat_mul(deltas_len, 24u64))
+    total = mr_sat_add(total, mr_sat_mul(poses_len, 48u64))
+    total = mr_sat_add(total, mr_sat_mul(events_len, 40u64))
+    total = mr_sat_add(total, mr_sat_mul(proj_len, 36u64))
+    total = mr_sat_add(total, mr_sat_mul(mobs_len, 36u64))
+    total = mr_sat_add(total, mr_sat_mul(inv_len, 24u64))
+    total = mr_sat_add(total, mr_sat_mul(hud_len, 16u64))
+    total = mr_sat_add(total, mr_sat_mul(arena_sections, 8192u64))
+    total
+}
+
+priv fn mr_is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !mr_is_lower_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mr_is_https_upload_mode(mode: str) -> bool {
+    mode == "uhc" || mode == "meetups" || mode == "pve"
+}
+
+priv fn mr_find_upload_target(
+    targets: [xb_http_tls.ReplayUploadTarget],
+    owner: str,
+    mode: str,
+) -> Option<u64> {
+    if !mr_is_https_upload_mode(mode) {
+        return .None
+    }
+    let wildcard: Option<u64> = .None
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        if t.mode == mode {
+            if t.owner == owner {
+                return .Some(i)
+            }
+            if t.owner == "*" && wildcard.is_none() {
+                wildcard = .Some(i)
+            }
+        }
+    }
+    wildcard
+}
+
+priv fn mr_clone_upload_target(t: xb_http_tls.ReplayUploadTarget) -> xb_http_tls.ReplayUploadTarget {
+    xb_http_tls.ReplayUploadTarget {
+        owner: t.owner.clone(),
+        mode: t.mode.clone(),
+        host: t.host.clone(),
+        port: t.port,
+        base_path: t.base_path.clone(),
+        secret_header: t.secret_header.clone(),
+        secret_value: t.secret_value.clone(),
+        ca_bundle_path: t.ca_bundle_path.clone(),
+        timeout_ms: t.timeout_ms,
+    }
+}
+
+priv fn mr_clone_upload_targets(
+    src: [xb_http_tls.ReplayUploadTarget],
+) -> Vec<xb_http_tls.ReplayUploadTarget> {
+    let out: Vec<xb_http_tls.ReplayUploadTarget> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(mr_clone_upload_target(src[i]))
+    }
+    out
+}
+
+/// Testable verified HTTPS replay upload service (`HEAD`/`POST /arena/<sha>`, `POST /upload/<id>`).
+pub shareable service MatchReplayHttp {
+    fn head(target: xb_http_tls.ReplayUploadTarget, rel_path: str) -> xb_http_tls.ReplayUploadReply;
+    fn post(target: xb_http_tls.ReplayUploadTarget, rel_path: str, body: [u8]) -> xb_http_tls.ReplayUploadReply;
+}
+
+/// Production HTTPS layer delegating to `xb_http_tls.replay_upload_*`.
+pub layer MatchReplayHttp.Live: MatchReplayHttp needs { xb_http_tls.Native } {
+    fn head(target: xb_http_tls.ReplayUploadTarget, rel_path: str) -> xb_http_tls.ReplayUploadReply {
+        xb_http_tls.replay_upload_head(target, rel_path)
+    }
+    fn post(target: xb_http_tls.ReplayUploadTarget, rel_path: str, body: [u8]) -> xb_http_tls.ReplayUploadReply {
+        xb_http_tls.replay_upload_post(target, rel_path, body)
+    }
+}
+
+/// Offline layer used for synchronous local-only staging fallback.
+pub layer MatchReplayHttp.Disabled: MatchReplayHttp {
+    fn head(_target: xb_http_tls.ReplayUploadTarget, _rel_path: str) -> xb_http_tls.ReplayUploadReply {
+        xb_http_tls.ReplayUploadReply { status: -1i32 }
+    }
+    fn post(_target: xb_http_tls.ReplayUploadTarget, _rel_path: str, _body: [u8]) -> xb_http_tls.ReplayUploadReply {
+        xb_http_tls.ReplayUploadReply { status: -1i32 }
+    }
+}
+
+priv fn mr_http_err_reason(step: str, status: i32) -> str {
+    if status > 0i32 {
+        "${step}_http_$status"
+    } else {
+        "${step}_net_err"
+    }
+}
+
+priv fn mr_deliver_https(
+    target: xb_http_tls.ReplayUploadTarget,
+    artifact: MrBuiltArtifact,
+) -> Result<MrDeliverySuccess, MrDeliveryError> needs { MatchReplayHttp } {
+    if artifact.external_arena_gz is .Some((sha_hex, arena_gz)) {
+        if !mr_is_lower_hex_64(sha_hex) {
+            return .Err(MrDeliveryError {
+                reason: "invalid_arena_sha",
+                upload_failed: true,
+            })
+        }
+        let arena_path = "/arena/$sha_hex"
+        let head_rep = MatchReplayHttp.head(target, arena_path)
+        if head_rep.status == 200i32 {
+            // Arena already stored content-addressed on the remote host.
+        } else if head_rep.status == 404i32 {
+            let post_rep = MatchReplayHttp.post(target, arena_path, arena_gz.view_of())
+            if post_rep.status < 200i32 || post_rep.status >= 300i32 {
+                return .Err(MrDeliveryError {
+                    reason: mr_http_err_reason("arena_post", post_rep.status),
+                    upload_failed: true,
+                })
+            }
+        } else {
+            return .Err(MrDeliveryError {
+                reason: mr_http_err_reason("arena_head", head_rep.status),
+                upload_failed: true,
+            })
+        }
+    }
+
+    let upload_path = "/upload/${artifact.safe_id}"
+    let up_rep = MatchReplayHttp.post(target, upload_path, artifact.replay_bytes.view_of())
+    if up_rep.status < 200i32 || up_rep.status >= 300i32 {
+        return .Err(MrDeliveryError {
+            reason: mr_http_err_reason("upload", up_rep.status),
+            upload_failed: true,
+        })
+    }
+
+    .Ok(MrDeliverySuccess {
+        rel_path: "https/${artifact.safe_mode}/${artifact.safe_id}.bcreplay",
+        uploaded: true,
+        staged_flat: false,
+    })
+}
+
+priv fn mr_deliver_local(
+    root_dir: str,
+    artifact: MrBuiltArtifact,
+) -> Result<MrDeliverySuccess, MrDeliveryError> needs { std.sys.Fs } {
+    if root_dir.is_empty()
+        || !mr_is_safe_path_segment(artifact.safe_mode)
+        || !mr_is_safe_path_segment(artifact.safe_id)
+    {
+        return .Err(MrDeliveryError {
+            reason: "unsafe_target_path",
+            upload_failed: false,
+        })
+    }
+    if !artifact.stage_flat && !mr_is_safe_path_segment(artifact.safe_owner) {
+        return .Err(MrDeliveryError {
+            reason: "unsafe_target_path",
+            upload_failed: false,
+        })
+    }
+
+    // Rollback-safe order: stage external `.bcarena` BEFORE renaming `.bcreplay` into place.
+    if artifact.external_arena_gz is .Some((sha_hex, arena_gz)) {
+        match mr_stage_arena_atomic(root_dir, sha_hex, arena_gz.view_of()) {
+            .Ok(_) => {},
+            .Err(reason) => {
+                return .Err(MrDeliveryError {
+                    reason: reason.clone(),
+                    upload_failed: false,
+                })
+            },
+        }
+    }
+
+    let runs_dir = ""
+    let rel_path = ""
+    let filename = "${artifact.safe_id}.bcreplay"
+    if artifact.stage_flat {
+        runs_dir = std.path.join(root_dir, artifact.safe_mode)
+        rel_path = "${artifact.safe_mode}/$filename"
+    } else {
+        let owner_dir = std.path.join(root_dir, artifact.safe_owner)
+        let owner_check: Result<(), str> = match mr_lstat_opt(owner_dir) {
+            .Ok(.Some(ost)) => {
+                if ost.kind is .Symlink || !(ost.kind is .Dir) {
+                    .Err("unsafe_owner_target")
+                } else {
+                    .Ok(())
+                }
+            },
+            .Ok(.None) => .Ok(()),
+            .Err(tag) => .Err("stat_owner_$tag"),
+        }
+        if owner_check is .Err(reason) {
+            return .Err(MrDeliveryError {
+                reason: reason.clone(),
+                upload_failed: false,
+            })
+        }
+        runs_dir = std.path.join(owner_dir, artifact.safe_mode)
+        rel_path = "${artifact.safe_owner}/${artifact.safe_mode}/$filename"
+    }
+
+    let final_path = std.path.join(runs_dir, filename)
+    let expected_magic: Vec<u8> = if artifact.oracle_mode {
+        [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x08u8, 0x00u8]
+    } else {
+        [0x1fu8, 0x8bu8, 0x08u8]
+    }
+
+    match mr_write_bytes_atomic_verified(
+        root_dir,
+        runs_dir,
+        final_path,
+        artifact.replay_bytes.view_of(),
+        ".bcreplay",
+        expected_magic.view_of(),
+    ) {
+        .Ok(()) => .Ok(MrDeliverySuccess {
+            rel_path,
+            uploaded: false,
+            staged_flat: artifact.stage_flat,
+        }),
+        .Err(reason) => .Err(MrDeliveryError {
+            reason: reason.clone(),
+            upload_failed: false,
+        }),
+    }
+}
+
+priv fn mr_deliver_artifact_detailed(
+    root_dir: str,
+    targets: [xb_http_tls.ReplayUploadTarget],
+    artifact: MrBuiltArtifact,
+) -> Result<MrDeliverySuccess, MrDeliveryError> needs { std.sys.Fs, MatchReplayHttp } {
+    // Mini capability runs must NEVER be uploaded over HTTPS, even when a target matches the mode.
+    let is_mini = mr_is_mini_stage_id(artifact.safe_mode, artifact.safe_id)
+        || artifact.safe_id.starts_with("mini-")
+    if !is_mini {
+        if mr_find_upload_target(targets, artifact.safe_owner, artifact.safe_mode) is .Some(t_idx) {
+            return mr_deliver_https(targets[t_idx], artifact)
+        }
+    }
+    mr_deliver_local(root_dir, artifact)
+}
+
+/// Delivers one built replay artifact via verified HTTPS upload (non-`mini-` oracle modes
+/// with a matching target) or rollback-safe local atomic staging.
+/// Error strings never contain secrets, auth headers, or endpoint credentials.
+priv fn mr_deliver_artifact(
+    root_dir: str,
+    targets: [xb_http_tls.ReplayUploadTarget],
+    artifact: MrBuiltArtifact,
+) -> Result<MrDeliverySuccess, str> needs { std.sys.Fs, MatchReplayHttp } {
+    match mr_deliver_artifact_detailed(root_dir, targets, artifact) {
+        .Ok(ok) => .Ok(move ok),
+        .Err(err) => .Err(err.reason.clone()),
+    }
+}
+
+/// Deletes a single flat-staged `uhc` or `bingo` `.bcreplay` file with symlink,
+/// inode, and canonical path-confinement checks. Leaves content-addressed `.bcarena` intact.
+priv fn mr_delete_staged_verified(
+    root_dir: str,
+    safe_mode: str,
+    safe_id: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if root_dir.is_empty()
+        || (safe_mode != "uhc" && safe_mode != "bingo")
+        || !mr_is_safe_path_segment(safe_mode)
+        || !mr_is_safe_path_segment(safe_id)
+    {
+        return .Err("unsafe_target_path")
+    }
+    if wimp_has_control_or_nul(root_dir) || wimp_has_dot_dot_segment(root_dir) {
+        return .Err("unsafe_target_path")
+    }
+    let root_st = match mr_lstat_opt(root_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_root_$tag"),
+    }
+    if root_st.kind is .Symlink || !(root_st.kind is .Dir) {
+        return .Err("unsafe_root_target")
+    }
+    let res_root = try {
+        std.sys.Fs.resolve(root_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_root_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let mode_dir = std.path.join(root_dir, safe_mode)
+    let mode_st = match mr_lstat_opt(mode_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_dir_$tag"),
+    }
+    if mode_st.kind is .Symlink || !(mode_st.kind is .Dir) {
+        return .Err("unsafe_dir_target")
+    }
+    let res_mode = try {
+        std.sys.Fs.resolve(mode_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if res_mode == res_root || !std.path.is_under_in(flavor, res_mode, res_root) {
+        return .Err("path_escape")
+    }
+    let filename = "$safe_id.bcreplay"
+    let candidate = std.path.join(mode_dir, filename)
+    let cand_st = match mr_lstat_opt(candidate) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_target_$tag"),
+    }
+    if cand_st.kind is .Symlink || !(cand_st.kind is .File) {
+        return .Err("unsafe_target")
+    }
+    let res_cand = try {
+        std.sys.Fs.resolve(candidate)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if res_cand == res_mode || !std.path.is_under_in(flavor, res_cand, res_mode) {
+        return .Err("path_escape")
+    }
+    let mode_now = match mr_lstat_opt(mode_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_dir_$tag"),
+    }
+    if mode_now.kind is .Symlink || !(mode_now.kind is .Dir) || !wimp_file_ids_match(mode_st, mode_now) {
+        return .Err("unsafe_dir_target")
+    }
+    let cand_now = match mr_lstat_opt(candidate) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err("not_found"),
+        .Err(tag) => return .Err("stat_target_$tag"),
+    }
+    if cand_now.kind is .Symlink || !(cand_now.kind is .File) || !wimp_file_ids_match(cand_st, cand_now) {
+        return .Err("unsafe_target")
+    }
+    let res_cand_now = try {
+        std.sys.Fs.resolve(candidate)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    if res_cand_now == res_mode || !std.path.is_under_in(flavor, res_cand_now, res_mode) {
+        return .Err("path_escape")
+    }
+    try {
+        std.sys.Fs.remove(candidate)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("remove_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+    .Ok("$safe_mode/$filename")
+}
+
+priv fn mr_apply_delivery_ok(
+    mut srv: ServerState,
+    owner: str,
+    result_id: str,
+    safe_mode: str,
+    safe_id: str,
+    delivery: MrDeliverySuccess,
+) {
+    if delivery.staged_flat {
+        srv.match_recorder.staged_owners.insert("$safe_mode/$safe_id", xb_api.own_str(owner))
+    }
+    if delivery.uploaded {
+        srv.match_recorder.uploaded_count += 1u64
+    }
+    srv.match_recorder.completed_count += 1u64
+    srv.match_recorder.last_written_path = delivery.rel_path.clone()
+    srv.match_recorder.last_error = ""
+    mr_report_result(mut srv, owner, result_id, "ok:${delivery.rel_path}")
+}
+
+priv fn mr_apply_delivery_err(
+    mut srv: ServerState,
+    owner: str,
+    result_id: str,
+    err: MrDeliveryError,
+) {
+    let clean = mr_sanitize_reason(err.reason)
+    srv.match_recorder.failed_count += 1u64
+    if err.upload_failed {
+        srv.match_recorder.upload_failed_count += 1u64
+    }
+    srv.match_recorder.last_error = xb_api.own_str(clean)
+    mr_report_result(mut srv, owner, result_id, "error:$clean")
+}
+
+priv fn mr_apply_delete_outcome(
+    mut srv: ServerState,
+    owner: str,
+    result_id: str,
+    safe_id: str,
+    stage_flat_mode: str,
+    outcome: Result<str, str>,
+) {
+    match outcome {
+        .Ok(rel_path) => {
+            if !stage_flat_mode.is_empty() {
+                let _ = srv.match_recorder.staged_owners.remove("$stage_flat_mode/$safe_id")
+            }
+            srv.match_recorder.deleted_count += 1u64
+            srv.match_recorder.last_error = ""
+            mr_report_result(mut srv, owner, result_id, "deleted:$rel_path")
+        },
+        .Err(reason) => {
+            let clean = mr_sanitize_reason(reason)
+            srv.match_recorder.failed_count += 1u64
+            srv.match_recorder.last_error = xb_api.own_str(clean)
+            mr_report_result(mut srv, owner, result_id, "error:$clean")
+        },
+    }
+}

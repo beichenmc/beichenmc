@@ -1,0 +1,113 @@
+name: Native ARM64 acceptance
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, generic]
+    env:
+      PROFILE: ${{ matrix.profile }}
+      BLOOD_VERSION: '0.0.26'
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      BLOOD_OBJ_CACHE: '0'
+      BLOOD_JOBS: '3'
+      BLOOD_CACHE_MAX_GB: '0'
+      BLOOD_THREADS: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require native runner and pinned Blood
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          test "$(dpkg --print-architecture)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/commit.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libssl-dev libcrypt-dev pkg-config binutils
+          installer="$RUNNER_TEMP/install.sh"
+          curl -fsSL https://github.com/anomalyco/blood/raw/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh -o "$installer"
+          echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  $installer" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+          tc="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          "$tc/blood" --version | tee "$RUNNER_TEMP/toolchain.txt"
+          grep -F 'blood 0.0.26 (' "$RUNNER_TEMP/toolchain.txt"
+          printf '%s\n' "$tc" "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          printf 'BLOOD_DB=%s\nBLOOD_CACHE_DIR=%s\nBLOOD_PKG_CACHE=%s\n' \
+            "$RUNNER_TEMP/$PROFILE/db" "$RUNNER_TEMP/$PROFILE/cache" "$RUNNER_TEMP/$PROFILE/pkgs" >> "$GITHUB_ENV"
+      - name: C11 and native release binaries
+        run: |
+          for src in pkg/*/*.c pkg/*/c_shim/*.c; do
+            clang -std=c11 -D_POSIX_C_SOURCE=200809L -fsyntax-only "$src"
+          done
+          unset BLOOD_CPU
+          if [[ $PROFILE = generic ]]; then export BLOOD_CPU=generic; fi
+          printf 'profile=%s BLOOD_CPU=%s\n' "$PROFILE" "${BLOOD_CPU:-unset}" >> "$RUNNER_TEMP/toolchain.txt"
+          out="$RUNNER_TEMP/bin"
+          mkdir -p "$out/plugins"
+          blood pkg fetch
+          blood build --release --export-rt xbeichen.main -o "$out/xbeichen"
+          blood build --release xbeichen_proxy.main -o "$out/xbeichen_proxy"
+          blood build --release xb_pregen.main -o "$out/xb_pregen"
+          blood build --release --export-rt xb_plugin_smoke.main -o "$out/loader"
+          for mod in xb_anvilcolors xb_blocklog xb_builder xb_chat xb_chatcolor xb_cmdhide xb_feather xb_invrollback xb_invwatch xb_perms xb_sit xb_startcommands xb_vanish xb_voice; do
+            blood build --release --emit dylib --state-type xb_api.HotPluginContext "$mod.on_event" -o "$out/plugins/$mod.so"
+            test -s "$out/plugins/$mod.so.state-abi.json"
+          done
+      - name: Verify the actual packaged binaries, refusal path and loader cycles
+        run: |
+          dist="$RUNNER_TEMP/dist"
+          name=beichenmc-native-linux-arm64
+          ./tools/stage_release.sh --version native --arch linux-arm64 --plugin-set priority --out "$dist" --skip-build --bin-dir "$RUNNER_TEMP/bin"
+          (cd "$dist" && sha256sum --strict -c SHA256SUMS)
+          python3 tools/test_release_archive.py --archive "$dist/$name.tar.gz" --sums "$dist/SHA256SUMS" --plugin-set priority
+          mkdir "$RUNNER_TEMP/native" "$RUNNER_TEMP/refusal"
+          tar xzf "$dist/$name.tar.gz" -C "$RUNNER_TEMP/native"
+          cd "$RUNNER_TEMP/native/$name"
+          modules=("$PWD"/plugins/*.so)
+          test "${#modules[@]}" = 14
+          for file in xbeichen xbeichen_proxy xb_pregen "${modules[@]}"; do
+            readelf -h "$file" | grep 'Machine:.*AArch64'
+          done
+          for app in xbeichen xbeichen_proxy xb_pregen; do
+            ./"$app" --version | grep -Fx "$app 1.0.0-alpha.7"
+          done
+          rc=0; ./xbeichen --work-dir "$RUNNER_TEMP/refusal" --threads 2 || rc=$?
+          test "$rc" = 2
+          grep -Fx eula=false "$RUNNER_TEMP/refusal/eula.txt"
+          "$RUNNER_TEMP/bin/loader" "${modules[@]}" | tee "$RUNNER_TEMP/loader.txt"
+          grep -Fx 'ok: 14 plugin(s) passed loader smoke check (cycles=2)' "$RUNNER_TEMP/loader.txt"
+      # release-check runs executable probes. DSOs have no process entry point;
+      # verify their ELF headers above and exercise them through the real loader.
+      - name: Require strict portability on all three apps
+        run: |
+          rc=0
+          for app in xbeichen xbeichen_proxy xb_pregen; do
+            blood-dev release-check --strict --target linux-arm64 --max-glibc 2.38 \
+              "$RUNNER_TEMP/native/beichenmc-native-linux-arm64/$app" 2>&1 | tee "$RUNNER_TEMP/strict-$app.txt" || rc=1
+          done
+          exit "$rc"
+      - name: Check the release's bundled plugin pins independently
+        if: always()
+        run: python3 tools/plugin_sources.py verify
+      - name: Retain evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-arm64-${{ matrix.profile }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/commit.txt
+            ${{ runner.temp }}/toolchain.txt
+            ${{ runner.temp }}/loader.txt
+            ${{ runner.temp }}/strict-*.txt
+            ${{ runner.temp }}/dist/SHA256SUMS

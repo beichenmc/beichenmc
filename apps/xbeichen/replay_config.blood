@@ -1,0 +1,129 @@
+/// Operator-configured outbound replay upload target loader (`BEICHEN_REPLAY_UPLOAD_FILE`).
+///
+/// Opt-in strictly via an absolute, regular, non-symlink file path bounded to 64 KiB.
+/// Parsed `xb_http_tls.ReplayUploadTarget` entries stay inside `MatchRecordPool` on the
+/// off-tick worker and are never stored on `ServerConfig` or logged in diagnostics.
+namespace xbeichen
+
+const REPLAY_UPLOAD_FILE_ENV: str = "BEICHEN_REPLAY_UPLOAD_FILE"
+const MAX_REPLAY_UPLOAD_FILE_BYTES: u64 = 65_536u64
+
+priv enum ReplayUploadLoadOutcome {
+    Disabled
+    Loaded {
+        targets: Vec<xb_http_tls.ReplayUploadTarget>,
+    }
+    Error {
+        exit_code: u8,
+        message: str,
+    }
+}
+
+priv fn replay_read_file_bounded(path: str) -> Result<str, (u8, str)> needs { std.sys.Fs } {
+    let lst = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => return .Err((1u8, svc_format_io_error("stat", err))),
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        return .Err((1u8, "$REPLAY_UPLOAD_FILE_ENV: must be a regular non-symlink file"))
+    }
+    if lst.len > MAX_REPLAY_UPLOAD_FILE_BYTES {
+        return .Err((1u8, "$REPLAY_UPLOAD_FILE_ENV: file exceeds maximum size"))
+    }
+
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err((1u8, svc_format_io_error("open", err))),
+    }
+    let fst_res: Result<std.sys.Stat, str> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => .Err(svc_format_io_error("fstat", err)),
+    }
+    let fst = match fst_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err((1u8, move msg))
+        },
+    }
+    if !(fst.kind is .File) || fst.len > MAX_REPLAY_UPLOAD_FILE_BYTES || !svc_file_ids_match(lst, fst) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err((1u8, "$REPLAY_UPLOAD_FILE_ENV: file changed or is not a bounded regular file"))
+    }
+
+    let read_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_fd(fd, MAX_REPLAY_UPLOAD_FILE_BYTES)?)
+    } catch {
+        err => .Err(svc_format_io_error("read", err)),
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(svc_format_io_error("close", err)),
+    }
+    let bytes = match move read_res {
+        .Ok(b) => b,
+        .Err(msg) => {
+            let err_msg = msg.clone()
+            if close_res is .Err(cmsg) {
+                err_msg.push("; ")
+                err_msg.push(cmsg)
+            }
+            return .Err((1u8, move err_msg))
+        },
+    }
+    if close_res is .Err(cmsg) {
+        return .Err((1u8, cmsg.clone()))
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err((2u8, "$REPLAY_UPLOAD_FILE_ENV: file is not valid UTF-8")),
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            return .Err((2u8, "$REPLAY_UPLOAD_FILE_ENV: file contains NUL byte"))
+        }
+    }
+    .Ok(move text)
+}
+
+priv fn load_replay_upload_config_from_env() -> ReplayUploadLoadOutcome needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw_path) = std.sys.Env.var(REPLAY_UPLOAD_FILE_ENV) else {
+        return .Disabled
+    }
+    if svc_validate_operator_path(raw_path) is .Err(_) {
+        return .Error { exit_code: 2u8, message: "$REPLAY_UPLOAD_FILE_ENV: invalid path" }
+    }
+    let text = match move replay_read_file_bounded(raw_path) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Error { exit_code: code, message: msg.clone() },
+    }
+    let targets: Vec<xb_http_tls.ReplayUploadTarget> = match xb_http_tls.parse_replay_upload_targets(text) {
+        .Ok(ts) => ts,
+        .Err(_) => return .Error {
+            exit_code: 2u8,
+            message: "$REPLAY_UPLOAD_FILE_ENV: invalid replay upload target configuration",
+        },
+    }
+    if targets.is_empty() {
+        return .Disabled
+    }
+    .Loaded { targets: move targets }
+}
+
+priv fn effective_match_replay_root(cfg: xb_server.ServerConfig) -> str {
+    let cfg_dir = cfg.replay_dir.trim()
+    if !cfg_dir.is_empty() {
+        return cfg_dir.clone()
+    }
+    if cfg.work_dir.is_empty() || cfg.work_dir == "." {
+        "replays"
+    } else {
+        std.path.join(cfg.work_dir, "replays")
+    }
+}

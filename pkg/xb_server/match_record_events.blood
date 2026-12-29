@@ -1,6 +1,7 @@
-/// Real-state sampling and event conversion helpers for `MatchRecorder` (`BCRP v7`).
+/// Real-state sampling and event conversion helpers for `MatchRecorder` (`BCRP v8` / `v7`).
 /// Reads live sessions, scoreboard teams, world border, projectiles, mobs, boats,
-/// and 41-slot survival inventories without synthetic state or unbounded copies.
+/// and 41-slot survival inventories with adaptive 4 Hz / 20 Hz pose cadence and
+/// O(players + entities) proximity filtering.
 namespace xb_server
 
 priv fn mr_abs_f32(v: f32) -> f32 {
@@ -341,7 +342,17 @@ priv fn mr_extract_survival_inv(
     out
 }
 
+priv fn mr_event_tick(ev: xb_replay.BcReplayEvent) -> u32 {
+    match ev {
+        .Damage { tick, .. } => tick,
+        .Death { tick, .. } => tick,
+        .Border { tick, .. } => tick,
+        .Swing { tick, .. } => tick,
+    }
+}
+
 priv fn mr_push_event(mut rec: MrActiveRecording, move ev: xb_replay.BcReplayEvent) {
+    mr_record_max_tick(mut rec, mr_event_tick(ev))
     if rec.events.len() < MR_MAX_EVENTS {
         rec.events.push(move ev)
     } else if !rec.cap_warned_events {
@@ -351,6 +362,7 @@ priv fn mr_push_event(mut rec: MrActiveRecording, move ev: xb_replay.BcReplayEve
 }
 
 priv fn mr_push_pose(mut rec: MrActiveRecording, sample: xb_replay.BcPoseSample) {
+    mr_record_max_tick(mut rec, sample.tick)
     if rec.poses.len() < MR_MAX_POSES {
         rec.poses.push(sample)
     } else if !rec.cap_warned_poses {
@@ -463,6 +475,36 @@ priv fn mr_peek_death_killer(srv: ServerState, victim_conn: u64, rec: MrActiveRe
     MR_NO_ACTOR
 }
 
+priv fn mr_compute_player_flags(
+    dead: bool,
+    is_spectator: bool,
+    sneaking: bool,
+    sprinting: bool,
+    swung: bool,
+    is_using_item: bool,
+    shield_blocking: bool,
+    use_offhand: bool,
+    on_fire: bool,
+    on_ground: bool,
+    hurt_invuln: u8,
+    is_riding: bool,
+    rdim: u8,
+) -> u16 {
+    let flags: u16 = 0u16
+    if !dead { flags |= MR_POSE_ALIVE }
+    if is_spectator { flags |= MR_POSE_SPECTATOR }
+    if sneaking { flags |= MR_POSE_SNEAKING }
+    if sprinting { flags |= MR_POSE_SPRINTING }
+    if swung { flags |= MR_POSE_SWINGING }
+    if is_using_item || shield_blocking { flags |= MR_POSE_USING_ITEM }
+    if is_using_item && use_offhand { flags |= MR_POSE_USING_OFFHAND }
+    if on_fire { flags |= MR_POSE_ON_FIRE }
+    if on_ground { flags |= MR_POSE_ON_GROUND }
+    if hurt_invuln > 0u8 { flags |= MR_POSE_HURT }
+    if is_riding { flags |= MR_POSE_RIDING }
+    mr_pose_with_dim(flags, rdim)
+}
+
 priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
     MrPlayerShadow {
         slot,
@@ -473,6 +515,22 @@ priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
         last_dead: false,
         last_hurt_invuln: 0u8,
         last_ticks_since_attack: 100u32,
+        has_pose: false,
+        last_pose_tick: 0u32,
+        last_rdim: 0u8,
+        last_pose_flags: 0u16,
+        last_held_item: 0u16,
+        last_off_hand: 0u16,
+        last_armor: [0u16; 4],
+        has_combat: false,
+        combat_until_tick: 0u32,
+
+        has_direct_damage: false,
+        last_direct_damage_tick: 0u32,
+        has_direct_death: false,
+        last_direct_death_tick: 0u32,
+        has_direct_swing: false,
+        last_direct_swing_tick: 0u32,
         has_inv: false,
         last_inv_state_id: -1,
         last_inv: mr_empty_inv_vec(),
@@ -486,8 +544,20 @@ priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
 }
 
 priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+    let near_cells = std.mem.replace(mut rec.scratch_near_cells, Set.new())
+    near_cells.clear()
+    let combat_cells = std.mem.replace(mut rec.scratch_combat_cells, Set.new())
+    combat_cells.clear()
+    let player_pos = std.mem.replace(mut rec.scratch_player_pos, [])
+    player_pos.clear()
+    let cands = std.mem.replace(mut rec.scratch_candidates, [])
+    cands.clear()
+
     let ids = srv.play_conns.items_view()
     let limit = if ids.len() < MR_MAX_PLAYERS_PER_TICK { ids.len() } else { MR_MAX_PLAYERS_PER_TICK }
+
+    // Pass 1 (O(players)): filter active participants, rebuild proximity and active-combat
+    // spatial grids, record visited chunks, and snapshot scalar fields without cloning strings.
     for i in 0u64..limit {
         let cid = ids[i]
         let .Some(s) = srv.sessions.get_view(cid) else { continue }
@@ -508,6 +578,8 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
         let uuid_bytes = s.uuid.to_bytes()
         let team_rgb = mr_team_color_rgb(srv, s.name)
         let .Some(slot) = mr_intern_player(mut rec, uuid_bytes, s.name, team_rgb) else { continue }
+        let bx = floor_to_i32(s.x)
+        let bz = floor_to_i32(s.z)
         let px = mr_f64_to_f32(s.x)
         let py = mr_f64_to_f32(s.y)
         let pz = mr_f64_to_f32(s.z)
@@ -519,112 +591,229 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
         let hurt_invuln = s.hurt_invuln_ticks
         let last_hurt_raw = mr_finite_f32(s.last_hurt_raw)
         let shield_blocking = s.shield_blocking
+        let is_using_item = s.is_using_item
+        let use_offhand = s.use_item_hand != 0
+        let on_fire = s.vitals.fire_ticks > 0
+        let on_ground = s.on_ground
+        let sneaking = s.sneaking
+        let sprinting = s.sprinting
         let tsa = s.ticks_since_attack
         let is_riding = srv.mounted_seats.contains(cid) || srv.stage8.rider_vehicle.contains(s.entity_id)
+        let inv_state_id = s.inventory.state_id
+        let selected = s.inventory.selected
+        let food = s.vitals.food.food
+        let xp_level = s.xp_level
 
-        let sh = match rec.player_shadows.remove(cid) {
+        mr_mark_near_cells(mut near_cells, rdim, bx, bz)
+        player_pos.push((rdim, px, py, pz))
+        mr_record_visited_chunk(mut rec, dim_code, bx >> 4i32, bz >> 4i32)
+
+        let is_primary_fighter = false
+        if rec.player_shadows.get_view(cid) is .Some(shv) {
+            if !shv.spectating {
+                let active_primary = shv.has_combat && rel_tick <= shv.combat_until_tick
+                let swung_p = shv.has_state && tsa < shv.last_ticks_since_attack
+                let hp_drop_p = shv.has_state && (shv.last_hp + shv.last_abs > hp + abs + 0.01f32)
+                let blocked_p = shv.has_state && shield_blocking && hurt_invuln > shv.last_hurt_invuln && last_hurt_raw > 0.01f32
+                let died_p = shv.has_state && !shv.last_dead && dead
+                let ddmg_p = shv.has_direct_damage && shv.last_direct_damage_tick == rel_tick
+                let ddeath_p = shv.has_direct_death && shv.last_direct_death_tick == rel_tick
+                let dswing_p = shv.has_direct_swing && shv.last_direct_swing_tick == rel_tick
+                is_primary_fighter = active_primary
+                    || swung_p
+                    || hp_drop_p
+                    || blocked_p
+                    || died_p
+                    || hurt_invuln > 0u8
+                    || ddmg_p
+                    || ddeath_p
+                    || dswing_p
+            }
+        } else if hurt_invuln > 0u8 {
+            is_primary_fighter = true
+        }
+        if is_primary_fighter {
+            mr_mark_combat_cells(mut combat_cells, rdim, bx, bz)
+        }
+
+        cands.push(MrPlayerCandidate {
+            cid,
+            slot,
+            dim_code,
+            rdim,
+            cell16_x: bx >> MR_COMBAT_CELL_SHIFT,
+            cell16_z: bz >> MR_COMBAT_CELL_SHIFT,
+            px,
+            py,
+            pz,
+            yaw,
+            pitch,
+            hp,
+            abs,
+            dead,
+            hurt_invuln,
+            last_hurt_raw,
+            shield_blocking,
+            is_using_item,
+            use_offhand,
+            on_fire,
+            on_ground,
+            sneaking,
+            sprinting,
+            is_riding,
+            is_spectator: false,
+            tsa,
+            inv_state_id,
+            selected,
+            food,
+            xp_level,
+        })
+    }
+
+    // Pass 2 (O(players)): deduplicate direct hooks, update combat burst windows, emit
+    // adaptive poses (4 Hz calm / 20 Hz combat / immediate on change), and track inv/HUD deltas.
+    for i in 0u64..cands.len() {
+        let cand = cands[i]
+        let sh = match rec.player_shadows.remove(cand.cid) {
             .Some(prev) => move prev,
-            .None => mr_new_player_shadow(slot),
+            .None => mr_new_player_shadow(cand.slot),
         }
         if sh.spectating {
             // Reactivation after a spectator interval starts a fresh transition sample
             // while preserving the rostered slot and prior poses.
             sh.spectating = false
             sh.has_state = false
+            sh.has_pose = false
+            sh.has_combat = false
+
+            sh.has_direct_damage = false
+            sh.has_direct_death = false
+            sh.has_direct_swing = false
             sh.has_inv = false
             sh.has_hud = false
             sh.last_inv_state_id = -1
         }
-        sh.slot = slot
+        sh.slot = cand.slot
 
-        let swung = sh.has_state && tsa < sh.last_ticks_since_attack
+        let swung = sh.has_state && cand.tsa < sh.last_ticks_since_attack
+        let took_hp_drop = sh.has_state && (sh.last_hp + sh.last_abs > cand.hp + cand.abs + 0.01f32)
+        let blocked_hit = sh.has_state
+            && cand.shield_blocking
+            && cand.hurt_invuln > sh.last_hurt_invuln
+            && cand.last_hurt_raw > 0.01f32
+        let became_dead = sh.has_state && !sh.last_dead && cand.dead
+        let direct_dmg_now = sh.has_direct_damage && sh.last_direct_damage_tick == rel_tick
+        let direct_death_now = sh.has_direct_death && sh.last_direct_death_tick == rel_tick
+        let direct_swing_now = sh.has_direct_swing && sh.last_direct_swing_tick == rel_tick
+        let vitals_changed = sh.has_state && (
+            cand.dead != sh.last_dead
+            || mr_abs_f32(cand.hp - sh.last_hp) > 0.01f32
+            || mr_abs_f32(cand.abs - sh.last_abs) > 0.01f32
+            || cand.hurt_invuln != sh.last_hurt_invuln
+        )
+
+        let primary_trigger = took_hp_drop
+            || blocked_hit
+            || became_dead
+            || swung
+            || cand.hurt_invuln > 0u8
+            || direct_dmg_now
+            || direct_death_now
+            || direct_swing_now
+        if primary_trigger {
+            mr_activate_combat_burst(mut sh, rel_tick)
+        }
+
         if sh.has_state {
-            let prev_eff = sh.last_hp + sh.last_abs
-            let cur_eff = hp + abs
-            if prev_eff > cur_eff + 0.01f32 {
+            if took_hp_drop && !direct_dmg_now {
                 mr_push_event(mut rec, .Damage {
                     tick: rel_tick,
-                    victim: slot,
+                    victim: cand.slot,
                     attacker: MR_NO_ACTOR,
-                    amount_tenths: mr_damage_to_tenths(prev_eff - cur_eff),
+                    amount_tenths: mr_damage_to_tenths((sh.last_hp + sh.last_abs) - (cand.hp + cand.abs)),
                     is_crit: false,
                     blocked: false,
                 })
-            } else if shield_blocking && hurt_invuln > sh.last_hurt_invuln && last_hurt_raw > 0.01f32 {
+            } else if !took_hp_drop && blocked_hit && !direct_dmg_now {
                 mr_push_event(mut rec, .Damage {
                     tick: rel_tick,
-                    victim: slot,
+                    victim: cand.slot,
                     attacker: MR_NO_ACTOR,
-                    amount_tenths: mr_damage_to_tenths(last_hurt_raw),
+                    amount_tenths: mr_damage_to_tenths(cand.last_hurt_raw),
                     is_crit: false,
                     blocked: true,
                 })
             }
-            if !sh.last_dead && dead {
-                let killer = mr_peek_death_killer(srv, cid, rec)
+            if became_dead && !direct_death_now {
+                let killer = mr_peek_death_killer(srv, cand.cid, rec)
                 mr_push_event(mut rec, .Death {
                     tick: rel_tick,
-                    victim: slot,
+                    victim: cand.slot,
                     killer,
-                    dim: rdim,
-                    x: px,
-                    y: py,
-                    z: pz,
+                    dim: cand.rdim,
+                    x: cand.px,
+                    y: cand.py,
+                    z: cand.pz,
                 })
             }
-            if swung {
+            if swung && !direct_swing_now {
                 mr_push_event(mut rec, .Swing {
                     tick: rel_tick,
-                    slot,
+                    slot: cand.slot,
                     offhand: false,
                 })
             }
         }
         sh.has_state = true
-        sh.last_hp = hp
-        sh.last_abs = abs
-        sh.last_dead = dead
-        sh.last_hurt_invuln = hurt_invuln
-        sh.last_ticks_since_attack = tsa
+        sh.last_hp = cand.hp
+        sh.last_abs = cand.abs
+        sh.last_dead = cand.dead
+        sh.last_hurt_invuln = cand.hurt_invuln
+        sh.last_ticks_since_attack = cand.tsa
 
-        let flags: u16 = 0u16
-        if !dead { flags |= MR_POSE_ALIVE }
-        if s.vitals.gamemode == .Spectator { flags |= MR_POSE_SPECTATOR }
-        if s.sneaking { flags |= MR_POSE_SNEAKING }
-        if s.sprinting { flags |= MR_POSE_SPRINTING }
-        if swung { flags |= MR_POSE_SWINGING }
-        if s.is_using_item || shield_blocking { flags |= MR_POSE_USING_ITEM }
-        if s.is_using_item && s.use_item_hand != 0 { flags |= MR_POSE_USING_OFFHAND }
-        if s.vitals.fire_ticks > 0 { flags |= MR_POSE_ON_FIRE }
-        if s.on_ground { flags |= MR_POSE_ON_GROUND }
-        if hurt_invuln > 0u8 { flags |= MR_POSE_HURT }
-        if is_riding { flags |= MR_POSE_RIDING }
-        flags = mr_pose_with_dim(flags, rdim)
+        let flags = mr_compute_player_flags(
+            cand.dead,
+            cand.is_spectator,
+            cand.sneaking,
+            cand.sprinting,
+            swung || direct_swing_now,
+            cand.is_using_item,
+            cand.shield_blocking,
+            cand.use_offhand,
+            cand.on_fire,
+            cand.on_ground,
+            cand.hurt_invuln,
+            cand.is_riding,
+            cand.rdim,
+        )
 
         // Update 41-slot inventory deltas only when inventory.state_id changes (or first sample).
-        if !sh.has_inv || sh.last_inv_state_id != s.inventory.state_id {
-            let cur_inv = mr_extract_survival_inv(mut rec, s.inventory)
-            for si in 0u64..MR_INV_SLOTS {
-                let old_it = sh.last_inv[si]
-                let new_it = cur_inv[si]
-                if !mr_item_eq(old_it, new_it) {
-                    sh.last_inv[si] = new_it
-                    if rec.inv_deltas.len() < MR_MAX_INV_DELTAS {
-                        rec.inv_deltas.push(xb_replay.BcInvDelta {
-                            tick: rel_tick,
-                            player_slot: slot,
-                            inv_slot: si.to_u8(),
-                            old_item: old_it,
-                            new_item: new_it,
-                        })
+        if !sh.has_inv || sh.last_inv_state_id != cand.inv_state_id {
+            if srv.sessions.get_view(cand.cid) is .Some(s) {
+                let cur_inv = mr_extract_survival_inv(mut rec, s.inventory)
+                for si in 0u64..MR_INV_SLOTS {
+                    let old_it = sh.last_inv[si]
+                    let new_it = cur_inv[si]
+                    if !mr_item_eq(old_it, new_it) {
+                        sh.last_inv[si] = new_it
+                        if rec.inv_deltas.len() < MR_MAX_INV_DELTAS {
+                            mr_record_max_tick(mut rec, rel_tick)
+                            rec.inv_deltas.push(xb_replay.BcInvDelta {
+                                tick: rel_tick,
+                                player_slot: cand.slot,
+                                inv_slot: si.to_u8(),
+                                old_item: old_it,
+                                new_item: new_it,
+                            })
+                        }
                     }
                 }
+                sh.has_inv = true
+                sh.last_inv_state_id = cand.inv_state_id
             }
-            sh.has_inv = true
-            sh.last_inv_state_id = s.inventory.state_id
         }
 
-        let sel_hb = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+        let sel_hb = if cand.selected > 8u8 { 8u8 } else { cand.selected }
         let held_item = sh.last_inv[sel_hb.to_u64()].item_id
         let off_hand = sh.last_inv[40u64].item_id
         let armor: [u16; 4] = [
@@ -634,33 +823,44 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             sh.last_inv[39u64].item_id,
         ]
 
-        mr_push_pose(mut rec, xb_replay.BcPoseSample {
-            tick: rel_tick,
-            slot,
-            x: px,
-            y: py,
-            z: pz,
-            yaw,
-            pitch,
-            flags,
-            hp_half: mr_hp_to_half(hp),
-            absorption: mr_hp_to_half(abs),
-            held_item,
-            off_hand,
-            armor,
-        })
+        let immediate_event = swung || direct_dmg_now || direct_death_now || direct_swing_now
+            || combat_cells.contains(mr_pack_cell(cand.rdim, cand.cell16_x, cand.cell16_z))
+        if mr_should_emit_pose(sh, rel_tick, cand.rdim, flags, held_item, off_hand, armor, vitals_changed, immediate_event) {
+            mr_push_pose(mut rec, xb_replay.BcPoseSample {
+                tick: rel_tick,
+                slot: cand.slot,
+                x: cand.px,
+                y: cand.py,
+                z: cand.pz,
+                yaw: cand.yaw,
+                pitch: cand.pitch,
+                flags,
+                hp_half: mr_hp_to_half(cand.hp),
+                absorption: mr_hp_to_half(cand.abs),
+                held_item,
+                off_hand,
+                armor,
+            })
+            sh.has_pose = true
+            sh.last_pose_tick = rel_tick
+            sh.last_rdim = cand.rdim
+            sh.last_pose_flags = flags
+            sh.last_held_item = held_item
+            sh.last_off_hand = off_hand
+            sh.last_armor = armor
+        }
 
-        let food_clamped = if s.vitals.food.food < 0 {
+        let food_clamped = if cand.food < 0 {
             0u8
-        } else if s.vitals.food.food > 20 {
+        } else if cand.food > 20 {
             20u8
         } else {
-            s.vitals.food.food.to_u8()
+            cand.food.to_u8()
         }
         let hud = xb_replay.BcHudState {
             selected_hotbar: sel_hb,
             food: food_clamped,
-            xp_level: mr_i32_to_u16_clamped(s.xp_level),
+            xp_level: mr_i32_to_u16_clamped(cand.xp_level),
         }
         if !sh.has_hud || !mr_hud_eq(sh.last_hud, hud) {
             let old_hud = if sh.has_hud {
@@ -671,17 +871,23 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             sh.last_hud = hud
             sh.has_hud = true
             if rec.hud_deltas.len() < MR_MAX_HUD_DELTAS {
+                mr_record_max_tick(mut rec, rel_tick)
                 rec.hud_deltas.push(xb_replay.BcHudDelta {
                     tick: rel_tick,
-                    player_slot: slot,
+                    player_slot: cand.slot,
                     old: old_hud,
                     new: hud,
                 })
             }
         }
 
-        rec.player_shadows.insert(cid, move sh)
+        rec.player_shadows.insert(cand.cid, move sh)
     }
+
+    rec.scratch_near_cells = move near_cells
+    rec.scratch_combat_cells = move combat_cells
+    rec.scratch_player_pos = move player_pos
+    rec.scratch_candidates = move cands
 }
 
 priv fn mr_projectile_kind_of_extra(kind: u8) -> Option<u8> {
@@ -724,6 +930,8 @@ priv fn mr_sample_projectiles(srv: ServerState, mut rec: MrActiveRecording, rel_
         if !ex.alive { continue }
         let .Some(rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
         let .Some(pk) = mr_projectile_kind_of_extra(ex.kind) else { continue }
+        if !mr_is_near_any_player(rec, rdim, ex.x, ex.z) { continue }
+        mr_record_max_tick(mut rec, rel_tick)
         rec.projectiles.push(xb_replay.BcProjectileSample {
             tick: rel_tick,
             entity_id: ex.entity_id.cast_unsigned(),
@@ -746,10 +954,12 @@ priv fn mr_sample_projectiles(srv: ServerState, mut rec: MrActiveRecording, rel_
         }
         let p = srv.projectiles[i]
         if !p.alive { continue }
+        if !mr_is_near_any_player(rec, active_rdim, p.x, p.z) { continue }
         let birth = if rel_tick >= p.age_ticks { rel_tick - p.age_ticks } else { 0u32 }
         let synth_id = 0x40000000u32
             | ((p.owner_id.cast_unsigned() & 0x3FFFu32) << 14u32)
             | (birth & 0x3FFFu32)
+        mr_record_max_tick(mut rec, rel_tick)
         rec.projectiles.push(xb_replay.BcProjectileSample {
             tick: rel_tick,
             entity_id: synth_id,
@@ -865,7 +1075,12 @@ priv fn mr_mob_kind_of_name(raw: str) -> Option<u16> {
     }
 }
 
-priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
+priv fn mr_sample_mobs(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    include_calm: bool,
+) {
     if rec.mobs.len() >= MR_MAX_MOBS {
         return
     }
@@ -877,16 +1092,22 @@ priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u
             break
         }
         if !v.alive[i] { continue }
+        let is_dying = v.hp[i] <= 0.0f32
+        let hurt_or_dying = v.hurt_time[i] > 0u8 || is_dying
+        if !include_calm && !hurt_or_dying { continue }
         let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
         let spec = xb_mobs.mob_spec(mk)
         let .Some(kind_u16) = mr_mob_kind_of_name(spec.registry_name) else { continue }
         let eid = v.entity_id[i]
         let dim_code = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? srv.active_dim
         let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else { continue }
+        if !mr_is_near_any_player(rec, rdim, v.x[i], v.z[i]) { continue }
         let flags: u8 = 0u8
         if v.hurt_time[i] > 0u8 { flags |= MR_MOB_HURT }
         if v.age_ticks[i] < 0 { flags |= MR_MOB_BABY }
         if srv.stage8.mobs.fire_ticks_of(eid) > 0 { flags |= MR_MOB_ON_FIRE }
+        if is_dying { flags |= MR_MOB_DEAD }
+        mr_record_max_tick(mut rec, rel_tick)
         rec.mobs.push(xb_replay.BcMobSample {
             tick: rel_tick,
             entity_id: eid,
@@ -902,7 +1123,10 @@ priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u
         })
         taken += 1u64
     }
-    // Include live slimes, magma cubes, and boat vehicles tracked in Stage8 extras.
+    if !include_calm {
+        return
+    }
+    // Include live slimes, magma cubes, and boat vehicles tracked in Stage8 extras (10 Hz).
     for i in 0u64..srv.stage8.extras.len() {
         if taken >= MR_MAX_MOBS_PER_TICK || rec.mobs.len() >= MR_MAX_MOBS {
             break
@@ -910,6 +1134,7 @@ priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u
         let ex = srv.stage8.extras[i]
         if !ex.alive { continue }
         let .Some(ex_rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
+        if !mr_is_near_any_player(rec, ex_rdim, ex.x, ex.z) { continue }
         let eid_u = ex.entity_id.cast_unsigned()
         let kind_opt: Option<u16> = if ex.kind == S8_EXTRA_SLIME {
             .Some(27u16)
@@ -930,6 +1155,7 @@ priv fn mr_sample_mobs(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u
             if vs.paddle_left { flags |= MR_MOB_PADDLE_LEFT }
             if vs.paddle_right { flags |= MR_MOB_PADDLE_RIGHT }
         }
+        mr_record_max_tick(mut rec, rel_tick)
         rec.mobs.push(xb_replay.BcMobSample {
             tick: rel_tick,
             entity_id: eid_u,
@@ -962,7 +1188,7 @@ pub fn match_record_block_delta(
     }
     let old_u16 = mr_u32_to_u16_clamped(old_state)
     let new_u16 = mr_u32_to_u16_clamped(new_state)
-    if old_u16 == new_u16 {
+    if old_u16 == new_u16 || y < -32768i32 || y > 32767i32 {
         return
     }
     let recs = std.mem.replace(mut srv.match_recorder.active, [])
@@ -972,9 +1198,77 @@ pub fn match_record_block_delta(
                 && y >= w.min_y && y <= w.max_y
                 && z >= rec.min_z && z <= rec.max_z
             {
+                let rt = mr_rel_tick(rec, srv.tick)
+                if rec.deltas.len() < MR_MAX_DELTAS {
+                    let rdim = w.rdim
+                    mr_record_max_tick(mut rec, rt)
+                    rec.deltas.push(xb_replay.BcBlockDelta {
+                        tick: rt,
+                        dim: rdim,
+                        x,
+                        y: y.to_i16(),
+                        z,
+                        old_state: old_u16,
+                        new_state: new_u16,
+                    })
+                } else if !rec.delta_overflow {
+                    rec.delta_overflow = true
+                    mr_push_marker(mut rec, rt, "archive.gap", "block delta cap reached")
+                }
+            }
+        }
+        srv.match_recorder.active.push(move rec)
+    }
+}
+
+/// Records a tick-0 pre-match block edit (such as spawn or `(0, 0)` water setup).
+/// Applied immediately at `tick: 0` to any active recording containing `dim_code`,
+/// or buffered in a bounded pre-match ring until the next matching `Begin`.
+pub fn match_record_prematch_block_delta(
+    mut srv: ServerState,
+    dim_code: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    if old_state == new_state || y < -32768i32 || y > 32767i32 {
+        return
+    }
+    let old_u16 = mr_u32_to_u16_clamped(old_state)
+    let new_u16 = mr_u32_to_u16_clamped(new_state)
+    if old_u16 == new_u16 {
+        return
+    }
+    if srv.match_recorder.active.is_empty() {
+        if srv.match_recorder.prematch_deltas.len() < MR_MAX_PREMATCH_DELTAS {
+            srv.match_recorder.prematch_deltas.push((dim_code, xb_replay.BcBlockDelta {
+                tick: 0u32,
+                dim: 0u8,
+                x,
+                y: y.to_i16(),
+                z,
+                old_state: old_u16,
+                new_state: new_u16,
+            }))
+        } else {
+            srv.match_recorder.dropped_count += 1u64
+        }
+        return
+    }
+    let matched_any = false
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    for rec in move recs {
+        if mr_rec_world_for_dim(rec, dim_code) is .Some(w) {
+            matched_any = true
+            if x >= rec.min_x && x <= rec.max_x
+                && y >= w.min_y && y <= w.max_y
+                && z >= rec.min_z && z <= rec.max_z
+            {
                 if rec.deltas.len() < MR_MAX_DELTAS {
                     rec.deltas.push(xb_replay.BcBlockDelta {
-                        tick: mr_rel_tick(rec, srv.tick),
+                        tick: 0u32,
                         dim: w.rdim,
                         x,
                         y: y.to_i16(),
@@ -984,15 +1278,32 @@ pub fn match_record_block_delta(
                     })
                 } else if !rec.delta_overflow {
                     rec.delta_overflow = true
-                    mr_push_marker(mut rec, mr_rel_tick(rec, srv.tick), "archive.gap", "block delta cap reached")
+                    mr_push_marker(mut rec, 0u32, "archive.gap", "block delta cap reached")
                 }
             }
         }
         srv.match_recorder.active.push(move rec)
     }
+    if !matched_any {
+        if srv.match_recorder.prematch_deltas.len() < MR_MAX_PREMATCH_DELTAS {
+            srv.match_recorder.prematch_deltas.push((dim_code, xb_replay.BcBlockDelta {
+                tick: 0u32,
+                dim: 0u8,
+                x,
+                y: y.to_i16(),
+                z,
+                old_state: old_u16,
+                new_state: new_u16,
+            }))
+        } else {
+            srv.match_recorder.dropped_count += 1u64
+        }
+    }
 }
 
-/// Optional direct damage-event recorder preserving exact attacker slot attribution.
+/// Optional direct damage-event recorder preserving exact attacker slot attribution,
+/// activating 20 Hz combat bursts on both victim and attacker, and suppressing duplicate
+/// synthetic damage events on the same tick.
 pub fn match_record_damage(
     mut srv: ServerState,
     victim_conn: u64,
@@ -1004,41 +1315,57 @@ pub fn match_record_damage(
     if srv.match_recorder.active.is_empty() {
         return
     }
+    let victim_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, victim_conn))
+    let victim_spec = mr_conn_session_spectator(srv, victim_conn)
+    let has_distinct_att = attacker_conn != 0u64 && attacker_conn != victim_conn
+    let att_dim = if has_distinct_att {
+        s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn))
+    } else {
+        255u8
+    }
+    let att_spec = if has_distinct_att {
+        mr_conn_session_spectator(srv, attacker_conn)
+    } else {
+        true
+    }
+    let amount_tenths = mr_damage_to_tenths(amount)
     let recs = std.mem.replace(mut srv.match_recorder.active, [])
     for rec in move recs {
-        let victim_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, victim_conn))
-        if mr_rec_contains_dim(rec, victim_dim) {
-            if rec.player_shadows.get_view(victim_conn) is .Some(vs) {
-                if !vs.spectating && !mr_conn_session_spectator(srv, victim_conn) {
-                    let attacker_slot = if attacker_conn != 0u64 && attacker_conn != victim_conn {
-                        let att_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn))
-                        if mr_rec_contains_dim(rec, att_dim) {
-                            match rec.player_shadows.get_view(attacker_conn) {
-                                .Some(att) => if !att.spectating && !mr_conn_session_spectator(srv, attacker_conn) { att.slot } else { MR_NO_ACTOR },
-                                .None => MR_NO_ACTOR,
+        if !victim_spec && mr_rec_contains_dim(rec, victim_dim) {
+            let rel_tick = mr_rel_tick(rec, srv.tick)
+            if rec.player_shadows.remove(victim_conn) is .Some(vs) {
+                if !vs.spectating {
+                    let attacker_slot = MR_NO_ACTOR
+                    if has_distinct_att && !att_spec && mr_rec_contains_dim(rec, att_dim) {
+                        if rec.player_shadows.remove(attacker_conn) is .Some(att) {
+                            if !att.spectating {
+                                attacker_slot = att.slot
+                                mr_activate_combat_burst(mut att, rel_tick)
                             }
-                        } else {
-                            MR_NO_ACTOR
+                            rec.player_shadows.insert(attacker_conn, move att)
                         }
-                    } else {
-                        MR_NO_ACTOR
                     }
+                    vs.has_direct_damage = true
+                    vs.last_direct_damage_tick = rel_tick
+                    mr_activate_combat_burst(mut vs, rel_tick)
                     mr_push_event(mut rec, .Damage {
-                        tick: mr_rel_tick(rec, srv.tick),
+                        tick: rel_tick,
                         victim: vs.slot,
                         attacker: attacker_slot,
-                        amount_tenths: mr_damage_to_tenths(amount),
+                        amount_tenths,
                         is_crit,
                         blocked,
                     })
                 }
+                rec.player_shadows.insert(victim_conn, move vs)
             }
         }
         srv.match_recorder.active.push(move rec)
     }
 }
 
-/// Optional direct death-event recorder preserving exact killer slot attribution.
+/// Optional direct death-event recorder preserving exact killer slot attribution and
+/// suppressing duplicate synthetic death events on the same tick.
 pub fn match_record_death(
     mut srv: ServerState,
     victim_conn: u64,
@@ -1051,52 +1378,79 @@ pub fn match_record_death(
     if srv.match_recorder.active.is_empty() {
         return
     }
+    let victim_spec = mr_conn_session_spectator(srv, victim_conn)
+    let has_distinct_killer = killer_conn != 0u64 && killer_conn != victim_conn
+    let killer_spec = if has_distinct_killer {
+        mr_conn_session_spectator(srv, killer_conn)
+    } else {
+        true
+    }
+    let fx = mr_f64_to_f32(x)
+    let fy = mr_f64_to_f32(y)
+    let fz = mr_f64_to_f32(z)
     let recs = std.mem.replace(mut srv.match_recorder.active, [])
     for rec in move recs {
-        if mr_rec_rdim_for_dim(rec, dim_code) is .Some(rdim) {
-            if rec.player_shadows.get_view(victim_conn) is .Some(vs) {
-                if !vs.spectating && !mr_conn_session_spectator(srv, victim_conn) {
-                    let killer_slot = if killer_conn != 0u64 && killer_conn != victim_conn {
-                        match rec.player_shadows.get_view(killer_conn) {
-                            .Some(ks) => if !ks.spectating && !mr_conn_session_spectator(srv, killer_conn) { ks.slot } else { MR_NO_ACTOR },
-                            .None => MR_NO_ACTOR,
+        if !victim_spec && mr_rec_rdim_for_dim(rec, dim_code) is .Some(rdim) {
+            let rel_tick = mr_rel_tick(rec, srv.tick)
+            if rec.player_shadows.remove(victim_conn) is .Some(vs) {
+                if !vs.spectating {
+                    let killer_slot = MR_NO_ACTOR
+                    if has_distinct_killer && !killer_spec {
+                        if rec.player_shadows.remove(killer_conn) is .Some(ks) {
+                            if !ks.spectating {
+                                killer_slot = ks.slot
+                                mr_activate_combat_burst(mut ks, rel_tick)
+                            }
+                            rec.player_shadows.insert(killer_conn, move ks)
                         }
-                    } else {
-                        MR_NO_ACTOR
                     }
+                    vs.has_direct_death = true
+                    vs.last_direct_death_tick = rel_tick
+                    mr_activate_combat_burst(mut vs, rel_tick)
                     mr_push_event(mut rec, .Death {
-                        tick: mr_rel_tick(rec, srv.tick),
+                        tick: rel_tick,
                         victim: vs.slot,
                         killer: killer_slot,
                         dim: rdim,
-                        x: mr_f64_to_f32(x),
-                        y: mr_f64_to_f32(y),
-                        z: mr_f64_to_f32(z),
+                        x: fx,
+                        y: fy,
+                        z: fz,
                     })
                 }
+                rec.player_shadows.insert(victim_conn, move vs)
             }
         }
         srv.match_recorder.active.push(move rec)
     }
 }
 
-/// Optional direct arm-swing recorder for main-hand or off-hand swings.
+/// Optional direct arm-swing recorder for main-hand or off-hand swings, activating
+/// the actor's 20 Hz combat burst window and suppressing duplicate synthetic swings.
 pub fn match_record_swing(mut srv: ServerState, conn_raw: u64, offhand: bool) {
     if srv.match_recorder.active.is_empty() {
         return
     }
+    let actor_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    let actor_spec = mr_conn_session_spectator(srv, conn_raw)
+    if actor_spec {
+        return
+    }
     let recs = std.mem.replace(mut srv.match_recorder.active, [])
     for rec in move recs {
-        let actor_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
         if mr_rec_contains_dim(rec, actor_dim) {
-            if rec.player_shadows.get_view(conn_raw) is .Some(vs) {
-                if !vs.spectating && !mr_conn_session_spectator(srv, conn_raw) {
+            let rel_tick = mr_rel_tick(rec, srv.tick)
+            if rec.player_shadows.remove(conn_raw) is .Some(vs) {
+                if !vs.spectating {
+                    vs.has_direct_swing = true
+                    vs.last_direct_swing_tick = rel_tick
+                    mr_activate_combat_burst(mut vs, rel_tick)
                     mr_push_event(mut rec, .Swing {
-                        tick: mr_rel_tick(rec, srv.tick),
+                        tick: rel_tick,
                         slot: vs.slot,
                         offhand,
                     })
                 }
+                rec.player_shadows.insert(conn_raw, move vs)
             }
         }
         srv.match_recorder.active.push(move rec)

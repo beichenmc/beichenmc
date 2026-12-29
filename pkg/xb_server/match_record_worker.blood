@@ -1,0 +1,569 @@
+/// Bounded off-tick replay archive worker pool bridging main-thread
+/// `MatchRecorder` queues (via a `std.hot` box handle) to a scoped worker task
+/// that performs arena rewind, delta coalescing, BCRP v8/v7 + BCAR v7 encoding,
+/// atomic disk staging, and verified HTTPS uploads without blocking the tick loop.
+namespace xb_server
+
+pub const MR_WORKER_QUEUE_CAP: u64 = 16u64
+pub const MR_WORKER_RESULT_CAP: u64 = 32u64
+pub const MR_WORKER_MAX_INFLIGHT_BYTES: u64 = 268_435_456u64
+priv const MR_WORKER_POLL_TIMEOUT_NS: u64 = 5_000_000u64
+
+/// Immutable configuration handed to `MatchRecordPool.new`.
+pub struct MatchRecordWorkerConfig {
+    pub root_dir: str,
+    pub upload_targets: Vec<xb_http_tls.ReplayUploadTarget>,
+    pub max_inflight_bytes: u64 = MR_WORKER_MAX_INFLIGHT_BYTES,
+    pub v8_window_ticks: u32 = xb_replay.BC_V8_DEFAULT_WINDOW_TICKS,
+}
+
+priv enum MrWorkerJob {
+    Finish(MrPendingFinish)
+    Delete(MrPendingDelete)
+}
+
+priv struct MrWorkerFinishOutcome {
+    owner: str,
+    result_id: str,
+    safe_mode: str,
+    safe_id: str,
+    approx_bytes: u64,
+    outcome: Result<MrDeliverySuccess, MrDeliveryError>,
+}
+
+priv struct MrWorkerDeleteOutcome {
+    owner: str,
+    result_id: str,
+    safe_id: str,
+    stage_flat_mode: str,
+    outcome: Result<str, str>,
+}
+
+priv enum MrWorkerResult {
+    Finished(MrWorkerFinishOutcome)
+    Deleted(MrWorkerDeleteOutcome)
+}
+
+@derive(Copy, Eq, Show)
+priv enum MrWorkerSendStatus {
+    Accepted
+    Full
+    Closed
+    NoPool
+}
+
+priv struct MrWorkerQueues {
+    input: std.sync.Channel<MrWorkerJob>,
+    output: std.sync.Channel<MrWorkerResult>,
+    stop_flag: std.sync.WaitFlag,
+    root_dir: str,
+    upload_targets: Vec<xb_http_tls.ReplayUploadTarget>,
+    max_inflight_bytes: u64,
+    v8_window_ticks: u32,
+}
+
+priv struct MrPoolBox {
+    queues: std.sync.Shared<MrWorkerQueues>,
+}
+
+/// Linear owner of the bounded off-tick replay worker queues.
+/// Run inside a scoped `fork { pool.run() }`,
+/// call `pool.close()` to wake and stop after draining accepted jobs, join the task,
+/// then call `MatchRecordPool.release(move pool, key)`.
+pub struct MatchRecordPool {
+    priv queues: std.sync.Shared<MrWorkerQueues>,
+}
+
+priv fn mr_release_worker_queues(move q: MrWorkerQueues) {
+    match move q {
+        MrWorkerQueues {
+            input,
+            output,
+            stop_flag,
+            root_dir: _,
+            upload_targets: _,
+            max_inflight_bytes: _,
+            v8_window_ticks: _,
+        } => {
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+            std.sync.WaitFlag.close(move stop_flag)
+        },
+    }
+}
+
+priv fn mr_release_shared_queues(move queues: std.sync.Shared<MrWorkerQueues>) {
+    std.sync.Shared.release_with(move queues, { move q => mr_release_worker_queues(move q) })
+}
+
+priv fn mr_release_pool_box(move b: MrPoolBox) {
+    match move b {
+        MrPoolBox { queues } => mr_release_shared_queues(move queues),
+    }
+}
+
+priv fn mr_take_shared_queues(key: u64) -> Option<std.sync.Shared<MrWorkerQueues>> {
+    if key == 0u64 {
+        return .None
+    }
+    std.hot.try_with_box<MrPoolBox, std.sync.Shared<MrWorkerQueues>>(key) { b =>
+        b.queues.share()
+    }
+}
+
+priv fn mr_close_worker_input(queues: std.sync.Shared<MrWorkerQueues>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.input)
+        std.sync.WaitFlag.notify_all(q.stop_flag)
+    }
+}
+
+priv fn mr_close_worker_output(queues: std.sync.Shared<MrWorkerQueues>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.output)
+    }
+}
+
+priv fn mr_snapshot_worker_cfg(
+    queues: std.sync.Shared<MrWorkerQueues>,
+) -> (str, Vec<xb_http_tls.ReplayUploadTarget>, u32) {
+    std.sync.Shared.with(queues) { q =>
+        (
+            q.root_dir.clone(),
+            mr_clone_upload_targets(q.upload_targets.view_of()),
+            q.v8_window_ticks,
+        )
+    }
+}
+
+priv fn mr_worker_max_inflight_bytes(key: u64) -> u64 {
+    let queues = match move mr_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return 0u64,
+    }
+    let cap = std.sync.Shared.with(queues) { q => q.max_inflight_bytes }
+    mr_release_shared_queues(move queues)
+    cap
+}
+
+priv fn mr_worker_is_closed(key: u64) -> bool {
+    let queues = match move mr_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return true,
+    }
+    let closed = std.sync.Shared.with(queues) { q =>
+        std.sync.WaitFlag.is_set(q.stop_flag)
+            || std.sync.Channel.is_closed(q.input)
+            || std.sync.Channel.is_closed(q.output)
+    }
+    mr_release_shared_queues(move queues)
+    closed
+}
+
+priv fn mr_recv_next_worker_job(queues: std.sync.Shared<MrWorkerQueues>) -> Option<MrWorkerJob> {
+    std.sync.Shared.with(queues) { q =>
+        // Parks with zero polling while idle; wakes on enqueue or input close().
+        try {
+            .Some(q.input.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+    }
+}
+
+priv fn mr_send_worker_result(
+    queues: std.sync.Shared<MrWorkerQueues>,
+    move res: MrWorkerResult,
+) -> bool {
+    let slot: Option<MrWorkerResult> = .Some(move res)
+    loop {
+        let state: u8 = std.sync.Shared.with(queues) { q =>
+            if std.sync.Channel.is_closed(q.output) {
+                2u8
+            } else {
+                let taken = std.mem.replace(mut slot, .None)
+                match move taken {
+                    .Some(item) => {
+                        let sr = std.sync.Channel.try_send(q.output, move item)
+                        match move sr {
+                            .Ok(()) => 1u8,
+                            .Err(err) => match move err {
+                                .Full { item: back } => {
+                                    slot = .Some(move back)
+                                    0u8
+                                },
+                                .Closed { item: _ } => 2u8,
+                            },
+                        }
+                    },
+                    .None => 2u8,
+                }
+            }
+        }
+        if state == 1u8 {
+            return true
+        }
+        if state == 2u8 {
+            return false
+        }
+        let stopped = std.sync.Shared.with(queues) { q =>
+            std.sync.WaitFlag.wait_timeout(q.stop_flag, MR_WORKER_POLL_TIMEOUT_NS)
+                || std.sync.Channel.is_closed(q.output)
+        }
+        if stopped {
+            return false
+        }
+    }
+}
+
+priv fn mr_process_worker_job(
+    root_dir: str,
+    targets: [xb_http_tls.ReplayUploadTarget],
+    v8_window_ticks: u32,
+    move job: MrWorkerJob,
+) -> MrWorkerResult needs { std.sys.Fs, MatchReplayHttp } {
+    match move job {
+        .Finish(item) => {
+            let owner = item.owner.clone()
+            let result_id = item.result_id.clone()
+            let safe_mode = item.safe_mode.clone()
+            let safe_id = item.safe_id.clone()
+            let approx_bytes = item.approx_bytes
+            let outcome: Result<MrDeliverySuccess, MrDeliveryError> =
+                match mr_build_finish_artifact(move item, v8_window_ticks) {
+                    .Ok(artifact) => mr_deliver_artifact_detailed(root_dir, targets, artifact),
+                    .Err(reason) => .Err(MrDeliveryError {
+                        reason: reason.clone(),
+                        upload_failed: false,
+                    }),
+                }
+            .Finished(MrWorkerFinishOutcome {
+                owner,
+                result_id,
+                safe_mode,
+                safe_id,
+                approx_bytes,
+                outcome: move outcome,
+            })
+        },
+        .Delete(item) => {
+            let owner = item.owner.clone()
+            let result_id = item.result_id.clone()
+            let safe_id = item.safe_id.clone()
+            let stage_flat_mode = item.stage_flat_mode.clone()
+            let outcome: Result<str, str> = if !item.stage_flat_mode.is_empty() {
+                mr_delete_staged_verified(root_dir, item.stage_flat_mode, item.safe_id)
+            } else {
+                mr_delete_replay_verified(root_dir, item.safe_owner, item.safe_id)
+            }
+            .Deleted(MrWorkerDeleteOutcome {
+                owner,
+                result_id,
+                safe_id,
+                stage_flat_mode,
+                outcome: move outcome,
+            })
+        },
+    }
+}
+
+priv fn mr_run_worker_loop(
+    queues: std.sync.Shared<MrWorkerQueues>,
+) -> () needs { std.sys.Fs, MatchReplayHttp } {
+    let (root_dir, targets, v8_window_ticks) = mr_snapshot_worker_cfg(queues)
+    let targets_view = targets.view_of()
+    loop {
+        let .Some(job) = mr_recv_next_worker_job(queues) else { break }
+        let res = mr_process_worker_job(root_dir, targets_view, v8_window_ticks, move job)
+        if !mr_send_worker_result(queues, move res) {
+            break
+        }
+    }
+    mr_close_worker_output(queues)
+}
+
+/// Constructs a bounded off-tick replay archive and delivery worker pool.
+pub fn MatchRecordPool.new(move cfg: MatchRecordWorkerConfig) -> MatchRecordPool {
+    let max_bytes = if cfg.max_inflight_bytes == 0u64 {
+        MR_WORKER_MAX_INFLIGHT_BYTES
+    } else {
+        cfg.max_inflight_bytes
+    }
+    let window_ticks = if cfg.v8_window_ticks == 0u32 {
+        xb_replay.BC_V8_DEFAULT_WINDOW_TICKS
+    } else {
+        cfg.v8_window_ticks
+    }
+    let input: std.sync.Channel<MrWorkerJob> = std.sync.Channel.new(MR_WORKER_QUEUE_CAP)
+    let output: std.sync.Channel<MrWorkerResult> = std.sync.Channel.new(MR_WORKER_RESULT_CAP)
+    let stop_flag = std.sync.WaitFlag.new()
+    let queues = MrWorkerQueues {
+        input: move input,
+        output: move output,
+        stop_flag: move stop_flag,
+        root_dir: move cfg.root_dir,
+        upload_targets: move cfg.upload_targets,
+        max_inflight_bytes: max_bytes,
+        v8_window_ticks: window_ticks,
+    }
+    MatchRecordPool {
+        queues: std.sync.Shared.new<MrWorkerQueues>(move queues),
+    }
+}
+
+/// Registers a shared handle to the worker queues in `std.hot` for non-blocking tick pumping.
+/// Returns `0u64` if boxing fails. Pair every nonzero key with `MatchRecordPool.release`.
+pub fn MatchRecordPool.attach(pool: MatchRecordPool) -> u64 {
+    let box_val = MrPoolBox { queues: pool.queues.share() }
+    let res = std.hot.try_box_new<MrPoolBox>(move box_val)
+    match move res {
+        .Ok(key) => key,
+        .Err(back) => {
+            mr_release_pool_box(move back)
+            0u64
+        },
+    }
+}
+
+/// Closes the input queue and wakes waiting sends so the worker drains accepted jobs and exits.
+pub fn MatchRecordPool.close(pool: MatchRecordPool) {
+    mr_close_worker_input(pool.queues)
+}
+
+/// Releases both the `std.hot` handle (when nonzero) and the pool's own handle.
+/// Call only after the scoped worker task running `pool.run*()` has joined.
+pub fn MatchRecordPool.release(move pool: MatchRecordPool, key: u64) {
+    if key != 0u64 {
+        match move std.hot.try_box_into_inner<MrPoolBox>(key) {
+            .Some(b) => mr_release_pool_box(move b),
+            .None => (),
+        }
+    }
+    match move pool {
+        MatchRecordPool { queues } => mr_release_shared_queues(move queues),
+    }
+}
+
+/// The application supplies the HTTPS transport; the engine holds no FFI capability.
+pub fn MatchRecordPool.run(pool: MatchRecordPool) -> () needs { std.sys.Fs, MatchReplayHttp } {
+    mr_run_worker_loop(pool.queues)
+}
+
+priv fn mr_worker_try_send(
+    key: u64,
+    move job: MrWorkerJob,
+) -> (MrWorkerSendStatus, Option<MrWorkerJob>) {
+    if key == 0u64 {
+        return (.NoPool, .Some(move job))
+    }
+    let queues = match move mr_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return (.NoPool, .Some(move job)),
+    }
+    let slot: Option<MrWorkerJob> = .Some(move job)
+    let out: (MrWorkerSendStatus, Option<MrWorkerJob>) = std.sync.Shared.with(queues) { q =>
+        if std.sync.WaitFlag.is_set(q.stop_flag)
+            || std.sync.Channel.is_closed(q.input)
+            || std.sync.Channel.is_closed(q.output)
+        {
+            let back = std.mem.replace(mut slot, .None)
+            (.Closed, move back)
+        } else {
+            let taken = std.mem.replace(mut slot, .None)
+            match move taken {
+                .Some(item) => {
+                    let sr = std.sync.Channel.try_send(q.input, move item)
+                    match move sr {
+                        .Ok(()) => (.Accepted, .None),
+                        .Err(err) => match move err {
+                            .Full { item: back } => (.Full, .Some(move back)),
+                            .Closed { item: back } => (.Closed, .Some(move back)),
+                        },
+                    }
+                },
+                .None => (.NoPool, .None),
+            }
+        }
+    }
+    mr_release_shared_queues(move queues)
+    out
+}
+
+priv fn mr_worker_try_recv(key: u64) -> Option<MrWorkerResult> {
+    if key == 0u64 {
+        return .None
+    }
+    let queues = match move mr_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return .None,
+    }
+    let out: Option<MrWorkerResult> = std.sync.Shared.with(queues) { q =>
+        let r = q.output.try_recv()
+        match move r {
+            .Ok(res) => .Some(move res),
+            .Err(_) => .None,
+        }
+    }
+    mr_release_shared_queues(move queues)
+    out
+}
+
+priv fn mr_sub_sat(cur: u64, delta: u64) -> u64 {
+    if cur > delta { cur - delta } else { 0u64 }
+}
+
+priv fn mr_remove_inflight_meta(
+    mut srv: ServerState,
+    owner: str,
+    result_id: str,
+    safe_mode: str,
+    safe_id: str,
+) {
+    for i in 0u64..srv.match_recorder.inflight_jobs.len() {
+        let hit = if srv.match_recorder.inflight_jobs.get_view(i) is .Some(m) {
+            m.owner == owner && m.result_id == result_id && m.safe_mode == safe_mode && m.safe_id == safe_id
+        } else {
+            false
+        }
+        if hit {
+            let _ = try { srv.match_recorder.inflight_jobs.remove(i)? } catch { NotFound { .. } => { return } }
+            return
+        }
+    }
+}
+
+priv fn mr_current_inflight_bytes(mr: MatchRecorder) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..mr.inflight_jobs.len() {
+        if mr.inflight_jobs.get_view(i) is .Some(m) {
+            total = mr_sat_add(total, m.approx_bytes)
+        }
+    }
+    total
+}
+
+/// Non-blocking main-thread pump:
+/// 1. Drains completed worker outcomes, clearing `inflight_jobs`, updating `staged_owners`
+///    and counters, and publishing verified `ok:...` / `deleted:...` / `error:...` receipts.
+/// 2. Dispatches pending finish and delete jobs up to `MR_WORKER_QUEUE_CAP` and
+///    `max_inflight_bytes`. Jobs rejected by a full or closed pool stay queued for rollback.
+pub fn match_record_pump_key(mut srv: ServerState, key: u64) {
+    if key == 0u64 || (srv.match_recorder.inflight_jobs.is_empty()
+        && srv.match_recorder.pending_finish.is_empty()
+        && srv.match_recorder.pending_delete.is_empty()) {
+        return
+    }
+
+    // Drain completed results first to reclaim queue slots and byte budget headroom.
+    while mr_worker_try_recv(key) is .Some(res) {
+        match move res {
+            .Finished(out) => {
+                mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.safe_mode, out.safe_id)
+                match move out.outcome {
+                    .Ok(delivery) => {
+                        mr_apply_delivery_ok(
+                            mut srv,
+                            out.owner,
+                            out.result_id,
+                            out.safe_mode,
+                            out.safe_id,
+                            delivery,
+                        )
+                    },
+                    .Err(err) => {
+                        mr_apply_delivery_err(mut srv, out.owner, out.result_id, err)
+                    },
+                }
+            },
+            .Deleted(out) => {
+                mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.stage_flat_mode, out.safe_id)
+                mr_apply_delete_outcome(
+                    mut srv,
+                    out.owner,
+                    out.result_id,
+                    out.safe_id,
+                    out.stage_flat_mode,
+                    out.outcome,
+                )
+            },
+        }
+    }
+
+    if srv.match_recorder.pending_finish.is_empty() && srv.match_recorder.pending_delete.is_empty() {
+        return
+    }
+    if mr_worker_is_closed(key) {
+        return
+    }
+    let max_bytes = mr_worker_max_inflight_bytes(key)
+    let inflight_bytes = mr_current_inflight_bytes(srv.match_recorder)
+
+    if !srv.match_recorder.pending_finish.is_empty() {
+        let queue = std.mem.replace(mut srv.match_recorder.pending_finish, [])
+        let kept: Vec<MrPendingFinish> = []
+        let stop_dispatch = false
+        for item in move queue {
+            if stop_dispatch || srv.match_recorder.inflight_jobs.len() >= MR_WORKER_QUEUE_CAP {
+                kept.push(move item)
+                continue
+            }
+            let fits_bytes = inflight_bytes == 0u64
+                || mr_sat_add(inflight_bytes, item.approx_bytes) <= max_bytes
+            if !fits_bytes {
+                kept.push(move item)
+                stop_dispatch = true
+                continue
+            }
+            let meta = MrInflightMeta {
+                owner: item.owner.clone(),
+                result_id: item.result_id.clone(),
+                safe_mode: item.safe_mode.clone(),
+                safe_id: item.safe_id.clone(),
+                approx_bytes: item.approx_bytes,
+            }
+            let (status, back_opt) = mr_worker_try_send(key, .Finish(move item))
+            if status is .Accepted {
+                srv.match_recorder.pending_bytes = mr_sub_sat(srv.match_recorder.pending_bytes, meta.approx_bytes)
+                inflight_bytes = mr_sat_add(inflight_bytes, meta.approx_bytes)
+                srv.match_recorder.inflight_jobs.push(move meta)
+            } else {
+                stop_dispatch = true
+                match move back_opt {
+                    .Some(.Finish(back)) => kept.push(move back),
+                    _ => {},
+                }
+            }
+        }
+        srv.match_recorder.pending_finish = move kept
+    }
+
+    if !srv.match_recorder.pending_delete.is_empty() {
+        let del_queue = std.mem.replace(mut srv.match_recorder.pending_delete, [])
+        let kept_del: Vec<MrPendingDelete> = []
+        let stop_del = false
+        for item in move del_queue {
+            if stop_del || srv.match_recorder.inflight_jobs.len() >= MR_WORKER_QUEUE_CAP {
+                kept_del.push(move item)
+                continue
+            }
+            let meta = MrInflightMeta {
+                owner: item.owner.clone(),
+                result_id: item.result_id.clone(),
+                safe_mode: item.stage_flat_mode.clone(),
+                safe_id: item.safe_id.clone(),
+                approx_bytes: 0u64,
+            }
+            let (status, back_opt) = mr_worker_try_send(key, .Delete(move item))
+            if status is .Accepted {
+                srv.match_recorder.inflight_jobs.push(move meta)
+            } else {
+                stop_del = true
+                match move back_opt {
+                    .Some(.Delete(back)) => kept_del.push(move back),
+                    _ => {},
+                }
+            }
+        }
+        srv.match_recorder.pending_delete = move kept_del
+    }
+}

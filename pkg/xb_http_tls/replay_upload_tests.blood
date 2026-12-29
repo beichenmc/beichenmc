@@ -1,0 +1,117 @@
+/// Validation, parser, and defense-in-depth `Native.replay_exchange` unit tests
+/// for `xb_http_tls` replay upload client (zero network I/O, zero secret leakage).
+namespace xb_http_tls
+
+test "parse_replay_upload_targets validates fields rejects leaks and requires ca for loopback" {
+    let secret = "TEST_CRED_NO_LEAK_9988"
+    let tsv = "# replay upload config\n*\tuhc\treplays.example.test\t443\t/api/uhc-replay\tX-Poll-Secret\t$secret\nplugin_a\tpve\t127.0.0.1\t8443\t/api/pve-replay\tX-Poll-Secret\t$secret\t/tmp/test-ca.pem\t45000\n"
+    let parsed = match parse_replay_upload_targets(tsv) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert parsed.len() == 2u64
+    assert parsed[0u64].owner == "*" && parsed[0u64].mode == "uhc" && parsed[0u64].port == 443u16
+    assert parsed[0u64].timeout_ms == REPLAY_UPLOAD_DEFAULT_TIMEOUT_MS
+    assert parsed[1u64].owner == "plugin_a" && parsed[1u64].mode == "pve" && parsed[1u64].port == 8443u16
+    assert parsed[1u64].ca_bundle_path == "/tmp/test-ca.pem" && parsed[1u64].timeout_ms == 45000u32
+
+    // Loopback without explicit CA bundle must fail closed without leaking credentials.
+    let no_ca_err = match parse_replay_upload_targets("*\tuhc\t127.0.0.1\t8443\t/api/uhc-replay\tX-Poll-Secret\t$secret\n") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !no_ca_err.is_empty() && !no_ca_err.contains(secret)
+
+    // Invalid mode (bingo is staged locally, not public upload; unknown modes rejected).
+    assert parse_replay_upload_targets("*\tbingo\treplays.example.test\t443\t/api/bingo\tX-Poll-Secret\t$secret\n").is_err()
+    assert parse_replay_upload_targets("*\tinvalid\treplays.example.test\t443\t/api/x\tX-Poll-Secret\t$secret\n").is_err()
+
+    // Duplicate (owner, mode) rejected case-insensitively.
+    assert parse_replay_upload_targets("*\tuhc\treplays.example.test\t443\t/api/uhc\tX-Poll-Secret\t$secret\n*\tuhc\treplays.example.test\t443\t/api/uhc\tX-Poll-Secret\t$secret\n").is_err()
+
+    // Non-extension header rejected without echoing secret.
+    let hdr_err = match parse_replay_upload_targets("*\tuhc\treplays.example.test\t443\t/api/uhc\tAuthorization\t$secret\n") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !hdr_err.is_empty() && !hdr_err.contains(secret)
+
+    // Port 0, out-of-range timeout, and control chars in CA path fail closed.
+    assert parse_replay_upload_targets("*\tuhc\treplays.example.test\t0\t/api/uhc\tX-Poll-Secret\t$secret\n").is_err()
+    assert parse_replay_upload_targets("*\tuhc\treplays.example.test\t443\t/api/uhc\tX-Poll-Secret\t$secret\t\t500\n").is_err()
+    assert parse_replay_upload_targets("*\tuhc\treplays.example.test\t443\t/api/uhc\tX-Poll-Secret\t$secret\t\t999999\n").is_err()
+}
+
+test "replay_upload wrappers and Native.replay_exchange reject invalid inputs without network io" {
+    let valid_target = ReplayUploadTarget {
+        owner: "*",
+        mode: "uhc",
+        host: "replays.example.test",
+        port: 443u16,
+        base_path: "/api/uhc-replay",
+        secret_header: "X-Poll-Secret",
+        secret_value: "tok_test_value",
+        ca_bundle_path: "",
+        timeout_ms: 30000u32,
+    }
+    let bad_loopback = ReplayUploadTarget {
+        owner: "*",
+        mode: "uhc",
+        host: "127.0.0.1",
+        port: 8443u16,
+        base_path: "/api/uhc-replay",
+        secret_header: "X-Poll-Secret",
+        secret_value: "tok_test_value",
+        ca_bundle_path: "",
+        timeout_ms: 30000u32,
+    }
+    let bad_hdr = ReplayUploadTarget {
+        owner: "*",
+        mode: "uhc",
+        host: "replays.example.test",
+        port: 443u16,
+        base_path: "/api/uhc-replay",
+        secret_header: "Authorization",
+        secret_value: "tok_test_value",
+        ca_bundle_path: "",
+        timeout_ms: 30000u32,
+    }
+    let payload: Vec<u8> = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8]
+
+    provide { Native } {
+        // Wrapper rejections before any network socket is created.
+        assert replay_upload_head(valid_target, "/../escape").status == REPLAY_ERR_INVALID
+        assert replay_upload_head(valid_target, "//evil.test/arena/abc").status == REPLAY_ERR_INVALID
+        assert replay_upload_head(valid_target, "/arena/%2e%2e/x").status == REPLAY_ERR_INVALID
+        assert replay_upload_post(valid_target, "/../escape", payload.view_of()).status == REPLAY_ERR_INVALID
+        assert replay_upload_head(bad_loopback, "/arena/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").status == REPLAY_ERR_INVALID
+        assert replay_upload_post(bad_hdr, "/upload/uhc-1765000000000-01234567", payload.view_of()).status == REPLAY_ERR_INVALID
+
+        // Direct C-shim defense-in-depth validation (zero network I/O).
+        let host_ok = std.bytes.of_str("replays.example.test")
+        let host_lb = std.bytes.of_str("127.0.0.1")
+        let m_head = std.bytes.of_str("HEAD")
+        let m_post = std.bytes.of_str("POST")
+        let m_get = std.bytes.of_str("GET")
+        let path_ok = std.bytes.of_str("/api/uhc-replay/upload/uhc-1765000000000-01234567")
+        let path_bad = std.bytes.of_str("/api/uhc-replay/../secret")
+        let hn_ok = std.bytes.of_str("X-Poll-Secret")
+        let hn_bad = std.bytes.of_str("Authorization")
+        let hv_ok = std.bytes.of_str("tok_test_value")
+        let empty = std.bytes.of_str("")
+
+        // Invalid port (0 and >65535), invalid timeout, disallowed method, traversal path,
+        // non-empty HEAD body, disallowed POST header, and loopback without CA bundle all fail -1.
+        assert Native.replay_exchange(host_ok.view_of(), 0u32, m_head.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 70000u32, m_head.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 443u32, m_head.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 500u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 443u32, m_get.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 443u32, m_head.view_of(), path_bad.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 443u32, m_head.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), payload.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_ok.view_of(), 443u32, m_post.view_of(), path_ok.view_of(), hn_bad.view_of(), hv_ok.view_of(), empty.view_of(), payload.view_of(), 30000u32) == REPLAY_ERR_INVALID
+        assert Native.replay_exchange(host_lb.view_of(), 8443u32, m_head.view_of(), path_ok.view_of(), hn_ok.view_of(), hv_ok.view_of(), empty.view_of(), empty.view_of(), 30000u32) == REPLAY_ERR_INVALID
+    }
+}

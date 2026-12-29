@@ -1,0 +1,625 @@
+/// Tests for adaptive 4 Hz / 20 Hz pose capture, late joins & `participant.add`,
+/// inventory/HUD deltas, border/dimension transitions, direct combat hook attribution
+/// & deduplication, proximity-filtered mobs/projectiles, tick-0 pre-match block deltas,
+/// zero-allocation idle `match_record_tick`, and idle/active microbench helpers.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn mr_cap_idle_tick_zero_alloc(mut srv: ServerState) {
+    match_record_tick(mut srv)
+}
+
+priv fn mr_cap_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mr_cap_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mr_cap_test/replays"
+    srv
+}
+
+test "idle match_record_tick satisfies @budget(max_heap_allocs: 0)" {
+    let srv = mr_cap_test_server(101i64)
+    assert !srv.match_recorder.is_active()
+    mr_cap_idle_tick_zero_alloc(mut srv)
+    assert srv.match_recorder.active_count() == 0u64
+}
+
+test "match recorder idle and active calm vs combat microbench helpers report monotonic ns" {
+    let srv = mr_cap_test_server(202i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.Clock.Live, std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let idle_ns = match_record_bench_idle_ticks(mut srv, 1000000u64)
+        dbg("recorder idle: $idle_ns ns for 1000000 ticks")
+        assert idle_ns > 0u64
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+
+        match_record_action(
+            mut srv,
+            "cap_bench",
+            .Begin { id: "bench-calm", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "" },
+        )
+        let calm_ns = match_record_bench_active_ticks(mut srv, 20u64, .None, 0u64, 0u64)
+        dbg("recorder active calm: $calm_ns ns for 20 ticks")
+        match_record_action(mut srv, "cap_bench", .Discard { id: "bench-calm" })
+
+        match_record_action(
+            mut srv,
+            "cap_bench",
+            .Begin { id: "bench-combat", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "" },
+        )
+        let combat_ns = match_record_bench_active_ticks(mut srv, 20u64, .Some(2u64), alice.raw, bob.raw)
+        dbg("recorder active burst: $combat_ns ns for 20 ticks")
+        assert srv.match_recorder.active.len() == 1u64
+        assert srv.match_recorder.active[0u64].poses.len() >= 30u64
+        match_record_action(mut srv, "cap_bench", .Discard { id: "bench-combat" })
+
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "adaptive pose cadence samples 4Hz in calm play and 20Hz during combat burst then returns to 4Hz" {
+    let srv = mr_cap_test_server(303i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        // Separate Alice and Bob far apart so only combat burst affects Alice.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 200.0
+            s.z = 200.0
+            srv.sessions.insert(bob.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "cap_a",
+            .Begin { id: "cadence-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "" },
+        )
+
+        // Calm window: ticks 1..=20 (4 Hz -> expected Alice poses at 0, 5, 10, 15, 20).
+        for _ in 0u64..20u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        let alice_uuid_opt: Option<str> = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => .Some(mr_uuid_key(s.uuid.to_bytes())),
+            .None => .None,
+        }
+        let bob_uuid_opt: Option<str> = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => .Some(mr_uuid_key(s.uuid.to_bytes())),
+            .None => .None,
+        }
+        assert alice_uuid_opt.is_some() && bob_uuid_opt.is_some()
+        let alice_slot: Option<u16> = match alice_uuid_opt {
+            .Some(uk) => srv.match_recorder.active[0u64].slot_by_uuid.lookup(uk),
+            .None => .None,
+        }
+        let bob_slot: Option<u16> = match bob_uuid_opt {
+            .Some(uk) => srv.match_recorder.active[0u64].slot_by_uuid.lookup(uk),
+            .None => .None,
+        }
+        assert alice_slot.is_some() && bob_slot.is_some()
+        let a_slot = alice_slot ?? 0u16
+        let b_slot = bob_slot ?? 0u16
+        let calm_poses: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            if srv.match_recorder.active[0u64].poses[i].slot == a_slot {
+                calm_poses += 1u64
+            }
+        }
+        assert calm_poses == 5u64
+
+        // Trigger combat via direct swing at tick 21 -> burst window covers 21..=81 (20 Hz).
+        srv.tick += 1u64
+        match_record_swing(mut srv, alice.raw, false)
+        match_record_tick(mut srv)
+        for _ in 0u64..9u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        // Ticks 21..=30 should all emit poses for Alice (10 consecutive ticks).
+        let burst_poses: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.slot == a_slot && p.tick >= 21u32 && p.tick <= 30u32 {
+                burst_poses += 1u64
+            }
+        }
+        assert burst_poses == 10u64
+
+        // Bob remained peaceful far away so Bob stayed at 4 Hz (ticks 25, 30 only in 21..=30).
+        let bob_burst_window: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.slot == b_slot && p.tick >= 21u32 && p.tick <= 30u32 {
+                bob_burst_window += 1u64
+            }
+        }
+        assert bob_burst_window == 2u64
+
+        // Advance past combat burst expiry (tick 81) to tick 95; ticks 82..=95 should return to 4 Hz.
+        while srv.tick - srv.match_recorder.active[0u64].start_tick < 95u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        let post_poses: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.slot == a_slot && p.tick >= 82u32 && p.tick <= 95u32 {
+                assert p.tick == 86u32 || p.tick == 91u32
+                post_poses += 1u64
+            }
+        }
+        // Expected ticks at 86 and 91 (since last burst pose was tick 81).
+        assert post_poses == 2u64
+
+        match_record_action(mut srv, "cap_a", .Finish { id: "cadence-1", meta_json: "" })
+        assert srv.match_recorder.pending_count() == 1u64
+        // Final pose snapshot at tick 95 appended because last_pose_tick (91) < 95.
+        let last_a_tick: u32 = 0u32
+        for i in 0u64..srv.match_recorder.pending_finish[0u64].poses.len() {
+            let p = srv.match_recorder.pending_finish[0u64].poses[i]
+            if p.slot == a_slot && p.tick > last_a_tick {
+                last_a_tick = p.tick
+            }
+        }
+        assert last_a_tick == 95u32
+
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "direct damage death swing attribute actors deduplicate same-tick synthetic events and promote nearby fighters" {
+    let srv = mr_cap_test_server(404i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 2.0
+            s.z = 0.0
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(carol.raw) is .Some(s) {
+            s.x = 8.0
+            s.z = 0.0
+            srv.sessions.insert(carol.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "cap_a",
+            .Begin { id: "combat-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "" },
+        )
+        let alice_slot_opt: Option<u16> = match srv.match_recorder.active[0u64].player_shadows.get_view(alice.raw) {
+            .Some(sh) => .Some(sh.slot),
+            .None => .None,
+        }
+        let bob_slot_opt: Option<u16> = match srv.match_recorder.active[0u64].player_shadows.get_view(bob.raw) {
+            .Some(sh) => .Some(sh.slot),
+            .None => .None,
+        }
+        let carol_slot_opt: Option<u16> = match srv.match_recorder.active[0u64].player_shadows.get_view(carol.raw) {
+            .Some(sh) => .Some(sh.slot),
+            .None => .None,
+        }
+        assert alice_slot_opt.is_some() && bob_slot_opt.is_some() && carol_slot_opt.is_some()
+        let alice_slot = alice_slot_opt ?? 0u16
+        let bob_slot = bob_slot_opt ?? 0u16
+        let carol_slot = carol_slot_opt ?? 0u16
+
+        // Tick 1: direct swing + direct damage + matching session state mutations -> zero duplicates!
+        srv.tick += 1u64
+        match_record_swing(mut srv, alice.raw, true)
+        match_record_damage(mut srv, bob.raw, alice.raw, 6.0f32, true, false)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.ticks_since_attack = 0u32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.health = 14.0f32
+            s.hurt_invuln_ticks = 10u8
+            srv.sessions.insert(bob.raw, move s)
+        }
+        match_record_tick(mut srv)
+
+        // Tick 2: direct death + session dead=true -> zero duplicate death events!
+        srv.tick += 1u64
+        match_record_death(mut srv, bob.raw, alice.raw, 0u8, 2.0, 64.0, 0.0)
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.dead = true
+            s.vitals.health = 0.0f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+        match_record_tick(mut srv)
+
+        // Tick 3: bystander Carol within 16 blocks of combat should also emit at 20 Hz!
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let dmg_count: u64 = 0u64
+        let dmg_attributed = false
+        let swing_count: u64 = 0u64
+        let swing_offhand = false
+        let death_count: u64 = 0u64
+        let death_attributed = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Damage { tick, victim, attacker, is_crit, .. } => {
+                    if tick == 1u32 {
+                        dmg_count += 1u64
+                        if victim == bob_slot && attacker == alice_slot && is_crit {
+                            dmg_attributed = true
+                        }
+                    }
+                },
+                .Swing { tick, slot, offhand } => {
+                    if tick == 1u32 {
+                        swing_count += 1u64
+                        if slot == alice_slot && offhand {
+                            swing_offhand = true
+                        }
+                    }
+                },
+                .Death { tick, victim, killer, .. } => {
+                    if tick == 2u32 {
+                        death_count += 1u64
+                        if victim == bob_slot && killer == alice_slot {
+                            death_attributed = true
+                        }
+                    }
+                },
+                .Border { .. } => {},
+            }
+        }
+        assert dmg_count == 1u64 && dmg_attributed
+        assert swing_count == 1u64 && swing_offhand
+        assert death_count == 1u64 && death_attributed
+
+        let carol_t3 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.slot == carol_slot && p.tick == 3u32 {
+                carol_t3 = true
+            }
+        }
+        assert carol_t3
+
+        // Also confirm synthetic HP drop on tick 4 without direct hook is still detected.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 16.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+        let synth_dmg = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Damage { tick, victim, attacker, .. }
+                && tick == 4u32 && victim == alice_slot && attacker == MR_NO_ACTOR
+            {
+                synth_dmg = true
+            }
+        }
+        assert synth_dmg
+
+        match_record_action(mut srv, "cap_a", .Discard { id: "combat-1" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, carol)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "participant.add enables late joiners while anticheat marker is preserved" {
+    let srv = mr_cap_test_server(505i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+
+        match_record_action(
+            mut srv,
+            "cap_a",
+            .Begin {
+                id: "late-1",
+                worlds: ["world"],
+                mode: "arena",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 128u16,
+                meta_json: "{\"roster\":[{\"name\":\"Alice\"}]}",
+            },
+        )
+        assert srv.match_recorder.active[0u64].roster.len() == 1u64
+
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster.len() == 1u64
+
+        match_record_action(mut srv, "cap_a", .Marker { id: "late-1", kind: "participant.add", label: "Carol" })
+        match_record_action(mut srv, "cap_a", .Marker { id: "late-1", kind: "anticheat", label: "flag:reach" })
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        assert srv.match_recorder.active[0u64].roster.len() == 2u64
+        let saw_ac = false
+        for i in 0u64..srv.match_recorder.active[0u64].markers.len() {
+            if srv.match_recorder.active[0u64].markers.get_view(i) is .Some(m) {
+                if m.kind == "anticheat" && m.label == "flag:reach" && m.tick == 1u32 {
+                    saw_ac = true
+                }
+            }
+        }
+        assert saw_ac
+
+        match_record_action(mut srv, "cap_a", .Discard { id: "late-1" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, carol)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inventory HUD border and dimension transitions emit immediate deltas and poses" {
+    let srv = mr_cap_test_server(606i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        match_record_action(
+            mut srv,
+            "cap_a",
+            .Begin { id: "state-1", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "" },
+        )
+        let init_borders = srv.match_recorder.active[0u64].events.len()
+        assert init_borders == 2u64
+
+        // Tick 1: change inventory, HUD, border, and dimension simultaneously (not on 4 Hz boundary!).
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.selected = 3u8
+            s.inventory.state_id += 1
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 3u64] = xb_menu.ItemStack.new(12u32, 1u8, 64u8)
+            s.vitals.food.food = 14
+            s.xp_level = 9
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.stage7.world_border.set_size(150.0)
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        match_record_tick(mut srv)
+
+        assert srv.match_recorder.active[0u64].inv_deltas.len() >= 1u64
+        assert srv.match_recorder.active[0u64].hud_deltas.len() >= 2u64
+        let saw_border_change = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Border { tick, dim, size, .. }
+                && tick == 1u32 && dim == 0u8 && size == 150.0f32
+            {
+                saw_border_change = true
+            }
+        }
+        assert saw_border_change
+        let saw_nether_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            let d = ((p.flags & MR_POSE_DIM_MASK) >> MR_POSE_DIM_SHIFT).to_u8()
+            if p.tick == 1u32 && d == 1u8 {
+                saw_nether_pose = true
+            }
+        }
+        assert saw_nether_pose
+
+        match_record_action(mut srv, "cap_a", .Discard { id: "state-1" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "proximity filter captures near mobs and projectiles while skipping distant ones" {
+    let srv = mr_cap_test_server(707i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        // Near arrow (10 blocks away) and distant arrow (500 blocks away).
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: 7001,
+            kind: S8_EXTRA_ARROW,
+            dim: 0u8,
+            x: 10.0,
+            y: 66.0,
+            z: 0.0,
+            vx: 1.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: false,
+            age: 1u32,
+            fuse: 0,
+            size: 1,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: 7002,
+            kind: S8_EXTRA_ARROW,
+            dim: 0u8,
+            x: 500.0,
+            y: 66.0,
+            z: 500.0,
+            vx: 1.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: false,
+            age: 1u32,
+            fuse: 0,
+            size: 1,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        // Near slime (20 blocks) and distant slime (400 blocks) in extras.
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: 7003,
+            kind: S8_EXTRA_SLIME,
+            dim: 0u8,
+            x: 20.0,
+            y: 64.0,
+            z: -10.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: true,
+            age: 0u32,
+            fuse: 0,
+            size: 2,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: 7004,
+            kind: S8_EXTRA_SLIME,
+            dim: 0u8,
+            x: -400.0,
+            y: 64.0,
+            z: 400.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            on_ground: true,
+            age: 0u32,
+            fuse: 0,
+            size: 2,
+            no_ai: false,
+            in_ground: false,
+            alive: true,
+        })
+
+        match_record_action(
+            mut srv,
+            "cap_a",
+            .Begin { id: "prox-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 1024u16, meta_json: "" },
+        )
+        // Tick 2 (even rel_tick -> 10 Hz mobs + projectiles).
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+
+        let saw_near_arrow = false
+        let saw_far_arrow = false
+        for i in 0u64..srv.match_recorder.active[0u64].projectiles.len() {
+            let eid = srv.match_recorder.active[0u64].projectiles[i].entity_id
+            if eid == 7001u32 { saw_near_arrow = true }
+            if eid == 7002u32 { saw_far_arrow = true }
+        }
+        assert saw_near_arrow && !saw_far_arrow
+
+        let saw_near_slime = false
+        let saw_far_slime = false
+        for i in 0u64..srv.match_recorder.active[0u64].mobs.len() {
+            let eid = srv.match_recorder.active[0u64].mobs[i].entity_id
+            if eid == 7003u32 { saw_near_slime = true }
+            if eid == 7004u32 { saw_far_slime = true }
+        }
+        assert saw_near_slime && !saw_far_slime
+
+        match_record_action(mut srv, "cap_a", .Discard { id: "prox-1" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tick-0 prematch block deltas flush on Begin and apply immediately when active" {
+    let srv = mr_cap_test_server(808i64)
+    // Pre-match edit before Begin (overworld) and another for Nether (held for later Begin).
+    match_record_prematch_block_delta(mut srv, 0u8, 0, 64, 0, 1u32, 86u32)
+    match_record_prematch_block_delta(mut srv, 1u8, 4, 70, 4, 0u32, 10u32)
+    assert srv.match_recorder.prematch_deltas.len() == 2u64
+
+    match_record_action(
+        mut srv,
+        "cap_a",
+        .Begin { id: "pre-ow", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+    )
+    // Overworld edit flushed at tick 0; Nether edit stays queued.
+    assert srv.match_recorder.prematch_deltas.len() == 1u64
+    assert srv.match_recorder.active[0u64].deltas.len() == 1u64
+    let d0 = srv.match_recorder.active[0u64].deltas[0u64]
+    assert d0.tick == 0u32 && d0.dim == 0u8 && d0.x == 0 && d0.y == 64i16 && d0.z == 0 && d0.new_state == 86u16
+
+    // Post-Begin pre-match edit after advancing srv.tick still records at tick 0.
+    srv.tick += 5u64
+    match_record_prematch_block_delta(mut srv, 0u8, 1, 64, 0, 1u32, 86u32)
+    assert srv.match_recorder.active[0u64].deltas.len() == 2u64
+    assert srv.match_recorder.active[0u64].deltas[1u64].tick == 0u32
+
+    // Nether Begin consumes the remaining buffered edit.
+    match_record_action(
+        mut srv,
+        "cap_a",
+        .Begin { id: "pre-ne", worlds: ["the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+    )
+    assert srv.match_recorder.prematch_deltas.is_empty()
+    assert srv.match_recorder.active[1u64].deltas.len() == 1u64
+    assert srv.match_recorder.active[1u64].deltas[0u64].tick == 0u32
+    assert srv.match_recorder.active[1u64].deltas[0u64].dim == 1u8
+
+    match_record_action(mut srv, "cap_a", .Discard { id: "pre-ow" })
+    match_record_action(mut srv, "cap_a", .Discard { id: "pre-ne" })
+}

@@ -1068,6 +1068,7 @@ TIER_MAP = {
     "xb_plugin_smoke": 5,
     "xb_pregen": 5,
     "xb_probe": 5,
+    "xb_replay_fixtures": 5,
     "xb_seedmap": 5,
 }
 

@@ -1,0 +1,1151 @@
+/// Archive/arena terrain strategy for `MatchRecorder`:
+/// - Vanilla UHC/Bingo seed-only preservation (`[overworld, nether, end]` seeds,
+///   zero `arena_sha256`, no arena file or 8,192 chunk cap).
+/// - Non-Vanilla / custom / PvE / Meetups `.bcarena` capture with:
+///   * visually invariant block-state canonicalization,
+///   * buried-solid underground section collapse (1-entry uniform palette = 0 index bytes),
+///   * player-path + +/-1 neighbor + full surface band prioritization (radial order,
+///     never west-to-east `cx` order), and
+///   * per-dimension reserved byte quotas so Overworld cannot starve Nether or End.
+namespace xb_server
+
+pub const MR_ARENA_ORACLE_BYTE_BUDGET: u64 = 201_326_592u64 // 192 MiB raw section budget
+pub const MR_MAX_VISITED_CHUNKS: u64 = 65_536u64
+priv const MR_SECTION_OVERHEAD_BYTES: u64 = 64u64
+
+/// Packs `(dim_code, cx, cz)` into a collision-free `u64` key for zero-alloc tick tracking.
+pub fn mr_pack_visited_chunk_key(dim_code: u8, cx: i32, cz: i32) -> u64 {
+    let d = dim_code.to_u64() << 56u64
+    let ux = (cx.to_i64() & 0x0FFF_FFFFi64).cast_unsigned() << 28u64
+    let uz = (cz.to_i64() & 0x0FFF_FFFFi64).cast_unsigned()
+    d | ux | uz
+}
+
+/// Records a player-visited chunk coordinate in O(1) with zero string allocation.
+priv fn mr_record_visited_chunk(mut rec: MrActiveRecording, dim_code: u8, cx: i32, cz: i32) {
+    if rec.visited_chunks.len() >= MR_MAX_VISITED_CHUNKS {
+        return
+    }
+    let key = mr_pack_visited_chunk_key(dim_code, cx, cz)
+    if rec.visited_chunks.insert(key) {
+        rec.visited_chunk_list.push((dim_code, cx, cz))
+    }
+}
+
+priv fn mr_chunk_key(dim_code: u8, cx: i32, cz: i32) -> str {
+    "$dim_code:$cx:$cz"
+}
+
+priv fn mr_chunk_in_region(rec: MrActiveRecording, cx: i32, cz: i32) -> bool {
+    let min_cx = rec.min_x >> 4
+    let max_cx = rec.max_x >> 4
+    let min_cz = rec.min_z >> 4
+    let max_cz = rec.max_z >> 4
+    cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz
+}
+
+priv fn mr_world_chunk_keys(srv: ServerState, dim_code: u8) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let keys = if dim_code == srv.active_dim {
+        srv.world.chunks.keys_view()
+    } else if dim_code == 1u8 {
+        srv.stage10.nether_world.chunks.keys_view()
+    } else if dim_code == 2u8 {
+        srv.stage10.end_world.chunks.keys_view()
+    } else {
+        match srv.stage10.managed.get_view(dim_code) {
+            .Some(lvl) => lvl.world.chunks.keys_view(),
+            .None => return out,
+        }
+    }
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn mr_chunk_view_in_dim(
+    srv: ServerState,
+    dim_code: u8,
+    cpos: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkColumn> {
+    if dim_code == srv.active_dim {
+        return srv.world.get_chunk_view(cpos)
+    }
+    let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
+    if slot == 1u8 {
+        srv.stage10.nether_world.get_chunk_view(cpos)
+    } else if slot == 2u8 {
+        srv.stage10.end_world.get_chunk_view(cpos)
+    } else {
+        match srv.stage10.managed.get_view(slot) {
+            .Some(lvl) => lvl.world.get_chunk_view(cpos),
+            .None => .None,
+        }
+    }
+}
+
+/// Decides whether a recording should run in seed-only mode (preserving real
+/// `[overworld, nether, end]` seeds, zero `arena_sha256`, no `.bcarena` file or cap)
+/// vs arena-backed `.bcarena` mode.
+///
+/// - Vanilla `uhc` and `bingo` across standard Vanilla dimensions (`Overworld`,
+///   `Nether`, `TheEnd`) with non-zero seeds use seed-only streaming.
+/// - `pve` and `meetups` (fixed arenas), flat/custom worlds, custom managed dimensions,
+///   or zero-seed worlds emit `.bcarena`.
+/// - Unrecognized legacy modes keep single-active-world Vanilla seed-only behavior.
+priv fn mr_decide_seed_only(
+    srv: ServerState,
+    safe_mode: str,
+    worlds: [MrRecordedWorld],
+    seeds: [i64; 3],
+) -> bool {
+    if seeds[0] == 0i64 {
+        return false
+    }
+    if srv.config.generator_mode != .Vanilla {
+        return false
+    }
+    if ops_normalize_worldgen_profile(srv.config.worldgen_profile) == "flat" {
+        return false
+    }
+    if safe_mode == "pve" || safe_mode == "meetups" {
+        return false
+    }
+    if safe_mode == "uhc" || safe_mode == "bingo" {
+        if worlds.is_empty() {
+            return false
+        }
+        for i in 0u64..worlds.len() {
+            let w = worlds[i]
+            if w.dim_code > 2u8 || w.rdim > 2u8 || w.seed == 0i64 {
+                return false
+            }
+        }
+        return true
+    }
+    // Unrecognized legacy modes preserve existing single-active-world Vanilla semantics.
+    worlds.len() == 1u64 && worlds[0u64].dim_code == srv.active_dim
+}
+
+// ---------------------------------------------------------------------------
+// Visually invariant block-state canonicalization
+// ---------------------------------------------------------------------------
+
+priv fn mr_is_age_non_visual_plant(short_name: str) -> bool {
+    short_name == "cactus"
+        || short_name == "sugar_cane"
+        || short_name == "kelp"
+        || short_name == "weeping_vines"
+        || short_name == "twisting_vines"
+        || short_name == "cave_vines"
+        || short_name == "bamboo_sapling"
+        || short_name == "fire"
+        || short_name == "soul_fire"
+}
+
+priv fn mr_is_stage_non_visual_sapling(short_name: str) -> bool {
+    short_name.ends_with("_sapling") || short_name == "mangrove_propagule"
+}
+
+/// Canonicalizes a block state ID to a visually identical state ID with non-visual
+/// gameplay properties normalized (shrinking section palettes without changing 3D rendering).
+pub fn mr_canonicalize_block_state(
+    state_id: u16,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+) -> u16 {
+    if state_id == 0u16 {
+        return 0u16
+    }
+    let .Some(reg) = reg_opt else {
+        return state_id
+    }
+    let sid_u32 = state_id.to_u32()
+    let .Some(st) = reg.state_by_id(sid_u32) else {
+        return state_id
+    }
+    if st.is_air {
+        return 0u16
+    }
+    let .Some(blk) = reg.block_by_id(st.block_id) else {
+        return state_id
+    }
+    if blk.property_keys.is_empty() {
+        return state_id
+    }
+    let short_name: view str = if blk.name.starts_with("minecraft:") {
+        blk.name[10u64..blk.name.len()]
+    } else {
+        blk.name
+    }
+    let is_leaves = short_name.ends_with("_leaves")
+    let is_non_vis_age = mr_is_age_non_visual_plant(short_name)
+    let is_sapling = mr_is_stage_non_visual_sapling(short_name)
+    let is_note = short_name == "note_block"
+    let is_disp = short_name == "dispenser" || short_name == "dropper"
+    let is_hopper = short_name == "hopper"
+    let is_tnt = short_name == "tnt"
+    let is_scaff = short_name == "scaffolding"
+    if !is_leaves && !is_non_vis_age && !is_sapling && !is_note && !is_disp && !is_hopper && !is_tnt && !is_scaff {
+        return state_id
+    }
+    let .Some(props) = reg.state_props(sid_u32) else {
+        return state_id
+    }
+    let prop_map: Map<str, str> = Map.new()
+    let changed = false
+    for i in 0u64..props.len() {
+        let (k, v) = props[i]
+        let nv = v.clone()
+        if is_leaves && k == "distance" && v != "7" {
+            nv = "7"
+            changed = true
+        } else if is_leaves && k == "persistent" && v != "false" {
+            nv = "false"
+            changed = true
+        } else if is_non_vis_age && k == "age" && v != "0" {
+            nv = "0"
+            changed = true
+        } else if is_sapling && k == "stage" && v != "0" {
+            nv = "0"
+            changed = true
+        } else if is_note && k == "note" && v != "0" {
+            nv = "0"
+            changed = true
+        } else if is_note && k == "instrument" && v != "harp" {
+            nv = "harp"
+            changed = true
+        } else if is_note && k == "powered" && v != "false" {
+            nv = "false"
+            changed = true
+        } else if is_disp && k == "triggered" && v != "false" {
+            nv = "false"
+            changed = true
+        } else if is_hopper && k == "enabled" && v != "true" {
+            nv = "true"
+            changed = true
+        } else if is_tnt && k == "unstable" && v != "false" {
+            nv = "false"
+            changed = true
+        } else if is_scaff && k == "distance" && v != "0" {
+            nv = "0"
+            changed = true
+        }
+        prop_map.insert(k.clone(), move nv)
+    }
+    if !changed {
+        return state_id
+    }
+    match reg.state_from_name_and_props(blk.name, prop_map) {
+        .Some(canon_u32) => mr_u32_to_u16_clamped(canon_u32),
+        .None => state_id,
+    }
+}
+
+priv fn mr_canon_cached(
+    state_id: u16,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut cache: Map<u16, u16>,
+) -> u16 {
+    if state_id == 0u16 {
+        return 0u16
+    }
+    if cache.lookup(state_id) is .Some(cached) {
+        return cached
+    }
+    let canon = mr_canonicalize_block_state(state_id, reg_opt)
+    cache.insert(state_id, canon)
+    canon
+}
+
+priv fn mr_state_is_opaque_solid(
+    state_id: u16,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+) -> bool {
+    if state_id == 0u16 {
+        return false
+    }
+    match reg_opt {
+        .Some(reg) => match reg.state_by_id(state_id.to_u32()) {
+            .Some(st) => st.occludes && st.is_solid && !st.is_air && !st.liquid,
+            .None => false,
+        },
+        .None => true,
+    }
+}
+
+priv fn mr_opaque_cached(
+    state_id: u16,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut cache: Map<u16, bool>,
+) -> bool {
+    if state_id == 0u16 {
+        return false
+    }
+    if cache.lookup(state_id) is .Some(v) {
+        return v
+    }
+    let solid = mr_state_is_opaque_solid(state_id, reg_opt)
+    cache.insert(state_id, solid)
+    solid
+}
+
+// ---------------------------------------------------------------------------
+// Buried-solid underground section collapse & BCAR v7 chunk builder
+// ---------------------------------------------------------------------------
+
+priv fn mr_section_layer_all_solid(
+    sec: xb_world_core.ChunkSection,
+    y_layer: u64,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    if sec.non_empty_block_count < 256u16 {
+        return false
+    }
+    for z in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let st = mr_u32_to_u16_clamped(sec.get_block(x, y_layer, z))
+            if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mr_section_side_x_all_solid(
+    sec: xb_world_core.ChunkSection,
+    x_layer: u64,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    if sec.non_empty_block_count < 256u16 {
+        return false
+    }
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            let st = mr_u32_to_u16_clamped(sec.get_block(x_layer, y, z))
+            if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mr_section_side_z_all_solid(
+    sec: xb_world_core.ChunkSection,
+    z_layer: u64,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    if sec.non_empty_block_count < 256u16 {
+        return false
+    }
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let st = mr_u32_to_u16_clamped(sec.get_block(x, y, z_layer))
+            if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mr_neighbor_face_solid(
+    srv: ServerState,
+    dim_code: u8,
+    ncx: i32,
+    ncz: i32,
+    sec_idx: u64,
+    is_x_axis: bool,
+    coord: u64,
+    deep_underground: bool,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    match mr_chunk_view_in_dim(srv, dim_code, xb_math.ChunkPos.new(ncx, ncz)) {
+        .Some(ncol) => {
+            if sec_idx >= ncol.sections.len() {
+                return false
+            }
+            if is_x_axis {
+                mr_section_side_x_all_solid(ncol.sections[sec_idx], coord, reg_opt, mut opaque_cache)
+            } else {
+                mr_section_side_z_all_solid(ncol.sections[sec_idx], coord, reg_opt, mut opaque_cache)
+            }
+        },
+        .None => deep_underground,
+    }
+}
+
+priv fn mr_section_is_buried_solid_in_world(
+    srv: ServerState,
+    dim_code: u8,
+    col: xb_world_core.ChunkColumn,
+    si: u64,
+    sec_world_y: i32,
+    min_surface_y: i32,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    // Must be strictly below the column's minimum surface height.
+    if sec_world_y + 16i32 > min_surface_y {
+        return false
+    }
+    if col.sections[si].non_empty_block_count < 4096u16 {
+        return false
+    }
+    // Check section above: bottom layer y=0 must seal this section completely.
+    if si + 1u64 >= col.sections.len() {
+        return false
+    }
+    if !mr_section_layer_all_solid(col.sections[si + 1u64], 0u64, reg_opt, mut opaque_cache) {
+        return false
+    }
+    // Check section below (if present): top layer y=15 must seal this section completely.
+    if si > 0u64 {
+        if !mr_section_layer_all_solid(col.sections[si - 1u64], 15u64, reg_opt, mut opaque_cache) {
+            return false
+        }
+    }
+    let deep = sec_world_y + 32i32 <= min_surface_y
+    // Check all 4 horizontal neighbor faces so caves/ravines crossing chunk borders are never occluded.
+    if !mr_neighbor_face_solid(srv, dim_code, col.pos.x - 1i32, col.pos.z, si, true, 15u64, deep, reg_opt, mut opaque_cache) {
+        return false
+    }
+    if !mr_neighbor_face_solid(srv, dim_code, col.pos.x + 1i32, col.pos.z, si, true, 0u64, deep, reg_opt, mut opaque_cache) {
+        return false
+    }
+    if !mr_neighbor_face_solid(srv, dim_code, col.pos.x, col.pos.z - 1i32, si, false, 15u64, deep, reg_opt, mut opaque_cache) {
+        return false
+    }
+    if !mr_neighbor_face_solid(srv, dim_code, col.pos.x, col.pos.z + 1i32, si, false, 0u64, deep, reg_opt, mut opaque_cache) {
+        return false
+    }
+    true
+}
+
+priv fn mr_estimate_section_bytes(sec: xb_replay.BcArenaSection) -> u64 {
+    let pal_len = sec.palette.len()
+    let bits = xb_replay.bc_arena_bits_per_entry(pal_len).to_u64()
+    let idx_bytes = if pal_len <= 1u64 { 0u64 } else { (4096u64 * bits) / 8u64 }
+    MR_SECTION_OVERHEAD_BYTES + 3u64 + pal_len * 2u64 + idx_bytes
+}
+
+priv fn mr_build_arena_section_with_canon(
+    sy: i8,
+    sec: xb_world_core.ChunkSection,
+    try_collapse_buried: bool,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut canon_cache: Map<u16, u16>,
+    mut opaque_cache: Map<u16, bool>,
+) -> Option<xb_replay.BcArenaSection> {
+    if sec.non_empty_block_count == 0u16 {
+        return .None
+    }
+    let first = mr_canon_cached(mr_u32_to_u16_clamped(sec.get_block(0u64, 0u64, 0u64)), reg_opt, mut canon_cache)
+    let uniform = true
+    let all_air = first == 0u16
+    let all_opaque = mr_opaque_cached(first, reg_opt, mut opaque_cache)
+    let palette: Vec<u16> = []
+    let pal_counts: Vec<u32> = []
+    let pal_map: Map<u16, u16> = Map.new()
+    let indices: Vec<u16> = Vec.with_capacity(4096u64)
+
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let raw_st = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
+                let st = mr_canon_cached(raw_st, reg_opt, mut canon_cache)
+                if st != 0u16 {
+                    all_air = false
+                }
+                if st != first {
+                    uniform = false
+                }
+                if all_opaque && !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+                    all_opaque = false
+                }
+                let idx = match pal_map.lookup(st) {
+                    .Some(existing) => {
+                        pal_counts[existing.to_u64()] += 1u32
+                        existing
+                    },
+                    .None => {
+                        let next = palette.len().to_u16()
+                        palette.push(st)
+                        pal_counts.push(1u32)
+                        pal_map.insert(st, next)
+                        next
+                    },
+                }
+                indices.push(idx)
+            }
+        }
+    }
+    if all_air {
+        return .None
+    }
+    if uniform {
+        return .Some(xb_replay.BcArenaSection {
+            sy,
+            palette: [first],
+            indices: [],
+        })
+    }
+    if try_collapse_buried && all_opaque && !palette.is_empty() {
+        let best_idx: u64 = 0u64
+        let best_count: u32 = pal_counts[0u64]
+        for pi in 1u64..palette.len() {
+            if pal_counts[pi] > best_count {
+                best_count = pal_counts[pi]
+                best_idx = pi
+            }
+        }
+        return .Some(xb_replay.BcArenaSection {
+            sy,
+            palette: [palette[best_idx]],
+            indices: [],
+        })
+    }
+    .Some(xb_replay.BcArenaSection {
+        sy,
+        palette: move palette,
+        indices: move indices,
+    })
+}
+
+priv fn mr_column_min_surface_y(col: xb_world_core.ChunkColumn) -> i32 {
+    let min_y = col.max_y()
+    for z in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let sy = col.world_surface.first_available(x, z) - 1i32
+            if sy < min_y {
+                min_y = sy
+            }
+        }
+    }
+    min_y
+}
+
+priv fn mr_extract_biomes_4x4(col: xb_world_core.ChunkColumn) -> [u16; 16] {
+    let biomes: [u16; 16] = [0u16; 16]
+    let sec_len = col.sections.len()
+    if sec_len > 0u64 {
+        for bz in 0u64..4u64 {
+            for bx in 0u64..4u64 {
+                let surf_y = col.world_surface.first_available(bx * 4u64, bz * 4u64) - 1i32
+                let bval: u32 = match col.section_index(surf_y) {
+                    .Some(si) => {
+                        let qy = (((surf_y - col.min_y) & 15i32) >> 2i32).to_u64()
+                        col.sections[si].get_biome(bx, qy, bz)
+                    },
+                    .None => col.sections[0u64].get_biome(bx, 0u64, bz),
+                }
+                biomes[bz * 4u64 + bx] = mr_u32_to_u16_clamped(bval)
+            }
+        }
+    }
+    biomes
+}
+
+/// Builds a BCAR v7 chunk with canonicalized block states, buried-solid underground
+/// section collapse, and surface-band-first prioritization if section/byte limits are tight.
+priv fn mr_build_arena_chunk_optimized(
+    srv: ServerState,
+    dim_code: u8,
+    rdim: u8,
+    col: xb_world_core.ChunkColumn,
+    max_sections: u64,
+    byte_budget: u64,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut canon_cache: Map<u16, u16>,
+    mut opaque_cache: Map<u16, bool>,
+) -> (xb_replay.BcArenaChunk, u64, bool) {
+    let biomes = mr_extract_biomes_4x4(col)
+    let sec_len = col.sections.len()
+    let min_surf_y = mr_column_min_surface_y(col)
+    let surf_sec_idx: i64 = ((min_surf_y - col.min_y) >> 4i32).to_i64()
+
+    // Order sections with surface band first (surface +/- 2 sections), then remaining top-down.
+    let order: Vec<u64> = Vec.with_capacity(sec_len)
+    for si in 0u64..sec_len {
+        let diff = si.to_i64() - surf_sec_idx
+        if diff >= -2i64 && diff <= 2i64 {
+            order.push(si)
+        }
+    }
+    let rev = sec_len
+    while rev > 0u64 {
+        rev -= 1u64
+        let diff = rev.to_i64() - surf_sec_idx
+        if diff < -2i64 || diff > 2i64 {
+            order.push(rev)
+        }
+    }
+
+    let sections: Vec<xb_replay.BcArenaSection> = []
+    let used_bytes: u64 = 42u64
+    let truncated = false
+
+    for oi in 0u64..order.len() {
+        let si = order[oi]
+        let sec_world_y = col.min_y + (si * 16u64).to_i32()
+        let sy_i32 = sec_world_y >> 4i32
+        if sy_i32 < -128i32 || sy_i32 > 127i32 {
+            continue
+        }
+        let buried = mr_section_is_buried_solid_in_world(
+            srv,
+            dim_code,
+            col,
+            si,
+            sec_world_y,
+            min_surf_y,
+            reg_opt,
+            mut opaque_cache,
+        )
+        if mr_build_arena_section_with_canon(
+            sy_i32.to_i8(),
+            col.sections[si],
+            buried,
+            reg_opt,
+            mut canon_cache,
+            mut opaque_cache,
+        ) is .Some(built) {
+            let cost = mr_estimate_section_bytes(built)
+            if sections.len() >= max_sections || used_bytes + cost > byte_budget {
+                truncated = true
+                continue
+            }
+            used_bytes += cost
+            sections.push(move built)
+        }
+    }
+
+    // Keep sections sorted ascending by `sy` for deterministic BCAR output.
+    sections.sort_by { a, b =>
+        if a.sy < b.sy {
+            .Less
+        } else if a.sy > b.sy {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    (
+        xb_replay.BcArenaChunk {
+            dim: rdim,
+            cx: col.pos.x,
+            cz: col.pos.z,
+            biomes_4x4: biomes,
+            sections: move sections,
+        },
+        used_bytes,
+        truncated,
+    )
+}
+
+priv fn mr_note_incomplete_terrain(mut rec: MrActiveRecording) {
+    rec.arena_incomplete = true
+    rec.arena_dropped_chunks += 1u64
+}
+
+/// Captures a single resident chunk into `rec.arena_chunks` during live scanning
+/// (for non-seed-only recordings), tagging it with `captured_delta_seq = rec.deltas.len()`
+/// so off-tick rewind restores exact tick-0 terrain.
+priv fn mr_capture_arena_chunk_if_room(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    dim_code: u8,
+    col: xb_world_core.ChunkColumn,
+) {
+    if rec.seed_only {
+        return
+    }
+    let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else {
+        return
+    }
+    let key = mr_chunk_key(dim_code, col.pos.x, col.pos.z)
+    if rec.captured_chunk_keys.contains(key) {
+        return
+    }
+    if !rec.oracle_mode {
+        if rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS {
+            mr_note_incomplete_terrain(mut rec)
+            return
+        }
+    }
+    let remaining_secs: u64 = if rec.oracle_mode {
+        255u64
+    } else {
+        MR_MAX_ARENA_SECTIONS - rec.arena_section_count
+    }
+    let canon_cache: Map<u16, u16> = Map.new()
+    let opaque_cache: Map<u16, bool> = Map.new()
+    let (ac, _bytes, truncated) = match srv.block_registry {
+        .Some(reg) => mr_build_arena_chunk_optimized(
+            srv, dim_code, rdim, col, remaining_secs, MR_ARENA_ORACLE_BYTE_BUDGET, .Some(reg), mut canon_cache, mut opaque_cache,
+        ),
+        .None => mr_build_arena_chunk_optimized(
+            srv, dim_code, rdim, col, remaining_secs, MR_ARENA_ORACLE_BYTE_BUDGET, .None, mut canon_cache, mut opaque_cache,
+        ),
+    }
+    if truncated {
+        rec.arena_incomplete = true
+    }
+    rec.arena_section_count += ac.sections.len()
+    rec.arena_chunks.push(MrCapturedArenaChunk {
+        chunk: move ac,
+        captured_delta_seq: rec.deltas.len(),
+    })
+    let _ = rec.captured_chunk_keys.insert(move key)
+}
+
+@derive(Copy)
+priv struct MrChunkCandidate {
+    dim_code: u8,
+    rdim: u8,
+    cx: i32,
+    cz: i32,
+    tier: u8,
+    dist_sq: u64,
+}
+
+priv fn mr_candidate_tier(visited: Set<u64>, dim_code: u8, cx: i32, cz: i32) -> u8 {
+    if visited.is_empty() {
+        return 3u8
+    }
+    if visited.contains(mr_pack_visited_chunk_key(dim_code, cx, cz)) {
+        return 0u8
+    }
+    for dz in -1i32..=1i32 {
+        for dx in -1i32..=1i32 {
+            if dx == 0i32 && dz == 0i32 {
+                continue
+            }
+            if visited.contains(mr_pack_visited_chunk_key(dim_code, cx + dx, cz + dz)) {
+                return 1u8
+            }
+        }
+    }
+    for dz in -3i32..=3i32 {
+        for dx in -3i32..=3i32 {
+            if dx >= -1i32 && dx <= 1i32 && dz >= -1i32 && dz <= 1i32 {
+                continue
+            }
+            if visited.contains(mr_pack_visited_chunk_key(dim_code, cx + dx, cz + dz)) {
+                return 2u8
+            }
+        }
+    }
+    3u8
+}
+
+priv fn mr_chunk_dist_sq(cx: i32, cz: i32, origin_cx: i32, origin_cz: i32) -> u64 {
+    let dx = cx.to_i64() - origin_cx.to_i64()
+    let dz = cz.to_i64() - origin_cz.to_i64()
+    (dx * dx + dz * dz).cast_unsigned()
+}
+
+priv fn mr_compare_candidates(a: MrChunkCandidate, b: MrChunkCandidate) -> Ordering {
+    if a.tier < b.tier { return .Less }
+    if a.tier > b.tier { return .Greater }
+    if a.dist_sq < b.dist_sq { return .Less }
+    if a.dist_sq > b.dist_sq { return .Greater }
+    if a.cx < b.cx { return .Less }
+    if a.cx > b.cx { return .Greater }
+    if a.cz < b.cz { return .Less }
+    if a.cz > b.cz { return .Greater }
+    .Equal
+}
+
+priv fn mr_estimate_captured_chunk_bytes(chunks: [MrCapturedArenaChunk]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..chunks.len() {
+        let ch = chunks[i].chunk
+        total += 42u64
+        for si in 0u64..ch.sections.len() {
+            total += mr_estimate_section_bytes(ch.sections[si])
+        }
+    }
+    total
+}
+
+/// Captures remaining loaded chunks across all recorded dimensions on `Finish`
+/// for non-seed-only recordings:
+/// - Prioritizes player-visited chunks (Tier 0), +/-1 neighbors (Tier 1), nearby path
+///   chunks (Tier 2), and radial outward order from origin (Tier 3) — NEVER west-to-east `cx`.
+/// - Reserves per-dimension byte quotas in Pass 1 so Overworld cannot starve Nether or End,
+///   then redistributes leftover budget in Pass 2 by priority tier.
+/// - Applies visually invariant block canonicalization and buried-solid section collapse.
+priv fn mr_capture_arena_prioritized(srv: ServerState, mut rec: MrActiveRecording) {
+    if rec.seed_only {
+        return
+    }
+    let origin_cx = rec.origin_x >> 4i32
+    let origin_cz = rec.origin_z >> 4i32
+
+    // Gather uncaptured loaded chunk candidates grouped by recorded world slot.
+    let buckets: Vec<Vec<MrChunkCandidate>> = Vec.with_capacity(rec.worlds.len())
+    let active_dims: u64 = 0u64
+    for wi in 0u64..rec.worlds.len() {
+        let dim_code = rec.worlds[wi].dim_code
+        let rdim = rec.worlds[wi].rdim
+        let keys = mr_world_chunk_keys(srv, dim_code)
+        let list: Vec<MrChunkCandidate> = []
+        for i in 0u64..keys.len() {
+            let cpos = xb_math.ChunkPos.unpack_long(keys[i])
+            if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
+                continue
+            }
+            let ckey = mr_chunk_key(dim_code, cpos.x, cpos.z)
+            if rec.captured_chunk_keys.contains(ckey) {
+                continue
+            }
+            let tier = mr_candidate_tier(rec.visited_chunks, dim_code, cpos.x, cpos.z)
+            let dist_sq = mr_chunk_dist_sq(cpos.x, cpos.z, origin_cx, origin_cz)
+            list.push(MrChunkCandidate {
+                dim_code,
+                rdim,
+                cx: cpos.x,
+                cz: cpos.z,
+                tier,
+                dist_sq,
+            })
+        }
+        list.sort_by { a, b => mr_compare_candidates(a, b) }
+        if !list.is_empty() {
+            active_dims += 1u64
+        }
+        buckets.push(move list)
+    }
+    if active_dims == 0u64 {
+        return
+    }
+
+    let already_used = mr_estimate_captured_chunk_bytes(rec.arena_chunks.view_of())
+    let total_budget: u64 = if already_used >= MR_ARENA_ORACLE_BYTE_BUDGET {
+        0u64
+    } else {
+        MR_ARENA_ORACLE_BYTE_BUDGET - already_used
+    }
+
+    // Reserve per-dimension byte quotas so Overworld never starves Nether or End.
+    let quotas: Vec<u64> = Vec.with_capacity(rec.worlds.len())
+    for wi in 0u64..rec.worlds.len() {
+        if buckets[wi].is_empty() {
+            quotas.push(0u64)
+            continue
+        }
+        let share: u64 = if active_dims == 1u64 {
+            total_budget
+        } else if active_dims == 2u64 {
+            if rec.worlds[wi].rdim == MR_DIM_OVERWORLD {
+                (total_budget * 65u64) / 100u64
+            } else {
+                (total_budget * 35u64) / 100u64
+            }
+        } else {
+            if rec.worlds[wi].rdim == MR_DIM_OVERWORLD {
+                (total_budget * 55u64) / 100u64
+            } else if rec.worlds[wi].rdim == MR_DIM_NETHER {
+                (total_budget * 25u64) / 100u64
+            } else {
+                (total_budget * 20u64) / 100u64
+            }
+        }
+        quotas.push(share)
+    }
+
+    let cursors: Vec<u64> = Vec.with_capacity(rec.worlds.len())
+    for _ in 0u64..rec.worlds.len() {
+        cursors.push(0u64)
+    }
+
+    let canon_cache: Map<u16, u16> = Map.new()
+    let opaque_cache: Map<u16, bool> = Map.new()
+    let remaining_total = total_budget
+
+    // Pass 1: honor each dimension's reserved quota strictly in priority order.
+    for wi in 0u64..rec.worlds.len() {
+        let dim_rem = if quotas[wi] < remaining_total { quotas[wi] } else { remaining_total }
+        let idx = cursors[wi]
+        while idx < buckets[wi].len() && dim_rem > 42u64 {
+            if !rec.oracle_mode && (rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS) {
+                break
+            }
+            let cand = buckets[wi][idx]
+            idx += 1u64
+            let .Some(col) = mr_chunk_view_in_dim(srv, cand.dim_code, xb_math.ChunkPos.new(cand.cx, cand.cz)) else {
+                continue
+            }
+            let max_secs: u64 = if rec.oracle_mode { 255u64 } else { MR_MAX_ARENA_SECTIONS - rec.arena_section_count }
+            let (ac, cost, truncated) = match srv.block_registry {
+                .Some(reg) => mr_build_arena_chunk_optimized(
+                    srv, cand.dim_code, cand.rdim, col, max_secs, dim_rem, .Some(reg), mut canon_cache, mut opaque_cache,
+                ),
+                .None => mr_build_arena_chunk_optimized(
+                    srv, cand.dim_code, cand.rdim, col, max_secs, dim_rem, .None, mut canon_cache, mut opaque_cache,
+                ),
+            }
+            if cost > dim_rem {
+                idx -= 1u64
+                break
+            }
+            if truncated {
+                rec.arena_incomplete = true
+            }
+            dim_rem -= cost
+            remaining_total = if cost <= remaining_total { remaining_total - cost } else { 0u64 }
+            rec.arena_section_count += ac.sections.len()
+            rec.arena_chunks.push(MrCapturedArenaChunk {
+                chunk: move ac,
+                captured_delta_seq: rec.deltas.len(),
+            })
+            let _ = rec.captured_chunk_keys.insert(mr_chunk_key(cand.dim_code, cand.cx, cand.cz))
+        }
+        cursors[wi] = idx
+    }
+
+    // Pass 2: redistribute leftover budget across dimensions round-robin while room remains.
+    let progressed = true
+    while progressed && remaining_total > 42u64 {
+        progressed = false
+        for wi in 0u64..rec.worlds.len() {
+            if cursors[wi] >= buckets[wi].len() || remaining_total <= 42u64 {
+                continue
+            }
+            if !rec.oracle_mode && (rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS) {
+                continue
+            }
+            let cand = buckets[wi][cursors[wi]]
+            cursors[wi] += 1u64
+            let .Some(col) = mr_chunk_view_in_dim(srv, cand.dim_code, xb_math.ChunkPos.new(cand.cx, cand.cz)) else {
+                progressed = true
+                continue
+            }
+            let max_secs: u64 = if rec.oracle_mode { 255u64 } else { MR_MAX_ARENA_SECTIONS - rec.arena_section_count }
+            let (ac, cost, truncated) = match srv.block_registry {
+                .Some(reg) => mr_build_arena_chunk_optimized(
+                    srv, cand.dim_code, cand.rdim, col, max_secs, remaining_total, .Some(reg), mut canon_cache, mut opaque_cache,
+                ),
+                .None => mr_build_arena_chunk_optimized(
+                    srv, cand.dim_code, cand.rdim, col, max_secs, remaining_total, .None, mut canon_cache, mut opaque_cache,
+                ),
+            }
+            if cost > remaining_total {
+                cursors[wi] -= 1u64
+                continue
+            }
+            if truncated {
+                rec.arena_incomplete = true
+            }
+            remaining_total -= cost
+            rec.arena_section_count += ac.sections.len()
+            rec.arena_chunks.push(MrCapturedArenaChunk {
+                chunk: move ac,
+                captured_delta_seq: rec.deltas.len(),
+            })
+            let _ = rec.captured_chunk_keys.insert(mr_chunk_key(cand.dim_code, cand.cx, cand.cz))
+            progressed = true
+        }
+    }
+
+    // Account for any chunks that could not fit within the arena budget/cap.
+    for wi in 0u64..rec.worlds.len() {
+        if cursors[wi] < buckets[wi].len() {
+            let dropped = buckets[wi].len() - cursors[wi]
+            rec.arena_incomplete = true
+            rec.arena_dropped_chunks += dropped
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone post-capture buried-solid underground collapse (works off-tick)
+// ---------------------------------------------------------------------------
+
+priv fn mr_bcar_section_all_opaque(
+    sec: xb_replay.BcArenaSection,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    if sec.palette.is_empty() {
+        return false
+    }
+    for pi in 0u64..sec.palette.len() {
+        if !mr_opaque_cached(sec.palette[pi], reg_opt, mut opaque_cache) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mr_bcar_find_section(chunk: xb_replay.BcArenaChunk, sy: i8) -> Option<u64> {
+    for i in 0u64..chunk.sections.len() {
+        if chunk.sections[i].sy == sy {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mr_bcar_voxel_at(sec: xb_replay.BcArenaSection, x: u64, y: u64, z: u64) -> u16 {
+    if sec.palette.is_empty() {
+        return 0u16
+    }
+    if sec.palette.len() == 1u64 {
+        return sec.palette[0u64]
+    }
+    let idx = (y << 8u64) | (z << 4u64) | x
+    if idx < sec.indices.len() {
+        let pi = sec.indices[idx].to_u64()
+        if pi < sec.palette.len() { sec.palette[pi] } else { 0u16 }
+    } else {
+        0u16
+    }
+}
+
+priv fn mr_bcar_face_opaque(
+    sec: xb_replay.BcArenaSection,
+    axis: u8, // 0=y, 1=x, 2=z
+    fixed: u64,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    mut opaque_cache: Map<u16, bool>,
+) -> bool {
+    if sec.palette.len() == 1u64 {
+        return mr_opaque_cached(sec.palette[0u64], reg_opt, mut opaque_cache)
+    }
+    for a in 0u64..16u64 {
+        for b in 0u64..16u64 {
+            let st: u16 = if axis == 0u8 {
+                mr_bcar_voxel_at(sec, a, fixed, b)
+            } else if axis == 1u8 {
+                mr_bcar_voxel_at(sec, fixed, a, b)
+            } else {
+                mr_bcar_voxel_at(sec, a, b, fixed)
+            }
+            if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mr_bcar_dominant_state(sec: xb_replay.BcArenaSection) -> u16 {
+    if sec.palette.len() <= 1u64 {
+        return if sec.palette.is_empty() { 0u16 } else { sec.palette[0u64] }
+    }
+    let counts: Vec<u32> = Vec.with_capacity(sec.palette.len())
+    for _ in 0u64..sec.palette.len() {
+        counts.push(0u32)
+    }
+    for i in 0u64..sec.indices.len() {
+        let pi = sec.indices[i].to_u64()
+        if pi < counts.len() {
+            counts[pi] += 1u32
+        }
+    }
+    let best_idx: u64 = 0u64
+    let best_cnt: u32 = counts[0u64]
+    for pi in 1u64..counts.len() {
+        if counts[pi] > best_cnt {
+            best_cnt = counts[pi]
+            best_idx = pi
+        }
+    }
+    sec.palette[best_idx]
+}
+
+/// Collapses buried fully-opaque underground sections inside an array of `BcArenaChunk`s
+/// into single-entry uniform sections (0 index bytes in BCAR v7) when sealed on all
+/// 6 sides (above, below if present, and all 4 horizontal neighbor chunk borders).
+pub fn mr_collapse_buried_solid_sections(
+    move chunks: Vec<xb_replay.BcArenaChunk>,
+    reg_opt: Option<view xb_data.BlockRegistry>,
+) -> Vec<xb_replay.BcArenaChunk> {
+    let n = chunks.len()
+    if n == 0u64 {
+        return chunks
+    }
+    let index_by_coord: Map<u64, u64> = Map.new()
+    for i in 0u64..n {
+        let ch = chunks[i]
+        index_by_coord.insert(mr_pack_visited_chunk_key(ch.dim, ch.cx, ch.cz), i)
+    }
+    let opaque_cache: Map<u16, bool> = Map.new()
+    // Determine which (chunk_idx, sec_idx) pairs are completely sealed and safe to collapse.
+    let collapse_targets: Vec<(u64, u64, u16)> = []
+    for ci in 0u64..n {
+        let ch = chunks[ci]
+        let min_sy: i8 = if ch.sections.is_empty() { 0i8 } else { ch.sections[0u64].sy }
+        for si in 0u64..ch.sections.len() {
+            let sec = ch.sections[si]
+            if sec.palette.len() <= 1u64 {
+                continue
+            }
+            if !mr_bcar_section_all_opaque(sec, reg_opt, mut opaque_cache) {
+                continue
+            }
+            // Above section (sy + 1) must exist and seal y=0.
+            if sec.sy == 127i8 {
+                continue
+            }
+            let .Some(above_si) = mr_bcar_find_section(ch, (sec.sy.to_i32() + 1i32).to_i8()) else {
+                continue
+            }
+            if !mr_bcar_face_opaque(ch.sections[above_si], 0u8, 0u64, reg_opt, mut opaque_cache) {
+                continue
+            }
+            // Below section (sy - 1), if not bottom section, must exist and seal y=15.
+            if sec.sy > min_sy {
+                let .Some(below_si) = mr_bcar_find_section(ch, (sec.sy.to_i32() - 1i32).to_i8()) else {
+                    continue
+                }
+                if !mr_bcar_face_opaque(ch.sections[below_si], 0u8, 15u64, reg_opt, mut opaque_cache) {
+                    continue
+                }
+            }
+            // Horizontal neighbor chunks: if present, touching border slice must be 100% opaque.
+            let sealed = true
+            let neighs: [(i32, i32, u8, u64); 4] = [
+                (ch.cx - 1i32, ch.cz, 1u8, 15u64),
+                (ch.cx + 1i32, ch.cz, 1u8, 0u64),
+                (ch.cx, ch.cz - 1i32, 2u8, 15u64),
+                (ch.cx, ch.cz + 1i32, 2u8, 0u64),
+            ]
+            for ni in 0u64..4u64 {
+                let (nx, nz, axis, fixed) = neighs[ni]
+                if index_by_coord.lookup(mr_pack_visited_chunk_key(ch.dim, nx, nz)) is .Some(nci) {
+                    match mr_bcar_find_section(chunks[nci], sec.sy) {
+                        .Some(nsi) => {
+                            if !mr_bcar_face_opaque(chunks[nci].sections[nsi], axis, fixed, reg_opt, mut opaque_cache) {
+                                sealed = false
+                                break
+                            }
+                        },
+                        .None => {
+                            sealed = false
+                            break
+                        },
+                    }
+                }
+            }
+            if sealed {
+                collapse_targets.push((ci, si, mr_bcar_dominant_state(sec)))
+            }
+        }
+    }
+    for ti in 0u64..collapse_targets.len() {
+        let (ci, si, dom) = collapse_targets[ti]
+        chunks[ci].sections[si].palette = [dom]
+        chunks[ci].sections[si].indices = []
+    }
+    chunks
+}

@@ -1,0 +1,739 @@
+/// Focused tests for off-tick arena rewind, flat Mini UHC/Bingo v8 + `.bcarena` staging,
+/// HTTPS upload state machine via mock `MatchReplayHttp`, secret non-leakage,
+/// and bounded off-tick `MatchRecordPool` execution with backpressure and conflict gating.
+namespace xb_server
+
+priv struct MockHttpCall {
+    method: str,
+    rel_path: str,
+    body_len: u64,
+}
+
+priv struct MockReplayHttpState {
+    calls: Vec<MockHttpCall>,
+    arena_head_status: i32,
+    arena_post_status: i32,
+    upload_post_status: i32,
+}
+
+priv fn MockReplayHttpState.new(head_st: i32, arena_post_st: i32, upload_post_st: i32) -> MockReplayHttpState {
+    MockReplayHttpState {
+        calls: [],
+        arena_head_status: head_st,
+        arena_post_status: arena_post_st,
+        upload_post_status: upload_post_st,
+    }
+}
+
+priv layer MatchReplayHttp.DelivMock(
+    state: std.sync.Shared<std.sync.Mutex<MockReplayHttpState>>,
+): MatchReplayHttp {
+    fn head(_target: xb_http_tls.ReplayUploadTarget, rel_path: str) -> xb_http_tls.ReplayUploadReply {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.calls.push(MockHttpCall {
+                method: "HEAD",
+                rel_path: rel_path.clone(),
+                body_len: 0u64,
+            })
+            xb_http_tls.ReplayUploadReply { status: st.arena_head_status }
+        }
+    }
+    fn post(
+        _target: xb_http_tls.ReplayUploadTarget,
+        rel_path: str,
+        body: [u8],
+    ) -> xb_http_tls.ReplayUploadReply {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.calls.push(MockHttpCall {
+                method: "POST",
+                rel_path: rel_path.clone(),
+                body_len: body.len(),
+            })
+            let code = if rel_path.starts_with("/arena/") {
+                st.arena_post_status
+            } else {
+                st.upload_post_status
+            }
+            xb_http_tls.ReplayUploadReply { status: code }
+        }
+    }
+}
+
+priv fn mr_deliv_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if (fn_ptr == 401u64 || fn_ptr == 402u64) && ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+            if ctx.actor_name == ctx.plugin_name && ctx.text_arg.starts_with("receipt ") {
+                let id = ctx.text_arg[8..ctx.text_arg.len()]
+                ctx.handled_command = true
+                ctx.reply_text = xb_api.own_str(ctx.kv.lookup("host.replay.$id.result") ?? "<unset>")
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+priv layer HotLoader.MrDelivMock: xb_plugins.HotLoader needs { std.sys.Fs } {
+    fn open(path: str) -> u64 {
+        // Real filesystem loads use randomized hot-copy names. Identify the fixture by its data.
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u64 }
+        if bytes.len() != 1u64 { return 0u64 }
+        match bytes[0u64] { 1u8 => 401u64, 2u8 => 402u64, _ => 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 401u64 || lib == 402u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { mr_deliv_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { mr_deliv_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn mr_deliv_read_receipt(
+    mut srv: ServerState,
+    owner: str,
+    id: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let out = handle_plugin_rcon_command(mut srv, "xplugin_cmd $owner receipt $id") ?? "<missing>"
+    let prefix = "handled=true actions=0 reply="
+    if out.starts_with(prefix) {
+        xb_api.own_str(out[prefix.len()..out.len()])
+    } else {
+        out
+    }
+}
+
+priv fn mr_deliv_make_target(owner: str, mode: str) -> xb_http_tls.ReplayUploadTarget {
+    xb_http_tls.ReplayUploadTarget {
+        owner: xb_api.own_str(owner),
+        mode: xb_api.own_str(mode),
+        host: "replays.example.test",
+        port: 443u16,
+        base_path: "/api/replay",
+        secret_header: "X-Poll-Secret",
+        secret_value: "TOP-SECRET-UPLOAD-TOKEN-999",
+        ca_bundle_path: "",
+        timeout_ms: 5000u32,
+    }
+}
+
+priv fn mr_deliv_find_sec(chunk: xb_replay.BcArenaChunk, sy: i8) -> Option<u64> {
+    for i in 0u64..chunk.sections.len() {
+        if chunk.sections[i].sy == sy {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mr_deliv_vox_idx(lx: u64, ly: u64, lz: u64) -> u64 {
+    (ly << 8u64) | (lz << 4u64) | lx
+}
+
+priv fn mr_deliv_make_pending(
+    owner: str,
+    id: str,
+    mode: str,
+    stage_flat: bool,
+    seed_only: bool,
+    approx_bytes: u64,
+    move chunks: Vec<MrCapturedArenaChunk>,
+) -> MrPendingFinish {
+    let arena_missing = !seed_only && chunks.is_empty()
+    let header = xb_replay.BcReplayHeader {
+        mc_data_version: MR_DATA_VERSION,
+        round_id: xb_api.own_str(id),
+        mode: xb_api.own_str(mode),
+        started_at_ms: 1765000000000u64,
+        duration_ticks: 20u32,
+        origin_x: 0,
+        origin_z: 0,
+        half_size: 64u16,
+        arena_sha256: [0u8; 32],
+        roster: [
+            xb_replay.BcRosterEntry {
+                slot: 0u16,
+                uuid: [1u8; 16],
+                name: "Alice",
+                team_color_rgb: 0x38bdf8u32,
+            },
+        ],
+        seeds: if seed_only { [12345i64, 67890i64, 11111i64] } else { [0i64, 0i64, 0i64] },
+    }
+    let meta = "{\"kind\":\"$mode\",\"game_id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"players\":1,\"elapsed_ms\":1000}"
+    MrPendingFinish {
+        owner: xb_api.own_str(owner),
+        safe_owner: xb_api.own_str(owner),
+        result_id: xb_api.own_str(id),
+        safe_id: xb_api.own_str(id),
+        safe_mode: xb_api.own_str(mode),
+        oracle_mode: mr_is_oracle_mode(mode),
+        stage_flat,
+        seed_only,
+        arena_missing,
+        arena_incomplete: false,
+        arena_dropped_chunks: 0u64,
+        duration_ticks: 20u32,
+        meta_json: meta,
+        header: move header,
+        deltas: [
+            xb_replay.BcBlockDelta { tick: 1u32, dim: 0u8, x: 2, y: 65i16, z: 3, old_state: 1u16, new_state: 2u16 },
+        ],
+        poses: [
+            xb_replay.BcPoseSample {
+                tick: 0u32,
+                slot: 0u16,
+                x: 2.5f32,
+                y: 66.0f32,
+                z: 3.5f32,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+                flags: MR_POSE_ALIVE | MR_POSE_ON_GROUND,
+                hp_half: 20u8,
+                absorption: 0u8,
+                held_item: 0u16,
+                off_hand: 0u16,
+                armor: [0u16, 0u16, 0u16, 0u16],
+            },
+        ],
+        events: [],
+        projectiles: [],
+        mobs: [],
+        markers: [],
+        item_meta: [],
+        inv_deltas: [],
+        hud_deltas: [],
+        arena_chunks: move chunks,
+        approx_bytes,
+    }
+}
+
+priv fn mr_deliv_make_stone_chunk(dim: u8, cx: i32, cz: i32, captured_delta_seq: u64) -> MrCapturedArenaChunk {
+    let sec = xb_replay.BcArenaSection {
+        sy: 4i8,
+        palette: [2u16],
+        indices: [],
+    }
+    MrCapturedArenaChunk {
+        chunk: xb_replay.BcArenaChunk {
+            dim,
+            cx,
+            cz,
+            biomes_4x4: [0u16; 16],
+            sections: [move sec],
+        },
+        captured_delta_seq,
+    }
+}
+
+priv fn mr_deliv_make_server(replay_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.replay_dir = xb_api.own_str(replay_dir)
+    let srv = ServerState.minimal(move cfg)
+    srv.ops_state.replay_dir = xb_api.own_str(replay_dir)
+    srv
+}
+
+test "off-tick arena rewind restores tick-0 state across uniform omitted multi-palette and negative-y sections" {
+    // Section sy=4 starts uniform state 3 (after delta 0: 1->2, delta 1: 2->3; delta 2: 3->9 is after capture).
+    let sec_uniform = xb_replay.BcArenaSection { sy: 4i8, palette: [3u16], indices: [] }
+    // Section sy=3 is multi-entry with (1,2,3) modified 10->11->12 before capture.
+    let v3: Vec<u16> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        v3.push(if i == mr_deliv_vox_idx(1u64, 2u64, 3u64) { 12u16 } else { 4u16 })
+    }
+    let .Some(sec_multi) = xb_replay.BcArenaSection.from_voxels(3i8, v3.view_of()) else {
+        assert false
+        return
+    }
+    // Section sy=6 holds only a single placed block (0->5) which must vanish when rewound to air.
+    let v6: Vec<u16> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        v6.push(if i == mr_deliv_vox_idx(0u64, 0u64, 0u64) { 5u16 } else { 0u16 })
+    }
+    let .Some(sec_placed) = xb_replay.BcArenaSection.from_voxels(6i8, v6.view_of()) else {
+        assert false
+        return
+    }
+    // Section sy=-1 tests negative-Y arithmetic shift (`y=-1` -> `sy=-1`, `ly=15`).
+    let sec_neg = xb_replay.BcArenaSection { sy: -1i8, palette: [8u16], indices: [] }
+    // Section sy=5 is omitted (all air at capture); delta 0 restores non-air 7 there!
+
+    let c0 = MrCapturedArenaChunk {
+        chunk: xb_replay.BcArenaChunk {
+            dim: 0u8,
+            cx: 0,
+            cz: 0,
+            biomes_4x4: [0u16; 16],
+            sections: [move sec_neg, move sec_multi, move sec_uniform, move sec_placed],
+        },
+        captured_delta_seq: 6u64,
+    }
+    // Separate dim=1 chunk at same (0, 0) with captured_delta_seq=0 must stay untouched.
+    let c1 = MrCapturedArenaChunk {
+        chunk: xb_replay.BcArenaChunk {
+            dim: 1u8,
+            cx: 0,
+            cz: 0,
+            biomes_4x4: [0u16; 16],
+            sections: [xb_replay.BcArenaSection { sy: 4i8, palette: [42u16], indices: [] }],
+        },
+        captured_delta_seq: 0u64,
+    }
+
+    let deltas: Vec<xb_replay.BcBlockDelta> = [
+        xb_replay.BcBlockDelta { tick: 1u32, dim: 0u8, x: 2, y: 65i16, z: 3, old_state: 1u16, new_state: 2u16 },
+        xb_replay.BcBlockDelta { tick: 2u32, dim: 0u8, x: 2, y: 65i16, z: 3, old_state: 2u16, new_state: 3u16 },
+        xb_replay.BcBlockDelta { tick: 1u32, dim: 0u8, x: 1, y: 50i16, z: 3, old_state: 10u16, new_state: 11u16 },
+        xb_replay.BcBlockDelta { tick: 3u32, dim: 0u8, x: 1, y: 50i16, z: 3, old_state: 11u16, new_state: 12u16 },
+        xb_replay.BcBlockDelta { tick: 1u32, dim: 0u8, x: 4, y: 80i16, z: 4, old_state: 7u16, new_state: 0u16 },
+        xb_replay.BcBlockDelta { tick: 2u32, dim: 0u8, x: 0, y: 96i16, z: 0, old_state: 0u16, new_state: 5u16 },
+        // Index 6: strictly at/after cutoff for c0 -> MUST NOT be rewound!
+        xb_replay.BcBlockDelta { tick: 4u32, dim: 0u8, x: 2, y: 65i16, z: 3, old_state: 99u16, new_state: 100u16 },
+        // Index 7: dim=1 -> c1 has cutoff=0 -> MUST NOT touch c0 or c1!
+        xb_replay.BcBlockDelta { tick: 1u32, dim: 1u8, x: 2, y: 65i16, z: 3, old_state: 77u16, new_state: 42u16 },
+    ]
+    // Also check negative-Y delta directly in a second chunk with cutoff=1.
+    let c_neg = MrCapturedArenaChunk {
+        chunk: xb_replay.BcArenaChunk {
+            dim: 0u8,
+            cx: 1,
+            cz: 0,
+            biomes_4x4: [0u16; 16],
+            sections: [xb_replay.BcArenaSection { sy: -1i8, palette: [8u16], indices: [] }],
+        },
+        captured_delta_seq: 9u64,
+    }
+    deltas.push(xb_replay.BcBlockDelta { tick: 1u32, dim: 0u8, x: 16, y: -1i16, z: 0, old_state: 13u16, new_state: 8u16 })
+
+    let input_chunks: Vec<MrCapturedArenaChunk> = []
+    input_chunks.push(move c0)
+    input_chunks.push(move c1)
+    input_chunks.push(move c_neg)
+    let rewound = mr_rewind_arena_chunks(move input_chunks, deltas.view_of())
+    assert rewound.len() == 3u64
+
+    // c0: sy=4 uniform expanded and rewound to 1 at (2, 1, 3), untouched 3 elsewhere.
+    let .Some(i4) = mr_deliv_find_sec(rewound[0u64], 4i8) else { assert false; return }
+    let vox4 = xb_replay.BcArenaSection.to_voxels(rewound[0u64].sections[i4])
+    assert vox4[mr_deliv_vox_idx(2u64, 1u64, 3u64)] == 1u16
+    assert vox4[mr_deliv_vox_idx(0u64, 0u64, 0u64)] == 3u16
+
+    // c0: sy=3 multi-palette rewound across 2 deltas to 10 at (1, 2, 3).
+    let .Some(i3) = mr_deliv_find_sec(rewound[0u64], 3i8) else { assert false; return }
+    let vox3 = xb_replay.BcArenaSection.to_voxels(rewound[0u64].sections[i3])
+    assert vox3[mr_deliv_vox_idx(1u64, 2u64, 3u64)] == 10u16
+    assert vox3[mr_deliv_vox_idx(0u64, 0u64, 0u64)] == 4u16
+
+    // c0: sy=5 omitted section recreated with restored block 7 at (4, 0, 4).
+    let .Some(i5) = mr_deliv_find_sec(rewound[0u64], 5i8) else { assert false; return }
+    let vox5 = xb_replay.BcArenaSection.to_voxels(rewound[0u64].sections[i5])
+    assert vox5[mr_deliv_vox_idx(4u64, 0u64, 4u64)] == 7u16
+
+    // c0: sy=6 emptied section removed completely.
+    assert mr_deliv_find_sec(rewound[0u64], 6i8).is_none()
+
+    // c1 (dim=1, cutoff=0) untouched.
+    assert rewound[1u64].sections.len() == 1u64
+    assert rewound[1u64].sections[0u64].palette[0u64] == 42u16
+
+    // c_neg: y=-1 in chunk (1,0) restored to 13 at (0, 15, 0).
+    let .Some(in1) = mr_deliv_find_sec(rewound[2u64], -1i8) else { assert false; return }
+    let vox_neg = xb_replay.BcArenaSection.to_voxels(rewound[2u64].sections[in1])
+    assert vox_neg[mr_deliv_vox_idx(0u64, 15u64, 0u64)] == 13u16
+    assert vox_neg[mr_deliv_vox_idx(1u64, 15u64, 0u64)] == 8u16
+}
+
+test "flat staging writes standalone bingo wins under the same mode directory as mini games" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.generator_mode = .Vanilla
+        cfg.worldgen_profile = "vanilla"
+        cfg.replay_flat_staging = true
+        cfg.replay_dir = "/rounds"
+        let srv = ServerState.minimal(move cfg)
+        srv.ops_state.replay_dir = "/rounds"
+        srv.level_dat.seed = 9234i64
+        let id = "bingo-1735480000123-212e5c32"
+        match_record_action(mut srv, "game", .Begin {
+            id: id.clone(), worlds: ["world"], mode: "bingo", origin_x: 0, origin_z: 0,
+            half_size: 128u16, meta_json: "{}",
+        })
+        srv.tick += 400u64
+        match_record_action(mut srv, "game", .Finish {
+            id: id.clone(), meta_json: "{\"kind\":\"bingo\",\"game_id\":\"212e5c32-c2c3-47b8-a801-a601cb5773cb\",\"won\":true,\"result\":\"won\",\"winner\":\"Ada\"}",
+        })
+        match_record_flush(mut srv)
+        let info = mr_test_assert_v8_archive("/rounds/bingo/$id.bcreplay", id, "bingo")
+        assert info is .Some(data) && xb_replay.bc_verified_win(data.meta_json, data.duration_ticks)
+    }
+}
+
+test "mini uhc and mini bingo stage flat v8 replays with sha256-matched external bcarena and never upload" {
+    assert mr_is_oracle_mode("uhc")
+    assert mr_is_oracle_mode("bingo")
+    assert mr_is_oracle_mode("meetups")
+    assert mr_is_oracle_mode("pve")
+    assert !mr_is_oracle_mode("arena")
+    assert mr_is_valid_oracle_run_id("uhc-1765000000000-0123abcd")
+    assert mr_is_round_id("uhc", "uhc-1765000000000-0123abcd")
+    assert !mr_is_round_id("uhc", "uhc-1765000000000-0123ABCD")
+    assert !mr_is_round_id("bingo", "uhc-1765000000000-0123abcd")
+    assert !mr_is_valid_oracle_run_id("ab")
+    assert mr_is_mini_stage_id("uhc", "mini-ORD0123456789AB-0011223344556677")
+    assert mr_is_mini_stage_id("bingo", "mini-BINGO123-aabbccddeeff0011")
+
+    let root = "/mr_mini_stage/replays"
+    let srv = mr_deliv_make_server(root)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let mock_state = std.sync.Shared.new_mutex(MockReplayHttpState.new(404i32, 200i32, 200i32))
+    let mock_lay = mock_state.share()
+    let targets: Vec<xb_http_tls.ReplayUploadTarget> = [
+        mr_deliv_make_target("deliv_a", "uhc"),
+        mr_deliv_make_target("*", "bingo"),
+    ]
+    provide { std.sys.MemFs } {
+        provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.MrDelivMock, MatchReplayHttp.DelivMock(mock_lay) } {
+            try {
+                std.sys.Fs.make_dir_all("plugins")?
+                std.sys.Fs.write("plugins/deliv_a.so", [1u8])?
+                std.sys.Fs.write("plugins/deliv_b.so", [2u8])?
+            } catch {
+                std.sys.IoError { .. } => assert false,
+            }
+            assert handle_plugin_rcon_command(mut srv, "xload deliv_a plugins/deliv_a.so") == .Some("Loaded plugin deliv_a from plugins/deliv_a.so")
+            assert handle_plugin_rcon_command(mut srv, "xload deliv_b plugins/deliv_b.so") == .Some("Loaded plugin deliv_b from plugins/deliv_b.so")
+
+            let uhc_id = "mini-ORD0123456789AB-00112233445566778899aabbccddeeff"
+            let bingo_id = "mini-BINGO0001-aabbccddeeff00112233445566778899"
+            let uhc_item = mr_deliv_make_pending("deliv_a", uhc_id, "uhc", true, false, 16384u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)])
+            let bingo_item = mr_deliv_make_pending("deliv_a", bingo_id, "bingo", true, false, 16384u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)])
+            srv.match_recorder.pending_bytes = 32768u64
+            srv.match_recorder.pending_finish.push(move uhc_item)
+            srv.match_recorder.pending_finish.push(move bingo_item)
+
+            match_record_flush_with_http(mut srv, targets.view_of())
+
+            assert srv.match_recorder.completed_count == 2u64
+            assert srv.match_recorder.uploaded_count == 0u64
+            assert srv.match_recorder.pending_bytes == 0u64
+            assert mr_deliv_read_receipt(mut srv, "deliv_a", uhc_id) == "ok:uhc/$uhc_id.bcreplay"
+            assert mr_deliv_read_receipt(mut srv, "deliv_a", bingo_id) == "ok:bingo/$bingo_id.bcreplay"
+
+            // ZERO HTTP requests must have been attempted for mini-* runs even with matching targets.
+            let calls_len = std.sync.Shared.with_mutex(mock_state) { mut st => st.calls.len() }
+            assert calls_len == 0u64
+
+            // Verify both staged v8 files and referenced gzipped `.bcarena` SHA-256.
+            let uhc_path = "$root/uhc/$uhc_id.bcreplay"
+            let bingo_path = "$root/bingo/$bingo_id.bcreplay"
+            let uhc_bytes: Vec<u8> = try { std.sys.Fs.read(uhc_path)? } catch { _ => { assert false; [] } }
+            let bingo_bytes: Vec<u8> = try { std.sys.Fs.read(bingo_path)? } catch { _ => { assert false; [] } }
+            let info_uhc = try {
+                xb_replay.bc_inspect_v8(uhc_bytes.view_of(), .Some(uhc_id.clone()), .Some("uhc"))?
+            } catch {
+                _ => { assert false; return },
+            }
+            let info_bingo = try {
+                xb_replay.bc_inspect_v8(bingo_bytes.view_of(), .Some(bingo_id), .Some("bingo"))?
+            } catch {
+                _ => { assert false; return },
+            }
+            assert info_uhc.version == 8u16
+            assert info_bingo.version == 8u16
+            assert info_uhc.arena_sha256.len() == 64u64
+            assert info_uhc.arena_sha256 == info_bingo.arena_sha256
+
+            let arena_path = "$root/arenas/${info_uhc.arena_sha256}.bcarena"
+            let arena_gz: Vec<u8> = try { std.sys.Fs.read(arena_path)? } catch { _ => { assert false; [] } }
+            let arena_raw: Vec<u8> = try {
+                std.compress.gzip.decompress(arena_gz.view_of(), 8388608u64)?
+            } catch {
+                _ => { assert false; return },
+            }
+            let raw_sha = xb_replay.bc_hex_sha256(std.crypto.sha256(arena_raw.view_of()))
+            assert raw_sha == info_uhc.arena_sha256
+            let decoded_arena = try {
+                xb_replay.bc_decode_arena_any(arena_gz.view_of())?
+            } catch {
+                _ => { assert false; return },
+            }
+            assert decoded_arena.chunks.len() == 1u64
+            let vox = xb_replay.BcArenaSection.to_voxels(decoded_arena.chunks[0u64].sections[0u64])
+            assert vox[mr_deliv_vox_idx(2u64, 1u64, 3u64)] == 1u16
+
+            // Owner-verified flat delete removes `.bcreplay` while keeping shared `.bcarena`.
+            assert mr_delete_staged_verified(root, "uhc", uhc_id) == .Ok("uhc/$uhc_id.bcreplay")
+            assert !(try { std.sys.Fs.exists(uhc_path)? } catch { _ => { assert false; false } })
+            assert (try { std.sys.Fs.exists(arena_path)? } catch { _ => { assert false; false } })
+            srv.hot_plugins.close_all()
+        }
+    }
+    std.sync.Shared.release_mutex(move mock_lay)
+    std.sync.Shared.release_mutex(move mock_state)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "https delivery state machine handles arena 404 upload arena 200 skip and 500 abort without leaking secrets" {
+    let root = "/mr_https/replays"
+    let run_id = "uhc-1765000000000-0123abcd"
+    let targets: Vec<xb_http_tls.ReplayUploadTarget> = [
+        mr_deliv_make_target("*", "uhc"),
+        mr_deliv_make_target("deliv_a", "pve"),
+    ]
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    defer {
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+
+    // Case 1: Arena 404 -> POST /arena/<sha> 200 -> POST /upload/<run_id> 200.
+    let srv1 = mr_deliv_make_server(root)
+    let st1 = std.sync.Shared.new_mutex(MockReplayHttpState.new(404i32, 200i32, 200i32))
+    let lay1 = st1.share()
+    provide { std.sys.MemFs } {
+        provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.MrDelivMock, MatchReplayHttp.DelivMock(lay1) } {
+            try {
+                std.sys.Fs.make_dir_all("plugins")?
+                std.sys.Fs.write("plugins/deliv_a.so", [1u8])?
+            } catch {
+                std.sys.IoError { .. } => assert false,
+            }
+            assert handle_plugin_rcon_command(mut srv1, "xload deliv_a plugins/deliv_a.so") == .Some("Loaded plugin deliv_a from plugins/deliv_a.so")
+            srv1.match_recorder.pending_finish.push(
+                mr_deliv_make_pending("deliv_a", run_id, "uhc", false, false, 8192u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)]),
+            )
+            match_record_flush_with_http(mut srv1, targets.view_of())
+            assert srv1.match_recorder.uploaded_count == 1u64
+            assert srv1.match_recorder.completed_count == 1u64
+            assert srv1.match_recorder.upload_failed_count == 0u64
+            assert mr_deliv_read_receipt(mut srv1, "deliv_a", run_id) == "ok:https/uhc/$run_id.bcreplay"
+            std.sync.Shared.with_mutex(st1) { mut s =>
+                assert s.calls.len() == 3u64
+                assert s.calls[0u64].method == "HEAD" && s.calls[0u64].rel_path.starts_with("/arena/")
+                assert s.calls[1u64].method == "POST" && s.calls[1u64].rel_path == s.calls[0u64].rel_path
+                assert s.calls[2u64].method == "POST" && s.calls[2u64].rel_path == "/upload/$run_id"
+            }
+            srv1.hot_plugins.close_all()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay1)
+    std.sync.Shared.release_mutex(move st1)
+
+    // Case 2: Arena 200 -> skips POST /arena/<sha> -> POST /upload/<run_id> 200.
+    let srv2 = mr_deliv_make_server(root)
+    let st2 = std.sync.Shared.new_mutex(MockReplayHttpState.new(200i32, 200i32, 200i32))
+    let lay2 = st2.share()
+    provide { std.sys.MemFs } {
+        provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.MrDelivMock, MatchReplayHttp.DelivMock(lay2) } {
+            try {
+                std.sys.Fs.make_dir_all("plugins")?
+                std.sys.Fs.write("plugins/deliv_a.so", [1u8])?
+            } catch {
+                std.sys.IoError { .. } => assert false,
+            }
+            assert handle_plugin_rcon_command(mut srv2, "xload deliv_a plugins/deliv_a.so") == .Some("Loaded plugin deliv_a from plugins/deliv_a.so")
+            srv2.match_recorder.pending_finish.push(
+                mr_deliv_make_pending("deliv_a", run_id, "uhc", false, false, 8192u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)]),
+            )
+            match_record_flush_with_http(mut srv2, targets.view_of())
+            assert srv2.match_recorder.uploaded_count == 1u64
+            std.sync.Shared.with_mutex(st2) { mut s =>
+                assert s.calls.len() == 2u64
+                assert s.calls[0u64].method == "HEAD" && s.calls[0u64].rel_path.starts_with("/arena/")
+                assert s.calls[1u64].method == "POST" && s.calls[1u64].rel_path == "/upload/$run_id"
+            }
+            srv2.hot_plugins.close_all()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay2)
+    std.sync.Shared.release_mutex(move st2)
+
+    // Case 3: POST /arena/<sha> 500 -> aborts BEFORE POST /upload/<run_id>, never leaks secret.
+    let srv3 = mr_deliv_make_server(root)
+    let st3 = std.sync.Shared.new_mutex(MockReplayHttpState.new(404i32, 500i32, 200i32))
+    let lay3 = st3.share()
+    provide { std.sys.MemFs } {
+        provide { xb_net.NetTransport.Loopback(hub_lay), HotLoader.MrDelivMock, MatchReplayHttp.DelivMock(lay3) } {
+            try {
+                std.sys.Fs.make_dir_all("plugins")?
+                std.sys.Fs.write("plugins/deliv_a.so", [1u8])?
+            } catch {
+                std.sys.IoError { .. } => assert false,
+            }
+            assert handle_plugin_rcon_command(mut srv3, "xload deliv_a plugins/deliv_a.so") == .Some("Loaded plugin deliv_a from plugins/deliv_a.so")
+            srv3.match_recorder.pending_finish.push(
+                mr_deliv_make_pending("deliv_a", run_id, "uhc", false, false, 8192u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)]),
+            )
+            match_record_flush_with_http(mut srv3, targets.view_of())
+            let receipt = mr_deliv_read_receipt(mut srv3, "deliv_a", run_id)
+            assert receipt == "error:arena_post_http_500"
+            assert !receipt.contains("TOP-SECRET-UPLOAD-TOKEN-999")
+            assert !receipt.contains("X-Poll-Secret")
+            assert !srv3.match_recorder.last_error.contains("TOP-SECRET-UPLOAD-TOKEN-999")
+            assert !srv3.match_recorder.last_error.contains("X-Poll-Secret")
+            assert srv3.match_recorder.uploaded_count == 0u64
+            assert srv3.match_recorder.upload_failed_count == 1u64
+            assert srv3.match_recorder.failed_count == 1u64
+            std.sync.Shared.with_mutex(st3) { mut s =>
+                assert s.calls.len() == 2u64
+                assert s.calls[0u64].method == "HEAD" && s.calls[0u64].rel_path.starts_with("/arena/")
+                assert s.calls[1u64].method == "POST" && s.calls[1u64].rel_path.starts_with("/arena/")
+            }
+            srv3.hot_plugins.close_all()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay3)
+    std.sync.Shared.release_mutex(move st3)
+}
+
+test "off-tick match record pool enforces byte backpressure conflict gating receipt delivery and clean release" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(MockReplayHttpState.new(404i32, 200i32, 200i32))
+    let lay = st.share()
+    defer {
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+    let id1 = "mini-ORD111111111111-aaaaaaaaaaaaaaaa"
+    let id2 = "uhc-1765000000000-deadbeef"
+
+    provide { std.sys.SystemFs } {
+        provide {
+            std.sys.SystemEnv,
+            std.tasks.PoolTasks,
+            xb_net.NetTransport.Loopback(hub_lay),
+            HotLoader.MrDelivMock,
+            MatchReplayHttp.DelivMock(lay),
+        } {
+            let td = std.r#test.TempDir.with_prefix("mr_pool_")?
+            let res = try {
+                let flavor = std.path.host_flavor()
+                let work_dir = td.path()
+                let plugins_dir = td.join("plugins")?
+                let root = std.path.join_in(flavor, work_dir, "replays")
+                let so_a = std.path.join_in(flavor, plugins_dir, "deliv_a.so")
+                let so_b = std.path.join_in(flavor, plugins_dir, "deliv_b.so")
+
+                std.sys.Fs.make_dir_all(plugins_dir)?
+                std.sys.Fs.write(so_a, [1u8])?
+                std.sys.Fs.write(so_b, [2u8])?
+                let res_a = std.sys.Fs.resolve(so_a)?
+                let res_b = std.sys.Fs.resolve(so_b)?
+
+                let cfg = ServerConfig.default()
+                cfg.generator_mode = .Flat
+                cfg.worldgen_profile = "flat"
+                cfg.work_dir = xb_api.own_str(work_dir)
+                cfg.replay_dir = xb_api.own_str(root)
+                let srv = ServerState.minimal(move cfg)
+                srv.ops_state.replay_dir = xb_api.own_str(root)
+
+                assert handle_plugin_rcon_command(mut srv, "xload deliv_a $so_a") == .Some("Loaded plugin deliv_a from $res_a")
+                assert handle_plugin_rcon_command(mut srv, "xload deliv_b $so_b") == .Some("Loaded plugin deliv_b from $res_b")
+
+                let job1 = mr_deliv_make_pending("deliv_a", id1, "uhc", true, false, 600u64, [mr_deliv_make_stone_chunk(0u8, 0, 0, 1u64)])
+                let job2 = mr_deliv_make_pending("deliv_a", id2, "uhc", false, true, 600u64, [])
+                srv.match_recorder.pending_bytes = 1200u64
+                srv.match_recorder.pending_finish.push(move job1)
+                srv.match_recorder.pending_finish.push(move job2)
+
+                let wcfg = MatchRecordWorkerConfig {
+                    root_dir: xb_api.own_str(root),
+                    upload_targets: [mr_deliv_make_target("deliv_a", "uhc")],
+                    max_inflight_bytes: 1000u64,
+                    v8_window_ticks: xb_replay.BC_V8_DEFAULT_WINDOW_TICKS,
+                }
+                let pool = MatchRecordPool.new(move wcfg)
+                let key = pool.attach()
+                assert key != 0u64
+                srv.config.match_record_pool = key
+
+                scope {
+                    let worker_task = fork { pool.run() }
+
+                    // First pump dispatches only job1 (600 <= 1000); job2 (600+600 > 1000) stays pending!
+                    match_record_flush(mut srv)
+                    assert srv.match_recorder.inflight_jobs.len() == 1u64
+                    assert srv.match_recorder.pending_count() == 1u64
+                    assert srv.match_recorder.pending_bytes == 600u64
+
+                    // Conflicting Begin / Delete while job1 is in-flight must fail without touching job1.
+                    match_record_action(
+                        mut srv,
+                        "deliv_a",
+                        .Begin { id: id1.clone(), worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+                    )
+                    assert srv.match_recorder.last_error == "replay_pending"
+                    assert mr_deliv_read_receipt(mut srv, "deliv_a", id1) == "<unset>"
+                    match_record_action(mut srv, "deliv_a", .Delete { id: id1.clone() })
+                    assert mr_deliv_read_receipt(mut srv, "deliv_a", id1) == "error:replay_pending"
+                    match_record_action(
+                        mut srv,
+                        "deliv_b",
+                        .Begin { id: id1.clone(), worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+                    )
+                    assert mr_deliv_read_receipt(mut srv, "deliv_b", id1) == "error:recorder_busy"
+
+                    // Close and join after job1 completes; job2 stays safely queued for the next pool.
+                    pool.close()
+                    std.tasks.Task.join_ok(move worker_task)
+                }
+                // Drain job1's verified result before releasing pool; job2 remains queued in pending_finish.
+                match_record_pump_key(mut srv, key)
+                srv.config.match_record_pool = 0u64
+                MatchRecordPool.release(move pool, key)
+
+                assert srv.match_recorder.completed_count == 1u64
+                assert srv.match_recorder.uploaded_count == 0u64
+                assert srv.match_recorder.inflight_jobs.is_empty()
+                assert srv.match_recorder.pending_count() == 1u64
+                assert srv.match_recorder.pending_bytes == 600u64
+                assert mr_deliv_read_receipt(mut srv, "deliv_a", id1) == "ok:uhc/$id1.bcreplay"
+
+                // Second pool drains the remaining queued job2 cleanly over HTTPS.
+                let wcfg2 = MatchRecordWorkerConfig {
+                    root_dir: xb_api.own_str(root),
+                    upload_targets: [mr_deliv_make_target("deliv_a", "uhc")],
+                    max_inflight_bytes: 1000u64,
+                    v8_window_ticks: xb_replay.BC_V8_DEFAULT_WINDOW_TICKS,
+                }
+                let pool2 = MatchRecordPool.new(move wcfg2)
+                let key2 = pool2.attach()
+                assert key2 != 0u64
+                srv.config.match_record_pool = key2
+                scope {
+                    let worker2 = fork { pool2.run() }
+                    match_record_flush(mut srv)
+                    assert srv.match_recorder.inflight_jobs.len() == 1u64
+                    assert srv.match_recorder.pending_count() == 0u64
+                    pool2.close()
+                    std.tasks.Task.join_ok(move worker2)
+                }
+                match_record_pump_key(mut srv, key2)
+                srv.config.match_record_pool = 0u64
+                MatchRecordPool.release(move pool2, key2)
+
+                assert srv.match_recorder.completed_count == 2u64
+                assert srv.match_recorder.uploaded_count == 1u64
+                assert srv.match_recorder.inflight_jobs.is_empty()
+                assert srv.match_recorder.pending_count() == 0u64
+                assert srv.match_recorder.pending_bytes == 0u64
+                assert mr_deliv_read_receipt(mut srv, "deliv_a", id1) == "ok:uhc/$id1.bcreplay"
+                assert mr_deliv_read_receipt(mut srv, "deliv_a", id2) == "ok:https/uhc/$id2.bcreplay"
+                srv.hot_plugins.close_all()
+                true
+            }
+            std.r#test.TempDir.close(move td)?
+            assert res?
+        }
+    }
+}

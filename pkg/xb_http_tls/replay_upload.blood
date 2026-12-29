@@ -1,0 +1,289 @@
+/// Verified binary HTTPS HEAD/POST replay & arena uploader over `Native.replay_exchange`.
+///
+/// Security invariants:
+/// - TLS 1.2/1.3 certificate and hostname/IP verification are ALWAYS strictly enforced.
+/// - `ReplayUploadTarget` intentionally does NOT derive `Show`, and error strings never
+///   echo hostnames, paths, headers, or credential values.
+/// - Operator-supplied replay upload config files (`BEICHEN_REPLAY_UPLOAD_FILE`) use a
+///   strict tab-separated format (7 to 9 fields per entry):
+///   `owner\tmode\thost\tport\tbase_path\theader_name\theader_value[\tca_bundle_path[\ttimeout_ms]]`
+/// - Loopback hosts (`127.0.0.1` / `localhost`) are accepted ONLY when an explicit
+///   `ca_bundle_path` PEM CA file is supplied (never disabling TLS verification).
+namespace xb_http_tls
+
+pub const REPLAY_UPLOAD_MAX_BODY_LEN: u64 = 134_217_728u64 // 128 MiB
+pub const REPLAY_UPLOAD_MIN_TIMEOUT_MS: u32 = 1000u32
+pub const REPLAY_UPLOAD_MAX_TIMEOUT_MS: u32 = 120_000u32
+pub const REPLAY_UPLOAD_DEFAULT_TIMEOUT_MS: u32 = 60_000u32
+pub const REPLAY_UPLOAD_MAX_TARGETS: u64 = 32u64
+pub const REPLAY_UPLOAD_MAX_CA_PATH_LEN: u64 = 4096u64
+
+pub const REPLAY_ERR_INVALID: i32 = -1i32
+
+/// Operator-configured replay upload target. Intentionally omits `@derive(Show)`
+/// so `secret_value` can never be formatted into logs or diagnostics.
+pub struct ReplayUploadTarget {
+    pub owner: str,
+    pub mode: str,
+    pub host: str,
+    pub port: u16,
+    pub base_path: str,
+    pub secret_header: str,
+    pub secret_value: str,
+    pub ca_bundle_path: str,
+    pub timeout_ms: u32,
+}
+
+/// HTTP status (`100..=599`) or negative transport/validation failure code.
+@derive(Copy, Eq, Show)
+pub struct ReplayUploadReply {
+    pub status: i32,
+}
+
+priv fn ru_is_valid_mode(mode: str) -> bool {
+    mode == "uhc" || mode == "meetups" || mode == "pve"
+}
+
+priv fn ru_is_valid_owner(owner: str) -> bool {
+    if owner == "*" {
+        return true
+    }
+    validate_route_id(owner).is_ok()
+}
+
+priv fn ru_validate_host(host: str, has_ca: bool) -> bool {
+    if host == "127.0.0.1" || host == "localhost" {
+        return has_ca
+    }
+    let hb = std.bytes.of_str(host)
+    validate_service_host(hb.view_of())
+}
+
+priv fn ru_validate_ca_path(ca_path: str) -> bool {
+    if ca_path.is_empty() {
+        return true
+    }
+    let n = ca_path.len()
+    if n > REPLAY_UPLOAD_MAX_CA_PATH_LEN {
+        return false
+    }
+    if ca_path.byte(0u64) == ' ' || ca_path.byte(n - 1u64) == ' ' {
+        return false
+    }
+    for i in 0u64..n {
+        let b = ca_path.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ru_validate_rel_path(rel_path: str) -> bool {
+    let pb = std.bytes.of_str(rel_path)
+    validate_origin_path(pb.view_of(), false, false)
+}
+
+/// Validates a `ReplayUploadTarget` strictly without leaking any field values on error.
+pub fn validate_replay_upload_target(target: ReplayUploadTarget) -> Result<(), str> {
+    if !ru_is_valid_owner(target.owner) {
+        return .Err("invalid replay upload owner")
+    }
+    if !ru_is_valid_mode(target.mode) {
+        return .Err("invalid replay upload mode")
+    }
+    if target.port == 0u16 {
+        return .Err("invalid replay upload port")
+    }
+    if !ru_validate_ca_path(target.ca_bundle_path) {
+        return .Err("invalid replay upload ca bundle path")
+    }
+    let has_ca = !target.ca_bundle_path.is_empty()
+    if !ru_validate_host(target.host, has_ca) {
+        return .Err("invalid replay upload host")
+    }
+    if !target.base_path.is_empty() {
+        let bp = std.bytes.of_str(target.base_path)
+        if !validate_origin_path(bp.view_of(), false, false) {
+            return .Err("invalid replay upload base path")
+        }
+    }
+    if validate_extension_header_name(target.secret_header).is_err() {
+        return .Err("invalid replay upload secret header name")
+    }
+    if validate_service_credential_value(target.secret_value).is_err() {
+        return .Err("invalid replay upload secret value")
+    }
+    if target.timeout_ms < REPLAY_UPLOAD_MIN_TIMEOUT_MS || target.timeout_ms > REPLAY_UPLOAD_MAX_TIMEOUT_MS {
+        return .Err("invalid replay upload timeout")
+    }
+    .Ok(())
+}
+
+/// Performs one verified HTTPS `HEAD` against `target.base_path + rel_path`
+/// (e.g. `rel_path = "/arena/<sha256>"`). Never leaks credentials.
+pub fn replay_upload_head(
+    target: ReplayUploadTarget,
+    rel_path: str,
+) -> ReplayUploadReply needs { Native } {
+    if validate_replay_upload_target(target).is_err() {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    if !ru_validate_rel_path(rel_path) {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    let base_b = std.bytes.of_str(target.base_path)
+    let rel_b = std.bytes.of_str(rel_path)
+    let .Some(full_path) = build_service_path(base_b.view_of(), rel_b.view_of()) else {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    let host_b = std.bytes.of_str(target.host)
+    let method_b = std.bytes.of_str("HEAD")
+    let hdr_name_b = std.bytes.of_str(target.secret_header)
+    let hdr_val_b = std.bytes.of_str(target.secret_value)
+    let ca_b = std.bytes.of_str(target.ca_bundle_path)
+    let empty_body: Vec<u8> = []
+    let st = Native.replay_exchange(
+        host_b.view_of(),
+        target.port.to_u32(),
+        method_b.view_of(),
+        full_path.view_of(),
+        hdr_name_b.view_of(),
+        hdr_val_b.view_of(),
+        ca_b.view_of(),
+        empty_body.view_of(),
+        target.timeout_ms,
+    )
+    ReplayUploadReply { status: st }
+}
+
+/// Performs one verified HTTPS binary `POST` (`Content-Type: application/octet-stream`)
+/// against `target.base_path + rel_path` (e.g. `"/arena/<sha>"` or `"/upload/<run_id>"`).
+/// Body may be up to 128 MiB. Never leaks credentials.
+pub fn replay_upload_post(
+    target: ReplayUploadTarget,
+    rel_path: str,
+    body: [u8],
+) -> ReplayUploadReply needs { Native } {
+    if validate_replay_upload_target(target).is_err() {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    if !ru_validate_rel_path(rel_path) {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    if body.len() > REPLAY_UPLOAD_MAX_BODY_LEN {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    let base_b = std.bytes.of_str(target.base_path)
+    let rel_b = std.bytes.of_str(rel_path)
+    let .Some(full_path) = build_service_path(base_b.view_of(), rel_b.view_of()) else {
+        return ReplayUploadReply { status: REPLAY_ERR_INVALID }
+    }
+    let host_b = std.bytes.of_str(target.host)
+    let method_b = std.bytes.of_str("POST")
+    let hdr_name_b = std.bytes.of_str(target.secret_header)
+    let hdr_val_b = std.bytes.of_str(target.secret_value)
+    let ca_b = std.bytes.of_str(target.ca_bundle_path)
+    let st = Native.replay_exchange(
+        host_b.view_of(),
+        target.port.to_u32(),
+        method_b.view_of(),
+        full_path.view_of(),
+        hdr_name_b.view_of(),
+        hdr_val_b.view_of(),
+        ca_b.view_of(),
+        body,
+        target.timeout_ms,
+    )
+    ReplayUploadReply { status: st }
+}
+
+priv fn ru_split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        if i == n || line.byte(i) == 9u8 {
+            out.push(sr_slice_owned(line, start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn ru_parse_u32_strict(raw: str) -> Option<u32> {
+    let n = raw.len()
+    if n == 0u64 || n > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parses operator-supplied replay upload targets TSV without echoing secrets on error.
+/// Fields per non-empty, non-`#` line (7 to 9 tab-separated fields):
+/// `owner\tmode\thost\tport\tbase_path\theader_name\theader_value[\tca_bundle_path[\ttimeout_ms]]`
+pub fn parse_replay_upload_targets(text: str) -> Result<Vec<ReplayUploadTarget>, str> {
+    let out: Vec<ReplayUploadTarget> = []
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.len() > MAX_SERVICE_LINE_LEN {
+            return .Err("replay upload route line too long")
+        }
+        let cols = ru_split_tabs(line)
+        if cols.len() < 7u64 || cols.len() > 9u64 {
+            return .Err("replay upload route requires 7 to 9 tab-separated fields")
+        }
+        let .Some(port_u32) = ru_parse_u32_strict(cols[3u64]) else {
+            return .Err("invalid replay upload port")
+        }
+        if port_u32 == 0u32 || port_u32 > 65535u32 {
+            return .Err("invalid replay upload port")
+        }
+        let ca_path: str = if cols.len() >= 8u64 { cols[7u64].clone() } else { "" }
+        let timeout_ms: u32 = if cols.len() == 9u64 && !cols[8u64].is_empty() {
+            match ru_parse_u32_strict(cols[8u64]) {
+                .Some(t) => t,
+                .None => return .Err("invalid replay upload timeout"),
+            }
+        } else {
+            REPLAY_UPLOAD_DEFAULT_TIMEOUT_MS
+        }
+        let target = ReplayUploadTarget {
+            owner: cols[0u64].clone(),
+            mode: cols[1u64].clone(),
+            host: cols[2u64].clone(),
+            port: port_u32.to_u16(),
+            base_path: cols[4u64].clone(),
+            secret_header: cols[5u64].clone(),
+            secret_value: cols[6u64].clone(),
+            ca_bundle_path: move ca_path,
+            timeout_ms,
+        }
+        validate_replay_upload_target(target)?
+        for ei in 0u64..out.len() {
+            if sr_eq_ci(out[ei].owner, target.owner) && out[ei].mode == target.mode {
+                return .Err("duplicate replay upload target")
+            }
+        }
+        if out.len() >= REPLAY_UPLOAD_MAX_TARGETS {
+            return .Err("too many replay upload targets")
+        }
+        out.push(move target)
+    }
+    .Ok(move out)
+}

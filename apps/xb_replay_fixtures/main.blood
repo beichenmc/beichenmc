@@ -1,0 +1,588 @@
+/// Local deterministic BCRP v8 + BCAR v7 fixture generator using the actual
+/// `xb_replay` BCRP v8 encoder and `xb_server` terrain collapse pipeline.
+///
+/// Usage:
+///   blood run apps/xb_replay_fixtures -- <output_dir>
+///
+/// Generates realistic seed-only (MAIN UHC, Mini UHC, Mini Bingo) and
+/// arena-backed (PvE Bastion, Multi-Dim Meetups) archives on disk for
+/// independent oracle verification (`replay_v8.py`, `pve_replay.py`,
+/// `mini_replays.py`, `replay-archive.js`).
+namespace xb_replay_fixtures
+
+priv const FIXTURE_DATA_VERSION: u32 = 5141u32
+priv const FIXTURE_NO_ACTOR: u16 = 65535u16
+
+priv fn fx_uuid(b0: u8, b1: u8, b2: u8, b3: u8, tag: u8) -> [u8; 16] {
+    [
+        b0, b1, b2, b3,
+        0x89u8, 0xABu8, 0x4Cu8, 0xDEu8,
+        0x8Fu8, 0x01u8, 0x23u8, 0x45u8,
+        0x67u8, 0x89u8, 0xABu8, tag,
+    ]
+}
+
+priv fn fx_write_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound { .. } => ".",
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(path, data)?
+        .Ok(())
+    } catch {
+        err => .Err("write $path failed: ${std.text.show(err)}"),
+    }
+}
+
+priv fn fx_make_voxels_solid(primary: u16, secondary: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(xb_replay.BC_SECTION_VOXELS)
+    for i in 0u64..xb_replay.BC_SECTION_VOXELS {
+        out.push(if (i % 17u64) == 0u64 { secondary } else { primary })
+    }
+    out
+}
+
+priv fn fx_make_voxels_surface(ground: u16, top: u16, accent: u16, surface_y: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(xb_replay.BC_SECTION_VOXELS)
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let st: u16 = if y < surface_y {
+                    ground
+                } else if y == surface_y {
+                    if ((x + z) % 5u64) == 0u64 { accent } else { top }
+                } else if y == surface_y + 1u64 && x == 8u64 && z == 8u64 {
+                    accent
+                } else {
+                    0u16
+                }
+                out.push(st)
+            }
+        }
+    }
+    out
+}
+
+priv fn fx_build_chunk(dim: u8, cx: i32, cz: i32, ground: u16, top: u16, accent: u16, biome: u16) -> xb_replay.BcArenaChunk {
+    let sections: Vec<xb_replay.BcArenaSection> = []
+    // Two deep solid sections (collapsed to uniform 1-entry by mr_collapse_buried_solid_sections)
+    // plus one surface section with mixed solid/air terrain.
+    let v0 = fx_make_voxels_solid(ground, 1u16)
+    if xb_replay.BcArenaSection.from_voxels(0i8, v0.view_of()) is .Some(s0) {
+        sections.push(move s0)
+    }
+    let v1 = fx_make_voxels_solid(ground, accent)
+    if xb_replay.BcArenaSection.from_voxels(1i8, v1.view_of()) is .Some(s1) {
+        sections.push(move s1)
+    }
+    let v2 = fx_make_voxels_solid(ground, top)
+    if xb_replay.BcArenaSection.from_voxels(2i8, v2.view_of()) is .Some(s2) {
+        sections.push(move s2)
+    }
+    let v3 = fx_make_voxels_surface(ground, top, accent, 7u64)
+    if xb_replay.BcArenaSection.from_voxels(3i8, v3.view_of()) is .Some(s3) {
+        sections.push(move s3)
+    }
+    xb_replay.BcArenaChunk {
+        dim,
+        cx,
+        cz,
+        biomes_4x4: [biome; 16],
+        sections: move sections,
+    }
+}
+
+priv fn fx_populate_uhc_timeline(
+    mut f: xb_replay.BcReplayFile,
+    duration_ticks: u32,
+    seeds: [i64; 3],
+) {
+    f.header.mc_data_version = FIXTURE_DATA_VERSION
+    f.header.started_at_ms = 1_765_000_000_000u64
+    f.header.duration_ticks = duration_ticks
+    f.header.origin_x = 0
+    f.header.origin_z = 0
+    f.header.half_size = 1250u16
+    f.header.arena_sha256 = [0u8; 32]
+    f.header.seeds = seeds
+
+    f.header.roster.push(xb_replay.BcRosterEntry {
+        slot: 0u16,
+        uuid: fx_uuid(0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x01u8),
+        name: "Alpha",
+        team_color_rgb: 0x0055FF55u32,
+    })
+    f.header.roster.push(xb_replay.BcRosterEntry {
+        slot: 1u16,
+        uuid: fx_uuid(0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x02u8),
+        name: "Beta",
+        team_color_rgb: 0x00FF5555u32,
+    })
+    f.header.roster.push(xb_replay.BcRosterEntry {
+        slot: 2u16,
+        uuid: fx_uuid(0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x03u8),
+        name: "Gamma",
+        team_color_rgb: 0x0055FFFFu32,
+    })
+
+    // Tick-0 pre-match edits: spawn platform and (0,0) water pool.
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 0u32, dim: xb_replay.BC_DIM_OVERWORLD, x: 0, y: 63i16, z: 0, old_state: 9u16, new_state: 34u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 0u32, dim: xb_replay.BC_DIM_OVERWORLD, x: 1, y: 63i16, z: 0, old_state: 9u16, new_state: 34u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 0u32, dim: xb_replay.BC_DIM_OVERWORLD, x: 0, y: 64i16, z: 0, old_state: 0u16, new_state: 2u16 })
+    // Mid-match edits spanning negative-X, positive-X, Nether, and End.
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 400u32, dim: xb_replay.BC_DIM_OVERWORLD, x: -1180, y: 68i16, z: -1120, old_state: 2u16, new_state: 0u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 900u32, dim: xb_replay.BC_DIM_OVERWORLD, x: 1180, y: 71i16, z: 1110, old_state: 0u16, new_state: 10u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 1500u32, dim: xb_replay.BC_DIM_NETHER, x: 120, y: 64i16, z: -80, old_state: 87u16, new_state: 0u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 2100u32, dim: xb_replay.BC_DIM_END, x: 16, y: 65i16, z: 16, old_state: 121u16, new_state: 0u16 })
+
+    // Per-dimension borders.
+    f.events.push(.Border { tick: 0u32, dim: xb_replay.BC_DIM_OVERWORLD, center_x: 0.0f32, center_z: 0.0f32, size: 2500.0f32 })
+    f.events.push(.Border { tick: 0u32, dim: xb_replay.BC_DIM_NETHER, center_x: 0.0f32, center_z: 0.0f32, size: 625.0f32 })
+    f.events.push(.Border { tick: 0u32, dim: xb_replay.BC_DIM_END, center_x: 0.0f32, center_z: 0.0f32, size: 500.0f32 })
+
+    // Item metadata table (1-based references in inv_deltas).
+    f.item_meta.push(xb_replay.BcItemMetaEntry {
+        custom_name: "Champion Blade",
+        detail: "Sharpness III",
+        flags: xb_replay.BC_ITEM_META_GLINT,
+    })
+    f.inv_deltas.push(xb_replay.BcInvDelta {
+        tick: 0u32,
+        player_slot: 0u16,
+        inv_slot: 0u8,
+        old_item: xb_replay.BcItemSlot.empty(),
+        new_item: xb_replay.BcItemSlot { item_id: 760u16, count: 1u8, meta_id: 1u16 },
+    })
+    f.inv_deltas.push(xb_replay.BcInvDelta {
+        tick: 1250u32,
+        player_slot: 0u16,
+        inv_slot: 36u8,
+        old_item: xb_replay.BcItemSlot.empty(),
+        new_item: xb_replay.BcItemSlot { item_id: 790u16, count: 1u8, meta_id: 0u16 },
+    })
+    f.hud_deltas.push(xb_replay.BcHudDelta {
+        tick: 0u32,
+        player_slot: 0u16,
+        old: xb_replay.BcHudState.default(),
+        new: xb_replay.BcHudState { selected_hotbar: 0u8, food: 20u8, xp_level: 0u16 },
+    })
+    f.hud_deltas.push(xb_replay.BcHudDelta {
+        tick: 1300u32,
+        player_slot: 0u16,
+        old: xb_replay.BcHudState { selected_hotbar: 0u8, food: 20u8, xp_level: 0u16 },
+        new: xb_replay.BcHudState { selected_hotbar: 0u8, food: 18u8, xp_level: 7u16 },
+    })
+
+    // Adaptive poses: 4 Hz calm (step 5) with 20 Hz combat burst around tick 1300..1360.
+    let t: u32 = 0u32
+    while t <= duration_ticks {
+        let in_combat = t >= 1300u32 && t <= 1360u32
+        let alpha_dim: u8 = if t < 1400u32 {
+            xb_replay.BC_DIM_OVERWORLD
+        } else if t < 1900u32 {
+            xb_replay.BC_DIM_NETHER
+        } else if t < 2300u32 {
+            xb_replay.BC_DIM_END
+        } else {
+            xb_replay.BC_DIM_OVERWORLD
+        }
+        let frac = t.to_f32() / duration_ticks.to_f32()
+        // Sweep Alpha across negative-X to positive-X corners in Overworld.
+        let ax = -1200.0f32 + frac * 2400.0f32
+        let az = -1150.0f32 + frac * 2300.0f32
+        let a_flags = xb_replay.bc_pose_with_dim(
+            xb_replay.BC_POSE_ALIVE | xb_replay.BC_POSE_ON_GROUND | (if in_combat { xb_replay.BC_POSE_SPRINTING } else { 0u16 }),
+            alpha_dim,
+        )
+        f.poses.push(xb_replay.BcPoseSample {
+            tick: t,
+            slot: 0u16,
+            x: ax,
+            y: 72.0f32,
+            z: az,
+            yaw: 45.0f32,
+            pitch: 0.0f32,
+            flags: a_flags,
+            hp_half: 20u8,
+            absorption: 4u8,
+            held_item: 760u16,
+            off_hand: 0u16,
+            armor: [790u16, 791u16, 792u16, 793u16],
+        })
+        if t <= 1350u32 {
+            let b_flags = xb_replay.bc_pose_with_dim(
+                xb_replay.BC_POSE_ALIVE | xb_replay.BC_POSE_ON_GROUND | (if in_combat { xb_replay.BC_POSE_HURT } else { 0u16 }),
+                xb_replay.BC_DIM_OVERWORLD,
+            )
+            f.poses.push(xb_replay.BcPoseSample {
+                tick: t,
+                slot: 1u16,
+                x: ax + 3.0f32,
+                y: 72.0f32,
+                z: az + 2.0f32,
+                yaw: 225.0f32,
+                pitch: 0.0f32,
+                flags: b_flags,
+                hp_half: if t >= 1340u32 { 4u8 } else { 20u8 },
+                absorption: 0u8,
+                held_item: 760u16,
+                off_hand: 0u16,
+                armor: [0u16, 0u16, 0u16, 0u16],
+            })
+        }
+        if t >= 600u32 && t <= 2200u32 {
+            // Late joiner Gamma entering at tick 600.
+            let g_flags = xb_replay.bc_pose_with_dim(xb_replay.BC_POSE_ALIVE | xb_replay.BC_POSE_ON_GROUND, xb_replay.BC_DIM_OVERWORLD)
+            f.poses.push(xb_replay.BcPoseSample {
+                tick: t,
+                slot: 2u16,
+                x: 64.0f32,
+                y: 68.0f32,
+                z: -64.0f32,
+                yaw: 180.0f32,
+                pitch: 0.0f32,
+                flags: g_flags,
+                hp_half: 18u8,
+                absorption: 0u8,
+                held_item: 0u16,
+                off_hand: 0u16,
+                armor: [0u16, 0u16, 0u16, 0u16],
+            })
+        }
+        let step: u32 = if in_combat { 1u32 } else { 5u32 }
+        if t == duration_ticks {
+            break
+        }
+        t = if t + step > duration_ticks { duration_ticks } else { t + step }
+    }
+
+    // Combat events, projectile, mob, and markers.
+    f.events.push(.Swing { tick: 1310u32, slot: 0u16, offhand: false })
+    f.events.push(.Damage { tick: 1310u32, victim: 1u16, attacker: 0u16, amount_tenths: 80u16, is_crit: true, blocked: false })
+    f.events.push(.Damage { tick: 1330u32, victim: 1u16, attacker: 0u16, amount_tenths: 80u16, is_crit: false, blocked: false })
+    f.events.push(.Death { tick: 1350u32, victim: 1u16, killer: 0u16, dim: xb_replay.BC_DIM_OVERWORLD, x: -300.0f32, y: 72.0f32, z: -280.0f32 })
+    f.events.push(.Border { tick: 1800u32, dim: xb_replay.BC_DIM_OVERWORLD, center_x: 0.0f32, center_z: 0.0f32, size: 500.0f32 })
+    f.events.push(.Death { tick: 2200u32, victim: 2u16, killer: 0u16, dim: xb_replay.BC_DIM_OVERWORLD, x: 64.0f32, y: 68.0f32, z: -64.0f32 })
+
+    f.projectiles.push(xb_replay.BcProjectileSample {
+        tick: 1308u32, entity_id: 5001u32, kind: xb_replay.BC_PROJ_ARROW, dim: xb_replay.BC_DIM_OVERWORLD,
+        x: -310.0f32, y: 73.5f32, z: -290.0f32, yaw: 45.0f32, pitch: -4.0f32,
+    })
+    f.projectiles.push(xb_replay.BcProjectileSample {
+        tick: 1310u32, entity_id: 5001u32, kind: xb_replay.BC_PROJ_ARROW, dim: xb_replay.BC_DIM_OVERWORLD,
+        x: -302.0f32, y: 73.0f32, z: -282.0f32, yaw: 45.0f32, pitch: -6.0f32,
+    })
+    f.mobs.push(xb_replay.BcMobSample {
+        tick: 1500u32, entity_id: 7001u32, kind: 6u16, dim: xb_replay.BC_DIM_NETHER,
+        x: 122.0f32, y: 65.0f32, z: -78.0f32, yaw: 90.0f32, hp_half: 20u8, max_hp_half: 20u8, flags: 0u8,
+    })
+
+    f.markers.push(xb_replay.BcReplayMarker { tick: 0u32, kind: "phase", label: "Match Start" })
+    f.markers.push(xb_replay.BcReplayMarker { tick: 1300u32, kind: "phase", label: "PvP Enabled" })
+    f.markers.push(xb_replay.BcReplayMarker { tick: duration_ticks, kind: "phase", label: "Victory" })
+}
+
+priv fn fx_emit_seed_only(
+    out_dir: str,
+    rel_path: str,
+    run_id: str,
+    mode: str,
+    duration_ticks: u32,
+    seeds: [i64; 3],
+    meta_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let f = xb_replay.BcReplayFile.new()
+    f.header.round_id = run_id.clone()
+    f.header.mode = mode.clone()
+    f.meta_json = meta_json.clone()
+    fx_populate_uhc_timeline(mut f, duration_ticks, seeds)
+
+    let v8 = try {
+        xb_replay.bc_encode_v8_default(f)?
+    } catch {
+        err => return .Err("encode v8 $run_id failed: ${std.text.show(err)}"),
+    }
+    let info = try {
+        xb_replay.bc_inspect_v8(v8.view_of(), .Some(run_id.clone()), .Some(mode.clone()))?
+    } catch {
+        err => return .Err("inspect v8 $run_id failed: ${std.text.show(err)}"),
+    }
+    let full_path = std.path.join(out_dir, rel_path)
+    fx_write_file(full_path, v8)?
+    let win_ok = xb_replay.bc_verified_win(info.meta_json, info.duration_ticks)
+    .Ok("seed_only path=$full_path mode=$mode run_id=$run_id bytes=${v8.len()} segments=${info.segments.len()} ticks=${info.duration_ticks} verified_win=$win_ok")
+}
+
+priv fn fx_emit_arena_backed(
+    out_dir: str,
+    rel_path: str,
+    run_id: str,
+    mode: str,
+    duration_ticks: u32,
+    multi_dim: bool,
+    meta_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    // Build a realistic arena with multiple chunks & buried underground sections,
+    // then run the real `xb_server.mr_collapse_buried_solid_sections` pass.
+    let raw_chunks: Vec<xb_replay.BcArenaChunk> = []
+    if multi_dim {
+        for cz in -1i32..=1i32 {
+            for cx in -1i32..=1i32 {
+                raw_chunks.push(fx_build_chunk(xb_replay.BC_DIM_OVERWORLD, cx, cz, 2u16, 9u16, 10u16, 1u16))
+            }
+        }
+        for cz in 0i32..=1i32 {
+            for cx in 0i32..=1i32 {
+                raw_chunks.push(fx_build_chunk(xb_replay.BC_DIM_NETHER, cx, cz, 87u16, 87u16, 89u16, 8u16))
+            }
+        }
+    } else {
+        for cz in -1i32..=1i32 {
+            for cx in -1i32..=1i32 {
+                raw_chunks.push(fx_build_chunk(xb_replay.BC_DIM_NETHER, cx, cz, 87u16, 112u16, 89u16, 8u16))
+            }
+        }
+    }
+    let collapsed_chunks = xb_server.mr_collapse_buried_solid_sections(move raw_chunks, .None)
+
+    let arena = xb_replay.BcArenaSnapshot {
+        mc_data_version: FIXTURE_DATA_VERSION,
+        origin_x: 0,
+        origin_z: 0,
+        min_cx: -1,
+        max_cx: 1,
+        min_cz: -1,
+        max_cz: 1,
+        chunks: move collapsed_chunks,
+    }
+    let (arena_gz, arena_sha) = xb_replay.bc_encode_arena_gzip(arena)
+    let _decoded_arena = try {
+        xb_replay.bc_decode_arena_any(arena_gz.view_of())?
+    } catch {
+        err => return .Err("decode arena $run_id failed: ${std.text.show(err)}"),
+    }
+    let sha_hex = xb_replay.bc_hex_sha256(arena_sha)
+    let arena_rel = "replays/arenas/$sha_hex.bcarena"
+    let arena_path = std.path.join(out_dir, arena_rel)
+    fx_write_file(arena_path, arena_gz)?
+
+    let f = xb_replay.BcReplayFile.new()
+    f.header.mc_data_version = FIXTURE_DATA_VERSION
+    f.header.round_id = run_id.clone()
+    f.header.mode = mode.clone()
+    f.header.started_at_ms = 1_765_000_100_000u64
+    f.header.duration_ticks = duration_ticks
+    f.header.origin_x = 0
+    f.header.origin_z = 0
+    f.header.half_size = 64u16
+    f.header.arena_sha256 = arena_sha
+    f.header.seeds = [0i64, 0i64, 0i64]
+    f.meta_json = meta_json.clone()
+
+    let primary_dim = if multi_dim { xb_replay.BC_DIM_OVERWORLD } else { xb_replay.BC_DIM_NETHER }
+    f.header.roster.push(xb_replay.BcRosterEntry {
+        slot: 0u16,
+        uuid: fx_uuid(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8),
+        name: if multi_dim { "DuelistA" } else { "RunnerOne" },
+        team_color_rgb: 0x00FFAA00u32,
+    })
+    if multi_dim {
+        f.header.roster.push(xb_replay.BcRosterEntry {
+            slot: 1u16,
+            uuid: fx_uuid(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x22u8),
+            name: "DuelistB",
+            team_color_rgb: 0x005555FFu32,
+        })
+    }
+
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 20u32, dim: primary_dim, x: 4, y: 55i16, z: 4, old_state: 9u16, new_state: 0u16 })
+    f.deltas.push(xb_replay.BcBlockDelta { tick: 1300u32, dim: xb_replay.BC_DIM_NETHER, x: 6, y: 55i16, z: 6, old_state: 0u16, new_state: 89u16 })
+    f.events.push(.Border { tick: 0u32, dim: primary_dim, center_x: 0.0f32, center_z: 0.0f32, size: 128.0f32 })
+    if multi_dim {
+        f.events.push(.Border { tick: 0u32, dim: xb_replay.BC_DIM_NETHER, center_x: 0.0f32, center_z: 0.0f32, size: 128.0f32 })
+    }
+
+    let t: u32 = 0u32
+    while t <= duration_ticks {
+        let cur_dim = if multi_dim && t >= 1200u32 { xb_replay.BC_DIM_NETHER } else { primary_dim }
+        let flags = xb_replay.bc_pose_with_dim(xb_replay.BC_POSE_ALIVE | xb_replay.BC_POSE_ON_GROUND, cur_dim)
+        let x = -12.0f32 + (t.to_f32() / duration_ticks.to_f32()) * 24.0f32
+        f.poses.push(xb_replay.BcPoseSample {
+            tick: t,
+            slot: 0u16,
+            x,
+            y: 56.0f32,
+            z: 4.0f32,
+            yaw: 90.0f32,
+            pitch: 0.0f32,
+            flags,
+            hp_half: 20u8,
+            absorption: 0u8,
+            held_item: 760u16,
+            off_hand: 0u16,
+            armor: [790u16, 791u16, 792u16, 793u16],
+        })
+        if multi_dim && t <= 1500u32 {
+            f.poses.push(xb_replay.BcPoseSample {
+                tick: t,
+                slot: 1u16,
+                x: 8.0f32,
+                y: 56.0f32,
+                z: 4.0f32,
+                yaw: 270.0f32,
+                pitch: 0.0f32,
+                flags: xb_replay.bc_pose_with_dim(xb_replay.BC_POSE_ALIVE | xb_replay.BC_POSE_ON_GROUND, xb_replay.BC_DIM_OVERWORLD),
+                hp_half: 16u8,
+                absorption: 0u8,
+                held_item: 760u16,
+                off_hand: 0u16,
+                armor: [0u16, 0u16, 0u16, 0u16],
+            })
+        }
+        if t == duration_ticks { break }
+        t = if t + 5u32 > duration_ticks { duration_ticks } else { t + 5u32 }
+    }
+
+    f.events.push(.Swing { tick: 600u32, slot: 0u16, offhand: false })
+    if multi_dim {
+        f.events.push(.Damage { tick: 600u32, victim: 1u16, attacker: 0u16, amount_tenths: 95u16, is_crit: true, blocked: false })
+        f.events.push(.Death { tick: 1500u32, victim: 1u16, killer: 0u16, dim: xb_replay.BC_DIM_OVERWORLD, x: 8.0f32, y: 56.0f32, z: 4.0f32 })
+    } else {
+        f.events.push(.Damage { tick: 600u32, victim: 0u16, attacker: FIXTURE_NO_ACTOR, amount_tenths: 30u16, is_crit: false, blocked: true })
+        f.mobs.push(xb_replay.BcMobSample {
+            tick: 600u32, entity_id: 8001u32, kind: 2u16, dim: xb_replay.BC_DIM_NETHER,
+            x: 2.0f32, y: 56.0f32, z: 4.0f32, yaw: 180.0f32, hp_half: 40u8, max_hp_half: 50u8, flags: xb_replay.BC_MOB_HURT,
+        })
+    }
+    f.markers.push(xb_replay.BcReplayMarker { tick: 0u32, kind: "phase", label: "Start" })
+    f.markers.push(xb_replay.BcReplayMarker { tick: duration_ticks, kind: "phase", label: "Complete" })
+
+    let v8 = try {
+        xb_replay.bc_encode_v8_default(f)?
+    } catch {
+        err => return .Err("encode v8 $run_id failed: ${std.text.show(err)}"),
+    }
+    let info = try {
+        xb_replay.bc_inspect_v8(v8.view_of(), .Some(run_id.clone()), .Some(mode.clone()))?
+    } catch {
+        err => return .Err("inspect v8 $run_id failed: ${std.text.show(err)}"),
+    }
+    let full_path = std.path.join(out_dir, rel_path)
+    fx_write_file(full_path, v8)?
+    let win_ok = xb_replay.bc_verified_win(info.meta_json, info.duration_ticks)
+    .Ok("arena_backed path=$full_path arena=$arena_path mode=$mode run_id=$run_id bytes=${v8.len()} arena_bytes=${arena_gz.len()} sha256=$sha_hex segments=${info.segments.len()} ticks=${info.duration_ticks} verified_win=$win_ok")
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn run_fixtures(out_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+
+    // 1. Seed-only MAIN UHC (3 segments, 2500x2500, 3 dimensions, verified_win = true)
+    lines.push(fx_emit_seed_only(
+        out_dir,
+        "replays/uhc/uhc-1765000000000-01234567.bcreplay",
+        "uhc-1765000000000-01234567",
+        "uhc",
+        3600u32,
+        [4242424242i64, 4242424242i64, 4242424242i64],
+        "{\"kind\":\"uhc\",\"game_id\":\"01234567-89ab-4cde-8f01-23456789abcd\",\"hoster\":\"HostAlpha\",\"winner\":\"Alpha\",\"winner_members\":[\"Alpha\"],\"winner_color\":\"#55ff55\",\"team_mode\":\"FFA\",\"team_size\":1,\"scenarios\":[\"CutClean\",\"Timber\"],\"world_size\":2500,\"chapters\":3,\"players\":3,\"kills\":2,\"ironman\":\"Alpha\",\"dimension\":\"overworld\",\"seed\":\"4242424242\",\"mc_version\":\"26.4\",\"won\":true,\"result\":\"won\",\"elapsed_ms\":180000}",
+    )?)
+
+    // 2. Seed-only Mini UHC (replays/uhc/mini-<order_id>-<gid_hex>.bcreplay)
+    lines.push(fx_emit_seed_only(
+        out_dir,
+        "replays/uhc/mini-ORD0123456789AB-0123456789abcdef0123456789abcdef.bcreplay",
+        "mini-ORD0123456789AB-0123456789abcdef0123456789abcdef",
+        "uhc",
+        2400u32,
+        [987654321i64, 987654321i64, 987654321i64],
+        "{\"kind\":\"uhc\",\"game_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"hoster\":\"MiniHost\",\"winner\":\"Alpha\",\"winner_members\":[\"Alpha\"],\"winner_color\":\"#55ff55\",\"team_mode\":\"FFA\",\"team_size\":1,\"scenarios\":[\"CutClean\"],\"world_size\":1500,\"chapters\":2,\"players\":3,\"kills\":2,\"dimension\":\"overworld\",\"seed\":\"987654321\",\"mc_version\":\"26.4\",\"won\":true,\"result\":\"won\",\"elapsed_ms\":120000}",
+    )?)
+
+    // 3. Seed-only Mini Bingo (replays/bingo/mini-<order_id>-<gid_hex>.bcreplay)
+    lines.push(fx_emit_seed_only(
+        out_dir,
+        "replays/bingo/mini-ORDFEDCBA987654-fedcba987654432189abcdef01234567.bcreplay",
+        "mini-ORDFEDCBA987654-fedcba987654432189abcdef01234567",
+        "bingo",
+        2400u32,
+        [135792468i64, 135792468i64, 135792468i64],
+        "{\"kind\":\"bingo\",\"game_id\":\"fedcba98-7654-4321-89ab-cdef01234567\",\"hoster\":\"MiniHost\",\"winner\":\"Alpha\",\"winner_members\":[\"Alpha\"],\"winner_color\":\"#55ff55\",\"team_mode\":\"FFA\",\"team_size\":1,\"scenarios\":[\"Bingo\"],\"world_size\":1500,\"chapters\":2,\"players\":3,\"kills\":0,\"dimension\":\"overworld\",\"seed\":\"135792468\",\"mc_version\":\"26.4\",\"won\":true,\"result\":\"won\",\"elapsed_ms\":120000}",
+    )?)
+
+    // 4. Arena-backed PvE (replays/pve/pve-<epoch_ms>-<id>.bcreplay + replays/arenas/<sha>.bcarena)
+    lines.push(fx_emit_arena_backed(
+        out_dir,
+        "replays/pve/pve-1765000100000-bastion01.bcreplay",
+        "pve-1765000100000-bastion01",
+        "pve",
+        1800u32,
+        false,
+        "{\"kind\":\"pve\",\"game_id\":\"60324691-0ef1-43b0-bcc5-2b2e53179f06\",\"player\":\"RunnerOne\",\"winner\":\"RunnerOne\",\"winner_members\":[\"RunnerOne\"],\"winner_color\":\"gold\",\"team_mode\":\"solo\",\"players\":1,\"kills\":0,\"scenarios\":[],\"structure_id\":\"bastion_treasure\",\"structure_name\":\"Bastion Treasure\",\"layout\":1,\"dimension\":\"nether\",\"won\":true,\"result\":\"won\",\"score\":1450,\"elapsed_ms\":90000}",
+    )?)
+
+    // 5. Arena-backed Multi-Dim Meetups (replays/meetups/meetup-<epoch_ms>-<id>.bcreplay + replays/arenas/<sha>.bcarena)
+    lines.push(fx_emit_arena_backed(
+        out_dir,
+        "replays/meetups/meetup-1765000200000-round07.bcreplay",
+        "meetup-1765000200000-round07",
+        "meetups",
+        2400u32,
+        true,
+        "{\"kind\":\"meetups\",\"game_id\":\"1fa93a59-b11f-4891-b2d0-313918493ff2\",\"round_index\":7,\"winner_members\":[\"DuelistA\"],\"winner_color\":\"red\",\"winner\":\"DuelistA\",\"kit_id\":2,\"kit_name\":\"BuildUHC\",\"team_mode\":\"ffa\",\"scenarios\":[\"Rodless\"],\"players\":2,\"kills\":1,\"dimension\":\"overworld\",\"seed\":\"0\",\"mc_version\":\"26.4\",\"won\":true,\"result\":\"won\",\"elapsed_ms\":120000}",
+    )?)
+
+    .Ok(move lines)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_dir: str = if args.len() > 0u64 && !args[0u64].trim().is_empty() {
+            args[0u64].trim()
+        } else {
+            "replay-fixtures"
+        }
+        match run_fixtures(out_dir) {
+            .Ok(lines) => {
+                for i in 0u64..lines.len() {
+                    write_line(lines[i])
+                }
+                0u8
+            },
+            .Err(msg) => {
+                write_err("error: $msg")
+                1u8
+            },
+        }
+    }
+}
+
+test "xb_replay_fixtures generates verified seed-only and arena-backed v8 archives in MemFs" {
+    provide { std.sys.MemFs } {
+        let lines = match run_fixtures("/fx_out") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert lines.len() == 5u64
+        for i in 0u64..lines.len() {
+            assert lines[i].contains("verified_win=true")
+        }
+        assert lines[3u64].contains("arena_backed")
+        assert lines[4u64].contains("arena_backed")
+    }
+}

@@ -1,0 +1,2588 @@
+/// Segmented BCRP v8 replay container encoder, strict validator/inspector,
+/// decoder, gzip arena helpers, and victory metadata predicate.
+namespace xb_replay
+
+pub const BC_V8_FOOTER_MAGIC: [u8; 4] = [0x49, 0x44, 0x58, 0x38] // "IDX8"
+pub const BC_V8_DEFAULT_WINDOW_TICKS: u32 = 1200u32
+pub const BC_V8_MAX_FILE: u64 = 134_217_728u64 // 128 MiB
+pub const BC_V8_MAX_RAW: u64 = 134_217_728u64 // 128 MiB
+pub const BC_V8_MAX_TOTAL: u64 = 536_870_912u64 // 512 MiB
+pub const BC_V8_MAX_INDEX: u64 = 2_097_152u64 // 2 MiB
+pub const BC_V8_MAX_META: u64 = 262_144u64 // 256 KiB
+pub const BC_V8_MAX_SEGMENTS: u64 = 4096u64
+pub const BC_V8_MAX_ROSTER: u64 = 4096u64
+pub const BC_V8_TRACK_PRIMARY: u32 = 1u32
+pub const BC_V8_SCHEMA_V7: u32 = 1u32
+
+priv const BC_V8_HEADER_BYTES_LEN: u64 = 6
+priv const BC_V8_FOOTER_BYTES_LEN: u64 = 8
+priv const BC_V8_MIN_FILE_BYTES: u64 = 14
+priv const BC_V8_MIN_GZIP_BYTES: u64 = 18
+priv const BC_V8_MAX_JSON_DEPTH: u64 = 32
+priv const BC_V8_MAX_ARENA_INFLATE: u64 = 268_435_456u64 // 256 MiB
+priv const BC_V8_MOB_MIN_TTL_TICKS: u64 = 1200u64
+priv const BC_V8_NO_ENTITY_U16: u16 = 65535u16
+priv const BC_V8_SIGN_ZERO_F64: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy, Eq, Show)
+pub struct BcV8Options {
+    pub window_ticks: u32 = BC_V8_DEFAULT_WINDOW_TICKS,
+    pub include_summaries: bool = true,
+}
+
+pub fn BcV8Options.default() -> BcV8Options {
+    BcV8Options {
+        window_ticks: BC_V8_DEFAULT_WINDOW_TICKS,
+        include_summaries: true,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BcV8SegmentMeta {
+    pub offset: u64,
+    pub length: u32,
+    pub raw_length: u32,
+    pub start: u32,
+    pub end: u32,
+    pub track: u32,
+    pub schema: u32,
+    pub codec: str,
+    pub sha256: str,
+    pub required: bool,
+}
+
+@derive(Eq, Show)
+pub struct BcV8ArchiveInfo {
+    pub version: u16,
+    pub run_id: str,
+    pub mode: str,
+    pub duration_ticks: u32,
+    pub roster_count: u16,
+    pub arena_sha256: str,
+    pub seeds: [i64; 3],
+    pub meta_json: str,
+    pub segments: Vec<BcV8SegmentMeta>,
+}
+
+// ---- SHA-256 hex and magic helpers ----
+
+priv fn bc_v8_hex_nibble(n: u8) -> u8 {
+    let d = n & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn bc_v8_parse_lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn bc_v8_parse_any_hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Formats a 32-byte SHA-256 digest as 64 lowercase hex characters.
+pub fn bc_hex_sha256(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push_byte(bc_v8_hex_nibble(b >> 4u8))
+        out.push_byte(bc_v8_hex_nibble(b & 0x0Fu8))
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Parses a strict 64-character lowercase hex SHA-256 digest.
+pub fn bc_parse_hex_sha256(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        let .Some(hi) = bc_v8_parse_lower_hex_nibble(hex.byte(i * 2)) else { return .None }
+        let .Some(lo) = bc_v8_parse_lower_hex_nibble(hex.byte(i * 2 + 1)) else { return .None }
+        out[i] = (hi << 4u8) | lo
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Returns `true` when all 32 digest bytes are zero.
+pub fn bc_is_zero_sha256(digest: [u8; 32]) -> bool {
+    let i: u64 = 0
+    while i < 32 {
+        if digest[i] != 0u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns `true` if `data` begins with the 6-byte BCRP v8 magic (`BCRP\x08\x00`).
+pub fn bc_is_v8_magic(data: [u8]) -> bool {
+    data.len() >= 6
+        && data[0] == BC_REPLAY_MAGIC[0]
+        && data[1] == BC_REPLAY_MAGIC[1]
+        && data[2] == BC_REPLAY_MAGIC[2]
+        && data[3] == BC_REPLAY_MAGIC[3]
+        && data[4] == 8u8
+        && data[5] == 0u8
+}
+
+priv fn bc_v8_bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0
+    while i < 32 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn bc_v8_is_gzip_header(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8
+}
+
+priv fn bc_v8_str_cmp(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let min_len = if alen < blen { alen } else { blen }
+    let i: u64 = 0
+    while i < min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return Ordering.Less
+        }
+        if ba > bb {
+            return Ordering.Greater
+        }
+        i += 1
+    }
+    if alen < blen {
+        Ordering.Less
+    } else if alen > blen {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn bc_v8_check_gzip_envelope(gz: [u8], expected_raw_len: u64) fails { ReplayError } {
+    if gz.len() < BC_V8_MIN_GZIP_BYTES {
+        fail .InflateFailed("gzip segment too short")
+    }
+    if gz[0] != 0x1Fu8 || gz[1] != 0x8Bu8 || gz[2] != 0x08u8 {
+        fail .InflateFailed("invalid gzip header")
+    }
+    let ipos: u64 = gz.len() - 4
+    let isize = read_u32_le(gz, mut ipos)?
+    if isize != (expected_raw_len & 0xFFFF_FFFFu64).to_u32() {
+        fail .InflateFailed("gzip ISIZE mismatch")
+    }
+}
+
+priv fn bc_v8_inflate_segment(gz: [u8], raw_len: u64) -> Vec<u8> fails { ReplayError } {
+    bc_v8_check_gzip_envelope(gz, raw_len)?
+    let raw = std.compress.gzip.decompress(gz, raw_len) catch {
+        err => { fail .InflateFailed(std.text.show(err)) },
+    }
+    if raw.len() != raw_len {
+        fail .InflateFailed("gzip raw length mismatch")
+    }
+    let cpos: u64 = gz.len() - 8
+    let expected_crc = read_u32_le(gz, mut cpos)?
+    let actual_crc = std.hash.crc32(raw.view_of())
+    if actual_crc != expected_crc {
+        fail .CrcMismatch
+    }
+    raw
+}
+
+// ---- Strict RFC 8259 JSON parser, duplicate-key checker & canonicalizer ----
+
+priv struct BcV8JsonEntry {
+    key: str,
+    val: BcV8Json,
+}
+
+priv enum BcV8Json {
+    Null
+    Bool(bool)
+    Int(str)
+    Float(f64)
+    Str(str)
+    Array(Vec<BcV8Json>)
+    Object(Vec<BcV8JsonEntry>)
+}
+
+priv fn bc_v8_json_skip_ws(data: [u8], mut pos: u64) {
+    while pos < data.len() {
+        let b = data[pos]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bc_v8_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) fails { ReplayError } {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            fail .InvalidJson("lone surrogate escape")
+        }
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        fail .InvalidJson("code point out of range")
+    }
+}
+
+priv fn bc_v8_json_read_hex4(data: [u8], mut pos: u64) -> u32 fails { ReplayError } {
+    if pos > data.len() || 4 > data.len() - pos {
+        fail .InvalidJson("truncated unicode escape")
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0
+    while i < 4 {
+        let .Some(nib) = bc_v8_parse_any_hex_nibble(data[pos + i]) else {
+            fail .InvalidJson("invalid hex digit in unicode escape")
+        }
+        acc = (acc << 4u32) | nib
+        i += 1
+    }
+    pos += 4
+    acc
+}
+
+priv fn bc_v8_json_parse_string(data: [u8], mut pos: u64) -> str fails { ReplayError } {
+    if pos >= data.len() || data[pos] != 0x22u8 {
+        fail .InvalidJson("expected string quote")
+    }
+    pos += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if pos >= data.len() {
+            fail .InvalidJson("unterminated string")
+        }
+        let b = data[pos]
+        pos += 1
+        if b == 0x22u8 {
+            break
+        }
+        if b < 0x20u8 {
+            fail .InvalidJson("unescaped control character")
+        }
+        if b == 0x5Cu8 {
+            if pos >= data.len() {
+                fail .InvalidJson("unterminated escape")
+            }
+            let esc = data[pos]
+            pos += 1
+            match esc {
+                0x22u8 => { out.push_byte(0x22u8) },
+                0x5Cu8 => { out.push_byte(0x5Cu8) },
+                0x2Fu8 => { out.push_byte(0x2Fu8) },
+                0x62u8 => { out.push_byte(0x08u8) },
+                0x66u8 => { out.push_byte(0x0Cu8) },
+                0x6Eu8 => { out.push_byte(0x0Au8) },
+                0x72u8 => { out.push_byte(0x0Du8) },
+                0x74u8 => { out.push_byte(0x09u8) },
+                0x75u8 => {
+                    let hi = bc_v8_json_read_hex4(data, mut pos)?
+                    if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                        if pos > data.len() || 2 > data.len() - pos || data[pos] != 0x5Cu8 || data[pos + 1] != 0x75u8 {
+                            fail .InvalidJson("missing low surrogate")
+                        }
+                        pos += 2
+                        let lo = bc_v8_json_read_hex4(data, mut pos)?
+                        if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                            fail .InvalidJson("invalid low surrogate")
+                        }
+                        let cp = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                        bc_v8_push_utf8_scalar(mut out, cp)?
+                    } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                        fail .InvalidJson("unexpected low surrogate")
+                    } else {
+                        bc_v8_push_utf8_scalar(mut out, hi)?
+                    }
+                },
+                _ => { fail .InvalidJson("invalid escape sequence") },
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => { fail .InvalidJson("invalid utf8 string") },
+    }
+}
+
+priv fn bc_v8_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn bc_v8_json_parse_number(data: [u8], mut pos: u64) -> BcV8Json fails { ReplayError } {
+    let start = pos
+    if pos < data.len() && data[pos] == 0x2Du8 {
+        pos += 1
+    }
+    if pos >= data.len() || !bc_v8_is_digit(data[pos]) {
+        fail .InvalidJson("invalid number")
+    }
+    if data[pos] == 48u8 {
+        pos += 1
+        if pos < data.len() && bc_v8_is_digit(data[pos]) {
+            fail .InvalidJson("leading zero in number")
+        }
+    } else {
+        while pos < data.len() && bc_v8_is_digit(data[pos]) {
+            pos += 1
+        }
+    }
+    let is_float = false
+    if pos < data.len() && data[pos] == 0x2Eu8 {
+        is_float = true
+        pos += 1
+        if pos >= data.len() || !bc_v8_is_digit(data[pos]) {
+            fail .InvalidJson("missing fractional digits")
+        }
+        while pos < data.len() && bc_v8_is_digit(data[pos]) {
+            pos += 1
+        }
+    }
+    if pos < data.len() && (data[pos] == 0x65u8 || data[pos] == 0x45u8) {
+        is_float = true
+        pos += 1
+        if pos < data.len() && (data[pos] == 0x2Bu8 || data[pos] == 0x2Du8) {
+            pos += 1
+        }
+        if pos >= data.len() || !bc_v8_is_digit(data[pos]) {
+            fail .InvalidJson("missing exponent digits")
+        }
+        while pos < data.len() && bc_v8_is_digit(data[pos]) {
+            pos += 1
+        }
+    }
+    let raw = std.text.from_utf8_slice(data[start..pos]) catch {
+        std.Malformed { .. } => { fail .InvalidJson("invalid number encoding") },
+    }
+    if is_float {
+        let v = std.num.parse_f64(raw) catch {
+            std.Malformed { .. } => { fail .InvalidJson("unparseable float") },
+        }
+        if !std.f64.is_finite(v) {
+            fail .InvalidJson("non-finite float")
+        }
+        .Float(v)
+    } else if raw == "-0" {
+        .Int("0")
+    } else {
+        .Int(raw)
+    }
+}
+
+priv fn bc_v8_json_expect_lit(data: [u8], mut pos: u64, lit: [u8]) fails { ReplayError } {
+    if pos > data.len() || lit.len() > data.len() - pos {
+        fail .InvalidJson("truncated literal")
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if data[pos + i] != lit[i] {
+            fail .InvalidJson("invalid literal")
+        }
+        i += 1
+    }
+    pos += lit.len()
+}
+
+priv fn bc_v8_json_parse_array(data: [u8], mut pos: u64, depth: u64) -> BcV8Json fails { ReplayError } {
+    if depth > BC_V8_MAX_JSON_DEPTH {
+        fail .InvalidJson("excessive JSON depth")
+    }
+    pos += 1 // '['
+    bc_v8_json_skip_ws(data, mut pos)
+    let items: Vec<BcV8Json> = []
+    if pos < data.len() && data[pos] == 0x5Du8 {
+        pos += 1
+        return .Array(items)
+    }
+    loop {
+        bc_v8_json_skip_ws(data, mut pos)
+        let elem = bc_v8_json_parse_value(data, mut pos, depth + 1)?
+        items.push(move elem)
+        bc_v8_json_skip_ws(data, mut pos)
+        if pos >= data.len() {
+            fail .InvalidJson("unterminated array")
+        }
+        let sep = data[pos]
+        if sep == 0x2Cu8 {
+            pos += 1
+            continue
+        }
+        if sep == 0x5Du8 {
+            pos += 1
+            break
+        }
+        fail .InvalidJson("expected comma or closing bracket")
+    }
+    .Array(items)
+}
+
+priv fn bc_v8_json_parse_object(data: [u8], mut pos: u64, depth: u64) -> Vec<BcV8JsonEntry> fails { ReplayError } {
+    if depth > BC_V8_MAX_JSON_DEPTH {
+        fail .InvalidJson("excessive JSON depth")
+    }
+    if pos >= data.len() || data[pos] != 0x7Bu8 {
+        fail .InvalidJson("expected object")
+    }
+    pos += 1 // '{'
+    bc_v8_json_skip_ws(data, mut pos)
+    let entries: Vec<BcV8JsonEntry> = []
+    if pos < data.len() && data[pos] == 0x7Du8 {
+        pos += 1
+        return entries
+    }
+    let seen: Set<str> = Set.new()
+    loop {
+        bc_v8_json_skip_ws(data, mut pos)
+        let key = bc_v8_json_parse_string(data, mut pos)?
+        if seen.contains(key) {
+            fail .InvalidJson("duplicate object key")
+        }
+        let _ = seen.insert(key.clone())
+        bc_v8_json_skip_ws(data, mut pos)
+        if pos >= data.len() || data[pos] != 0x3Au8 {
+            fail .InvalidJson("expected colon")
+        }
+        pos += 1
+        bc_v8_json_skip_ws(data, mut pos)
+        let val = bc_v8_json_parse_value(data, mut pos, depth + 1)?
+        entries.push(BcV8JsonEntry { key, val })
+        bc_v8_json_skip_ws(data, mut pos)
+        if pos >= data.len() {
+            fail .InvalidJson("unterminated object")
+        }
+        let sep = data[pos]
+        if sep == 0x2Cu8 {
+            pos += 1
+            continue
+        }
+        if sep == 0x7Du8 {
+            pos += 1
+            break
+        }
+        fail .InvalidJson("expected comma or closing brace")
+    }
+    entries
+}
+
+priv fn bc_v8_json_parse_value(data: [u8], mut pos: u64, depth: u64) -> BcV8Json fails { ReplayError } {
+    if pos >= data.len() {
+        fail .InvalidJson("unexpected end of JSON")
+    }
+    let b = data[pos]
+    if b == 0x7Bu8 {
+        let obj = bc_v8_json_parse_object(data, mut pos, depth)?
+        .Object(obj)
+    } else if b == 0x5Bu8 {
+        bc_v8_json_parse_array(data, mut pos, depth)?
+    } else if b == 0x22u8 {
+        .Str(bc_v8_json_parse_string(data, mut pos)?)
+    } else if b == 0x74u8 {
+        bc_v8_json_expect_lit(data, mut pos, b"true")?
+        .Bool(true)
+    } else if b == 0x66u8 {
+        bc_v8_json_expect_lit(data, mut pos, b"false")?
+        .Bool(false)
+    } else if b == 0x6Eu8 {
+        bc_v8_json_expect_lit(data, mut pos, b"null")?
+        .Null
+    } else if b == 0x2Du8 || bc_v8_is_digit(b) {
+        bc_v8_json_parse_number(data, mut pos)?
+    } else {
+        fail .InvalidJson("unexpected token")
+    }
+}
+
+priv fn bc_v8_json_parse_root_object(data: [u8]) -> Vec<BcV8JsonEntry> fails { ReplayError } {
+    let _ = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 },
+    }
+    let pos: u64 = 0
+    bc_v8_json_skip_ws(data, mut pos)
+    let entries = bc_v8_json_parse_object(data, mut pos, 1)?
+    bc_v8_json_skip_ws(data, mut pos)
+    if pos != data.len() {
+        fail .InvalidJson("trailing data")
+    }
+    entries
+}
+
+priv fn bc_v8_push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5Cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0Au8 {
+            out.push_str("\\n")
+        } else if b == 0x0Du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(bc_v8_hex_nibble(b >> 4u8))
+            out.push_byte(bc_v8_hex_nibble(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn bc_v8_push_json_f64_canon(mut out: std.bytes.Bytes, v: f64) fails { ReplayError } {
+    if !std.f64.is_finite(v) {
+        fail .InvalidJson("non-finite float")
+    }
+    let bits = std.f64.to_bits(v)
+    if bits == BC_V8_SIGN_ZERO_F64 {
+        out.push_str("-0.0")
+        return
+    }
+    if bits == 0u64 {
+        out.push_str("0.0")
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s.push(".0")
+    }
+    out.push_str(s)
+}
+
+priv struct BcV8KeyIdx {
+    key: str,
+    idx: u64,
+}
+
+priv fn bc_v8_write_canon_object(mut out: std.bytes.Bytes, entries: [BcV8JsonEntry]) fails { ReplayError } {
+    let order: Vec<BcV8KeyIdx> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        order.push(BcV8KeyIdx { key: entries[i].key.clone(), idx: i })
+        i += 1
+    }
+    order.sort_by { a, b => bc_v8_str_cmp(a.key, b.key) }
+    out.push_byte(0x7Bu8)
+    let j: u64 = 0
+    while j < order.len() {
+        if j > 0 {
+            out.push_byte(0x2Cu8)
+        }
+        let idx = order[j].idx
+        bc_v8_push_json_escaped_str(mut out, entries[idx].key)
+        out.push_byte(0x3Au8)
+        bc_v8_write_canon_value(mut out, entries[idx].val)?
+        j += 1
+    }
+    out.push_byte(0x7Du8)
+}
+
+priv fn bc_v8_write_canon_value(mut out: std.bytes.Bytes, val: BcV8Json) fails { ReplayError } {
+    match val {
+        .Null => { out.push_str("null") },
+        .Bool(b) => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Int(s) => { out.push_str(s) },
+        .Float(v) => { bc_v8_push_json_f64_canon(mut out, v)? },
+        .Str(s) => { bc_v8_push_json_escaped_str(mut out, s) },
+        .Array(items) => {
+            out.push_byte(0x5Bu8)
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push_byte(0x2Cu8)
+                }
+                bc_v8_write_canon_value(mut out, items[i])?
+                i += 1
+            }
+            out.push_byte(0x5Du8)
+        },
+        .Object(entries) => { bc_v8_write_canon_object(mut out, entries.view_of())? },
+    }
+}
+
+priv fn bc_v8_canon_object_bytes(entries: [BcV8JsonEntry]) -> Vec<u8> fails { ReplayError } {
+    let out = std.bytes.Bytes.new()
+    bc_v8_write_canon_object(mut out, entries)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bc_v8_obj_find(entries: [BcV8JsonEntry], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bc_v8_parse_uint_str(s: str, limit: u64) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !bc_v8_is_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if d > limit || acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn bc_v8_obj_req_uint(entries: [BcV8JsonEntry], key: str, limit: u64) -> u64 fails { ReplayError } {
+    let .Some(idx) = bc_v8_obj_find(entries, key) else {
+        fail .InvalidJson("missing uint field $key")
+    }
+    match entries[idx].val {
+        .Int(s) => {
+            let .Some(v) = bc_v8_parse_uint_str(s, limit) else {
+                fail .InvalidJson("uint out of range for $key")
+            }
+            v
+        },
+        _ => { fail .InvalidJson("expected uint for $key") },
+    }
+}
+
+priv fn bc_v8_obj_opt_uint_or_null(entries: [BcV8JsonEntry], key: str, limit: u64) fails { ReplayError } {
+    let .Some(idx) = bc_v8_obj_find(entries, key) else {
+        return
+    }
+    match entries[idx].val {
+        .Null => {},
+        .Int(s) => {
+            if bc_v8_parse_uint_str(s, limit).is_none() {
+                fail .InvalidJson("uint out of range for $key")
+            }
+        },
+        _ => { fail .InvalidJson("expected uint or null for $key") },
+    }
+}
+
+priv fn bc_v8_obj_req_str(entries: [BcV8JsonEntry], key: str) -> str fails { ReplayError } {
+    let .Some(idx) = bc_v8_obj_find(entries, key) else {
+        fail .InvalidJson("missing string field $key")
+    }
+    match entries[idx].val {
+        .Str(s) => s.clone(),
+        _ => { fail .InvalidJson("expected string for $key") },
+    }
+}
+
+priv fn bc_v8_obj_req_bool(entries: [BcV8JsonEntry], key: str) -> bool fails { ReplayError } {
+    let .Some(idx) = bc_v8_obj_find(entries, key) else {
+        fail .InvalidJson("missing bool field $key")
+    }
+    match entries[idx].val {
+        .Bool(b) => b,
+        _ => { fail .InvalidJson("expected bool for $key") },
+    }
+}
+
+priv fn bc_v8_obj_req_finite_num(entries: [BcV8JsonEntry], key: str) fails { ReplayError } {
+    let .Some(idx) = bc_v8_obj_find(entries, key) else {
+        fail .InvalidJson("missing number field $key")
+    }
+    match entries[idx].val {
+        .Float(v) => {
+            if !std.f64.is_finite(v) {
+                fail .InvalidJson("non-finite number for $key")
+            }
+        },
+        .Int(s) => {
+            let v = std.num.parse_f64(s) catch {
+                std.Malformed { .. } => { fail .InvalidJson("bad number for $key") },
+            }
+            if !std.f64.is_finite(v) {
+                fail .InvalidJson("non-finite number for $key")
+            }
+        },
+        _ => { fail .InvalidJson("expected number for $key") },
+    }
+}
+
+// ---- Victory metadata verification ----
+
+priv fn bc_v8_is_canonical_nonzero_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    let nonzero = false
+    let i: u64 = 0
+    while i < 36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 0x2Du8 {
+                return false
+            }
+        } else {
+            let .Some(n) = bc_v8_parse_lower_hex_nibble(b) else { return false }
+            if n != 0u8 {
+                nonzero = true
+            }
+        }
+        i += 1
+    }
+    nonzero
+}
+
+/// Exact semantics of `verified_win`:
+/// `duration_ticks > 0`, `won === true`, `result == "won"`, non-blank string `winner`,
+/// and canonical lowercase hyphenated non-zero UUID `game_id`.
+pub fn bc_verified_win(meta_json: str, duration_ticks: u32) -> bool {
+    if duration_ticks == 0u32 || meta_json.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(meta_json)
+    let entries = bc_v8_json_parse_root_object(bytes.view_of()) catch {
+        _ => { return false },
+    }
+    let .Some(won_idx) = bc_v8_obj_find(entries.view_of(), "won") else { return false }
+    match entries[won_idx].val {
+        .Bool(true) => {},
+        _ => { return false },
+    }
+    let .Some(res_idx) = bc_v8_obj_find(entries.view_of(), "result") else { return false }
+    match entries[res_idx].val {
+        .Str(r) => {
+            if r != "won" {
+                return false
+            }
+        },
+        _ => { return false },
+    }
+    let .Some(win_idx) = bc_v8_obj_find(entries.view_of(), "winner") else { return false }
+    match entries[win_idx].val {
+        .Str(w) => {
+            if w.trim().is_empty() {
+                return false
+            }
+        },
+        _ => { return false },
+    }
+    let .Some(gid_idx) = bc_v8_obj_find(entries.view_of(), "game_id") else { return false }
+    match entries[gid_idx].val {
+        .Str(g) => bc_v8_is_canonical_nonzero_uuid(g),
+        _ => false,
+    }
+}
+
+// ---- Strict BCRP v7 window validator (used by `bc_inspect_v8`) ----
+
+priv struct BcV8WindowDigest {
+    header_sha: [u8; 32],
+    dict_sha: [u8; 32],
+    meta_canon: Vec<u8>,
+    meta_json: str,
+    seeds: [i64; 3],
+}
+
+priv fn bc_v8_row_limit(track: u64) -> u64 {
+    match track {
+        0 => BC_MAX_DELTAS,
+        1 => BC_MAX_POSES,
+        2 => BC_MAX_EVENTS,
+        3 => BC_MAX_PROJECTILES,
+        4 => BC_MAX_MOBS,
+        5 => BC_MAX_MARKERS,
+        6 => BC_MAX_INV_DELTAS,
+        _ => BC_MAX_HUD_DELTAS,
+    }
+}
+
+priv fn bc_v8_check_dim_byte(data: [u8], mut pos: u64) fails { ReplayError } {
+    let d = read_u8(data, mut pos)?
+    if d > BC_DIM_LOBBY {
+        fail .InvalidTag(d)
+    }
+}
+
+priv fn bc_v8_skip(data: [u8], mut pos: u64, n: u64) fails { ReplayError } {
+    need(data, pos, n)?
+    pos += n
+}
+
+priv fn bc_v8_check_track_count(
+    data: [u8],
+    mut pos: u64,
+    track: u64,
+    min_width: u64,
+) -> u64 fails { ReplayError } {
+    let limit = bc_v8_row_limit(track)
+    let count = read_u32_le(data, mut pos)?.to_u64()
+    let rem = data.len() - pos
+    if count > limit || count > rem / min_width {
+        fail .InvalidLength
+    }
+    count
+}
+
+priv fn bc_v8_accum_track(mut totals: Vec<u64>, track: u64, count: u64, seeds: u64) fails { ReplayError } {
+    let limit = bc_v8_row_limit(track)
+    let added = count - seeds
+    if added > limit - totals[track] {
+        fail .InvalidLength
+    }
+    totals[track] = totals[track] + added
+}
+
+priv fn bc_v8_validate_window(
+    raw: [u8],
+    expected_run: str,
+    expected_mode: str,
+    expected_ticks: u32,
+    expected_roster: u16,
+    expected_arena: [u8; 32],
+    seg_start: u32,
+    seg_end: u32,
+    mut totals: Vec<u64>,
+) -> BcV8WindowDigest fails { ReplayError } {
+    let pos: u64 = 0
+    match_magic4(raw, mut pos, BC_REPLAY_MAGIC)?
+    let ver = read_u16_le(raw, mut pos)?
+    if ver != BC_FORMAT_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+    bc_v8_skip(raw, mut pos, 4)? // mc_data_version
+    let actual_run = bc_read_str(raw, mut pos)?
+    if actual_run.is_empty() || actual_run != expected_run {
+        fail .InvalidJson("window run_id mismatch")
+    }
+    let actual_mode = bc_read_str(raw, mut pos)?
+    if actual_mode != expected_mode {
+        fail .InvalidJson("window mode mismatch")
+    }
+    bc_v8_skip(raw, mut pos, 8)? // started_at_ms
+    let win_ticks = read_u32_le(raw, mut pos)?
+    if win_ticks != expected_ticks {
+        fail .InvalidLength
+    }
+    bc_v8_skip(raw, mut pos, 10)? // origin_x, origin_z, half_size
+    let win_arena = bc_read_bytes32(raw, mut pos)?
+    if !bc_v8_bytes32_eq(win_arena, expected_arena) {
+        fail .CrcMismatch
+    }
+    let roster_count = read_u16_le(raw, mut pos)?
+    if roster_count.to_u64() > BC_V8_MAX_ROSTER || roster_count != expected_roster {
+        fail .InvalidLength
+    }
+    let ri: u64 = 0
+    while ri < roster_count.to_u64() {
+        bc_v8_skip(raw, mut pos, 18)? // slot (2) + uuid (16)
+        let _ = bc_read_str(raw, mut pos)? // name
+        bc_v8_skip(raw, mut pos, 4)? // team_color_rgb
+        ri += 1
+    }
+    let header_sha = std.crypto.sha256(raw[0..pos])
+    let start64 = seg_start.to_u64()
+    let end64 = seg_end.to_u64()
+
+    // Track 0: block deltas
+    let d_count = bc_v8_check_track_count(raw, mut pos, 0, 12)?
+    let d_tick: u64 = 0
+    let d_seeds: u64 = 0
+    let di: u64 = 0
+    while di < d_count {
+        d_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if d_tick > end64 {
+            fail .InvalidLength
+        }
+        if d_tick < start64 {
+            d_seeds += 1
+        }
+        bc_v8_skip(raw, mut pos, 10)?
+        bc_v8_check_dim_byte(raw, mut pos)?
+        di += 1
+    }
+    bc_v8_accum_track(mut totals, 0, d_count, d_seeds)?
+
+    // Track 1: poses
+    let p_count = bc_v8_check_track_count(raw, mut pos, 1, 3)?
+    let p_tick: u64 = 0
+    let p_seeds: u64 = 0
+    let pi: u64 = 0
+    while pi < p_count {
+        p_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if p_tick > end64 {
+            fail .InvalidLength
+        }
+        if p_tick < start64 {
+            p_seeds += 1
+        }
+        let _ = bc_read_varu32(raw, mut pos)? // slot
+        let mask = read_u8(raw, mut pos)?
+        if mask > 7u8 {
+            fail .InvalidTag(mask)
+        }
+        if (mask & 1u8) != 0u8 {
+            let _ = bc_read_varu32(raw, mut pos)?
+            let _ = bc_read_varu32(raw, mut pos)?
+            let _ = bc_read_varu32(raw, mut pos)?
+        }
+        if (mask & 2u8) != 0u8 {
+            bc_v8_skip(raw, mut pos, 6)?
+        }
+        if (mask & 4u8) != 0u8 {
+            bc_v8_skip(raw, mut pos, 12)?
+        }
+        pi += 1
+    }
+    bc_v8_accum_track(mut totals, 1, p_count, p_seeds)?
+
+    // Track 2: events (absolute timestamps, non-decreasing)
+    let e_count = bc_v8_check_track_count(raw, mut pos, 2, 8)?
+    let e_tick: u64 = 0
+    let e_seeds: u64 = 0
+    let ei: u64 = 0
+    while ei < e_count {
+        let tag = read_u8(raw, mut pos)?
+        if tag < 1u8 || tag > 4u8 {
+            fail .InvalidTag(tag)
+        }
+        let ts = read_u32_le(raw, mut pos)?.to_u64()
+        if ts < e_tick || ts > end64 {
+            fail .InvalidLength
+        }
+        e_tick = ts
+        if e_tick < start64 {
+            e_seeds += 1
+        }
+        match tag {
+            1u8 => { bc_v8_skip(raw, mut pos, 7)? },
+            2u8 => {
+                bc_v8_skip(raw, mut pos, 16)?
+                bc_v8_check_dim_byte(raw, mut pos)?
+            },
+            3u8 => {
+                bc_v8_skip(raw, mut pos, 12)?
+                bc_v8_check_dim_byte(raw, mut pos)?
+            },
+            _ => { bc_v8_skip(raw, mut pos, 3)? },
+        }
+        ei += 1
+    }
+    bc_v8_accum_track(mut totals, 2, e_count, e_seeds)?
+
+    // Track 3: projectiles
+    let pr_count = bc_v8_check_track_count(raw, mut pos, 3, 9)?
+    let pr_tick: u64 = 0
+    let pr_seeds: u64 = 0
+    let pri: u64 = 0
+    while pri < pr_count {
+        pr_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if pr_tick > end64 {
+            fail .InvalidLength
+        }
+        if pr_tick < start64 {
+            pr_seeds += 1
+        }
+        let _ = bc_read_varu32(raw, mut pos)? // entity_id
+        bc_v8_skip(raw, mut pos, 1)? // kind
+        bc_v8_check_dim_byte(raw, mut pos)? // dim
+        let _ = bc_read_varu32(raw, mut pos)?
+        let _ = bc_read_varu32(raw, mut pos)?
+        let _ = bc_read_varu32(raw, mut pos)?
+        bc_v8_skip(raw, mut pos, 2)? // yaw, pitch
+        pri += 1
+    }
+    bc_v8_accum_track(mut totals, 3, pr_count, pr_seeds)?
+
+    // Track 4: mobs
+    let m_count = bc_v8_check_track_count(raw, mut pos, 4, 3)?
+    let m_tick: u64 = 0
+    let m_seeds: u64 = 0
+    let mi: u64 = 0
+    while mi < m_count {
+        m_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if m_tick > end64 {
+            fail .InvalidLength
+        }
+        if m_tick < start64 {
+            m_seeds += 1
+        }
+        let _ = bc_read_varu32(raw, mut pos)? // entity_id
+        let mask = read_u8(raw, mut pos)?
+        if mask > 7u8 {
+            fail .InvalidTag(mask)
+        }
+        if (mask & 1u8) != 0u8 {
+            let _ = bc_read_varu32(raw, mut pos)?
+            let _ = bc_read_varu32(raw, mut pos)?
+            let _ = bc_read_varu32(raw, mut pos)?
+        }
+        if (mask & 2u8) != 0u8 {
+            bc_v8_skip(raw, mut pos, 3)?
+        }
+        if (mask & 4u8) != 0u8 {
+            bc_v8_skip(raw, mut pos, 3)?
+            bc_v8_check_dim_byte(raw, mut pos)?
+        }
+        mi += 1
+    }
+    bc_v8_accum_track(mut totals, 4, m_count, m_seeds)?
+
+    // Track 5: markers
+    let mk_count = bc_v8_check_track_count(raw, mut pos, 5, 5)?
+    let mk_tick: u64 = 0
+    let mk_seeds: u64 = 0
+    let mki: u64 = 0
+    while mki < mk_count {
+        mk_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if mk_tick > end64 {
+            fail .InvalidLength
+        }
+        if mk_tick < start64 {
+            mk_seeds += 1
+        }
+        let _ = bc_read_str(raw, mut pos)?
+        let _ = bc_read_str(raw, mut pos)?
+        mki += 1
+    }
+    bc_v8_accum_track(mut totals, 5, mk_count, mk_seeds)?
+
+    // Dictionary: meta_json + optional embedded BCAR + item_meta
+    let dict_start = pos
+    let meta_len = read_u32_le(raw, mut pos)?.to_u64()
+    if meta_len > BC_V8_MAX_META {
+        fail .InvalidLength
+    }
+    let meta_slice = read_bytes_slice(raw, mut pos, meta_len)?
+    let meta_json: str = if meta_len > 0 {
+        std.text.from_utf8_slice(meta_slice) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 },
+        }
+    } else {
+        ""
+    }
+    let meta_entries: Vec<BcV8JsonEntry> = if meta_len > 0 {
+        bc_v8_json_parse_root_object(meta_slice)?
+    } else {
+        []
+    }
+    let meta_canon = bc_v8_canon_object_bytes(meta_entries.view_of())?
+    if meta_canon.len() > BC_V8_MAX_META {
+        fail .InvalidLength
+    }
+
+    let embedded = read_u8(raw, mut pos)?
+    if embedded > 1u8 {
+        fail .InvalidTag(embedded)
+    }
+    if embedded == 1u8 {
+        let alen = read_u32_le(raw, mut pos)?.to_u64()
+        if alen < 6 {
+            fail .InvalidLength
+        }
+        match_magic4(raw, mut pos, BC_ARENA_MAGIC)?
+        bc_v8_skip(raw, mut pos, alen - 4)?
+    }
+
+    let items = bc_read_count(raw, mut pos, 5, BC_MAX_ITEM_META)?
+    let ii: u64 = 0
+    while ii < items {
+        let _ = bc_read_str(raw, mut pos)?
+        let _ = bc_read_str(raw, mut pos)?
+        bc_v8_skip(raw, mut pos, 1)?
+        ii += 1
+    }
+    let dict_sha = std.crypto.sha256(raw[dict_start..pos])
+
+    // Track 6: inventory deltas
+    let iv_count = bc_v8_check_track_count(raw, mut pos, 6, 5)?
+    let iv_tick: u64 = 0
+    let iv_seeds: u64 = 0
+    let ivi: u64 = 0
+    while ivi < iv_count {
+        iv_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if iv_tick > end64 {
+            fail .InvalidLength
+        }
+        if iv_tick < start64 {
+            iv_seeds += 1
+        }
+        let _ = bc_read_varu32(raw, mut pos)? // player_slot
+        let inv_slot = read_u8(raw, mut pos)?
+        if inv_slot.to_u64() >= BC_INV_SLOTS {
+            fail .InvalidTag(inv_slot)
+        }
+        let slot_i: u64 = 0
+        while slot_i < 2 {
+            let item_id = bc_read_varu32(raw, mut pos)?
+            if item_id != 0u32 {
+                bc_v8_skip(raw, mut pos, 1)? // count
+                let meta_id = bc_read_varu32(raw, mut pos)?.to_u64()
+                if meta_id > items {
+                    fail .InvalidLength
+                }
+            }
+            slot_i += 1
+        }
+        ivi += 1
+    }
+    bc_v8_accum_track(mut totals, 6, iv_count, iv_seeds)?
+
+    // Track 7: HUD deltas
+    let h_count = bc_v8_check_track_count(raw, mut pos, 7, 8)?
+    let h_tick: u64 = 0
+    let h_seeds: u64 = 0
+    let hi: u64 = 0
+    while hi < h_count {
+        h_tick += bc_read_varu32(raw, mut pos)?.to_u64()
+        if h_tick > end64 {
+            fail .InvalidLength
+        }
+        if h_tick < start64 {
+            h_seeds += 1
+        }
+        let _ = bc_read_varu32(raw, mut pos)? // player_slot
+        bc_v8_skip(raw, mut pos, 2)? // old hotbar, food
+        let _ = bc_read_varu32(raw, mut pos)? // old xp
+        bc_v8_skip(raw, mut pos, 2)? // new hotbar, food
+        let _ = bc_read_varu32(raw, mut pos)? // new xp
+        hi += 1
+    }
+    bc_v8_accum_track(mut totals, 7, h_count, h_seeds)?
+
+    let s0 = bc_read_i64_le(raw, mut pos)?
+    let s1 = bc_read_i64_le(raw, mut pos)?
+    let s2 = bc_read_i64_le(raw, mut pos)?
+    if pos != raw.len() {
+        fail .TrailingData
+    }
+    BcV8WindowDigest {
+        header_sha,
+        dict_sha,
+        meta_canon,
+        meta_json,
+        seeds: [s0, s1, s2],
+    }
+}
+
+priv fn bc_v8_validate_summary_arrays(root: [BcV8JsonEntry], duration_ticks: u32) fails { ReplayError } {
+    let dur64 = duration_ticks.to_u64()
+    if bc_v8_obj_find(root, "markers") is .Some(mi) {
+        match root[mi].val {
+            .Null => {},
+            .Array(rows) => {
+                let i: u64 = 0
+                while i < rows.len() {
+                    match rows[i] {
+                        .Object(obj) => {
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "tick", dur64)?
+                            let _ = bc_v8_obj_req_str(obj.view_of(), "kind")?
+                            let _ = bc_v8_obj_req_str(obj.view_of(), "label")?
+                        },
+                        _ => { fail .InvalidJson("marker entry must be object") },
+                    }
+                    i += 1
+                }
+            },
+            _ => { fail .InvalidJson("markers must be array") },
+        }
+    }
+    if bc_v8_obj_find(root, "deaths") is .Some(di) {
+        match root[di].val {
+            .Null => {},
+            .Array(rows) => {
+                let i: u64 = 0
+                while i < rows.len() {
+                    match rows[i] {
+                        .Object(obj) => {
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "tick", dur64)?
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "victim", std.u32.MAX.to_u64())?
+                            bc_v8_obj_opt_uint_or_null(obj.view_of(), "killer", std.u32.MAX.to_u64())?
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "dim", BC_DIM_LOBBY.to_u64())?
+                            bc_v8_obj_req_finite_num(obj.view_of(), "x")?
+                            bc_v8_obj_req_finite_num(obj.view_of(), "y")?
+                            bc_v8_obj_req_finite_num(obj.view_of(), "z")?
+                        },
+                        _ => { fail .InvalidJson("death entry must be object") },
+                    }
+                    i += 1
+                }
+            },
+            _ => { fail .InvalidJson("deaths must be array") },
+        }
+    }
+    if bc_v8_obj_find(root, "hits") is .Some(hi) {
+        match root[hi].val {
+            .Null => {},
+            .Array(rows) => {
+                let i: u64 = 0
+                while i < rows.len() {
+                    match rows[i] {
+                        .Object(obj) => {
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "tick", dur64)?
+                            let _ = bc_v8_obj_req_uint(obj.view_of(), "victim", std.u32.MAX.to_u64())?
+                            bc_v8_obj_opt_uint_or_null(obj.view_of(), "attacker", std.u32.MAX.to_u64())?
+                            bc_v8_obj_req_finite_num(obj.view_of(), "damage")?
+                        },
+                        _ => { fail .InvalidJson("hit entry must be object") },
+                    }
+                    i += 1
+                }
+            },
+            _ => { fail .InvalidJson("hits must be array") },
+        }
+    }
+}
+
+/// Strictly inspects and verifies a segmented BCRP v8 archive against all
+/// container, index, gzip, SHA-256, window digest, metadata, and row-limit invariants.
+pub fn bc_inspect_v8(
+    data: [u8],
+    expected_run: Option<str>,
+    expected_mode: Option<str>,
+) -> BcV8ArchiveInfo fails { ReplayError } {
+    let size = data.len()
+    if size < BC_V8_MIN_FILE_BYTES || size > BC_V8_MAX_FILE {
+        fail .InvalidLength
+    }
+    if !bc_is_v8_magic(data) {
+        fail .BadMagic
+    }
+    if data[size - 4] != BC_V8_FOOTER_MAGIC[0]
+        || data[size - 3] != BC_V8_FOOTER_MAGIC[1]
+        || data[size - 2] != BC_V8_FOOTER_MAGIC[2]
+        || data[size - 1] != BC_V8_FOOTER_MAGIC[3] {
+        fail .BadMagic
+    }
+    let len_pos: u64 = size - BC_V8_FOOTER_BYTES_LEN
+    let index_len = read_u32_le(data, mut len_pos)?.to_u64()
+    let max_idx_allowed = min_u64(BC_V8_MAX_INDEX, size - BC_V8_MIN_FILE_BYTES)
+    if index_len == 0 || index_len > max_idx_allowed {
+        fail .InvalidLength
+    }
+    let index_at = size - BC_V8_FOOTER_BYTES_LEN - index_len
+    let index_entries = bc_v8_json_parse_root_object(data[index_at..(size - BC_V8_FOOTER_BYTES_LEN)])?
+    let root = index_entries.view_of()
+
+    let ver = bc_v8_obj_req_uint(root, "version", std.u32.MAX.to_u64())?
+    if ver != BC_ARCHIVE_VERSION.to_u64() {
+        fail .UnsupportedVersion(ver.to_u16())
+    }
+    let run_id = bc_v8_obj_req_str(root, "run_id")?
+    if run_id.is_empty() {
+        fail .InvalidJson("empty run_id")
+    }
+    if expected_run is .Some(er) {
+        if run_id != er {
+            fail .InvalidJson("run_id mismatch")
+        }
+    }
+    let mode = bc_v8_obj_req_str(root, "mode")?
+    if mode.is_empty() {
+        fail .InvalidJson("empty mode")
+    }
+    if expected_mode is .Some(em) {
+        if mode != em {
+            fail .InvalidJson("mode mismatch")
+        }
+    }
+    let duration_ticks = bc_v8_obj_req_uint(root, "duration_ticks", std.u32.MAX.to_u64())?.to_u32()
+    let roster_count = bc_v8_obj_req_uint(root, "roster_count", BC_V8_MAX_ROSTER)?.to_u16()
+    let arena_hex = bc_v8_obj_req_str(root, "arena_sha256")?
+    let .Some(arena_bytes) = bc_parse_hex_sha256(arena_hex) else {
+        fail .InvalidJson("invalid arena_sha256")
+    }
+
+    let .Some(meta_idx) = bc_v8_obj_find(root, "meta") else {
+        fail .InvalidJson("missing meta object")
+    }
+    let index_meta_canon: Vec<u8> = match index_entries[meta_idx].val {
+        .Object(meta_obj) => bc_v8_canon_object_bytes(meta_obj.view_of())?,
+        _ => { fail .InvalidJson("meta must be object") },
+    }
+    if index_meta_canon.len() > BC_V8_MAX_META {
+        fail .InvalidLength
+    }
+
+    bc_v8_validate_summary_arrays(root, duration_ticks)?
+
+    let .Some(segs_idx) = bc_v8_obj_find(root, "segments") else {
+        fail .InvalidJson("missing segments array")
+    }
+    let seg_metas: Vec<BcV8SegmentMeta> = []
+    let offset: u64 = BC_V8_HEADER_BYTES_LEN
+    let total_raw: u64 = 0
+    let next_tick: u64 = 0
+    let totals: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let has_required = false
+    let first_header_sha: [u8; 32] = [0u8; 32]
+    let first_dict_sha: [u8; 32] = [0u8; 32]
+    let first_seeds: [i64; 3] = [0i64, 0i64, 0i64]
+    let first_meta_json = ""
+
+    match index_entries[segs_idx].val {
+        .Array(segs) => {
+            if segs.is_empty() || segs.len() > BC_V8_MAX_SEGMENTS {
+                fail .InvalidLength
+            }
+            let dur64 = duration_ticks.to_u64()
+            let si: u64 = 0
+            while si < segs.len() {
+                match segs[si] {
+                    .Object(seg_obj) => {
+                        let sv = seg_obj.view_of()
+                        let seg_off = bc_v8_obj_req_uint(sv, "offset", std.u64.MAX)?
+                        if seg_off != offset {
+                            fail .InvalidLength
+                        }
+                        let seg_len = bc_v8_obj_req_uint(sv, "length", index_at - offset)?
+                        if seg_len == 0 || seg_len > std.u32.MAX.to_u64() {
+                            fail .InvalidLength
+                        }
+                        let raw_len = bc_v8_obj_req_uint(sv, "raw_length", BC_V8_MAX_RAW)?
+                        if raw_len == 0 || raw_len > std.u32.MAX.to_u64() {
+                            fail .InvalidLength
+                        }
+                        if raw_len > BC_V8_MAX_TOTAL - total_raw {
+                            fail .OutputTooLarge
+                        }
+                        total_raw += raw_len
+                        let seg_start = bc_v8_obj_req_uint(sv, "start", dur64)?.to_u32()
+                        let seg_end = bc_v8_obj_req_uint(sv, "end", dur64)?.to_u32()
+                        if seg_start > seg_end {
+                            fail .InvalidLength
+                        }
+                        let required = bc_v8_obj_req_bool(sv, "required")?
+                        let track = bc_v8_obj_req_uint(sv, "track", std.u32.MAX.to_u64())?.to_u32()
+                        let schema = bc_v8_obj_req_uint(sv, "schema", std.u32.MAX.to_u64())?.to_u32()
+                        let codec = bc_v8_obj_req_str(sv, "codec")?
+                        if codec.is_empty() {
+                            fail .InvalidJson("empty segment codec")
+                        }
+                        let sha_hex = bc_v8_obj_req_str(sv, "sha256")?
+                        let .Some(expected_sha) = bc_parse_hex_sha256(sha_hex) else {
+                            fail .InvalidJson("invalid segment sha256")
+                        }
+                        let compressed = data[offset..(offset + seg_len)]
+                        offset += seg_len
+                        let actual_sha = std.crypto.sha256(compressed)
+                        if !bc_v8_bytes32_eq(actual_sha, expected_sha) {
+                            fail .CrcMismatch
+                        }
+                        seg_metas.push(BcV8SegmentMeta {
+                            offset: seg_off,
+                            length: seg_len.to_u32(),
+                            raw_length: raw_len.to_u32(),
+                            start: seg_start,
+                            end: seg_end,
+                            track,
+                            schema,
+                            codec: codec.clone(),
+                            sha256: sha_hex,
+                            required,
+                        })
+                        if !required {
+                            if track == BC_V8_TRACK_PRIMARY {
+                                fail .InvalidJson("primary track segment must be required")
+                            }
+                        } else {
+                            if track != BC_V8_TRACK_PRIMARY || schema != BC_V8_SCHEMA_V7 || codec != "gzip" {
+                                fail .UnsupportedCodec(0u8)
+                            }
+                            if seg_start.to_u64() != next_tick {
+                                fail .InvalidLength
+                            }
+                            next_tick = seg_end.to_u64() + 1
+                            let raw = bc_v8_inflate_segment(compressed, raw_len)?
+                            let digest = bc_v8_validate_window(
+                                raw.view_of(),
+                                run_id,
+                                mode,
+                                duration_ticks,
+                                roster_count,
+                                arena_bytes,
+                                seg_start,
+                                seg_end,
+                                mut totals,
+                            )?
+                            if !has_required {
+                                if !bc_bytes_eq(digest.meta_canon.view_of(), index_meta_canon.view_of()) {
+                                    fail .InvalidJson("window meta does not match index meta")
+                                }
+                                first_header_sha = digest.header_sha
+                                first_dict_sha = digest.dict_sha
+                                first_seeds = digest.seeds
+                                first_meta_json = digest.meta_json
+                                has_required = true
+                            } else {
+                                if !bc_v8_bytes32_eq(digest.header_sha, first_header_sha) {
+                                    fail .CrcMismatch
+                                }
+                                if !bc_v8_bytes32_eq(digest.dict_sha, first_dict_sha) {
+                                    fail .CrcMismatch
+                                }
+                                if digest.seeds[0] != first_seeds[0]
+                                    || digest.seeds[1] != first_seeds[1]
+                                    || digest.seeds[2] != first_seeds[2] {
+                                    fail .InvalidJson("segment seeds mismatch")
+                                }
+                            }
+                        }
+                    },
+                    _ => { fail .InvalidJson("segment entry must be object") },
+                }
+                si += 1
+            }
+        },
+        _ => { fail .InvalidJson("segments must be array") },
+    }
+
+    if !has_required || next_tick != duration_ticks.to_u64() + 1 || offset != index_at {
+        fail .InvalidLength
+    }
+
+    BcV8ArchiveInfo {
+        version: BC_ARCHIVE_VERSION,
+        run_id,
+        mode,
+        duration_ticks,
+        roster_count,
+        arena_sha256: arena_hex,
+        seeds: first_seeds,
+        meta_json: first_meta_json,
+        segments: seg_metas,
+    }
+}
+
+// ---- Encoding helpers (stable sort + checkpoint seeding) ----
+
+@derive(Copy, Eq, Hash)
+priv struct BcV8BlockKey {
+    dim: u8,
+    x: i32,
+    y: i16,
+    z: i32,
+}
+
+@derive(Copy)
+priv struct BcV8BlockState {
+    first_old: u16,
+    cur_new: u16,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BcV8InvKey {
+    player_slot: u16,
+    inv_slot: u8,
+}
+
+@derive(Copy)
+priv struct BcV8TickIdx {
+    tick: u32,
+    idx: u64,
+}
+
+priv fn bc_v8_sort_tick_pairs(move pairs: Vec<BcV8TickIdx>) -> Vec<u64> {
+    let sorted = true
+    let i: u64 = 1
+    while i < pairs.len() {
+        if pairs[i].tick < pairs[i - 1].tick {
+            sorted = false
+            break
+        }
+        i += 1
+    }
+    if !sorted {
+        pairs.sort_by { a, b =>
+            if a.tick < b.tick {
+                Ordering.Less
+            } else if a.tick > b.tick {
+                Ordering.Greater
+            } else if a.idx < b.idx {
+                Ordering.Less
+            } else if a.idx > b.idx {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(pairs.len())
+    let j: u64 = 0
+    while j < pairs.len() {
+        out.push(pairs[j].idx)
+        j += 1
+    }
+    out
+}
+
+priv fn bc_v8_event_tick(ev: BcReplayEvent) -> u32 {
+    match ev {
+        .Damage { tick, .. } => tick,
+        .Death { tick, .. } => tick,
+        .Border { tick, .. } => tick,
+        .Swing { tick, .. } => tick,
+    }
+}
+
+priv fn bc_v8_hud_is_default(h: BcHudState) -> bool {
+    h.selected_hotbar == 0u8 && h.food == 0u8 && h.xp_level == 0u16
+}
+
+priv fn bc_v8_write_markers_seeded(
+    mut out: std.bytes.Bytes,
+    markers: [BcReplayMarker],
+    indices: [u64],
+    start: u64,
+    count: u64,
+) {
+    out.push_u32_le(count.to_u32())
+    let prev_tick: u32 = 0u32
+    let i: u64 = 0
+    while i < count {
+        let idx = indices[start + i]
+        let t = markers[idx].tick
+        let dt = t.saturating_sub(prev_tick)
+        prev_tick = t
+        bc_push_varu32(mut out, dt)
+        bc_push_str(mut out, markers[idx].kind)
+        bc_push_str(mut out, markers[idx].label)
+        i += 1
+    }
+}
+
+priv fn bc_v8_block_key_cmp(a: BcV8BlockKey, b: BcV8BlockKey) -> Ordering {
+    if a.dim < b.dim {
+        Ordering.Less
+    } else if a.dim > b.dim {
+        Ordering.Greater
+    } else if a.x < b.x {
+        Ordering.Less
+    } else if a.x > b.x {
+        Ordering.Greater
+    } else if a.y < b.y {
+        Ordering.Less
+    } else if a.y > b.y {
+        Ordering.Greater
+    } else if a.z < b.z {
+        Ordering.Less
+    } else if a.z > b.z {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn bc_v8_build_index_json(
+    f: BcReplayFile,
+    canonical_meta: [u8],
+    seg_metas: [BcV8SegmentMeta],
+    event_order: [u64],
+    marker_order: [u64],
+    include_summaries: bool,
+) -> Vec<u8> fails { ReplayError } {
+    let out = std.bytes.Bytes.with_capacity(256 + canonical_meta.len() + seg_metas.len() * 180)
+    out.push_str("{\"version\":8,\"run_id\":")
+    bc_v8_push_json_escaped_str(mut out, f.header.round_id)
+    out.push_str(",\"mode\":")
+    bc_v8_push_json_escaped_str(mut out, f.header.mode)
+    out.push_str(",\"duration_ticks\":")
+    out.push_u64(f.header.duration_ticks.to_u64())
+    out.push_str(",\"roster_count\":")
+    out.push_u64(f.header.roster.len())
+    out.push_str(",\"arena_sha256\":")
+    bc_v8_push_json_escaped_str(mut out, bc_hex_sha256(f.header.arena_sha256))
+    out.push_str(",\"meta\":")
+    out.push_bytes(canonical_meta)
+
+    if include_summaries {
+        out.push_str(",\"markers\":[")
+        let mi: u64 = 0
+        while mi < marker_order.len() {
+            if mi > 0 {
+                out.push_byte(0x2Cu8)
+            }
+            let idx = marker_order[mi]
+            out.push_str("{\"tick\":")
+            out.push_u64(f.markers[idx].tick.to_u64())
+            out.push_str(",\"kind\":")
+            bc_v8_push_json_escaped_str(mut out, f.markers[idx].kind)
+            out.push_str(",\"label\":")
+            bc_v8_push_json_escaped_str(mut out, f.markers[idx].label)
+            out.push_byte(0x7Du8)
+            mi += 1
+        }
+        out.push_str("],\"deaths\":[")
+        let d_emitted: u64 = 0
+        let ei: u64 = 0
+        while ei < event_order.len() {
+            match f.events[event_order[ei]] {
+                .Death { tick, victim, killer, dim, x, y, z } => {
+                    if d_emitted > 0 {
+                        out.push_byte(0x2Cu8)
+                    }
+                    out.push_str("{\"tick\":")
+                    out.push_u64(tick.to_u64())
+                    out.push_str(",\"victim\":")
+                    out.push_u64(victim.to_u64())
+                    out.push_str(",\"killer\":")
+                    if killer == BC_V8_NO_ENTITY_U16 {
+                        out.push_str("null")
+                    } else {
+                        out.push_u64(killer.to_u64())
+                    }
+                    out.push_str(",\"dim\":")
+                    out.push_u64(dim.to_u64())
+                    out.push_str(",\"x\":")
+                    bc_v8_push_json_f64_canon(mut out, x.to_f64())?
+                    out.push_str(",\"y\":")
+                    bc_v8_push_json_f64_canon(mut out, y.to_f64())?
+                    out.push_str(",\"z\":")
+                    bc_v8_push_json_f64_canon(mut out, z.to_f64())?
+                    out.push_byte(0x7Du8)
+                    d_emitted += 1
+                },
+                _ => {},
+            }
+            ei += 1
+        }
+        out.push_str("],\"hits\":[")
+        let h_emitted: u64 = 0
+        let hi: u64 = 0
+        while hi < event_order.len() {
+            match f.events[event_order[hi]] {
+                .Damage { tick, victim, attacker, amount_tenths, .. } => {
+                    if h_emitted > 0 {
+                        out.push_byte(0x2Cu8)
+                    }
+                    out.push_str("{\"tick\":")
+                    out.push_u64(tick.to_u64())
+                    out.push_str(",\"victim\":")
+                    out.push_u64(victim.to_u64())
+                    out.push_str(",\"attacker\":")
+                    if attacker == BC_V8_NO_ENTITY_U16 {
+                        out.push_str("null")
+                    } else {
+                        out.push_u64(attacker.to_u64())
+                    }
+                    out.push_str(",\"damage\":")
+                    let dmg = amount_tenths.to_f64() / 10.0
+                    bc_v8_push_json_f64_canon(mut out, dmg)?
+                    out.push_byte(0x7Du8)
+                    h_emitted += 1
+                },
+                _ => {},
+            }
+            hi += 1
+        }
+        out.push_byte(0x5Du8)
+    }
+
+    out.push_str(",\"segments\":[")
+    let si: u64 = 0
+    while si < seg_metas.len() {
+        if si > 0 {
+            out.push_byte(0x2Cu8)
+        }
+        out.push_str("{\"offset\":")
+        out.push_u64(seg_metas[si].offset)
+        out.push_str(",\"length\":")
+        out.push_u64(seg_metas[si].length.to_u64())
+        out.push_str(",\"raw_length\":")
+        out.push_u64(seg_metas[si].raw_length.to_u64())
+        out.push_str(",\"start\":")
+        out.push_u64(seg_metas[si].start.to_u64())
+        out.push_str(",\"end\":")
+        out.push_u64(seg_metas[si].end.to_u64())
+        out.push_str(",\"track\":")
+        out.push_u64(seg_metas[si].track.to_u64())
+        out.push_str(",\"schema\":")
+        out.push_u64(seg_metas[si].schema.to_u64())
+        out.push_str(",\"codec\":")
+        bc_v8_push_json_escaped_str(mut out, seg_metas[si].codec)
+        out.push_str(",\"sha256\":")
+        bc_v8_push_json_escaped_str(mut out, seg_metas[si].sha256)
+        out.push_str(",\"required\":")
+        if seg_metas[si].required {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_byte(0x7Du8)
+        si += 1
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `BcReplayFile` into a segmented BCRP v8 container with gzipped v7 windows
+/// and trailing `IDX8` JSON index.
+pub fn bc_encode_v8(f: BcReplayFile, opts: BcV8Options) -> Vec<u8> fails { ReplayError } {
+    let dur = f.header.duration_ticks
+    let dur64 = dur.to_u64()
+    if f.header.round_id.is_empty() || f.header.round_id.len() > 65535 {
+        fail .InvalidLength
+    }
+    if f.header.mode.is_empty() || f.header.mode.len() > 65535 {
+        fail .InvalidLength
+    }
+    if f.header.roster.len() > BC_V8_MAX_ROSTER {
+        fail .InvalidLength
+    }
+    let ri: u64 = 0
+    while ri < f.header.roster.len() {
+        if f.header.roster[ri].name.len() > 65535 {
+            fail .InvalidLength
+        }
+        ri += 1
+    }
+    if f.item_meta.len() > BC_MAX_ITEM_META {
+        fail .InvalidLength
+    }
+    let imi: u64 = 0
+    while imi < f.item_meta.len() {
+        if f.item_meta[imi].custom_name.len() > 65535 || f.item_meta[imi].detail.len() > 65535 {
+            fail .InvalidLength
+        }
+        imi += 1
+    }
+    if f.meta_json.len() > BC_V8_MAX_META {
+        fail .InvalidLength
+    }
+    let meta_canon: Vec<u8> = if f.meta_json.is_empty() {
+        let eb = std.bytes.Bytes.new()
+        eb.push_str("{}")
+        std.bytes.Bytes.into_vec(move eb)
+    } else {
+        let mbytes = std.bytes.of_str(f.meta_json)
+        let mentries = bc_v8_json_parse_root_object(mbytes.view_of())?
+        let mc = bc_v8_canon_object_bytes(mentries.view_of())?
+        if mc.len() > BC_V8_MAX_META {
+            fail .InvalidLength
+        }
+        mc
+    }
+
+    // Validate all 8 tracks and prepare stable tick-sorted index arrays
+    if f.deltas.len() > BC_MAX_DELTAS
+        || f.poses.len() > BC_MAX_POSES
+        || f.events.len() > BC_MAX_EVENTS
+        || f.projectiles.len() > BC_MAX_PROJECTILES
+        || f.mobs.len() > BC_MAX_MOBS
+        || f.markers.len() > BC_MAX_MARKERS
+        || f.inv_deltas.len() > BC_MAX_INV_DELTAS
+        || f.hud_deltas.len() > BC_MAX_HUD_DELTAS {
+        fail .InvalidLength
+    }
+
+    let delta_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.deltas.len())
+    let di: u64 = 0
+    while di < f.deltas.len() {
+        let d = f.deltas[di]
+        if d.tick > dur {
+            fail .InvalidLength
+        }
+        if d.dim > BC_DIM_LOBBY {
+            fail .InvalidTag(d.dim)
+        }
+        delta_pairs.push(BcV8TickIdx { tick: d.tick, idx: di })
+        di += 1
+    }
+    let delta_order = bc_v8_sort_tick_pairs(move delta_pairs)
+
+    let pose_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.poses.len())
+    let pi: u64 = 0
+    while pi < f.poses.len() {
+        let p = f.poses[pi]
+        if p.tick > dur {
+            fail .InvalidLength
+        }
+        pose_pairs.push(BcV8TickIdx { tick: p.tick, idx: pi })
+        pi += 1
+    }
+    let pose_order = bc_v8_sort_tick_pairs(move pose_pairs)
+
+    let event_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.events.len())
+    let ei: u64 = 0
+    while ei < f.events.len() {
+        let ev = f.events[ei]
+        match ev {
+            .Death { tick, dim, x, y, z, .. } => {
+                if tick > dur {
+                    fail .InvalidLength
+                }
+                if dim > BC_DIM_LOBBY {
+                    fail .InvalidTag(dim)
+                }
+                if opts.include_summaries && (!std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z)) {
+                    fail .InvalidJson("non-finite death coordinate")
+                }
+            },
+            .Border { tick, dim, .. } => {
+                if tick > dur {
+                    fail .InvalidLength
+                }
+                if dim > BC_DIM_LOBBY {
+                    fail .InvalidTag(dim)
+                }
+            },
+            _ => {
+                if bc_v8_event_tick(ev) > dur {
+                    fail .InvalidLength
+                }
+            },
+        }
+        event_pairs.push(BcV8TickIdx { tick: bc_v8_event_tick(ev), idx: ei })
+        ei += 1
+    }
+    let event_order = bc_v8_sort_tick_pairs(move event_pairs)
+
+    let proj_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.projectiles.len())
+    let pri: u64 = 0
+    while pri < f.projectiles.len() {
+        let pr = f.projectiles[pri]
+        if pr.tick > dur {
+            fail .InvalidLength
+        }
+        if pr.dim > BC_DIM_LOBBY {
+            fail .InvalidTag(pr.dim)
+        }
+        proj_pairs.push(BcV8TickIdx { tick: pr.tick, idx: pri })
+        pri += 1
+    }
+    let proj_order = bc_v8_sort_tick_pairs(move proj_pairs)
+
+    let mob_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.mobs.len())
+    let mi: u64 = 0
+    while mi < f.mobs.len() {
+        let m = f.mobs[mi]
+        if m.tick > dur {
+            fail .InvalidLength
+        }
+        if m.dim > BC_DIM_LOBBY {
+            fail .InvalidTag(m.dim)
+        }
+        mob_pairs.push(BcV8TickIdx { tick: m.tick, idx: mi })
+        mi += 1
+    }
+    let mob_order = bc_v8_sort_tick_pairs(move mob_pairs)
+
+    let marker_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.markers.len())
+    let mki: u64 = 0
+    while mki < f.markers.len() {
+        let mk_tick = f.markers[mki].tick
+        if mk_tick > dur {
+            fail .InvalidLength
+        }
+        if f.markers[mki].kind.len() > 65535 || f.markers[mki].label.len() > 65535 {
+            fail .InvalidLength
+        }
+        marker_pairs.push(BcV8TickIdx { tick: mk_tick, idx: mki })
+        mki += 1
+    }
+    let marker_order = bc_v8_sort_tick_pairs(move marker_pairs)
+
+    let inv_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.inv_deltas.len())
+    let item_count = f.item_meta.len()
+    let ivi: u64 = 0
+    while ivi < f.inv_deltas.len() {
+        let iv = f.inv_deltas[ivi]
+        if iv.tick > dur {
+            fail .InvalidLength
+        }
+        if iv.inv_slot.to_u64() >= BC_INV_SLOTS {
+            fail .InvalidTag(iv.inv_slot)
+        }
+        if !iv.old_item.is_empty() && iv.old_item.meta_id.to_u64() > item_count {
+            fail .InvalidLength
+        }
+        if !iv.new_item.is_empty() && iv.new_item.meta_id.to_u64() > item_count {
+            fail .InvalidLength
+        }
+        inv_pairs.push(BcV8TickIdx { tick: iv.tick, idx: ivi })
+        ivi += 1
+    }
+    let inv_order = bc_v8_sort_tick_pairs(move inv_pairs)
+
+    let hud_pairs: Vec<BcV8TickIdx> = Vec.with_capacity(f.hud_deltas.len())
+    let hi: u64 = 0
+    while hi < f.hud_deltas.len() {
+        let h = f.hud_deltas[hi]
+        if h.tick > dur {
+            fail .InvalidLength
+        }
+        hud_pairs.push(BcV8TickIdx { tick: h.tick, idx: hi })
+        hi += 1
+    }
+    let hud_order = bc_v8_sort_tick_pairs(move hud_pairs)
+
+    // Pre-encode shared header bytes (BCRP\x07\x00 .. end of roster)
+    let hdr_buf = std.bytes.Bytes.with_capacity(128 + f.header.round_id.len() + f.header.mode.len() + f.header.roster.len() * 32)
+    push_magic4(mut hdr_buf, BC_REPLAY_MAGIC)
+    hdr_buf.push_u16_le(BC_FORMAT_VERSION)
+    hdr_buf.push_u32_le(f.header.mc_data_version)
+    bc_push_str(mut hdr_buf, f.header.round_id)
+    bc_push_str(mut hdr_buf, f.header.mode)
+    hdr_buf.push_u64_le(f.header.started_at_ms)
+    hdr_buf.push_u32_le(dur)
+    push_i32_le(mut hdr_buf, f.header.origin_x)
+    push_i32_le(mut hdr_buf, f.header.origin_z)
+    hdr_buf.push_u16_le(f.header.half_size)
+    bc_push_bytes32(mut hdr_buf, f.header.arena_sha256)
+    bc_write_roster(mut hdr_buf, f.header.roster.view_of())
+    let header_bytes = std.bytes.Bytes.into_vec(move hdr_buf)
+
+    // Pre-encode shared dictionary bytes (meta_json + embedded_arena + item_meta)
+    let dict_buf = std.bytes.Bytes.with_capacity(64 + f.meta_json.len() + f.item_meta.len() * 24)
+    dict_buf.push_u32_le(f.meta_json.len().to_u32())
+    dict_buf.push_str(f.meta_json)
+    match f.embedded_arena {
+        .Some(arena) => {
+            let aci: u64 = 0
+            while aci < arena.chunks.len() {
+                if arena.chunks[aci].dim > BC_DIM_LOBBY {
+                    fail .InvalidTag(arena.chunks[aci].dim)
+                }
+                aci += 1
+            }
+            let arena_raw = bc_encode_arena_raw(arena)
+            if arena_raw.len() > std.u32.MAX.to_u64() {
+                fail .InvalidLength
+            }
+            dict_buf.push_byte(1u8)
+            dict_buf.push_u32_le(arena_raw.len().to_u32())
+            dict_buf.push_bytes(arena_raw.view_of())
+        },
+        .None => {
+            dict_buf.push_byte(0u8)
+        },
+    }
+    bc_write_item_meta(mut dict_buf, f.item_meta.view_of())
+    let dict_bytes = std.bytes.Bytes.into_vec(move dict_buf)
+
+    // Partition [0, duration_ticks] contiguously, auto-widening to stay <= 4096 segments
+    let total_ticks: u64 = dur64 + 1
+    let win: u64 = if opts.window_ticks == 0u32 {
+        BC_V8_DEFAULT_WINDOW_TICKS.to_u64()
+    } else {
+        opts.window_ticks.to_u64()
+    }
+    let min_win = (total_ticks + BC_V8_MAX_SEGMENTS - 1) / BC_V8_MAX_SEGMENTS
+    if win < min_win {
+        win = min_win
+    }
+    let mob_ttl: u64 = if win > BC_V8_MOB_MIN_TTL_TICKS { win } else { BC_V8_MOB_MIN_TTL_TICKS }
+
+    let out = std.bytes.Bytes.with_capacity(1024 + header_bytes.len() + dict_bytes.len())
+    push_magic4(mut out, BC_REPLAY_MAGIC)
+    out.push_u16_le(BC_ARCHIVE_VERSION)
+
+    let seg_metas: Vec<BcV8SegmentMeta> = []
+    let total_raw: u64 = 0
+    let ox = f.header.origin_x
+    let oz = f.header.origin_z
+
+    // Streaming cursors & checkpoint trackers
+    let c_del: u64 = 0
+    let c_pose: u64 = 0
+    let c_ev: u64 = 0
+    let c_proj: u64 = 0
+    let c_mob: u64 = 0
+    let c_mk: u64 = 0
+    let c_inv: u64 = 0
+    let c_hud: u64 = 0
+
+    let block_state: Map<BcV8BlockKey, BcV8BlockState> = Map.new()
+    let latest_pose: Map<u16, BcPoseSample> = Map.new()
+    let latest_border: [Option<BcReplayEvent>; 4] = [.None, .None, .None, .None]
+    let active_mobs: Map<u32, BcMobSample> = Map.new()
+    let cur_inv: Map<BcV8InvKey, BcItemSlot> = Map.new()
+    let cur_hud: Map<u16, BcHudState> = Map.new()
+
+    let seg_start64: u64 = 0
+    while seg_start64 <= dur64 {
+        let seg_end64: u64 = if dur64 - seg_start64 < win {
+            dur64
+        } else {
+            seg_start64 + win - 1
+        }
+        let seg_start = seg_start64.to_u32()
+        let seg_end = seg_end64.to_u32()
+
+        let seg_deltas: Vec<BcBlockDelta> = []
+        let seg_poses: Vec<BcPoseSample> = []
+        let seg_events: Vec<BcReplayEvent> = []
+        let seg_proj: Vec<BcProjectileSample> = []
+        let seg_mobs: Vec<BcMobSample> = []
+        let seg_inv: Vec<BcInvDelta> = []
+        let seg_hud: Vec<BcHudDelta> = []
+
+        if seg_start64 > 0 {
+            let seed_tick = (seg_start64 - 1).to_u32()
+
+            let bkeys_view = block_state.keys_view()
+            let bkeys: Vec<BcV8BlockKey> = Vec.with_capacity(bkeys_view.len())
+            let bi: u64 = 0
+            while bi < bkeys_view.len() {
+                bkeys.push(bkeys_view[bi])
+                bi += 1
+            }
+            bkeys.sort_by { a, b => bc_v8_block_key_cmp(a, b) }
+            let bj: u64 = 0
+            while bj < bkeys.len() {
+                let bk = bkeys[bj]
+                if block_state.lookup(bk) is .Some(bs) {
+                    if bs.first_old != bs.cur_new {
+                        seg_deltas.push(BcBlockDelta {
+                            tick: seed_tick,
+                            dim: bk.dim,
+                            x: bk.x,
+                            y: bk.y,
+                            z: bk.z,
+                            old_state: bs.first_old,
+                            new_state: bs.cur_new,
+                        })
+                    }
+                }
+                bj += 1
+            }
+
+            let pkeys_view = latest_pose.keys_view()
+            let pkeys: Vec<u16> = Vec.with_capacity(pkeys_view.len())
+            let pki: u64 = 0
+            while pki < pkeys_view.len() {
+                pkeys.push(pkeys_view[pki])
+                pki += 1
+            }
+            pkeys.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+            let pkj: u64 = 0
+            while pkj < pkeys.len() {
+                if latest_pose.lookup(pkeys[pkj]) is .Some(lp) {
+                    let seeded = lp
+                    seeded.tick = seed_tick
+                    seg_poses.push(seeded)
+                }
+                pkj += 1
+            }
+
+            let bdi: u64 = 0
+            while bdi < 4 {
+                if latest_border[bdi] is .Some(bev) {
+                    match bev {
+                        .Border { dim, center_x, center_z, size, .. } => {
+                            seg_events.push(.Border {
+                                tick: seed_tick,
+                                dim,
+                                center_x,
+                                center_z,
+                                size,
+                            })
+                        },
+                        _ => {},
+                    }
+                }
+                bdi += 1
+            }
+
+            let mkeys_view = active_mobs.keys_view()
+            let mkeys: Vec<u32> = Vec.with_capacity(mkeys_view.len())
+            let mki2: u64 = 0
+            while mki2 < mkeys_view.len() {
+                mkeys.push(mkeys_view[mki2])
+                mki2 += 1
+            }
+            mkeys.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+            let mkj2: u64 = 0
+            while mkj2 < mkeys.len() {
+                if active_mobs.lookup(mkeys[mkj2]) is .Some(lm) {
+                    if (lm.flags & BC_MOB_DEAD) == 0u8 && seg_start64 - lm.tick.to_u64() <= mob_ttl {
+                        let seeded_m = lm
+                        seeded_m.tick = seed_tick
+                        seg_mobs.push(seeded_m)
+                    }
+                }
+                mkj2 += 1
+            }
+
+            let ikeys_view = cur_inv.keys_view()
+            let ikeys: Vec<BcV8InvKey> = Vec.with_capacity(ikeys_view.len())
+            let iki: u64 = 0
+            while iki < ikeys_view.len() {
+                ikeys.push(ikeys_view[iki])
+                iki += 1
+            }
+            ikeys.sort_by { a, b =>
+                if a.player_slot < b.player_slot {
+                    Ordering.Less
+                } else if a.player_slot > b.player_slot {
+                    Ordering.Greater
+                } else if a.inv_slot < b.inv_slot {
+                    Ordering.Less
+                } else if a.inv_slot > b.inv_slot {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            let ikj: u64 = 0
+            while ikj < ikeys.len() {
+                let ik = ikeys[ikj]
+                if cur_inv.lookup(ik) is .Some(item) {
+                    if !item.is_empty() {
+                        seg_inv.push(BcInvDelta {
+                            tick: seed_tick,
+                            player_slot: ik.player_slot,
+                            inv_slot: ik.inv_slot,
+                            old_item: BcItemSlot.empty(),
+                            new_item: item,
+                        })
+                    }
+                }
+                ikj += 1
+            }
+
+            let hkeys_view = cur_hud.keys_view()
+            let hkeys: Vec<u16> = Vec.with_capacity(hkeys_view.len())
+            let hki: u64 = 0
+            while hki < hkeys_view.len() {
+                hkeys.push(hkeys_view[hki])
+                hki += 1
+            }
+            hkeys.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+            let hkj: u64 = 0
+            while hkj < hkeys.len() {
+                let ps = hkeys[hkj]
+                if cur_hud.lookup(ps) is .Some(hs) {
+                    if !bc_v8_hud_is_default(hs) {
+                        seg_hud.push(BcHudDelta {
+                            tick: seed_tick,
+                            player_slot: ps,
+                            old: BcHudState.default(),
+                            new: hs,
+                        })
+                    }
+                }
+                hkj += 1
+            }
+        }
+
+        // Consume all rows with tick <= seg_end across all 8 tracks
+        while c_del < delta_order.len() {
+            let d = f.deltas[delta_order[c_del]]
+            if d.tick > seg_end {
+                break
+            }
+            seg_deltas.push(d)
+            let bk = BcV8BlockKey { dim: d.dim, x: d.x, y: d.y, z: d.z }
+            if block_state.lookup(bk) is .Some(prev) {
+                if d.new_state == prev.first_old {
+                    let _ = block_state.remove(bk)
+                } else {
+                    block_state.insert(bk, BcV8BlockState { first_old: prev.first_old, cur_new: d.new_state })
+                }
+            } else if d.old_state != d.new_state {
+                block_state.insert(bk, BcV8BlockState { first_old: d.old_state, cur_new: d.new_state })
+            }
+            c_del += 1
+        }
+
+        while c_pose < pose_order.len() {
+            let p = f.poses[pose_order[c_pose]]
+            if p.tick > seg_end {
+                break
+            }
+            seg_poses.push(p)
+            latest_pose.insert(p.slot, p)
+            c_pose += 1
+        }
+
+        while c_ev < event_order.len() {
+            let ev = f.events[event_order[c_ev]]
+            if bc_v8_event_tick(ev) > seg_end {
+                break
+            }
+            seg_events.push(ev)
+            match ev {
+                .Border { dim, .. } => {
+                    latest_border[dim.to_u64()] = .Some(ev)
+                },
+                _ => {},
+            }
+            c_ev += 1
+        }
+
+        while c_proj < proj_order.len() {
+            let pr = f.projectiles[proj_order[c_proj]]
+            if pr.tick > seg_end {
+                break
+            }
+            seg_proj.push(pr)
+            c_proj += 1
+        }
+
+        while c_mob < mob_order.len() {
+            let m = f.mobs[mob_order[c_mob]]
+            if m.tick > seg_end {
+                break
+            }
+            seg_mobs.push(m)
+            if (m.flags & BC_MOB_DEAD) != 0u8 {
+                let _ = active_mobs.remove(m.entity_id)
+            } else {
+                active_mobs.insert(m.entity_id, m)
+            }
+            c_mob += 1
+        }
+
+        let mk_start = c_mk
+        while c_mk < marker_order.len() {
+            if f.markers[marker_order[c_mk]].tick > seg_end {
+                break
+            }
+            c_mk += 1
+        }
+        let mk_count = c_mk - mk_start
+
+        while c_inv < inv_order.len() {
+            let iv = f.inv_deltas[inv_order[c_inv]]
+            if iv.tick > seg_end {
+                break
+            }
+            seg_inv.push(iv)
+            let ik = BcV8InvKey { player_slot: iv.player_slot, inv_slot: iv.inv_slot }
+            if iv.new_item.is_empty() {
+                let _ = cur_inv.remove(ik)
+            } else {
+                cur_inv.insert(ik, iv.new_item)
+            }
+            c_inv += 1
+        }
+
+        while c_hud < hud_order.len() {
+            let h = f.hud_deltas[hud_order[c_hud]]
+            if h.tick > seg_end {
+                break
+            }
+            seg_hud.push(h)
+            if bc_v8_hud_is_default(h.new) {
+                let _ = cur_hud.remove(h.player_slot)
+            } else {
+                cur_hud.insert(h.player_slot, h.new)
+            }
+            c_hud += 1
+        }
+
+        // Per-segment track limit check (includes checkpoint seeds, matching replay_v8.py)
+        if seg_deltas.len() > BC_MAX_DELTAS
+            || seg_poses.len() > BC_MAX_POSES
+            || seg_events.len() > BC_MAX_EVENTS
+            || seg_proj.len() > BC_MAX_PROJECTILES
+            || seg_mobs.len() > BC_MAX_MOBS
+            || mk_count > BC_MAX_MARKERS
+            || seg_inv.len() > BC_MAX_INV_DELTAS
+            || seg_hud.len() > BC_MAX_HUD_DELTAS {
+            fail .InvalidLength
+        }
+
+        let win_buf = std.bytes.Bytes.with_capacity(header_bytes.len() + dict_bytes.len() + 64)
+        win_buf.push_bytes(header_bytes.view_of())
+        bc_write_block_deltas(mut win_buf, seg_deltas.view_of(), ox, oz)
+        bc_write_poses(mut win_buf, seg_poses.view_of(), ox, oz)
+        bc_write_events(mut win_buf, seg_events.view_of())
+        bc_write_projectiles(mut win_buf, seg_proj.view_of(), ox, oz)
+        bc_write_mobs(mut win_buf, seg_mobs.view_of(), ox, oz)
+        bc_v8_write_markers_seeded(mut win_buf, f.markers.view_of(), marker_order.view_of(), mk_start, mk_count)
+        win_buf.push_bytes(dict_bytes.view_of())
+        bc_write_inv_deltas(mut win_buf, seg_inv.view_of())
+        bc_write_hud_deltas(mut win_buf, seg_hud.view_of())
+        bc_push_i64_le(mut win_buf, f.header.seeds[0])
+        bc_push_i64_le(mut win_buf, f.header.seeds[1])
+        bc_push_i64_le(mut win_buf, f.header.seeds[2])
+        let win_raw = std.bytes.Bytes.into_vec(move win_buf)
+
+        let raw_len = win_raw.len()
+        if raw_len == 0 || raw_len > BC_V8_MAX_RAW || raw_len > std.u32.MAX.to_u64() {
+            fail .OutputTooLarge
+        }
+        if raw_len > BC_V8_MAX_TOTAL - total_raw {
+            fail .OutputTooLarge
+        }
+        total_raw += raw_len
+
+        let gz = std.compress.gzip.compress(win_raw.view_of())
+        bc_v8_check_gzip_envelope(gz.view_of(), raw_len)?
+        let gz_len = gz.len()
+        if gz_len > std.u32.MAX.to_u64() || gz_len > BC_V8_MAX_FILE - out.len() {
+            fail .OutputTooLarge
+        }
+        let seg_offset = out.len()
+        let seg_sha = bc_hex_sha256(std.crypto.sha256(gz.view_of()))
+        out.push_bytes(gz.view_of())
+        seg_metas.push(BcV8SegmentMeta {
+            offset: seg_offset,
+            length: gz_len.to_u32(),
+            raw_length: raw_len.to_u32(),
+            start: seg_start,
+            end: seg_end,
+            track: BC_V8_TRACK_PRIMARY,
+            schema: BC_V8_SCHEMA_V7,
+            codec: "gzip",
+            sha256: seg_sha,
+            required: true,
+        })
+
+        seg_start64 = seg_end64 + 1
+    }
+
+    let idx_bytes: Vec<u8> = if opts.include_summaries {
+        let with_sum = bc_v8_build_index_json(
+            f,
+            meta_canon.view_of(),
+            seg_metas.view_of(),
+            event_order.view_of(),
+            marker_order.view_of(),
+            true,
+        )?
+        if with_sum.len() <= BC_V8_MAX_INDEX {
+            with_sum
+        } else {
+            bc_v8_build_index_json(
+                f,
+                meta_canon.view_of(),
+                seg_metas.view_of(),
+                event_order.view_of(),
+                marker_order.view_of(),
+                false,
+            )?
+        }
+    } else {
+        bc_v8_build_index_json(
+            f,
+            meta_canon.view_of(),
+            seg_metas.view_of(),
+            event_order.view_of(),
+            marker_order.view_of(),
+            false,
+        )?
+    }
+    if idx_bytes.is_empty() || idx_bytes.len() > BC_V8_MAX_INDEX {
+        fail .OutputTooLarge
+    }
+    if idx_bytes.len() + BC_V8_FOOTER_BYTES_LEN > BC_V8_MAX_FILE - out.len() {
+        fail .OutputTooLarge
+    }
+    out.push_bytes(idx_bytes.view_of())
+    out.push_u32_le(idx_bytes.len().to_u32())
+    push_magic4(mut out, BC_V8_FOOTER_MAGIC)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `BcReplayFile` into a BCRP v8 archive using `BcV8Options.default()`.
+pub fn bc_encode_v8_default(f: BcReplayFile) -> Vec<u8> fails { ReplayError } {
+    bc_encode_v8(f, BcV8Options.default())?
+}
+
+// ---- Decoding & arena gzip helpers ----
+
+priv fn bc_v8_append_non_seed_rows(mut dst: BcReplayFile, src: BcReplayFile, seg_start: u32) {
+    let i: u64 = 0
+    while i < src.deltas.len() {
+        let d = src.deltas[i]
+        if d.tick >= seg_start {
+            dst.deltas.push(d)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < src.poses.len() {
+        let p = src.poses[j]
+        if p.tick >= seg_start {
+            dst.poses.push(p)
+        }
+        j += 1
+    }
+    let k: u64 = 0
+    while k < src.events.len() {
+        let ev = src.events[k]
+        if bc_v8_event_tick(ev) >= seg_start {
+            dst.events.push(ev)
+        }
+        k += 1
+    }
+    let l: u64 = 0
+    while l < src.projectiles.len() {
+        let pr = src.projectiles[l]
+        if pr.tick >= seg_start {
+            dst.projectiles.push(pr)
+        }
+        l += 1
+    }
+    let m: u64 = 0
+    while m < src.mobs.len() {
+        let mob = src.mobs[m]
+        if mob.tick >= seg_start {
+            dst.mobs.push(mob)
+        }
+        m += 1
+    }
+    let n: u64 = 0
+    while n < src.markers.len() {
+        let mk_tick = src.markers[n].tick
+        if mk_tick >= seg_start {
+            dst.markers.push(BcReplayMarker {
+                tick: mk_tick,
+                kind: src.markers[n].kind.clone(),
+                label: src.markers[n].label.clone(),
+            })
+        }
+        n += 1
+    }
+    let o: u64 = 0
+    while o < src.inv_deltas.len() {
+        let iv = src.inv_deltas[o]
+        if iv.tick >= seg_start {
+            dst.inv_deltas.push(iv)
+        }
+        o += 1
+    }
+    let q: u64 = 0
+    while q < src.hud_deltas.len() {
+        let hd = src.hud_deltas[q]
+        if hd.tick >= seg_start {
+            dst.hud_deltas.push(hd)
+        }
+        q += 1
+    }
+}
+
+/// Validates and decodes a segmented BCRP v8 archive back into a merged `BcReplayFile`,
+/// stripping checkpoint seed rows (`tick < seg.start`) from non-initial segments.
+pub fn bc_decode_v8(data: [u8]) -> BcReplayFile fails { ReplayError } {
+    let info = bc_inspect_v8(data, .None, .None)?
+    let first_idx: u64 = 0
+    while first_idx < info.segments.len() && !info.segments[first_idx].required {
+        first_idx += 1
+    }
+    if first_idx >= info.segments.len() {
+        fail .InvalidLength
+    }
+    let f_off = info.segments[first_idx].offset
+    let f_len = info.segments[first_idx].length.to_u64()
+    let f_raw_len = info.segments[first_idx].raw_length.to_u64()
+    let first_raw = bc_v8_inflate_segment(data[f_off..(f_off + f_len)], f_raw_len)?
+    let merged = bc_decode_raw(first_raw.view_of())?
+
+    let si: u64 = first_idx + 1
+    while si < info.segments.len() {
+        if info.segments[si].required {
+            let off = info.segments[si].offset
+            let len = info.segments[si].length.to_u64()
+            let raw_len = info.segments[si].raw_length.to_u64()
+            let seg_start = info.segments[si].start
+            let raw = bc_v8_inflate_segment(data[off..(off + len)], raw_len)?
+            let win = bc_decode_raw(raw.view_of())?
+            bc_v8_append_non_seed_rows(mut merged, win, seg_start)
+        }
+        si += 1
+    }
+    merged
+}
+
+/// Decodes a BCRP v8 archive, a gzipped BCRP v1..=v7 replay, or a raw BCRP v1..=v7 replay.
+pub fn bc_decode_any(data: [u8]) -> BcReplayFile fails { ReplayError } {
+    if bc_is_v8_magic(data) {
+        bc_decode_v8(data)?
+    } else if bc_v8_is_gzip_header(data) {
+        if data.len() > BC_V8_MAX_FILE {
+            fail .OutputTooLarge
+        }
+        let raw = std.compress.gzip.decompress(data, BC_V8_MAX_RAW) catch {
+            err => { fail .InflateFailed(std.text.show(err)) },
+        }
+        bc_decode_raw(raw.view_of())?
+    } else {
+        bc_decode_raw(data)?
+    }
+}
+
+/// Encodes a `BcArenaSnapshot` to gzipped BCAR v7 bytes alongside the SHA-256 digest
+/// computed over the **uncompressed** BCAR v7 bytes.
+pub fn bc_encode_arena_gzip(a: BcArenaSnapshot) -> (Vec<u8>, [u8; 32]) {
+    let raw = bc_encode_arena_raw(a)
+    let digest = std.crypto.sha256(raw.view_of())
+    let gz = std.compress.gzip.compress(raw.view_of())
+    (gz, digest)
+}
+
+/// Decodes either gzipped or raw uncompressed BCAR v1..=v7 arena bytes.
+pub fn bc_decode_arena_any(data: [u8]) -> BcArenaSnapshot fails { ReplayError } {
+    if bc_v8_is_gzip_header(data) {
+        let raw = std.compress.gzip.decompress(data, BC_V8_MAX_ARENA_INFLATE) catch {
+            err => { fail .InflateFailed(std.text.show(err)) },
+        }
+        bc_decode_arena_raw(raw.view_of())?
+    } else {
+        bc_decode_arena_raw(data)?
+    }
+}

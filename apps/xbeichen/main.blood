@@ -232,6 +232,7 @@ priv fn is_bool_flag(name: str) -> bool {
         || name == "--enable-demo-static"
         || name == "--native-plugins"
         || name == "--profiler"
+        || name == "--replay-flat-staging"
         || name == "--help"
         || name == "-h"
 }
@@ -715,6 +716,10 @@ priv fn apply_cli_overrides(
             let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
             out_cfg.replay_dir = val
             continue(next_i)
+        } else if flag == "--replay-flat-staging" {
+            if inline_val.is_some() { return .Err("flag --replay-flat-staging does not accept a value") }
+            out_cfg.replay_flat_staging = true
+            continue(i + 1u64)
         } else if flag == "--worldgen" {
             let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
             let low = ascii_lower(val)
@@ -868,6 +873,7 @@ fn run_loop(
         let t0 = std.time.Timer.start()
         xb_server.pump_gen(mut srv, gen_pool)
         xb_server.pump_saves(mut srv, save_pool)
+        xb_server.match_record_pump_key(mut srv, srv.config.match_record_pool)
         xb_server.step_tick(mut srv, .Some(0u64))
         poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
         xb_net.FramePool.flush_ready(frames, layer_reactor)
@@ -1186,6 +1192,7 @@ priv fn start_live_or_standby(
 
 priv fn run_with_service_driver(
     relay: xb_http_tls.PostRelay,
+    mr_pool: xb_server.MatchRecordPool,
     svc_relay: xb_http_tls.ServiceRelay,
     move svc_routes: Vec<xb_http_tls.ServiceRoute>,
     peer_key: u64,
@@ -1196,9 +1203,10 @@ priv fn run_with_service_driver(
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
     move nbt_ingress_key: std.crypto.SipKey,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_server.MatchReplayHttp } {
     scope {
         let relay_task = fork { relay.run() }
+        let mr_task = fork { mr_pool.run() }
         let svc_task = fork { svc_relay.run(svc_routes) }
         let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
             start_live_or_standby(
@@ -1212,8 +1220,10 @@ priv fn run_with_service_driver(
             )
         }
         svc_relay.close()
+        mr_pool.close()
         relay.close()
         std.tasks.Task.join_ok(move svc_task)
+        std.tasks.Task.join_ok(move mr_task)
         std.tasks.Task.join_ok(move relay_task)
         rc
     }
@@ -1221,6 +1231,7 @@ priv fn run_with_service_driver(
 
 priv fn run_with_drivers(
     relay: xb_http_tls.PostRelay,
+    mr_pool: xb_server.MatchRecordPool,
     move service_driver: Option<ServiceDriver>,
     peer_key: u64,
     hot_standby_fd: i32,
@@ -1230,11 +1241,12 @@ priv fn run_with_drivers(
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
     move nbt_ingress_key: std.crypto.SipKey,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_server.MatchReplayHttp } {
     match move service_driver {
         .None => {
             scope {
                 let relay_task = fork { relay.run() }
+                let mr_task = fork { mr_pool.run() }
                 let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
                     start_live_or_standby(
                         hot_standby_fd,
@@ -1246,7 +1258,9 @@ priv fn run_with_drivers(
                         move nbt_ingress_key,
                     )
                 }
+                mr_pool.close()
                 relay.close()
+                std.tasks.Task.join_ok(move mr_task)
                 std.tasks.Task.join_ok(move relay_task)
                 rc
             }
@@ -1255,6 +1269,7 @@ priv fn run_with_drivers(
             let ServiceDriver { relay: svc_relay, key: skey, routes: svc_routes } = move sd
             let rc: u8 = run_with_service_driver(
                 relay,
+                mr_pool,
                 svc_relay,
                 move svc_routes,
                 peer_key,
@@ -1322,14 +1337,16 @@ Optional Operations & Profiling:
   --profiler                         Enable zero-alloc tick profiler at startup
   --profiler-port <port>             Bind loopback HTTP /metrics server (0 disables)
   --replay-dir <dir>                 Enable replay recorder using <dir>
+  --replay-flat-staging              Stage native UHC/Bingo replays under replays/<mode>/
   --worldgen <vanilla|flat>          Select worldgen profile (default: vanilla)
 
 Environment:
   BEICHEN_SERVICE_FILE
+  BEICHEN_REPLAY_UPLOAD_FILE
 """
 }
 
-pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_server.MatchReplayHttp } {
     if xb_compat.cli_version(args, "xbeichen") is .Some(line) {
         write_out_str(line)
         return 0u8
@@ -1571,6 +1588,19 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         return 1u8
     }
 
+    let replay_targets: Vec<xb_http_tls.ReplayUploadTarget> = []
+    match move load_replay_upload_config_from_env() {
+        .Disabled => (),
+        .Error { exit_code, message } => {
+            write_err("error: $message")
+            return exit_code
+        },
+        .Loaded { targets } => {
+            replay_targets = move targets
+        },
+    }
+    cfg.replay_upload_targets_count = replay_targets.len()
+
     cfg.http_live = true
     let key = xb_net.new_peer_table()
     cfg.peer_key = key
@@ -1584,6 +1614,23 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         return 1u8
     }
 
+    let mr_cfg = xb_server.MatchRecordWorkerConfig {
+        root_dir: effective_match_replay_root(cfg),
+        upload_targets: move replay_targets,
+        max_inflight_bytes: xb_server.MR_WORKER_MAX_INFLIGHT_BYTES,
+        v8_window_ticks: 1200u32,
+    }
+    let mr_pool = xb_server.MatchRecordPool.new(move mr_cfg)
+    let mr_key = mr_pool.attach()
+    if mr_key == 0u64 {
+        write_err("error: failed to attach match replay worker")
+        xb_server.MatchRecordPool.release(move mr_pool, mr_key)
+        xb_http_tls.PostRelay.release(move relay, rkey)
+        xb_net.drop_peer_table(key)
+        return 1u8
+    }
+    cfg.match_record_pool = mr_key
+
     let service_driver: Option<ServiceDriver> = match move svc_routes_opt {
         .None => .None,
         .Some(svc_routes) => {
@@ -1592,6 +1639,7 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
             if skey == 0u64 {
                 write_err("error: failed to attach service relay")
                 xb_http_tls.ServiceRelay.release(move svc_relay, skey)
+                xb_server.MatchRecordPool.release(move mr_pool, mr_key)
                 xb_http_tls.PostRelay.release(move relay, rkey)
                 xb_net.drop_peer_table(key)
                 return 1u8
@@ -1608,6 +1656,7 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
 
     let exit_code: u8 = run_with_drivers(
         relay,
+        mr_pool,
         move service_driver,
         key,
         parsed.hot_standby_fd,
@@ -1618,6 +1667,7 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         move vdata,
         move nbt_ingress_key,
     )
+    xb_server.MatchRecordPool.release(move mr_pool, mr_key)
     xb_http_tls.PostRelay.release(move relay, rkey)
     xb_net.drop_peer_table(key)
     exit_code
@@ -1631,7 +1681,7 @@ pub fn main() -> u8 {
                     provide { xb_plugins.HotLoader.Native, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
                         provide { xb_native_host.NativeDl } {
                             provide { xb_http_tls.Native } {
-                                provide { std.tasks.PoolTasks } {
+                                provide { xb_server.MatchReplayHttp.Live, std.tasks.PoolTasks } {
                                     let args = std.os.args()
                                     run_server(args.view_of())
                                 }

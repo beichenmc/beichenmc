@@ -1,0 +1,1057 @@
+/// Comprehensive unit tests and reusable deterministic fixtures for BCRP v8
+/// segmented archives, strict validation, victory verification, and BCAR v1..=v7.
+namespace xb_replay
+
+priv fn bc_v8_test_clone_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+priv fn bc_v8_test_replace_str(src: [u8], needle: [u8], repl: [u8]) -> Option<Vec<u8>> {
+    if needle.is_empty() || src.len() < needle.len() {
+        return .None
+    }
+    let limit = src.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if src[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            let out: Vec<u8> = Vec.with_capacity(src.len() - needle.len() + repl.len())
+            let k: u64 = 0
+            while k < i {
+                out.push(src[k])
+                k += 1
+            }
+            let r: u64 = 0
+            while r < repl.len() {
+                out.push(repl[r])
+                r += 1
+            }
+            let t: u64 = i + needle.len()
+            while t < src.len() {
+                out.push(src[t])
+                t += 1
+            }
+            return .Some(out)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bc_v8_test_repack_index(archive: [u8], new_index: [u8]) -> Vec<u8> {
+    let size = archive.len()
+    let len_pos: u64 = size - 8
+    let old_idx_len = (archive[len_pos].to_u64())
+        | (archive[len_pos + 1].to_u64() << 8)
+        | (archive[len_pos + 2].to_u64() << 16)
+        | (archive[len_pos + 3].to_u64() << 24)
+    let index_at = size - 8 - old_idx_len
+    let out = std.bytes.Bytes.with_capacity(index_at + new_index.len() + 8)
+    out.push_bytes(archive[0..index_at])
+    out.push_bytes(new_index)
+    out.push_u32_le(new_index.len().to_u32())
+    push_magic4(mut out, BC_V8_FOOTER_MAGIC)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bc_v8_test_index_slice(archive: [u8]) -> [u8] {
+    let size = archive.len()
+    let len_pos: u64 = size - 8
+    let idx_len = (archive[len_pos].to_u64())
+        | (archive[len_pos + 1].to_u64() << 8)
+        | (archive[len_pos + 2].to_u64() << 16)
+        | (archive[len_pos + 3].to_u64() << 24)
+    let index_at = size - 8 - idx_len
+    archive[index_at..(size - 8)]
+}
+
+priv fn bc_v8_test_rewrite_with_replaced_index(
+    archive: [u8],
+    needle_str: str,
+    repl_str: str,
+) -> Vec<u8> {
+    let idx = bc_v8_test_index_slice(archive)
+    let needle = std.bytes.of_str(needle_str)
+    let repl = std.bytes.of_str(repl_str)
+    let .Some(new_idx) = bc_v8_test_replace_str(idx, needle.view_of(), repl.view_of()) else {
+        assert false
+        return []
+    }
+    bc_v8_test_repack_index(archive, new_idx.view_of())
+}
+
+priv fn bc_v8_test_build_custom_archive(
+    seg_raws: [Vec<u8>],
+    seg_starts: [u32],
+    seg_ends: [u32],
+    run_id: str,
+    mode: str,
+    duration_ticks: u32,
+    roster_count: u16,
+    arena_hex: str,
+    meta_json_in_index: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_magic4(mut out, BC_REPLAY_MAGIC)
+    out.push_u16_le(BC_ARCHIVE_VERSION)
+    let idx = std.bytes.Bytes.new()
+    idx.push_str("{\"version\":8,\"run_id\":")
+    bc_v8_push_json_escaped_str(mut idx, run_id)
+    idx.push_str(",\"mode\":")
+    bc_v8_push_json_escaped_str(mut idx, mode)
+    idx.push_str(",\"duration_ticks\":")
+    idx.push_u64(duration_ticks.to_u64())
+    idx.push_str(",\"roster_count\":")
+    idx.push_u64(roster_count.to_u64())
+    idx.push_str(",\"arena_sha256\":")
+    bc_v8_push_json_escaped_str(mut idx, arena_hex)
+    idx.push_str(",\"meta\":")
+    idx.push_str(meta_json_in_index)
+    idx.push_str(",\"segments\":[")
+    let i: u64 = 0
+    while i < seg_raws.len() {
+        if i > 0 {
+            idx.push_byte(0x2Cu8)
+        }
+        let gz = std.compress.gzip.compress(seg_raws[i].view_of())
+        let off = out.len()
+        let sha = bc_hex_sha256(std.crypto.sha256(gz.view_of()))
+        out.push_bytes(gz.view_of())
+        idx.push_str("{\"offset\":")
+        idx.push_u64(off)
+        idx.push_str(",\"length\":")
+        idx.push_u64(gz.len())
+        idx.push_str(",\"raw_length\":")
+        idx.push_u64(seg_raws[i].len())
+        idx.push_str(",\"start\":")
+        idx.push_u64(seg_starts[i].to_u64())
+        idx.push_str(",\"end\":")
+        idx.push_u64(seg_ends[i].to_u64())
+        idx.push_str(",\"track\":1,\"schema\":1,\"codec\":\"gzip\",\"sha256\":")
+        bc_v8_push_json_escaped_str(mut idx, sha)
+        idx.push_str(",\"required\":true}")
+        i += 1
+    }
+    idx.push_str("]}")
+    let idx_vec = std.bytes.Bytes.into_vec(move idx)
+    out.push_bytes(idx_vec.view_of())
+    out.push_u32_le(idx_vec.len().to_u32())
+    push_magic4(mut out, BC_V8_FOOTER_MAGIC)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bc_v8_test_make_arena() -> BcArenaSnapshot {
+    let snap = BcArenaSnapshot.new()
+    snap.mc_data_version = 4671
+    snap.origin_x = 0
+    snap.origin_z = 0
+    snap.min_cx = -2
+    snap.max_cx = 2
+    snap.min_cz = -2
+    snap.max_cz = 2
+
+    let dims: [u8; 4] = [BC_DIM_OVERWORLD, BC_DIM_NETHER, BC_DIM_END, BC_DIM_LOBBY]
+    let counts: [u64; 6] = [1, 2, 4, 16, 256, 257]
+    let di: u64 = 0
+    while di < 4 {
+        let secs: Vec<BcArenaSection> = []
+        let wi: u64 = 0
+        while wi < 6 {
+            let vox = bc_test_pattern_voxels(counts[wi])
+            let sy = (wi.to_i32() - 1).to_i8()
+            if BcArenaSection.from_voxels(sy, vox.view_of()) is .Some(sec) {
+                secs.push(move sec)
+            }
+            wi += 1
+        }
+        snap.chunks.push(BcArenaChunk {
+            dim: dims[di],
+            cx: di.to_i32() - 1,
+            cz: di.to_i32() - 2,
+            biomes_4x4: bc_test_biomes((di * 16).to_u16()),
+            sections: secs,
+        })
+        di += 1
+    }
+    snap
+}
+
+/// Reusable deterministic fixture: seed-only UHC victory replay spanning all 8 tracks
+/// and all 4 dimensions (`0..=35`, ideal for `window_ticks: 10` -> 4 segments).
+pub fn bc_fixture_seed_only_uhc() -> BcReplayFile {
+    let f = BcReplayFile.new()
+    f.header.mc_data_version = 4671
+    f.header.round_id = "uhc-1735000000000-12345678"
+    f.header.mode = "uhc"
+    f.header.started_at_ms = 1_735_000_000_000
+    f.header.duration_ticks = 35
+    f.header.origin_x = 0
+    f.header.origin_z = 0
+    f.header.half_size = 1250
+    f.header.arena_sha256 = [0u8; 32]
+    f.header.seeds = [1234567890123i64, -9876543210987i64, 4242424242i64]
+    f.header.roster.push(BcRosterEntry {
+        slot: 0,
+        uuid: bc_test_uuid(0x11u8),
+        name: "Alice",
+        team_color_rgb: 0x00FF5555,
+    })
+    f.header.roster.push(BcRosterEntry {
+        slot: 1,
+        uuid: bc_test_uuid(0x22u8),
+        name: "Bob",
+        team_color_rgb: 0x0055AAFF,
+    })
+    f.meta_json = "{\"kind\":\"uhc\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\",\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"winner_members\":[\"Alice\"],\"winner_color\":\"#ff5555\",\"team_mode\":\"FFA\",\"players\":2,\"kills\":1,\"elapsed_ms\":1750,\"scenarios\":[\"CutClean\"]}"
+
+    // Track 0: block deltas (includes net-cancelled edit in seg 0)
+    f.deltas.push(BcBlockDelta { tick: 0, dim: BC_DIM_OVERWORLD, x: 0, y: 64, z: 0, old_state: 1, new_state: 9 })
+    f.deltas.push(BcBlockDelta { tick: 3, dim: BC_DIM_OVERWORLD, x: 5, y: 65, z: 5, old_state: 10, new_state: 20 })
+    f.deltas.push(BcBlockDelta { tick: 5, dim: BC_DIM_NETHER, x: -4, y: 70, z: 8, old_state: 2, new_state: 15 })
+    f.deltas.push(BcBlockDelta { tick: 6, dim: BC_DIM_OVERWORLD, x: 5, y: 65, z: 5, old_state: 20, new_state: 10 })
+    f.deltas.push(BcBlockDelta { tick: 15, dim: BC_DIM_END, x: 12, y: 60, z: -9, old_state: 0, new_state: 33 })
+    f.deltas.push(BcBlockDelta { tick: 22, dim: BC_DIM_LOBBY, x: 1, y: 100, z: 1, old_state: 4, new_state: 7 })
+    f.deltas.push(BcBlockDelta { tick: 31, dim: BC_DIM_OVERWORLD, x: 0, y: 64, z: 0, old_state: 9, new_state: 12 })
+
+    // Track 1: player poses across all 4 segments
+    f.poses.push(BcPoseSample {
+        tick: 0, slot: 0, x: 0.5f32, y: 64.0f32, z: 0.5f32,
+        yaw: 0.0f32, pitch: 0.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_ON_GROUND, BC_DIM_OVERWORLD),
+        hp_half: 20, absorption: 0, held_item: 10, off_hand: 0, armor: [1, 2, 3, 4],
+    })
+    f.poses.push(BcPoseSample {
+        tick: 4, slot: 1, x: -12.0f32, y: 70.0f32, z: 8.0f32,
+        yaw: 90.0f32, pitch: -15.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_SPRINTING, BC_DIM_NETHER),
+        hp_half: 20, absorption: 4, held_item: 20, off_hand: 5, armor: [5, 6, 7, 8],
+    })
+    f.poses.push(BcPoseSample {
+        tick: 12, slot: 0, x: 3.5f32, y: 64.5f32, z: 1.0f32,
+        yaw: 45.0f32, pitch: 10.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_SWINGING, BC_DIM_OVERWORLD),
+        hp_half: 18, absorption: 0, held_item: 10, off_hand: 0, armor: [1, 2, 3, 4],
+    })
+    f.poses.push(BcPoseSample {
+        tick: 25, slot: 1, x: -10.5f32, y: 68.0f32, z: 7.5f32,
+        yaw: 180.0f32, pitch: 0.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_HURT, BC_DIM_END),
+        hp_half: 8, absorption: 0, held_item: 20, off_hand: 5, armor: [5, 6, 7, 8],
+    })
+    f.poses.push(BcPoseSample {
+        tick: 34, slot: 0, x: 1.0f32, y: 64.0f32, z: -2.0f32,
+        yaw: 270.0f32, pitch: -5.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_ON_GROUND, BC_DIM_LOBBY),
+        hp_half: 18, absorption: 0, held_item: 11, off_hand: 0, armor: [1, 2, 3, 4],
+    })
+
+    // Track 2: events (borders, damage w/ player and null attacker, death w/ killer and null killer, swing)
+    f.events.push(.Border { tick: 0, dim: BC_DIM_OVERWORLD, center_x: 0.0f32, center_z: 0.0f32, size: 2500.0f32 })
+    f.events.push(.Border { tick: 8, dim: BC_DIM_NETHER, center_x: 0.0f32, center_z: 0.0f32, size: 500.0f32 })
+    f.events.push(.Swing { tick: 10, slot: 0, offhand: false })
+    f.events.push(.Damage { tick: 11, victim: 1, attacker: 0, amount_tenths: 65, is_crit: true, blocked: false })
+    f.events.push(.Damage { tick: 14, victim: 0, attacker: 65535u16, amount_tenths: 20, is_crit: false, blocked: false })
+    f.events.push(.Death { tick: 18, victim: 1, killer: 65535u16, dim: BC_DIM_END, x: 12.5f32, y: 60.0f32, z: -8.5f32 })
+    f.events.push(.Border { tick: 21, dim: BC_DIM_OVERWORLD, center_x: 10.0f32, center_z: -5.0f32, size: 400.0f32 })
+    f.events.push(.Death { tick: 32, victim: 1, killer: 0, dim: BC_DIM_NETHER, x: -4.0f32, y: 71.0f32, z: 8.5f32 })
+
+    // Track 3: projectiles
+    f.projectiles.push(BcProjectileSample {
+        tick: 6, entity_id: 300, kind: BC_PROJ_ARROW, dim: BC_DIM_OVERWORLD,
+        x: 1.0f32, y: 65.5f32, z: 2.0f32, yaw: 30.0f32, pitch: -10.0f32,
+    })
+    f.projectiles.push(BcProjectileSample {
+        tick: 13, entity_id: 301, kind: BC_PROJ_ENDER_PEARL, dim: BC_DIM_END,
+        x: 10.0f32, y: 63.0f32, z: -4.0f32, yaw: 120.0f32, pitch: 5.0f32,
+    })
+    f.projectiles.push(BcProjectileSample {
+        tick: 28, entity_id: 301, kind: BC_PROJ_ENDER_PEARL, dim: BC_DIM_END,
+        x: 12.0f32, y: 61.0f32, z: -6.0f32, yaw: 120.0f32, pitch: 12.0f32,
+    })
+
+    // Track 4: mobs (900 alive across windows, 901 dies before seg 1, 902 spawns in seg 2)
+    f.mobs.push(BcMobSample {
+        tick: 2, entity_id: 900, kind: 50, dim: BC_DIM_OVERWORLD,
+        x: 8.0f32, y: 64.0f32, z: 3.0f32, yaw: 45.0f32, hp_half: 20, max_hp_half: 20, flags: 0u8,
+    })
+    f.mobs.push(BcMobSample {
+        tick: 4, entity_id: 901, kind: 51, dim: BC_DIM_NETHER,
+        x: -2.0f32, y: 70.0f32, z: 6.0f32, yaw: 0.0f32, hp_half: 16, max_hp_half: 20, flags: BC_MOB_ON_FIRE,
+    })
+    f.mobs.push(BcMobSample {
+        tick: 8, entity_id: 901, kind: 51, dim: BC_DIM_NETHER,
+        x: -2.0f32, y: 70.0f32, z: 6.0f32, yaw: 0.0f32, hp_half: 0, max_hp_half: 20, flags: BC_MOB_DEAD,
+    })
+    f.mobs.push(BcMobSample {
+        tick: 11, entity_id: 900, kind: 50, dim: BC_DIM_OVERWORLD,
+        x: 9.5f32, y: 64.0f32, z: 3.5f32, yaw: 90.0f32, hp_half: 14, max_hp_half: 20, flags: BC_MOB_HURT,
+    })
+    f.mobs.push(BcMobSample {
+        tick: 23, entity_id: 902, kind: 52, dim: BC_DIM_END,
+        x: 15.0f32, y: 60.0f32, z: -11.0f32, yaw: 180.0f32, hp_half: 40, max_hp_half: 40, flags: BC_MOB_BABY,
+    })
+
+    // Track 5: markers
+    f.markers.push(BcReplayMarker { tick: 0, kind: "start", label: "Match Start" })
+    f.markers.push(BcReplayMarker { tick: 12, kind: "phase", label: "PvP Enabled" })
+    f.markers.push(BcReplayMarker { tick: 32, kind: "end", label: "Victory: Alice" })
+
+    // Item metadata + Track 6: inv deltas (inv slot 5 set then cleared before seg 1)
+    f.item_meta.push(BcItemMetaEntry {
+        custom_name: "Valor Blade",
+        detail: "Sharpness II",
+        flags: BC_ITEM_META_GLINT,
+    })
+    f.inv_deltas.push(BcInvDelta {
+        tick: 2, player_slot: 0, inv_slot: 36,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 310, count: 1, meta_id: 1 },
+    })
+    f.inv_deltas.push(BcInvDelta {
+        tick: 4, player_slot: 0, inv_slot: 5,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 260, count: 3, meta_id: 0 },
+    })
+    f.inv_deltas.push(BcInvDelta {
+        tick: 7, player_slot: 0, inv_slot: 5,
+        old_item: BcItemSlot { item_id: 260, count: 3, meta_id: 0 },
+        new_item: BcItemSlot.empty(),
+    })
+    f.inv_deltas.push(BcInvDelta {
+        tick: 24, player_slot: 1, inv_slot: 40,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 442, count: 1, meta_id: 0 },
+    })
+
+    // Track 7: HUD deltas (slot 1 changed then reset to default before seg 1)
+    f.hud_deltas.push(BcHudDelta {
+        tick: 3, player_slot: 0,
+        old: BcHudState.default(),
+        new: BcHudState { selected_hotbar: 2, food: 19, xp_level: 5 },
+    })
+    f.hud_deltas.push(BcHudDelta {
+        tick: 6, player_slot: 1,
+        old: BcHudState.default(),
+        new: BcHudState { selected_hotbar: 7, food: 12, xp_level: 9 },
+    })
+    f.hud_deltas.push(BcHudDelta {
+        tick: 8, player_slot: 1,
+        old: BcHudState { selected_hotbar: 7, food: 12, xp_level: 9 },
+        new: BcHudState.default(),
+    })
+    f.hud_deltas.push(BcHudDelta {
+        tick: 26, player_slot: 0,
+        old: BcHudState { selected_hotbar: 2, food: 19, xp_level: 5 },
+        new: BcHudState { selected_hotbar: 0, food: 16, xp_level: 12 },
+    })
+
+    f
+}
+
+/// Reusable deterministic fixture: arena-backed PvE replay with embedded multi-dim
+/// BCAR v7 snapshot and matching uncompressed SHA-256 digest.
+pub fn bc_fixture_arena_backed_pve() -> (BcReplayFile, BcArenaSnapshot) {
+    let arena_for_hash = bc_v8_test_make_arena()
+    let (_, arena_digest) = bc_encode_arena_gzip(arena_for_hash)
+    let arena_ret = bc_v8_test_make_arena()
+    let arena_emb = bc_v8_test_make_arena()
+
+    let f = BcReplayFile.new()
+    f.header.mc_data_version = 4671
+    f.header.round_id = "pve-1735000001000-abcdef01"
+    f.header.mode = "pve"
+    f.header.started_at_ms = 1_735_000_001_000
+    f.header.duration_ticks = 25
+    f.header.origin_x = 0
+    f.header.origin_z = 0
+    f.header.half_size = 64
+    f.header.arena_sha256 = arena_digest
+    f.header.seeds = [0i64, 0i64, 0i64]
+    f.header.roster.push(BcRosterEntry {
+        slot: 0,
+        uuid: bc_test_uuid(0x33u8),
+        name: "Runner",
+        team_color_rgb: 0x0055FF55,
+    })
+    f.meta_json = "{\"kind\":\"pve\",\"structure_id\":\"bastion_01\",\"won\":false,\"result\":\"loss\"}"
+    f.embedded_arena = .Some(move arena_emb)
+    f.deltas.push(BcBlockDelta { tick: 2, dim: BC_DIM_NETHER, x: 4, y: 32, z: -3, old_state: 1, new_state: 0 })
+    f.poses.push(BcPoseSample {
+        tick: 0, slot: 0, x: 0.0f32, y: 32.0f32, z: 0.0f32,
+        yaw: 0.0f32, pitch: 0.0f32,
+        flags: bc_pose_with_dim(BC_POSE_ALIVE | BC_POSE_ON_GROUND, BC_DIM_NETHER),
+        hp_half: 20, absorption: 0, held_item: 0, off_hand: 0, armor: [0, 0, 0, 0],
+    })
+    f.events.push(.Damage { tick: 12, victim: 0, attacker: 65535u16, amount_tenths: 40, is_crit: false, blocked: false })
+    f.mobs.push(BcMobSample {
+        tick: 5, entity_id: 700, kind: 80, dim: BC_DIM_NETHER,
+        x: 3.0f32, y: 32.0f32, z: -2.0f32, yaw: 180.0f32, hp_half: 30, max_hp_half: 30, flags: 0u8,
+    })
+    f.markers.push(BcReplayMarker { tick: 0, kind: "spawn", label: "Arena Ready" })
+    f.markers.push(BcReplayMarker { tick: 25, kind: "finish", label: "End" })
+    (f, arena_ret)
+}
+
+test "bc_v8_hex_sha256_and_magic_helpers" {
+    let zero: [u8; 32] = [0u8; 32]
+    assert bc_is_zero_sha256(zero)
+    let zhex = bc_hex_sha256(zero)
+    assert zhex.len() == 64
+    let .Some(parsed_z) = bc_parse_hex_sha256(zhex) else { assert false; return }
+    assert bc_is_zero_sha256(parsed_z)
+
+    let h = bc_test_hash32(0x0Au8)
+    assert !bc_is_zero_sha256(h)
+    let hex = bc_hex_sha256(h)
+    let .Some(parsed) = bc_parse_hex_sha256(hex) else { assert false; return }
+    assert bc_test_hash_eq(parsed, h)
+
+    // Reject uppercase, short, and non-hex strings
+    assert bc_parse_hex_sha256("000000000000000000000000000000000000000000000000000000000000000A").is_none()
+    assert bc_parse_hex_sha256("0000").is_none()
+    assert bc_parse_hex_sha256("zzzz000000000000000000000000000000000000000000000000000000000000").is_none()
+
+    let m8: Vec<u8> = [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x08u8, 0x00u8]
+    let m7: Vec<u8> = [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x07u8, 0x00u8]
+    let mshort: Vec<u8> = [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x08u8]
+    assert bc_is_v8_magic(m8.view_of())
+    assert !bc_is_v8_magic(m7.view_of())
+    assert !bc_is_v8_magic(mshort.view_of())
+}
+
+test "bc_v8_verified_win_cases" {
+    let good = "{\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}"
+    assert bc_verified_win(good, 300u32)
+    assert bc_verified_win(good, 1u32)
+    assert !bc_verified_win(good, 0u32)
+    assert !bc_verified_win("", 300u32)
+    assert !bc_verified_win("{\"won\":1,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}", 300u32)
+    assert !bc_verified_win("{\"won\":\"true\",\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"result\":\"loss\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"result\":\"won\",\"winner\":\"   \",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"00000000-0000-0000-0000-000000000000\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789ABC\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678123442348234123456789abc\"}", 300u32)
+    assert !bc_verified_win("{\"won\":true,\"won\":true,\"result\":\"won\",\"winner\":\"Alice\",\"game_id\":\"12345678-1234-4234-8234-123456789abc\"}", 300u32)
+}
+
+test "bc_v8_multi_segment_seed_only_roundtrip_and_checkpoints" {
+    let f = bc_fixture_seed_only_uhc()
+    let opts = BcV8Options { window_ticks: 10u32, include_summaries: true }
+    let archive = bc_encode_v8(f, opts)?
+    let av = archive.view_of()
+    assert bc_is_v8_magic(av)
+
+    // bc_decode_raw MUST reject v8 with .UnsupportedVersion(8)
+    let raw_res = try { bc_decode_raw(av)? }
+    match raw_res {
+        .Err(.UnsupportedVersion(8u16)) => {},
+        _ => { assert false },
+    }
+
+    let info = bc_inspect_v8(av, .Some("uhc-1735000000000-12345678"), .Some("uhc"))?
+    assert info.version == 8u16
+    assert info.duration_ticks == 35u32
+    assert info.roster_count == 2u16
+    assert info.arena_sha256 == bc_hex_sha256([0u8; 32])
+    assert info.seeds[0] == 1234567890123i64
+    assert info.seeds[1] == -9876543210987i64
+    assert info.seeds[2] == 4242424242i64
+    assert bc_verified_win(info.meta_json, info.duration_ticks)
+    assert info.segments.len() == 4
+    assert info.segments[0].start == 0u32 && info.segments[0].end == 9u32
+    assert info.segments[1].start == 10u32 && info.segments[1].end == 19u32
+    assert info.segments[2].start == 20u32 && info.segments[2].end == 29u32
+    assert info.segments[3].start == 30u32 && info.segments[3].end == 35u32
+
+    // Verify summary arrays in index JSON (null killer/attacker and float damage)
+    let idx_str = std.text.from_utf8_slice(bc_v8_test_index_slice(av)) catch { std.Malformed { .. } => "" }
+    assert idx_str.contains("\"markers\":[")
+    assert idx_str.contains("\"deaths\":[")
+    assert idx_str.contains("\"killer\":null")
+    assert idx_str.contains("\"hits\":[")
+    assert idx_str.contains("\"attacker\":null")
+    assert idx_str.contains("\"damage\":6.5")
+    assert idx_str.contains("\"damage\":2.0")
+
+    // Inspect segment 1 raw window to verify checkpoint seed rows exist and cancelled/dead entries are omitted
+    let seg1_off = info.segments[1].offset
+    let seg1_len = info.segments[1].length.to_u64()
+    let seg1_raw = bc_v8_inflate_segment(av[seg1_off..(seg1_off + seg1_len)], info.segments[1].raw_length.to_u64())?
+    let seg1 = bc_decode_raw(seg1_raw.view_of())?
+    // Seeded deltas at tick 9: (0,64,0) and (-4,70,8); cancelled (5,65,5) MUST be omitted
+    let s1_seed_deltas: u64 = 0
+    let s1i: u64 = 0
+    while s1i < seg1.deltas.len() {
+        if seg1.deltas[s1i].tick < 10u32 {
+            assert seg1.deltas[s1i].tick == 9u32
+            assert !(seg1.deltas[s1i].x == 5 && seg1.deltas[s1i].z == 5)
+            s1_seed_deltas += 1
+        }
+        s1i += 1
+    }
+    assert s1_seed_deltas == 2
+    // Seeded mobs at tick 9: only alive mob 900 (dead mob 901 omitted)
+    let s1_seed_mobs: u64 = 0
+    let m1i: u64 = 0
+    while m1i < seg1.mobs.len() {
+        if seg1.mobs[m1i].tick < 10u32 {
+            assert seg1.mobs[m1i].entity_id == 900u32
+            s1_seed_mobs += 1
+        }
+        m1i += 1
+    }
+    assert s1_seed_mobs == 1
+    // Seeded inv at tick 9: only slot 0 inv 36 (cleared inv 5 omitted)
+    let s1_seed_inv: u64 = 0
+    let iv1i: u64 = 0
+    while iv1i < seg1.inv_deltas.len() {
+        if seg1.inv_deltas[iv1i].tick < 10u32 {
+            assert seg1.inv_deltas[iv1i].player_slot == 0u16 && seg1.inv_deltas[iv1i].inv_slot == 36u8
+            assert seg1.inv_deltas[iv1i].old_item.is_empty()
+            s1_seed_inv += 1
+        }
+        iv1i += 1
+    }
+    assert s1_seed_inv == 1
+    // Seeded hud at tick 9: only slot 0 (reset slot 1 omitted)
+    let s1_seed_hud: u64 = 0
+    let h1i: u64 = 0
+    while h1i < seg1.hud_deltas.len() {
+        if seg1.hud_deltas[h1i].tick < 10u32 {
+            assert seg1.hud_deltas[h1i].player_slot == 0u16
+            assert seg1.hud_deltas[h1i].new.food == 19u8
+            s1_seed_hud += 1
+        }
+        h1i += 1
+    }
+    assert s1_seed_hud == 1
+
+    // Full decode strips checkpoint seeds across all 8 tracks for exact roundtrip
+    let dec = bc_decode_v8(av)?
+    assert dec.deltas.len() == f.deltas.len()
+    assert dec.poses.len() == f.poses.len()
+    assert dec.events.len() == f.events.len()
+    assert dec.projectiles.len() == f.projectiles.len()
+    assert dec.mobs.len() == f.mobs.len()
+    assert dec.markers.len() == f.markers.len()
+    assert dec.item_meta.len() == f.item_meta.len()
+    assert dec.inv_deltas.len() == f.inv_deltas.len()
+    assert dec.hud_deltas.len() == f.hud_deltas.len()
+    assert dec.deltas[6].tick == 31u32 && dec.deltas[6].new_state == 12u16
+    assert dec.markers[2].tick == 32u32 && dec.markers[2].label == "Victory: Alice"
+    assert dec.inv_deltas[3].tick == 24u32 && dec.inv_deltas[3].inv_slot == 40u8
+    assert dec.hud_deltas[3].tick == 26u32 && dec.hud_deltas[3].new.xp_level == 12u16
+
+    // bc_decode_any also handles v8 identically
+    let dec_any = bc_decode_any(av)?
+    assert dec_any.deltas.len() == f.deltas.len()
+    assert dec_any.events.len() == f.events.len()
+}
+
+test "bc_v8_zero_duration_empty_meta_unsorted_and_auto_widen" {
+    let f0 = BcReplayFile.new()
+    f0.header.round_id = "zero-dur"
+    f0.header.mode = "uhc"
+    f0.header.duration_ticks = 0u32
+    f0.markers.push(BcReplayMarker { tick: 0u32, kind: "only", label: "Tick 0" })
+    let opts_nosum = BcV8Options { window_ticks: 1200u32, include_summaries: false }
+    let a0 = bc_encode_v8(f0, opts_nosum)?
+    let i0 = bc_inspect_v8(a0.view_of(), .Some("zero-dur"), .Some("uhc"))?
+    assert i0.segments.len() == 1
+    assert i0.segments[0].start == 0u32 && i0.segments[0].end == 0u32
+    assert i0.meta_json == ""
+    let idx0 = std.text.from_utf8_slice(bc_v8_test_index_slice(a0.view_of())) catch { std.Malformed { .. } => "" }
+    assert idx0.contains("\"meta\":{}")
+    assert !idx0.contains("\"markers\":")
+    let d0 = bc_decode_v8(a0.view_of())?
+    assert d0.markers.len() == 1 && d0.markers[0].label == "Tick 0"
+
+    // Unsorted deltas & events get stably sorted before encoding
+    let fu = BcReplayFile.new()
+    fu.header.round_id = "unsorted-1"
+    fu.header.mode = "pve"
+    fu.header.duration_ticks = 20u32
+    fu.deltas.push(BcBlockDelta { tick: 15, dim: 0, x: 1, y: 1, z: 1, old_state: 0, new_state: 2 })
+    fu.deltas.push(BcBlockDelta { tick: 3, dim: 0, x: 2, y: 2, z: 2, old_state: 0, new_state: 5 })
+    fu.events.push(.Swing { tick: 18, slot: 0, offhand: true })
+    fu.events.push(.Swing { tick: 2, slot: 0, offhand: false })
+    let au = bc_encode_v8(fu, BcV8Options { window_ticks: 10u32, include_summaries: true })?
+    let du = bc_decode_v8(au.view_of())?
+    assert du.deltas[0].tick == 3u32 && du.deltas[1].tick == 15u32
+
+    // Auto-widen window_ticks so segment count stays <= 4096
+    let fw = BcReplayFile.new()
+    fw.header.round_id = "widen-1"
+    fw.header.mode = "uhc"
+    fw.header.duration_ticks = 5000u32
+    let aw = bc_encode_v8(fw, BcV8Options { window_ticks: 1u32, include_summaries: false })?
+    let iw = bc_inspect_v8(aw.view_of(), .Some("widen-1"), .Some("uhc"))?
+    assert iw.segments.len() <= BC_V8_MAX_SEGMENTS
+}
+
+test "bc_v8_arena_backed_pve_and_gzip_sha256" {
+    let (f, arena) = bc_fixture_arena_backed_pve()
+    let raw_arena = bc_encode_arena_raw(arena)
+    let expected_sha = std.crypto.sha256(raw_arena.view_of())
+    let (gz_arena, got_sha) = bc_encode_arena_gzip(arena)
+    assert bc_test_hash_eq(got_sha, expected_sha)
+    assert bc_test_hash_eq(f.header.arena_sha256, expected_sha)
+
+    let dec_gz = bc_decode_arena_any(gz_arena.view_of())?
+    assert dec_gz.chunks.len() == 4
+    let dec_raw = bc_decode_arena_any(raw_arena.view_of())?
+    assert dec_raw.chunks.len() == 4
+
+    let archive = bc_encode_v8_default(f)?
+    let info = bc_inspect_v8(archive.view_of(), .Some("pve-1735000001000-abcdef01"), .Some("pve"))?
+    assert info.arena_sha256 == bc_hex_sha256(expected_sha)
+    let dec = bc_decode_v8(archive.view_of())?
+    assert dec.embedded_arena.is_some()
+    if dec.embedded_arena is .Some(ea) {
+        assert ea.chunks.len() == 4
+    }
+
+    // bc_decode_any handles raw v7 and gzipped v7 as well
+    let raw_v7 = bc_encode_raw(f)
+    let gz_v7 = std.compress.gzip.compress(raw_v7.view_of())
+    let d_raw7 = bc_decode_any(raw_v7.view_of())?
+    let d_gz7 = bc_decode_any(gz_v7.view_of())?
+    assert d_raw7.header.round_id == "pve-1735000001000-abcdef01"
+    assert d_gz7.header.round_id == "pve-1735000001000-abcdef01"
+}
+
+test "bc_v8_inspect_rejections" {
+    let f = bc_fixture_seed_only_uhc()
+    let archive = bc_encode_v8(f, BcV8Options { window_ticks: 10u32, include_summaries: true })?
+    let av = archive.view_of()
+
+    // Bad magic, bad footer, truncated index, zero index len
+    let bad_m = bc_test_flip(av, 0, 1u8)
+    let r_bad_m = try { bc_inspect_v8(bad_m.view_of(), .None, .None)? }
+    assert r_bad_m.is_err()
+    let bad_f = bc_test_flip(av, av.len() - 1, 1u8)
+    let r_bad_f = try { bc_inspect_v8(bad_f.view_of(), .None, .None)? }
+    assert r_bad_f.is_err()
+    let trunc_a = bc_test_prefix(av, av.len() - 3)
+    let r_trunc = try { bc_inspect_v8(trunc_a.view_of(), .None, .None)? }
+    assert r_trunc.is_err()
+    let empty_idx: Vec<u8> = []
+    let zero_idx = bc_v8_test_repack_index(av, empty_idx.view_of())
+    let r_zero_idx = try { bc_inspect_v8(zero_idx.view_of(), .None, .None)? }
+    assert r_zero_idx.is_err()
+
+    // Wrong expected_run / expected_mode
+    let r_bad_run = try { bc_inspect_v8(av, .Some("wrong-run"), .None)? }
+    assert r_bad_run.is_err()
+    let r_bad_mode = try { bc_inspect_v8(av, .None, .Some("pve"))? }
+    assert r_bad_mode.is_err()
+
+    // Duplicate JSON key (plain and \u-escaped)
+    let dup_idx = bc_v8_test_rewrite_with_replaced_index(av, "\"version\":8", "\"version\":8,\"version\":8")
+    let r_dup = try { bc_inspect_v8(dup_idx.view_of(), .None, .None)? }
+    assert r_dup.is_err()
+    let dup_esc = bc_v8_test_rewrite_with_replaced_index(av, "\"mode\":\"uhc\"", "\"mode\":\"uhc\",\"m\\u006fde\":\"uhc\"")
+    let r_dup_esc = try { bc_inspect_v8(dup_esc.view_of(), .None, .None)? }
+    assert r_dup_esc.is_err()
+
+    // Non-bool required and optional primary track
+    let nonbool_req = bc_v8_test_rewrite_with_replaced_index(av, "\"required\":true", "\"required\":1")
+    let r_nonbool = try { bc_inspect_v8(nonbool_req.view_of(), .None, .None)? }
+    assert r_nonbool.is_err()
+    let opt_primary = bc_v8_test_rewrite_with_replaced_index(av, "\"required\":true", "\"required\":false")
+    let r_opt = try { bc_inspect_v8(opt_primary.view_of(), .None, .None)? }
+    assert r_opt.is_err()
+
+    // Mismatched meta type (int 1 vs bool true)
+    let bad_meta = bc_v8_test_rewrite_with_replaced_index(av, "\"won\":true", "\"won\":1")
+    let r_meta = try { bc_inspect_v8(bad_meta.view_of(), .None, .None)? }
+    assert r_meta.is_err()
+
+    // Tampered compressed segment byte (SHA-256 mismatch)
+    let tampered = bc_test_flip(av, 10, 0xFFu8)
+    let r_tampered = try { bc_inspect_v8(tampered.view_of(), .None, .None)? }
+    assert r_tampered.is_err()
+
+    // Synthetic window mismatches: header digest, dict digest, seeds, tick gap, tick > end, dim > 3, inv_slot >= 41, meta_id > items
+    let base_a = BcReplayFile.new()
+    base_a.header.round_id = "syn-1"
+    base_a.header.mode = "uhc"
+    base_a.header.duration_ticks = 9u32
+    base_a.header.seeds = [1i64, 2i64, 3i64]
+    let raw_a = bc_encode_raw(base_a)
+    let zero_hex = bc_hex_sha256([0u8; 32])
+
+    let base_b = BcReplayFile.new()
+    base_b.header.round_id = "syn-1"
+    base_b.header.mode = "uhc"
+    base_b.header.duration_ticks = 9u32
+    base_b.header.origin_x = 16 // changes header SHA-256
+    base_b.header.seeds = [1i64, 2i64, 3i64]
+    let hdr_raws: Vec<Vec<u8>> = [bc_v8_test_clone_vec(raw_a.view_of()), bc_encode_raw(base_b)]
+    let starts2: Vec<u32> = [0u32, 5u32]
+    let ends2: Vec<u32> = [4u32, 9u32]
+    let bad_hdr_arch = bc_v8_test_build_custom_archive(
+        hdr_raws.view_of(),
+        starts2.view_of(),
+        ends2.view_of(),
+        "syn-1",
+        "uhc",
+        9u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_hdr = try { bc_inspect_v8(bad_hdr_arch.view_of(), .None, .None)? }
+    assert r_hdr.is_err()
+
+    let base_c = BcReplayFile.new()
+    base_c.header.round_id = "syn-1"
+    base_c.header.mode = "uhc"
+    base_c.header.duration_ticks = 9u32
+    base_c.header.seeds = [1i64, 2i64, 3i64]
+    base_c.item_meta.push(BcItemMetaEntry { custom_name: "X", detail: "Y", flags: 0u8 }) // changes dict SHA-256
+    let dict_raws: Vec<Vec<u8>> = [bc_v8_test_clone_vec(raw_a.view_of()), bc_encode_raw(base_c)]
+    let bad_dict_arch = bc_v8_test_build_custom_archive(
+        dict_raws.view_of(),
+        starts2.view_of(),
+        ends2.view_of(),
+        "syn-1",
+        "uhc",
+        9u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_dict = try { bc_inspect_v8(bad_dict_arch.view_of(), .None, .None)? }
+    assert r_dict.is_err()
+
+    let base_s = BcReplayFile.new()
+    base_s.header.round_id = "syn-1"
+    base_s.header.mode = "uhc"
+    base_s.header.duration_ticks = 9u32
+    base_s.header.seeds = [1i64, 2i64, 99i64] // changes seeds
+    let seed_raws: Vec<Vec<u8>> = [bc_v8_test_clone_vec(raw_a.view_of()), bc_encode_raw(base_s)]
+    let bad_seed_arch = bc_v8_test_build_custom_archive(
+        seed_raws.view_of(),
+        starts2.view_of(),
+        ends2.view_of(),
+        "syn-1",
+        "uhc",
+        9u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_seed = try { bc_inspect_v8(bad_seed_arch.view_of(), .None, .None)? }
+    assert r_seed.is_err()
+
+    // Tick gap ([0,3], [5,9])
+    let gap_raws: Vec<Vec<u8>> = [bc_v8_test_clone_vec(raw_a.view_of()), bc_v8_test_clone_vec(raw_a.view_of())]
+    let gap_ends: Vec<u32> = [3u32, 9u32]
+    let gap_arch = bc_v8_test_build_custom_archive(
+        gap_raws.view_of(),
+        starts2.view_of(),
+        gap_ends.view_of(),
+        "syn-1",
+        "uhc",
+        9u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_gap = try { bc_inspect_v8(gap_arch.view_of(), .None, .None)? }
+    assert r_gap.is_err()
+
+    // Tick > seg_end
+    let over_f = BcReplayFile.new()
+    over_f.header.round_id = "syn-1"
+    over_f.header.mode = "uhc"
+    over_f.header.duration_ticks = 9u32
+    over_f.deltas.push(BcBlockDelta { tick: 6u32, dim: 0u8, x: 0, y: 0, z: 0, old_state: 0u16, new_state: 1u16 })
+    let over_raws: Vec<Vec<u8>> = [bc_encode_raw(over_f), bc_v8_test_clone_vec(raw_a.view_of())]
+    let over_arch = bc_v8_test_build_custom_archive(
+        over_raws.view_of(),
+        starts2.view_of(),
+        ends2.view_of(),
+        "syn-1",
+        "uhc",
+        9u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_over = try { bc_inspect_v8(over_arch.view_of(), .None, .None)? }
+    assert r_over.is_err()
+
+    // Single-segment starts/ends
+    let starts1: Vec<u32> = [0u32]
+    let ends1: Vec<u32> = [5u32]
+
+    // Invalid dim > 3
+    let bad_dim_f = BcReplayFile.new()
+    bad_dim_f.header.round_id = "syn-1"
+    bad_dim_f.header.mode = "uhc"
+    bad_dim_f.header.duration_ticks = 5u32
+    bad_dim_f.deltas.push(BcBlockDelta { tick: 1u32, dim: 4u8, x: 0, y: 0, z: 0, old_state: 0u16, new_state: 1u16 })
+    let bad_dim_raws: Vec<Vec<u8>> = [bc_encode_raw(bad_dim_f)]
+    let bad_dim_arch = bc_v8_test_build_custom_archive(
+        bad_dim_raws.view_of(),
+        starts1.view_of(),
+        ends1.view_of(),
+        "syn-1",
+        "uhc",
+        5u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_bad_dim = try { bc_inspect_v8(bad_dim_arch.view_of(), .None, .None)? }
+    assert r_bad_dim.is_err()
+
+    // Invalid inv_slot >= 41
+    let bad_slot_f = BcReplayFile.new()
+    bad_slot_f.header.round_id = "syn-1"
+    bad_slot_f.header.mode = "uhc"
+    bad_slot_f.header.duration_ticks = 5u32
+    bad_slot_f.inv_deltas.push(BcInvDelta {
+        tick: 1u32, player_slot: 0u16, inv_slot: 41u8,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 1u16, count: 1u8, meta_id: 0u16 },
+    })
+    let bad_slot_raws: Vec<Vec<u8>> = [bc_encode_raw(bad_slot_f)]
+    let bad_slot_arch = bc_v8_test_build_custom_archive(
+        bad_slot_raws.view_of(),
+        starts1.view_of(),
+        ends1.view_of(),
+        "syn-1",
+        "uhc",
+        5u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_bad_slot = try { bc_inspect_v8(bad_slot_arch.view_of(), .None, .None)? }
+    assert r_bad_slot.is_err()
+
+    // Invalid meta_id > item_meta.len()
+    let bad_mid_f = BcReplayFile.new()
+    bad_mid_f.header.round_id = "syn-1"
+    bad_mid_f.header.mode = "uhc"
+    bad_mid_f.header.duration_ticks = 5u32
+    bad_mid_f.inv_deltas.push(BcInvDelta {
+        tick: 1u32, player_slot: 0u16, inv_slot: 0u8,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 1u16, count: 1u8, meta_id: 1u16 },
+    })
+    let bad_mid_raws: Vec<Vec<u8>> = [bc_encode_raw(bad_mid_f)]
+    let bad_mid_arch = bc_v8_test_build_custom_archive(
+        bad_mid_raws.view_of(),
+        starts1.view_of(),
+        ends1.view_of(),
+        "syn-1",
+        "uhc",
+        5u32,
+        0u16,
+        zero_hex,
+        "{}",
+    )
+    let r_bad_mid = try { bc_inspect_v8(bad_mid_arch.view_of(), .None, .None)? }
+    assert r_bad_mid.is_err()
+}
+
+test "bc_v8_encode_validation_rejections" {
+    let f_empty_run = BcReplayFile.new()
+    f_empty_run.header.mode = "uhc"
+    let r1 = try { bc_encode_v8_default(f_empty_run)? }
+    assert r1.is_err()
+
+    let f_empty_mode = BcReplayFile.new()
+    f_empty_mode.header.round_id = "r1"
+    let r2 = try { bc_encode_v8_default(f_empty_mode)? }
+    assert r2.is_err()
+
+    let f_dup = BcReplayFile.new()
+    f_dup.header.round_id = "r1"
+    f_dup.header.mode = "uhc"
+    f_dup.meta_json = "{\"a\":1,\"a\":2}"
+    let r3 = try { bc_encode_v8_default(f_dup)? }
+    assert r3.is_err()
+
+    let deep = ""
+    let d: u64 = 0
+    while d < 33 {
+        deep.push("{\"x\":")
+        d += 1
+    }
+    deep.push("1")
+    let c: u64 = 0
+    while c < 33 {
+        deep.push("}")
+        c += 1
+    }
+    let f_deep = BcReplayFile.new()
+    f_deep.header.round_id = "r1"
+    f_deep.header.mode = "uhc"
+    f_deep.meta_json = deep
+    let r4 = try { bc_encode_v8_default(f_deep)? }
+    assert r4.is_err()
+
+    let f_dim = BcReplayFile.new()
+    f_dim.header.round_id = "r1"
+    f_dim.header.mode = "uhc"
+    f_dim.header.duration_ticks = 10u32
+    f_dim.deltas.push(BcBlockDelta { tick: 0u32, dim: 4u8, x: 0, y: 0, z: 0, old_state: 0u16, new_state: 1u16 })
+    let r5 = try { bc_encode_v8_default(f_dim)? }
+    assert r5.is_err()
+
+    let f_tick = BcReplayFile.new()
+    f_tick.header.round_id = "r1"
+    f_tick.header.mode = "uhc"
+    f_tick.header.duration_ticks = 10u32
+    f_tick.markers.push(BcReplayMarker { tick: 11u32, kind: "late", label: "x" })
+    let r6 = try { bc_encode_v8_default(f_tick)? }
+    assert r6.is_err()
+
+    let f_slot = BcReplayFile.new()
+    f_slot.header.round_id = "r1"
+    f_slot.header.mode = "uhc"
+    f_slot.header.duration_ticks = 10u32
+    f_slot.inv_deltas.push(BcInvDelta {
+        tick: 0u32, player_slot: 0u16, inv_slot: 41u8,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 1u16, count: 1u8, meta_id: 0u16 },
+    })
+    let r7 = try { bc_encode_v8_default(f_slot)? }
+    assert r7.is_err()
+
+    let f_meta_id = BcReplayFile.new()
+    f_meta_id.header.round_id = "r1"
+    f_meta_id.header.mode = "uhc"
+    f_meta_id.header.duration_ticks = 10u32
+    f_meta_id.inv_deltas.push(BcInvDelta {
+        tick: 0u32, player_slot: 0u16, inv_slot: 0u8,
+        old_item: BcItemSlot.empty(),
+        new_item: BcItemSlot { item_id: 1u16, count: 1u8, meta_id: 1u16 },
+    })
+    let r8 = try { bc_encode_v8_default(f_meta_id)? }
+    assert r8.is_err()
+}
+
+priv fn bc_v8_test_synth_bcar(ver: u16, dim: u8, pal_counts: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_magic4(mut out, BC_ARENA_MAGIC)
+    out.push_u16_le(ver)
+    out.push_u32_le(4671u32)
+    push_i32_le(mut out, 0)
+    push_i32_le(mut out, 0)
+    push_i32_le(mut out, 0)
+    push_i32_le(mut out, 0)
+    push_i32_le(mut out, 0)
+    push_i32_le(mut out, 0)
+    out.push_u32_le(1u32) // 1 chunk
+    if ver >= 5u16 {
+        out.push_byte(dim)
+    }
+    push_i32_le(mut out, 3)
+    push_i32_le(mut out, -4)
+    let bi: u64 = 0
+    while bi < 16 {
+        out.push_u16_le(bi.to_u16())
+        bi += 1
+    }
+    out.push_byte(pal_counts.len().to_u8())
+    let si: u64 = 0
+    while si < pal_counts.len() {
+        let plen = pal_counts[si]
+        bc_push_i8(mut out, si.to_i8())
+        out.push_u16_le(plen.to_u16())
+        let pi: u64 = 0
+        while pi < plen {
+            out.push_u16_le((pi + 1).to_u16())
+            pi += 1
+        }
+        if plen > 1 {
+            let indices: Vec<u16> = Vec.with_capacity(BC_SECTION_VOXELS)
+            let vi: u64 = 0
+            while vi < BC_SECTION_VOXELS {
+                indices.push((vi % plen).to_u16())
+                vi += 1
+            }
+            let bits: u8 = if ver >= 7u16 {
+                bc_arena_bits_per_entry(plen)
+            } else if plen <= 256 {
+                8u8
+            } else {
+                16u8
+            }
+            bc_write_section_indices(mut out, indices.view_of(), bits)
+        }
+        si += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "bc_bcar_v1_to_v7_backward_compat_and_dim_check" {
+    let legacy_pals: Vec<u64> = [1, 2, 256, 257]
+    let vers: [u16; 4] = [1u16, 4u16, 5u16, 6u16]
+    let vi: u64 = 0
+    while vi < 4 {
+        let ver = vers[vi]
+        let req_dim: u8 = if ver >= 5u16 { BC_DIM_END } else { BC_DIM_NETHER }
+        let expected_dim: u8 = if ver >= 5u16 { BC_DIM_END } else { BC_DIM_OVERWORLD }
+        let raw = bc_v8_test_synth_bcar(ver, req_dim, legacy_pals.view_of())
+        let dec = bc_decode_arena_any(raw.view_of())?
+        assert dec.chunks.len() == 1
+        assert dec.chunks[0].dim == expected_dim
+        assert dec.chunks[0].cx == 3 && dec.chunks[0].cz == -4
+        assert dec.chunks[0].sections.len() == 4
+        let si: u64 = 0
+        while si < 4 {
+            let vox = BcArenaSection.to_voxels(dec.chunks[0].sections[si])
+            let orig = bc_test_pattern_voxels(legacy_pals[si])
+            assert vox[0] == orig[0] && vox[17] == orig[17] && vox[4095] == orig[4095]
+            si += 1
+        }
+        vi += 1
+    }
+
+    // v7 bit-packed 0/1/2/4/8/16-bit indices
+    let v7_pals: Vec<u64> = [1, 2, 4, 16, 256, 257]
+    let raw7 = bc_v8_test_synth_bcar(7u16, BC_DIM_LOBBY, v7_pals.view_of())
+    let dec7 = bc_decode_arena_raw(raw7.view_of())?
+    assert dec7.chunks[0].dim == BC_DIM_LOBBY
+    assert dec7.chunks[0].sections.len() == 6
+
+    // Reject invalid dim > 3 on BCAR v5 and v7
+    let one_pal: Vec<u64> = [1u64]
+    let bad5 = bc_v8_test_synth_bcar(5u16, 4u8, one_pal.view_of())
+    let r_bad5 = try { bc_decode_arena_raw(bad5.view_of())? }
+    assert r_bad5.is_err()
+    let bad7 = bc_v8_test_synth_bcar(7u16, 4u8, one_pal.view_of())
+    let r_bad7 = try { bc_decode_arena_raw(bad7.view_of())? }
+    assert r_bad7.is_err()
+
+    // Reject invalid dim > 3 on BCRP v7 raw decode
+    let bad_r = BcReplayFile.new()
+    bad_r.header.round_id = "bad-dim"
+    bad_r.header.mode = "uhc"
+    bad_r.deltas.push(BcBlockDelta { tick: 0u32, dim: 4u8, x: 0, y: 0, z: 0, old_state: 0u16, new_state: 1u16 })
+    let bad_r_bytes = bc_encode_raw(bad_r)
+    let r_bad_r = try { bc_decode_raw(bad_r_bytes.view_of())? }
+    assert r_bad_r.is_err()
+}

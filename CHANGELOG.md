@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.0.0-alpha.7] — Linux Java playtest
+
+- Record matches as segmented BCRP v8 archives. The server captures calm poses at 4 Hz, switches to 20 Hz around combat and writes recordings outside the game loop.
+- Vanilla matches retain their terrain seeds. Custom arenas use reusable, content-addressed BCAR v7 files.
+- Use local staging or an operator-configured HTTPS receiver. No receiver is configured by default. Keep replay directories private.
+- Bundled plugin verification now distinguishes upstream source from changes made in the server repository.
+
 ## [v1.0.0-alpha.6] — Linux Java playtest
 
 - Faster chunk generation and structure template loading. Seeded terrain stays byte-identical in the three-seed comparison.

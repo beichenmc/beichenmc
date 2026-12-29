@@ -1,16 +1,22 @@
-/// Bounded arena/block-delta capture, BCRP v7 coalescing, RFC 1952 gzip encoding,
-/// atomic `.partial` -> `.bcreplay` publication, and verified receipt reporting.
+/// Off-tick arena rewind, BCRP v8/v7 & BCAR v7 archive building, delta coalescing,
+/// generalized atomic `.partial` -> final publication, verified `.bcarena` staging,
+/// owner-safe deletion, and receipt reporting.
 namespace xb_server
 
+priv const MR_GZIP_MAGIC: [u8; 3] = [0x1fu8, 0x8bu8, 0x08u8]
+priv const MR_BCRP_V8_MAGIC: [u8; 6] = [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x08u8, 0x00u8]
+priv const MR_MS_PER_TICK: u64 = 50u64
+priv const MR_MAX_PARTIAL_ATTEMPTS: u64 = 64u64
+
 priv fn mr_is_slug_byte(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8)
-        || (b >= 48u8 && b <= 57u8)
-        || b == 95u8
-        || b == 45u8
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
 }
 
 priv fn mr_is_upper_byte(b: u8) -> bool {
-    b >= 65u8 && b <= 90u8
+    b >= 'A' && b <= 'Z'
 }
 
 /// Validates an owner name strictly for persistent owner-scoped replay directories.
@@ -47,13 +53,13 @@ priv fn mr_validate_round_id(raw: str) -> Result<(str, str), str> {
     let slug = std.bytes.Bytes.with_capacity(n)
     for i in 0u64..n {
         let b = trimmed.byte(i)
-        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 0u8 {
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' || b == 0u8 {
             return .Err("invalid_id")
         }
         if mr_is_slug_byte(b) || mr_is_upper_byte(b) {
             slug.push_byte(b)
         } else {
-            slug.push_byte(45u8)
+            slug.push_byte('-')
         }
     }
     let safe_id = slug.into_str_lossy()
@@ -70,7 +76,7 @@ priv fn mr_safe_kv_id_hint(raw: str) -> str {
     }
     for i in 0u64..trimmed.len() {
         let b = trimmed.byte(i)
-        if !mr_is_slug_byte(b) && !mr_is_upper_byte(b) && b != 46u8 {
+        if !mr_is_slug_byte(b) && !mr_is_upper_byte(b) && b != '.' {
             return ""
         }
     }
@@ -108,8 +114,8 @@ priv fn mr_sanitize_reason(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(limit)
     for i in 0u64..limit {
         let b = raw.byte(i)
-        if b == 10u8 || b == 13u8 || b == 58u8 {
-            out.push_byte(95u8)
+        if b == '\n' || b == '\r' || b == ':' {
+            out.push_byte('_')
         } else if b >= 32u8 && b != 127u8 {
             out.push_byte(b)
         }
@@ -131,527 +137,189 @@ priv fn mr_report_result(
     srv.hot_plugins.set_runtime_input(owner, "host.replay.$result_id.result", value)
 }
 
-priv fn mr_world_chunk_keys(srv: ServerState, dim_code: u8) -> Vec<i64> {
-    let out: Vec<i64> = []
-    let keys = if dim_code == srv.active_dim {
-        srv.world.chunks.keys_view()
-    } else if dim_code == 1u8 {
-        srv.stage10.nether_world.chunks.keys_view()
-    } else if dim_code == 2u8 {
-        srv.stage10.end_world.chunks.keys_view()
-    } else {
-        match srv.stage10.managed.get_view(dim_code) {
-            .Some(lvl) => lvl.world.chunks.keys_view(),
-            .None => return out,
-        }
-    }
-    for i in 0u64..keys.len() {
-        out.push(keys[i])
+@derive(Copy)
+priv struct MrDirtySectionMeta {
+    chunk_idx: u64,
+    sy: i8,
+    existing_sec_idx: Option<u64>,
+}
+
+priv fn mr_pack_chunk_xz(cx: i32, cz: i32) -> u64 {
+    (cx.cast_unsigned().to_u64() << 32u64) | cz.cast_unsigned().to_u64()
+}
+
+priv fn mr_zero_section_voxels() -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(xb_replay.BC_SECTION_VOXELS)
+    for _ in 0u64..xb_replay.BC_SECTION_VOXELS {
+        out.push(0u16)
     }
     out
 }
 
-priv fn mr_is_seed_only_supported(srv: ServerState, seeds: [i64; 3]) -> bool {
-    if seeds[0] == 0i64 {
-        return false
-    }
-    if ops_normalize_worldgen_profile(srv.config.worldgen_profile) == "flat" {
-        return false
-    }
-    srv.config.generator_mode == .Vanilla
-}
+/// Rewinds captured arena chunks back to tick-0 state off the tick thread.
+/// For each chunk with `captured_delta_seq > 0`, applies matching `(dim, cx, cz)` deltas
+/// in `deltas[0..captured_delta_seq]` in reverse order, restoring `d.old_state`.
+/// Uses O(1) `(dim, cx, cz)` lookup maps and lazy section expansion for O(deltas + modified_sections).
+priv fn mr_rewind_arena_chunks(
+    move chunks: Vec<MrCapturedArenaChunk>,
+    deltas: [xb_replay.BcBlockDelta],
+) -> Vec<xb_replay.BcArenaChunk> {
+    let n_chunks = chunks.len()
+    let out_chunks: Vec<xb_replay.BcArenaChunk> = Vec.with_capacity(n_chunks)
+    let cutoffs: Vec<u64> = Vec.with_capacity(n_chunks)
+    let chunk_indexed: Vec<bool> = Vec.with_capacity(n_chunks)
+    let chunk_touched: Vec<bool> = Vec.with_capacity(n_chunks)
+    let chunk_maps: Vec<Map<u64, u64>> = [Map.new(), Map.new(), Map.new(), Map.new()]
+    let max_cutoff: u64 = 0u64
+    let ci: u64 = 0u64
 
-priv fn mr_chunk_key(dim_code: u8, cx: i32, cz: i32) -> str {
-    "$dim_code:$cx:$cz"
-}
-
-priv fn mr_chunk_in_region(rec: MrActiveRecording, cx: i32, cz: i32) -> bool {
-    let min_cx = rec.min_x >> 4
-    let max_cx = rec.max_x >> 4
-    let min_cz = rec.min_z >> 4
-    let max_cz = rec.max_z >> 4
-    cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz
-}
-
-priv fn mr_chunk_view_in_dim(
-    srv: ServerState,
-    dim_code: u8,
-    cpos: xb_math.ChunkPos,
-) -> Option<view xb_world_core.ChunkColumn> {
-    if dim_code == srv.active_dim {
-        return srv.world.get_chunk_view(cpos)
-    }
-    let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
-    if slot == 1u8 {
-        srv.stage10.nether_world.get_chunk_view(cpos)
-    } else if slot == 2u8 {
-        srv.stage10.end_world.get_chunk_view(cpos)
-    } else {
-        match srv.stage10.managed.get_view(slot) {
-            .Some(lvl) => lvl.world.get_chunk_view(cpos),
-            .None => .None,
+    for item in move chunks {
+        let cutoff = item.captured_delta_seq
+        if cutoff > max_cutoff {
+            max_cutoff = cutoff
         }
-    }
-}
-
-priv fn mr_build_arena_section(
-    sy: i8,
-    sec: xb_world_core.ChunkSection,
-) -> Option<xb_replay.BcArenaSection> {
-    if sec.non_empty_block_count == 0u16 {
-        return .None
-    }
-    let first = mr_u32_to_u16_clamped(sec.get_block(0u64, 0u64, 0u64))
-    let uniform = true
-    let all_air = first == 0u16
-    let palette: Vec<u16> = []
-    let pal_map: Map<u16, u16> = Map.new()
-    let indices: Vec<u16> = Vec.with_capacity(4096u64)
-
-    for y in 0u64..16u64 {
-        for z in 0u64..16u64 {
-            for x in 0u64..16u64 {
-                let st = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                if st != 0u16 {
-                    all_air = false
-                }
-                if st != first {
-                    uniform = false
-                }
-                let idx = match pal_map.lookup(st) {
-                    .Some(existing) => existing,
-                    .None => {
-                        let next = palette.len().to_u16()
-                        palette.push(st)
-                        pal_map.insert(st, next)
-                        next
-                    },
-                }
-                indices.push(idx)
-            }
+        let c = move item.chunk
+        if c.dim < 4u8 {
+            chunk_maps[c.dim.to_u64()].insert(mr_pack_chunk_xz(c.cx, c.cz), ci)
         }
-    }
-    if all_air {
-        return .None
-    }
-    if uniform {
-        return .Some(xb_replay.BcArenaSection {
-            sy,
-            palette: [first],
-            indices: [],
-        })
-    }
-    .Some(xb_replay.BcArenaSection {
-        sy,
-        palette: move palette,
-        indices: move indices,
-    })
-}
-
-priv fn mr_build_arena_chunk(
-    rdim: u8,
-    col: xb_world_core.ChunkColumn,
-    max_sections: u64,
-) -> (xb_replay.BcArenaChunk, bool) {
-    let biomes: [u16; 16] = [0u16; 16]
-    let sec_len = col.sections.len()
-    if sec_len > 0u64 {
-        for bz in 0u64..4u64 {
-            for bx in 0u64..4u64 {
-                let surf_y = col.world_surface.first_available(bx * 4u64, bz * 4u64) - 1i32
-                let bval: u32 = match col.section_index(surf_y) {
-                    .Some(si) => {
-                        let qy = (((surf_y - col.min_y) & 15i32) >> 2i32).to_u64()
-                        col.sections[si].get_biome(bx, qy, bz)
-                    },
-                    .None => col.sections[0u64].get_biome(bx, 0u64, bz),
-                }
-                biomes[bz * 4u64 + bx] = mr_u32_to_u16_clamped(bval)
-            }
-        }
-    }
-    let sections: Vec<xb_replay.BcArenaSection> = []
-    let truncated = false
-    for si in 0u64..sec_len {
-        let sec_world_y = col.min_y + (si * 16u64).to_i32()
-        let sy_i32 = sec_world_y >> 4i32
-        if sy_i32 < -128i32 || sy_i32 > 127i32 {
-            continue
-        }
-        if mr_build_arena_section(sy_i32.to_i8(), col.sections[si]) is .Some(built) {
-            if sections.len() >= max_sections {
-                truncated = true
-                break
-            }
-            sections.push(move built)
-        }
-    }
-    (
-        xb_replay.BcArenaChunk {
-            dim: rdim,
-            cx: col.pos.x,
-            cz: col.pos.z,
-            biomes_4x4: biomes,
-            sections: move sections,
-        },
-        truncated,
-    )
-}
-
-priv fn mr_note_incomplete_terrain(mut rec: MrActiveRecording) {
-    rec.arena_incomplete = true
-    rec.arena_dropped_chunks += 1u64
-}
-
-priv fn mr_capture_arena_chunk_if_room(
-    _srv: ServerState,
-    mut rec: MrActiveRecording,
-    dim_code: u8,
-    col: xb_world_core.ChunkColumn,
-) {
-    if rec.seed_only {
-        return
-    }
-    let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else {
-        return
-    }
-    let key = mr_chunk_key(dim_code, col.pos.x, col.pos.z)
-    if rec.captured_chunk_keys.contains(key) {
-        return
-    }
-    if rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS {
-        mr_note_incomplete_terrain(mut rec)
-        return
-    }
-    let remaining_secs = MR_MAX_ARENA_SECTIONS - rec.arena_section_count
-    let (ac, truncated) = mr_build_arena_chunk(rdim, col, remaining_secs)
-    if truncated {
-        rec.arena_incomplete = true
-    }
-    rec.arena_section_count += ac.sections.len()
-    rec.arena_chunks.push(move ac)
-    let _ = rec.captured_chunk_keys.insert(move key)
-}
-
-priv fn mr_capture_arena_bounded(srv: ServerState, mut rec: MrActiveRecording) {
-    if rec.seed_only {
-        return
-    }
-    for wi in 0u64..rec.worlds.len() {
-        let dim_code = rec.worlds[wi].dim_code
-        let keys = mr_world_chunk_keys(srv, dim_code)
-        for i in 0u64..keys.len() {
-            let cpos = xb_math.ChunkPos.unpack_long(keys[i])
-            if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
-                continue
-            }
-            let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
-            if rec.captured_chunk_keys.contains(key) {
-                continue
-            }
-            if rec.arena_chunks.len() >= MR_MAX_ARENA_CHUNKS || rec.arena_section_count >= MR_MAX_ARENA_SECTIONS {
-                mr_note_incomplete_terrain(mut rec)
-                continue
-            }
-            if mr_chunk_view_in_dim(srv, dim_code, cpos) is .Some(col) {
-                mr_capture_arena_chunk_if_room(srv, mut rec, dim_code, col)
-            }
-        }
-    }
-}
-
-priv fn mr_snapshot_section_voxels(sec: xb_world_core.ChunkSection) -> Vec<u16> {
-    let vox: Vec<u16> = Vec.with_capacity(4096u64)
-    for y in 0u64..16u64 {
-        for z in 0u64..16u64 {
-            for x in 0u64..16u64 {
-                vox.push(mr_u32_to_u16_clamped(sec.get_block(x, y, z)))
-            }
-        }
-    }
-    vox
-}
-
-priv fn mr_push_delta_bounded(
-    mut rec: MrActiveRecording,
-    rel_tick: u32,
-    rdim: u8,
-    min_y: i32,
-    max_y: i32,
-    x: i32,
-    y: i32,
-    z: i32,
-    old_st: u16,
-    new_st: u16,
-    mut emitted: u64,
-) -> u64 {
-    if old_st == new_st || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
-        return emitted
-    }
-    if x < rec.min_x || x > rec.max_x || y < min_y || y > max_y || z < rec.min_z || z > rec.max_z {
-        return emitted
-    }
-    if rec.deltas.len() >= MR_MAX_DELTAS {
-        if !rec.delta_overflow {
-            rec.delta_overflow = true
-            mr_push_marker(mut rec, rel_tick, "archive.gap", "block delta cap reached")
-        }
-        return emitted
-    }
-    rec.deltas.push(xb_replay.BcBlockDelta {
-        tick: rel_tick,
-        dim: rdim,
-        x,
-        y: y.to_i16(),
-        z,
-        old_state: old_st,
-        new_state: new_st,
-    })
-    emitted + 1u64
-}
-
-priv fn mr_find_shadow_sec(secs: [MrShadowSection], sy: i8) -> Option<u64> {
-    for i in 0u64..secs.len() {
-        if secs[i].sy == sy {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn mr_scan_chunk(
-    srv: ServerState,
-    mut rec: MrActiveRecording,
-    dim_code: u8,
-    cpos: xb_math.ChunkPos,
-    rel_tick: u32,
-    mut emitted: u64,
-) -> u64 {
-    if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
-        return emitted
-    }
-    let .Some(col) = mr_chunk_view_in_dim(srv, dim_code, cpos) else {
-        return emitted
-    }
-    mr_capture_arena_chunk_if_room(srv, mut rec, dim_code, col)
-
-    let .Some(w) = mr_rec_world_for_dim(rec, dim_code) else {
-        return emitted
-    }
-    let rdim = w.rdim
-    let world_min_y = w.min_y
-    let world_max_y = w.max_y
-    let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
-    let base_x = cpos.x << 4i32
-    let base_z = cpos.z << 4i32
-
-    let existing_opt = rec.shadow_chunks.remove(key)
-    let is_new = existing_opt.is_none()
-    if is_new && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
-        return emitted
+        out_chunks.push(move c)
+        cutoffs.push(cutoff)
+        chunk_indexed.push(false)
+        chunk_touched.push(false)
+        ci += 1u64
     }
 
-    let sh_chunk = match move existing_opt {
-        .Some(prev) => move prev,
-        .None => MrShadowChunk {
-            key: key.clone(),
-            dim_code,
-            cx: cpos.x,
-            cz: cpos.z,
-            sections: [],
-            last_scan_tick: srv.tick,
-        },
+    if max_cutoff == 0u64 || deltas.is_empty() {
+        return out_chunks
     }
+    let scan_end = if max_cutoff < deltas.len() { max_cutoff } else { deltas.len() }
 
-    let next_secs: Vec<MrShadowSection> = []
-    let old_sec_count = sh_chunk.sections.len()
-    if rec.shadow_section_count >= old_sec_count {
-        rec.shadow_section_count -= old_sec_count
-    } else {
-        rec.shadow_section_count = 0u64
-    }
+    let sec_idx_map: Map<u64, u64> = Map.new()
+    let dirty_slot_map: Map<u64, u64> = Map.new()
+    let dirty_voxels: Vec<Vec<u16>> = []
+    let dirty_meta: Vec<MrDirtySectionMeta> = []
+    let touched_chunks: Vec<u64> = []
 
-    for si in 0u64..col.sections.len() {
-        let sec = col.sections[si]
-        let sec_world_y = col.min_y + (si * 16u64).to_i32()
-        let sy_i32 = sec_world_y >> 4i32
-        if sy_i32 < -128i32 || sy_i32 > 127i32 {
-            continue
-        }
-        let sy = sy_i32.to_i8()
-        let old_idx_opt = mr_find_shadow_sec(sh_chunk.sections.view_of(), sy)
-
-        if sec.non_empty_block_count == 0u16 {
-            if !is_new {
-                if old_idx_opt is .Some(oi) {
-                    let old_vox = sh_chunk.sections[oi].voxels
-                    for idx in 0u64..old_vox.len() {
-                        let ov = old_vox[idx]
-                        if ov != 0u16 {
-                            let ly = ((idx >> 8u64) & 15u64).to_i32()
-                            let lz = ((idx >> 4u64) & 15u64).to_i32()
-                            let lx = (idx & 15u64).to_i32()
-                            emitted = mr_push_delta_bounded(
-                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + lx, sec_world_y + ly, base_z + lz, ov, 0u16, mut emitted,
-                            )
-                        }
-                    }
-                }
-            }
-            continue
-        }
-
-        if old_idx_opt is .Some(oi) {
-            let old_vox = sh_chunk.sections[oi].voxels
-            let updated: Vec<u16> = Vec.with_capacity(4096u64)
-            let idx: u64 = 0u64
-            for y in 0u64..16u64 {
-                for z in 0u64..16u64 {
-                    for x in 0u64..16u64 {
-                        let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                        let ov = if idx < old_vox.len() { old_vox[idx] } else { 0u16 }
-                        if ov != nv {
-                            emitted = mr_push_delta_bounded(
-                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), ov, nv, mut emitted,
-                            )
-                        }
-                        updated.push(nv)
-                        idx += 1u64
-                    }
-                }
-            }
-            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
-                rec.shadow_section_count += 1u64
-                next_secs.push(MrShadowSection { sy, voxels: move updated })
-            }
-        } else {
-            if !is_new {
-                for y in 0u64..16u64 {
-                    for z in 0u64..16u64 {
-                        for x in 0u64..16u64 {
-                            let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                            if nv != 0u16 {
-                                emitted = mr_push_delta_bounded(
-                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), 0u16, nv, mut emitted,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
-                rec.shadow_section_count += 1u64
-                next_secs.push(MrShadowSection { sy, voxels: mr_snapshot_section_voxels(sec) })
-            }
-        }
-    }
-
-    sh_chunk.sections = move next_secs
-    sh_chunk.last_scan_tick = srv.tick
-    rec.shadow_chunks.insert(key.clone(), move sh_chunk)
-    if is_new {
-        rec.shadow_order.push(move key)
-    }
-    emitted
-}
-
-priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
-    if rec.deltas.len() >= MR_MAX_DELTAS {
-        return
-    }
-    let cur_epoch = srv.block_mutation_epoch
-    let dirty_epoch = cur_epoch != rec.last_mutation_epoch
-    let scanned: u64 = 0u64
-    let emitted: u64 = 0u64
-
-    // First ensure chunks under online players in any recorded world are baselined.
-    let pids = srv.play_conns.items_view()
-    for i in 0u64..pids.len() {
-        if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+    loop (rem: u64 = scan_end) {
+        if rem == 0u64 {
             break
         }
-        let cid = pids[i]
-        let .Some(s) = srv.sessions.get_view(cid) else { continue }
-        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) { continue }
-        let dim = stage10_player_dim(srv.stage10, cid)
-        let dim_code = s8_dim_to_u8(dim)
-        if !mr_rec_contains_dim(rec, dim_code) { continue }
-        let cx = floor_to_i32(s.x) >> 4i32
-        let cz = floor_to_i32(s.z) >> 4i32
-        let key = mr_chunk_key(dim_code, cx, cz)
-        if !dirty_epoch && rec.shadow_chunks.contains(key) {
-            continue
+        let di = rem - 1u64
+        let d = deltas[di]
+        if d.old_state == d.new_state || d.dim >= 4u8 {
+            continue(di)
         }
-        if rec.chunk_baseline_captured && !dirty_epoch && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
-            continue
+        let cx = d.x >> 4i32
+        let cz = d.z >> 4i32
+        let .Some(cidx) = chunk_maps[d.dim.to_u64()].lookup(mr_pack_chunk_xz(cx, cz)) else {
+            continue(di)
         }
-        emitted = mr_scan_chunk(srv, mut rec, dim_code, xb_math.ChunkPos.new(cx, cz), rel_tick, mut emitted)
-        scanned += 1u64
-    }
+        if di >= cutoffs[cidx] {
+            continue(di)
+        }
+        let sy_i32 = d.y.to_i32() >> 4i32
+        if sy_i32 < -128i32 || sy_i32 > 127i32 {
+            continue(di)
+        }
+        let sy = sy_i32.to_i8()
+        let sy_u8 = (sy_i32 & 255i32).to_u64()
+        let skey = (cidx << 8u64) | sy_u8
+        let lx = (d.x & 15i32).to_u64()
+        let ly = (d.y.to_i32() & 15i32).to_u64()
+        let lz = (d.z & 15i32).to_u64()
+        let vidx = (ly << 8u64) | (lz << 4u64) | lx
 
-    // If no mutation happened since the last full sweep, skip voxel scanning entirely.
-    if rec.chunk_baseline_captured && !dirty_epoch {
-        return
-    }
-    if dirty_epoch && cur_epoch != rec.scan_epoch_target {
-        rec.scan_epoch_target = cur_epoch
-        rec.scan_cursor = 0u64
-    }
+        if dirty_slot_map.lookup(skey) is .Some(dslot) {
+            dirty_voxels[dslot][vidx] = d.old_state
+            continue(di)
+        }
 
-    // Baseline a few loaded chunks across the ordered recorded worlds when player count is 0.
-    if !rec.chunk_baseline_captured {
-        for wi in 0u64..rec.worlds.len() {
-            if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
-                break
+        if !chunk_indexed[cidx] {
+            chunk_indexed[cidx] = true
+            let secs = out_chunks[cidx].sections.view_of()
+            for si in 0u64..secs.len() {
+                let esy = (secs[si].sy.to_i32() & 255i32).to_u64()
+                sec_idx_map.insert((cidx << 8u64) | esy, si)
             }
-            let dim_code = rec.worlds[wi].dim_code
-            let keys = mr_world_chunk_keys(srv, dim_code)
-            for i in 0u64..keys.len() {
-                if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
-                    break
+        }
+
+        let existing_opt = sec_idx_map.lookup(skey)
+        let vox: Vec<u16> = match existing_opt {
+            .Some(sec_i) => xb_replay.BcArenaSection.to_voxels(out_chunks[cidx].sections[sec_i]),
+            .None => {
+                if d.old_state == 0u16 {
+                    continue(di)
                 }
-                let cpos = xb_math.ChunkPos.unpack_long(keys[i])
-                if !mr_chunk_in_region(rec, cpos.x, cpos.z) { continue }
-                let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
-                if rec.shadow_chunks.contains(key) { continue }
-                emitted = mr_scan_chunk(srv, mut rec, dim_code, cpos, rel_tick, mut emitted)
-                scanned += 1u64
-            }
+                mr_zero_section_voxels()
+            },
         }
-        rec.chunk_baseline_captured = true
-        if !dirty_epoch {
-            rec.last_mutation_epoch = cur_epoch
-            return
+        vox[vidx] = d.old_state
+        let dslot = dirty_voxels.len()
+        dirty_voxels.push(move vox)
+        dirty_meta.push(MrDirtySectionMeta {
+            chunk_idx: cidx,
+            sy,
+            existing_sec_idx: existing_opt,
+        })
+        dirty_slot_map.insert(skey, dslot)
+        if !chunk_touched[cidx] {
+            chunk_touched[cidx] = true
+            touched_chunks.push(cidx)
+        }
+        continue(di)
+    }
+
+    if dirty_meta.is_empty() {
+        return out_chunks
+    }
+
+    let removed_sec_keys: Set<u64> = Set.new()
+    for dslot in 0u64..dirty_meta.len() {
+        let meta = dirty_meta[dslot]
+        let rebuilt_opt = xb_replay.BcArenaSection.from_voxels(meta.sy, dirty_voxels[dslot].view_of())
+        match move rebuilt_opt {
+            .Some(rebuilt) => match meta.existing_sec_idx {
+                .Some(sec_i) => {
+                    let _ = std.mem.replace(mut out_chunks[meta.chunk_idx].sections[sec_i], move rebuilt)
+                },
+                .None => {
+                    out_chunks[meta.chunk_idx].sections.push(move rebuilt)
+                },
+            },
+            .None => {
+                if meta.existing_sec_idx is .Some(sec_i) {
+                    let _ = removed_sec_keys.insert((meta.chunk_idx << 16u64) | sec_i)
+                }
+            },
         }
     }
 
-    // Advance rolling sweep across shadowed chunks until every shadowed chunk has seen this epoch.
-    let total_shadow = rec.shadow_order.len()
-    if total_shadow == 0u64 {
-        rec.last_mutation_epoch = cur_epoch
-        return
-    }
-    while scanned < MR_MAX_CHUNKS_SCANNED_PER_TICK
-        && emitted < MR_MAX_SHADOW_DELTAS_PER_TICK
-        && rec.scan_cursor < total_shadow
-    {
-        let skey = rec.shadow_order[rec.scan_cursor].clone()
-        rec.scan_cursor += 1u64
-        let coords_opt: Option<(u8, i32, i32, u64)> = match rec.shadow_chunks.get_view(skey) {
-            .Some(sc) => .Some((sc.dim_code, sc.cx, sc.cz, sc.last_scan_tick)),
-            .None => .None,
+    for ti in 0u64..touched_chunks.len() {
+        let cidx = touched_chunks[ti]
+        let old_secs = std.mem.replace(mut out_chunks[cidx].sections, [])
+        let kept_secs: Vec<xb_replay.BcArenaSection> = Vec.with_capacity(old_secs.len())
+        let si: u64 = 0u64
+        for sec in move old_secs {
+            if !removed_sec_keys.contains((cidx << 16u64) | si) {
+                kept_secs.push(move sec)
+            }
+            si += 1u64
         }
-        if coords_opt is .Some((dc, cx, cz, last_st)) {
-            if last_st != srv.tick {
-                emitted = mr_scan_chunk(srv, mut rec, dc, xb_math.ChunkPos.new(cx, cz), rel_tick, mut emitted)
-                scanned += 1u64
+        if kept_secs.len() > 1u64 {
+            kept_secs.sort_by { a, b =>
+                if a.sy < b.sy {
+                    .Less
+                } else if a.sy > b.sy {
+                    .Greater
+                } else {
+                    .Equal
+                }
             }
         }
+        out_chunks[cidx].sections = move kept_secs
     }
-    if rec.scan_cursor >= total_shadow {
-        rec.scan_cursor = 0u64
-        rec.last_mutation_epoch = rec.scan_epoch_target
-    }
+
+    out_chunks
 }
 
 priv fn mr_flush_coalesce_buf(
@@ -705,14 +373,12 @@ pub fn mr_coalesce_block_deltas(move deltas: Vec<xb_replay.BcBlockDelta>) -> Vec
     out
 }
 
-priv const MR_MS_PER_TICK: u64 = 50u64
-
 priv fn mr_skip_json_ws(s: str, start: u64) -> u64 {
     let n = s.len()
     let i = start
     while i < n {
         let b = s.byte(i)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
             i += 1u64
         } else {
             break
@@ -723,17 +389,17 @@ priv fn mr_skip_json_ws(s: str, start: u64) -> u64 {
 
 priv fn mr_skip_json_string(s: str, start: u64) -> Option<u64> {
     let n = s.len()
-    if start >= n || s.byte(start) != 34u8 {
+    if start >= n || s.byte(start) != '"' {
         return .None
     }
     let i = start + 1u64
     while i < n {
         let b = s.byte(i)
-        if b == 92u8 {
+        if b == '\\' {
             i += 2u64
             continue
         }
-        if b == 34u8 {
+        if b == '"' {
             return .Some(i + 1u64)
         }
         i += 1u64
@@ -747,22 +413,22 @@ priv fn mr_skip_json_value(s: str, start: u64) -> Option<u64> {
         return .None
     }
     let first = s.byte(start)
-    if first == 34u8 {
+    if first == '"' {
         return mr_skip_json_string(s, start)
     }
-    if first == 123u8 || first == 91u8 {
+    if first == '{' || first == '[' {
         let depth: u64 = 0u64
         let i = start
         while i < n {
             let c = s.byte(i)
-            if c == 34u8 {
+            if c == '"' {
                 let .Some(end) = mr_skip_json_string(s, i) else { return .None }
                 i = end
                 continue
             }
-            if c == 123u8 || c == 91u8 {
+            if c == '{' || c == '[' {
                 depth += 1u64
-            } else if c == 125u8 || c == 93u8 {
+            } else if c == '}' || c == ']' {
                 if depth == 0u64 {
                     return .None
                 }
@@ -778,7 +444,7 @@ priv fn mr_skip_json_value(s: str, start: u64) -> Option<u64> {
     let i = start
     while i < n {
         let c = s.byte(i)
-        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
             break
         }
         i += 1u64
@@ -787,8 +453,8 @@ priv fn mr_skip_json_value(s: str, start: u64) -> Option<u64> {
 }
 
 /// Keeps archive metadata coherent with the authoritative recording tick span:
-/// replaces only a top-level non-negative integer `elapsed_ms` with
-/// `duration_ticks * 50`, preserving every other field and nested/string values.
+/// Align top-level `elapsed_ms` to the archive, leaving the independent game clock
+/// `match_elapsed_ms` intact when a match finishes before recording stops.
 priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
@@ -796,7 +462,7 @@ priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
     }
     let n = trimmed.len()
     let open = mr_skip_json_ws(trimmed, 0u64)
-    if open >= n || trimmed.byte(open) != 123u8 {
+    if open >= n || trimmed.byte(open) != '{' {
         return xb_api.own_str(trimmed)
     }
     let replacement = "${duration_ticks.to_u64() * MR_MS_PER_TICK}"
@@ -804,16 +470,18 @@ priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
     let copied: u64 = 0u64
     let changed = false
     let done = false
+    let has_game_clock = false
+    let has_clock = false
     let i = open + 1u64
     while i < n && !done {
         i = mr_skip_json_ws(trimmed, i)
-        if i >= n || trimmed.byte(i) != 34u8 {
+        if i >= n || trimmed.byte(i) != '"' {
             break
         }
         let key_start = i
         let .Some(key_end) = mr_skip_json_string(trimmed, key_start) else { break }
         i = mr_skip_json_ws(trimmed, key_end)
-        if i >= n || trimmed.byte(i) != 58u8 {
+        if i >= n || trimmed.byte(i) != ':' {
             break
         }
         i = mr_skip_json_ws(trimmed, i + 1u64)
@@ -821,16 +489,19 @@ priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
         let .Some(val_end) = mr_skip_json_value(trimmed, val_start) else { break }
         let key_matches = (key_end - key_start) == 12u64
             && trimmed[key_start..key_end] == "\"elapsed_ms\""
-        if key_matches && val_end > val_start {
+        if key_matches { has_clock = true }
+        let game_clock = key_end - key_start == 18u64 && trimmed[key_start..key_end] == "\"match_elapsed_ms\""
+        if (key_matches || game_clock) && val_end > val_start {
             let digits = true
             for j in val_start..val_end {
                 let c = trimmed.byte(j)
-                if c < 48u8 || c > 57u8 {
+                if c < '0' || c > '9' {
                     digits = false
                     break
                 }
             }
-            if digits {
+            if digits && game_clock { has_game_clock = true }
+            if digits && key_matches {
                 out.push_str(trimmed[copied..val_start])
                 out.push_str(replacement)
                 copied = val_end
@@ -838,13 +509,19 @@ priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
             }
         }
         i = mr_skip_json_ws(trimmed, val_end)
-        if i < n && trimmed.byte(i) == 44u8 {
+        if i < n && trimmed.byte(i) == ',' {
             i += 1u64
-        } else if i < n && trimmed.byte(i) == 125u8 {
+        } else if i < n && trimmed.byte(i) == '}' {
             done = true
         } else {
             break
         }
+    }
+    if done && has_game_clock && !has_clock {
+        out.push_str(trimmed[0u64..i])
+        out.push_str(",\"elapsed_ms\":$replacement")
+        out.push_str(trimmed[i..n])
+        return out.into_str_lossy()
     }
     if !changed {
         return xb_api.own_str(trimmed)
@@ -853,110 +530,46 @@ priv fn mr_align_meta_duration(raw: str, duration_ticks: u32) -> str {
     out.into_str_lossy()
 }
 
-priv fn mr_finalize_to_pending(
-    move rec: MrActiveRecording,
-    duration_ticks: u32,
-) -> MrPendingFinish {
-    if rec.arena_incomplete && !rec.arena_gap_recorded {
-        rec.arena_gap_recorded = true
-        let captured = rec.arena_chunks.len()
-        let dropped = rec.arena_dropped_chunks
-        mr_push_marker(
-            mut rec,
-            duration_ticks,
-            "archive.gap",
-            "incomplete terrain: captured=$captured dropped=$dropped cap=$MR_MAX_ARENA_CHUNKS",
-        )
+priv fn mr_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
     }
-    let aligned_meta = mr_align_meta_duration(rec.meta_json, duration_ticks)
-    let coalesced = mr_coalesce_block_deltas(move rec.deltas)
-    let arena_sha: [u8; 32] = [0u8; 32]
-    let embedded: Option<xb_replay.BcArenaSnapshot> = .None
-    let arena_missing = false
-
-    if !rec.seed_only {
-        if rec.arena_chunks.is_empty() {
-            arena_missing = true
-        } else {
-            let min_cx = rec.arena_chunks[0u64].cx
-            let max_cx = min_cx
-            let min_cz = rec.arena_chunks[0u64].cz
-            let max_cz = min_cz
-            for i in 1u64..rec.arena_chunks.len() {
-                let c = rec.arena_chunks[i]
-                if c.cx < min_cx { min_cx = c.cx }
-                if c.cx > max_cx { max_cx = c.cx }
-                if c.cz < min_cz { min_cz = c.cz }
-                if c.cz > max_cz { max_cz = c.cz }
-            }
-            let arena = xb_replay.BcArenaSnapshot {
-                mc_data_version: MR_DATA_VERSION,
-                origin_x: rec.origin_x,
-                origin_z: rec.origin_z,
-                min_cx,
-                max_cx,
-                min_cz,
-                max_cz,
-                chunks: move rec.arena_chunks,
-            }
-            let raw_arena = xb_replay.bc_encode_arena_raw(arena)
-            arena_sha = std.crypto.sha256(raw_arena.view_of())
-            embedded = .Some(move arena)
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
         }
     }
+    true
+}
 
-    let file = xb_replay.BcReplayFile.new()
-    file.header = xb_replay.BcReplayHeader {
-        mc_data_version: MR_DATA_VERSION,
-        round_id: rec.safe_id.clone(),
-        mode: rec.safe_mode.clone(),
-        started_at_ms: rec.started_at_ms,
-        duration_ticks,
-        origin_x: rec.origin_x,
-        origin_z: rec.origin_z,
-        half_size: rec.half_size,
-        arena_sha256: arena_sha,
-        roster: move rec.roster,
-        seeds: rec.seeds,
+priv fn mr_bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
     }
-    file.deltas = move coalesced
-    file.poses = move rec.poses
-    file.events = move rec.events
-    file.projectiles = move rec.projectiles
-    file.mobs = move rec.mobs
-    file.markers = move rec.markers
-    file.meta_json = move aligned_meta
-    file.embedded_arena = move embedded
-    file.item_meta = move rec.item_meta
-    file.inv_deltas = move rec.inv_deltas
-    file.hud_deltas = move rec.hud_deltas
-
-    MrPendingFinish {
-        owner: move rec.owner,
-        safe_owner: move rec.safe_owner,
-        result_id: move rec.result_id,
-        safe_id: move rec.safe_id,
-        safe_mode: move rec.safe_mode,
-        file: move file,
-        arena_missing,
+    for i in 0u64..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
     }
+    true
 }
 
 priv fn mr_is_valid_bcrp_v7(raw: [u8]) -> bool {
     raw.len() >= 10u64
-        && raw[0u64] == 66u8
-        && raw[1u64] == 67u8
-        && raw[2u64] == 82u8
-        && raw[3u64] == 80u8
+        && raw[0u64] == 'B'
+        && raw[1u64] == 'C'
+        && raw[2u64] == 'R'
+        && raw[3u64] == 'P'
         && raw[4u64] == 7u8
         && raw[5u64] == 0u8
 }
 
+priv fn mr_is_valid_bcrp_v8(raw: [u8]) -> bool {
+    raw.len() >= 14u64 && mr_bytes_starts_with(raw, MR_BCRP_V8_MAGIC)
+}
+
 priv fn mr_is_valid_gzip(gz: [u8]) -> bool {
-    gz.len() >= 18u64
-        && gz[0u64] == 0x1fu8
-        && gz[1u64] == 0x8bu8
-        && gz[2u64] == 0x08u8
+    gz.len() >= 18u64 && mr_bytes_starts_with(gz, MR_GZIP_MAGIC)
 }
 
 priv fn mr_gzip_isize_matches(gz: [u8], raw_len: u64) -> bool {
@@ -971,7 +584,194 @@ priv fn mr_gzip_isize_matches(gz: [u8], raw_len: u64) -> bool {
     isize == (raw_len & 4294967295u64).to_u32()
 }
 
-priv const MR_MAX_PARTIAL_ATTEMPTS: u64 = 64u64
+priv fn mr_has_incomplete_terrain_marker(markers: [xb_replay.BcReplayMarker]) -> bool {
+    for i in 0u64..markers.len() {
+        if markers[i].kind == "archive.gap" && markers[i].label.starts_with("incomplete terrain:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mr_replay_err_tag(err: xb_replay.ReplayError) -> str {
+    match err {
+        .BadMagic => "bad_magic",
+        .UnsupportedVersion(_) => "unsupported_version",
+        .UnsupportedCodec(_) => "unsupported_codec",
+        .UnexpectedEof => "eof",
+        .InvalidUtf8 => "invalid_utf8",
+        .InvalidTag(_) => "invalid_tag",
+        .InvalidLength => "invalid_length",
+        .CrcMismatch => "crc_mismatch",
+        .InflateFailed(_) => "inflate_failed",
+        .OutputTooLarge => "output_too_large",
+        .InvalidZip(_) => "invalid_zip",
+        .MissingEntry(_) => "missing_entry",
+        .InvalidJson(_) => "invalid_json",
+        .VarIntTooLong => "varint_too_long",
+        .TrailingData => "trailing_data",
+        .Io(_) => "io",
+    }
+}
+
+/// Pure off-tick archive builder: aligns metadata duration, rewinds arena chunks
+/// across raw deltas before coalescing, encodes BCAR v7 (external gzipped for oracle
+/// modes, embedded for legacy modes), and encodes segmented BCRP v8 or gzipped BCRP v7.
+priv fn mr_build_finish_artifact(
+    move item: MrPendingFinish,
+    v8_window_ticks: u32,
+) -> Result<MrBuiltArtifact, str> {
+    match move item {
+        MrPendingFinish {
+            owner,
+            safe_owner,
+            result_id,
+            safe_id,
+            safe_mode,
+            oracle_mode,
+            stage_flat,
+            seed_only,
+            arena_missing,
+            arena_incomplete,
+            arena_dropped_chunks,
+            duration_ticks,
+            meta_json,
+            header,
+            deltas,
+            poses,
+            events,
+            projectiles,
+            mobs,
+            markers,
+            item_meta,
+            inv_deltas,
+            hud_deltas,
+            arena_chunks,
+            approx_bytes,
+        } => {
+            if arena_missing {
+                return .Err("no_arena_data")
+            }
+
+            if arena_incomplete && !mr_has_incomplete_terrain_marker(markers.view_of()) {
+                let captured = arena_chunks.len()
+                if markers.len() < MR_MAX_MARKERS {
+                    markers.push(xb_replay.BcReplayMarker {
+                        tick: duration_ticks,
+                        kind: xb_api.own_str("archive.gap"),
+                        label: "incomplete terrain: captured=$captured dropped=$arena_dropped_chunks cap=$MR_MAX_ARENA_CHUNKS",
+                    })
+                }
+            }
+
+            let aligned_meta = mr_align_meta_duration(meta_json, duration_ticks)
+
+            // Rewind BEFORE coalescing so multi-change same-tick deltas unwind in exact reverse order.
+            let rewound_chunks = mr_rewind_arena_chunks(move arena_chunks, deltas.view_of())
+            let coalesced = mr_coalesce_block_deltas(move deltas)
+
+            header.duration_ticks = duration_ticks
+            header.arena_sha256 = [0u8; 32]
+
+            let embedded_arena: Option<xb_replay.BcArenaSnapshot> = .None
+            let external_arena_gz: Option<(str, Vec<u8>)> = .None
+
+            if !seed_only && !rewound_chunks.is_empty() {
+                let min_cx = rewound_chunks[0u64].cx
+                let max_cx = min_cx
+                let min_cz = rewound_chunks[0u64].cz
+                let max_cz = min_cz
+                for i in 1u64..rewound_chunks.len() {
+                    let c = rewound_chunks[i]
+                    if c.cx < min_cx { min_cx = c.cx }
+                    if c.cx > max_cx { max_cx = c.cx }
+                    if c.cz < min_cz { min_cz = c.cz }
+                    if c.cz > max_cz { max_cz = c.cz }
+                }
+                let arena = xb_replay.BcArenaSnapshot {
+                    mc_data_version: MR_DATA_VERSION,
+                    origin_x: header.origin_x,
+                    origin_z: header.origin_z,
+                    min_cx,
+                    max_cx,
+                    min_cz,
+                    max_cz,
+                    chunks: move rewound_chunks,
+                }
+                let (gz_arena, arena_sha_bytes) = xb_replay.bc_encode_arena_gzip(arena)
+                if !mr_is_valid_gzip(gz_arena.view_of()) {
+                    return .Err("arena_gzip_failed")
+                }
+                header.arena_sha256 = arena_sha_bytes
+                if oracle_mode {
+                    let sha_hex = xb_replay.bc_hex_sha256(arena_sha_bytes)
+                    external_arena_gz = .Some((move sha_hex, move gz_arena))
+                } else {
+                    embedded_arena = .Some(move arena)
+                }
+            }
+
+            let file = xb_replay.BcReplayFile {
+                header: move header,
+                deltas: move coalesced,
+                poses: move poses,
+                events: move events,
+                projectiles: move projectiles,
+                mobs: move mobs,
+                markers: move markers,
+                meta_json: move aligned_meta,
+                embedded_arena: move embedded_arena,
+                item_meta: move item_meta,
+                inv_deltas: move inv_deltas,
+                hud_deltas: move hud_deltas,
+            }
+
+            let replay_bytes: Vec<u8> = if oracle_mode {
+                let win = if v8_window_ticks == 0u32 {
+                    xb_replay.BC_V8_DEFAULT_WINDOW_TICKS
+                } else {
+                    v8_window_ticks
+                }
+                let opts = xb_replay.BcV8Options {
+                    window_ticks: win,
+                    include_summaries: true,
+                }
+                let encoded = try {
+                    xb_replay.bc_encode_v8(file, opts)?
+                } catch {
+                    err => return .Err("encode_v8_${mr_replay_err_tag(err)}"),
+                }
+                if !mr_is_valid_bcrp_v8(encoded.view_of()) {
+                    return .Err("encode_v8_bad_magic")
+                }
+                move encoded
+            } else {
+                let raw = xb_replay.bc_encode_raw(file)
+                if !mr_is_valid_bcrp_v7(raw.view_of()) {
+                    return .Err("encode_failed")
+                }
+                let gz = std.compress.gzip.compress(raw.view_of())
+                if !mr_is_valid_gzip(gz.view_of()) || !mr_gzip_isize_matches(gz.view_of(), raw.len()) {
+                    return .Err("gzip_failed")
+                }
+                move gz
+            }
+
+            .Ok(MrBuiltArtifact {
+                owner: move owner,
+                safe_owner: move safe_owner,
+                result_id: move result_id,
+                safe_id: move safe_id,
+                safe_mode: move safe_mode,
+                oracle_mode,
+                stage_flat,
+                replay_bytes: move replay_bytes,
+                external_arena_gz: move external_arena_gz,
+                approx_bytes,
+            })
+        },
+    }
+}
 
 priv fn mr_io_err_tag(err: std.sys.IoError) -> str {
     match err.kind {
@@ -1006,6 +806,14 @@ priv fn mr_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std
                 .Err(mr_io_err_tag(std.sys.IoError { kind, path: ep }))
             }
         },
+    }
+}
+
+priv fn mr_open_read_nofollow(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
     }
 }
 
@@ -1165,25 +973,67 @@ priv fn mr_write_partial_once(
     .Some(.Ok(owned_stat))
 }
 
-priv fn mr_write_gzip_atomic_verified(
-    root_dir: str,
-    runs_dir: str,
-    final_path: str,
-    gz: [u8],
-) -> Result<(), str> needs { std.sys.Fs } {
-    if !mr_is_valid_gzip(gz) {
-        return .Err("gzip_failed")
+priv fn mr_resolve_verify_magic(
+    payload: [u8],
+    expected_suffix: str,
+    expected_magic: [u8],
+) -> Result<Vec<u8>, str> {
+    if !expected_magic.is_empty() {
+        if mr_bytes_eq(expected_magic, MR_GZIP_MAGIC) {
+            if !mr_is_valid_gzip(payload) {
+                return .Err("gzip_failed")
+            }
+        } else if !mr_bytes_starts_with(payload, expected_magic) {
+            return .Err("invalid_magic")
+        }
+        return .Ok(xb_api.own_bytes(expected_magic))
     }
-    if root_dir.is_empty() || runs_dir.is_empty() || final_path.is_empty() {
+    if expected_suffix == ".bcarena" {
+        if !mr_is_valid_gzip(payload) {
+            return .Err("gzip_failed")
+        }
+        return .Ok(xb_api.own_bytes(MR_GZIP_MAGIC))
+    }
+    if expected_suffix == ".bcreplay" {
+        if mr_is_valid_bcrp_v8(payload) {
+            return .Ok(xb_api.own_bytes(MR_BCRP_V8_MAGIC))
+        }
+        if mr_is_valid_gzip(payload) {
+            return .Ok(xb_api.own_bytes(MR_GZIP_MAGIC))
+        }
+        return .Err("encode_failed")
+    }
+    .Err("unsafe_target_path")
+}
+
+/// Generalized atomic, fsynced, symlink-safe, confinement-checked, readback-verified writer
+/// supporting both `.bcreplay` (BCRP v8 or gzip) and `.bcarena` (gzip). Never clobbers an
+/// existing committed file on validation or I/O error.
+priv fn mr_write_bytes_atomic_verified(
+    root_dir: str,
+    target_dir: str,
+    final_path: str,
+    payload: [u8],
+    expected_suffix: str,
+    expected_magic: [u8],
+) -> Result<(), str> needs { std.sys.Fs } {
+    if expected_suffix != ".bcreplay" && expected_suffix != ".bcarena" {
+        return .Err("unsafe_target_path")
+    }
+    let verify_magic = match mr_resolve_verify_magic(payload, expected_suffix, expected_magic) {
+        .Ok(m) => move m,
+        .Err(reason) => return .Err(reason.clone()),
+    }
+    if root_dir.is_empty() || target_dir.is_empty() || final_path.is_empty() {
         return .Err("unsafe_target_path")
     }
     if wimp_has_control_or_nul(root_dir)
-        || wimp_has_control_or_nul(runs_dir)
+        || wimp_has_control_or_nul(target_dir)
         || wimp_has_control_or_nul(final_path)
         || wimp_has_dot_dot_segment(root_dir)
-        || wimp_has_dot_dot_segment(runs_dir)
+        || wimp_has_dot_dot_segment(target_dir)
         || wimp_has_dot_dot_segment(final_path)
-        || !final_path.ends_with(".bcreplay")
+        || !final_path.ends_with(expected_suffix)
     {
         return .Err("unsafe_target_path")
     }
@@ -1192,7 +1042,7 @@ priv fn mr_write_gzip_atomic_verified(
     } catch {
         NotFound { .. } => return .Err("unsafe_target_path"),
     }
-    if std.path.normalize(final_parent) != std.path.normalize(runs_dir) {
+    if std.path.normalize(final_parent) != std.path.normalize(target_dir) {
         return .Err("path_escape")
     }
 
@@ -1205,7 +1055,7 @@ priv fn mr_write_gzip_atomic_verified(
         .Ok(.None) => {},
         .Err(tag) => return .Err("stat_root_$tag"),
     }
-    match mr_lstat_opt(runs_dir) {
+    match mr_lstat_opt(target_dir) {
         .Ok(.Some(dst)) => {
             if dst.kind is .Symlink || !(dst.kind is .Dir) {
                 return .Err("unsafe_dir_target")
@@ -1216,7 +1066,7 @@ priv fn mr_write_gzip_atomic_verified(
     }
 
     try {
-        std.sys.Fs.make_dir_all(runs_dir)?
+        std.sys.Fs.make_dir_all(target_dir)?
     } catch {
         std.sys.IoError { kind, path: ep } => {
             return .Err("mkdir_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
@@ -1230,12 +1080,12 @@ priv fn mr_write_gzip_atomic_verified(
     if root_st.kind is .Symlink || !(root_st.kind is .Dir) {
         return .Err("unsafe_root_target")
     }
-    let runs_st = match mr_lstat_opt(runs_dir) {
+    let dir_st = match mr_lstat_opt(target_dir) {
         .Ok(.Some(st)) => st,
         .Ok(.None) => return .Err("dir_vanished"),
         .Err(tag) => return .Err("stat_dir_$tag"),
     }
-    if runs_st.kind is .Symlink || !(runs_st.kind is .Dir) {
+    if dir_st.kind is .Symlink || !(dir_st.kind is .Dir) {
         return .Err("unsafe_dir_target")
     }
 
@@ -1246,15 +1096,15 @@ priv fn mr_write_gzip_atomic_verified(
             return .Err("resolve_root_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
         },
     }
-    let res_runs = try {
-        std.sys.Fs.resolve(runs_dir)?
+    let res_dir = try {
+        std.sys.Fs.resolve(target_dir)?
     } catch {
         std.sys.IoError { kind, path: ep } => {
             return .Err("resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
         },
     }
     let flavor = std.path.host_flavor()
-    if res_runs == res_root || !std.path.is_under_in(flavor, res_runs, res_root) {
+    if res_dir == res_root || !std.path.is_under_in(flavor, res_dir, res_root) {
         return .Err("path_escape")
     }
 
@@ -1270,7 +1120,7 @@ priv fn mr_write_gzip_atomic_verified(
                     return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
                 },
             }
-            if res_final == res_runs || !std.path.is_under_in(flavor, res_final, res_runs) {
+            if res_final == res_dir || !std.path.is_under_in(flavor, res_final, res_dir) {
                 return .Err("path_escape")
             }
         },
@@ -1278,14 +1128,15 @@ priv fn mr_write_gzip_atomic_verified(
         .Err(tag) => return .Err("stat_target_$tag"),
     }
 
-    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("bcreplay")
+    let seed_tag = if expected_suffix == ".bcarena" { "bcarena" } else { "bcreplay" }
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed(seed_tag)
     let pid_u64: u64 = if seed_pid < 0i32 { 0u64 } else { seed_pid.to_u64() }
     let base_nonce = seed_nonce ^ pid_u64
     let partial_path = ""
     let owned_stat_opt: Option<std.sys.Stat> = .None
     for attempt in 0u64..MR_MAX_PARTIAL_ATTEMPTS {
         let candidate = "$final_path.$pid_u64-$base_nonce-$attempt.partial"
-        match mr_write_partial_once(candidate, gz, res_runs, flavor) {
+        match mr_write_partial_once(candidate, payload, res_dir, flavor) {
             .None => continue,
             .Some(.Err(msg)) => return .Err(msg.clone()),
             .Some(.Ok(st)) => {
@@ -1299,34 +1150,34 @@ priv fn mr_write_gzip_atomic_verified(
         return .Err("partial_alloc_failed")
     }
 
-    let runs_now = match mr_lstat_opt(runs_dir) {
+    let dir_now = match mr_lstat_opt(target_dir) {
         .Ok(.Some(st)) => st,
-        .Ok(.None) => return .Err(mr_error_with_cleanup("dir_vanished", partial_path, owned_stat, res_runs, flavor)),
-        .Err(tag) => return .Err(mr_error_with_cleanup("stat_dir_$tag", partial_path, owned_stat, res_runs, flavor)),
+        .Ok(.None) => return .Err(mr_error_with_cleanup("dir_vanished", partial_path, owned_stat, res_dir, flavor)),
+        .Err(tag) => return .Err(mr_error_with_cleanup("stat_dir_$tag", partial_path, owned_stat, res_dir, flavor)),
     }
-    if runs_now.kind is .Symlink || !(runs_now.kind is .Dir) || !wimp_file_ids_match(runs_st, runs_now) {
-        return .Err(mr_error_with_cleanup("unsafe_dir_target", partial_path, owned_stat, res_runs, flavor))
+    if dir_now.kind is .Symlink || !(dir_now.kind is .Dir) || !wimp_file_ids_match(dir_st, dir_now) {
+        return .Err(mr_error_with_cleanup("unsafe_dir_target", partial_path, owned_stat, res_dir, flavor))
     }
-    let res_runs_now = try {
-        std.sys.Fs.resolve(runs_dir)?
+    let res_dir_now = try {
+        std.sys.Fs.resolve(target_dir)?
     } catch {
         std.sys.IoError { kind, path: ep } => {
             return .Err(mr_error_with_cleanup(
                 "resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}",
                 partial_path,
                 owned_stat,
-                res_runs,
+                res_dir,
                 flavor,
             ))
         },
     }
-    if res_runs_now != res_runs || res_runs_now == res_root || !std.path.is_under_in(flavor, res_runs_now, res_root) {
-        return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_runs, flavor))
+    if res_dir_now != res_dir || res_dir_now == res_root || !std.path.is_under_in(flavor, res_dir_now, res_root) {
+        return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_dir, flavor))
     }
     match mr_lstat_opt(final_path) {
         .Ok(.Some(tst2)) => {
             if tst2.kind is .Symlink || !(tst2.kind is .File) {
-                return .Err(mr_error_with_cleanup("unsafe_target", partial_path, owned_stat, res_runs, flavor))
+                return .Err(mr_error_with_cleanup("unsafe_target", partial_path, owned_stat, res_dir, flavor))
             }
             let res_final2 = try {
                 std.sys.Fs.resolve(final_path)?
@@ -1336,17 +1187,17 @@ priv fn mr_write_gzip_atomic_verified(
                         "resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}",
                         partial_path,
                         owned_stat,
-                        res_runs,
+                        res_dir,
                         flavor,
                     ))
                 },
             }
-            if res_final2 == res_runs || !std.path.is_under_in(flavor, res_final2, res_runs) {
-                return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_runs, flavor))
+            if res_final2 == res_dir || !std.path.is_under_in(flavor, res_final2, res_dir) {
+                return .Err(mr_error_with_cleanup("path_escape", partial_path, owned_stat, res_dir, flavor))
             }
         },
         .Ok(.None) => {},
-        .Err(tag) => return .Err(mr_error_with_cleanup("stat_target_$tag", partial_path, owned_stat, res_runs, flavor)),
+        .Err(tag) => return .Err(mr_error_with_cleanup("stat_target_$tag", partial_path, owned_stat, res_dir, flavor)),
     }
     let partial_now = match mr_lstat_opt(partial_path) {
         .Ok(.Some(st)) => st,
@@ -1362,11 +1213,11 @@ priv fn mr_write_gzip_atomic_verified(
     } catch {
         std.sys.IoError { kind, path: ep } => {
             let primary = "rename_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}"
-            return .Err(mr_error_with_cleanup(primary, partial_path, owned_stat, res_runs, flavor))
+            return .Err(mr_error_with_cleanup(primary, partial_path, owned_stat, res_dir, flavor))
         },
     }
 
-    // Confirm published archive stays confined, matches our synced inode and length, and reads back as gzip.
+    // Confirm published archive stays confined, matches synced inode and length, and reads back with expected magic.
     let vfd = try {
         std.sys.Fs.open(final_path, .ReadNonBlockNoFollow)?
     } catch {
@@ -1376,17 +1227,17 @@ priv fn mr_write_gzip_atomic_verified(
     }
     let verify_res: Result<(), str> = try {
         let res_final = std.sys.Fs.resolve(final_path)?
-        if res_final == res_runs || !std.path.is_under_in(flavor, res_final, res_runs) {
+        if res_final == res_dir || !std.path.is_under_in(flavor, res_final, res_dir) {
             .Err("verify_path_escape")
         } else {
             let fst = std.sys.Fs.stat_fd(vfd)?
-            if !(fst.kind is .File) || fst.len != gz.len() {
+            if !(fst.kind is .File) || fst.len != payload.len() {
                 .Err("verify_size_mismatch")
             } else if !wimp_file_ids_match(owned_stat, fst) {
                 .Err("verify_identity_mismatch")
             } else {
-                let head = std.sys.Fs.read_exact_at(vfd, 0u64, 3u64)?
-                if head.len() != 3u64 || head[0u64] != 0x1fu8 || head[1u64] != 0x8bu8 || head[2u64] != 0x08u8 {
+                let head = std.sys.Fs.read_exact_at(vfd, 0u64, verify_magic.len())?
+                if !mr_bytes_eq(head.view_of(), verify_magic.view_of()) {
                     .Err("verify_header_mismatch")
                 } else {
                     .Ok(())
@@ -1409,6 +1260,123 @@ priv fn mr_write_gzip_atomic_verified(
         return .Err("verify_close_$ce")
     }
     .Ok(())
+}
+
+/// Preserved exact wrapper for gzipped `.bcreplay` atomic writes and existing tests.
+priv fn mr_write_gzip_atomic_verified(
+    root_dir: str,
+    runs_dir: str,
+    final_path: str,
+    gz: [u8],
+) -> Result<(), str> needs { std.sys.Fs } {
+    mr_write_bytes_atomic_verified(root_dir, runs_dir, final_path, gz, ".bcreplay", MR_GZIP_MAGIC)
+}
+
+/// Stages a content-addressed `<root_dir>/arenas/<sha_hex>.bcarena` gzipped arena atomically.
+/// If a verified regular non-symlink gzip file already exists inside `root_dir/arenas`, skips rewrite.
+priv fn mr_stage_arena_atomic(
+    root_dir: str,
+    sha_hex: str,
+    gz_arena: [u8],
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !mr_is_lower_hex_64(sha_hex) {
+        return .Err("invalid_arena_sha")
+    }
+    if !mr_is_valid_gzip(gz_arena) {
+        return .Err("gzip_failed")
+    }
+    if root_dir.is_empty() || wimp_has_control_or_nul(root_dir) || wimp_has_dot_dot_segment(root_dir) {
+        return .Err("unsafe_target_path")
+    }
+    let arenas_dir = std.path.join(root_dir, "arenas")
+    let filename = "$sha_hex.bcarena"
+    let final_path = std.path.join(arenas_dir, filename)
+    let rel_path = "arenas/$filename"
+
+    match mr_lstat_opt(root_dir) {
+        .Ok(.Some(rst)) => {
+            if rst.kind is .Symlink || !(rst.kind is .Dir) {
+                return .Err("unsafe_root_target")
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_root_$tag"),
+    }
+    match mr_lstat_opt(arenas_dir) {
+        .Ok(.Some(dst)) => {
+            if dst.kind is .Symlink || !(dst.kind is .Dir) {
+                return .Err("unsafe_dir_target")
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_dir_$tag"),
+    }
+
+    match mr_lstat_opt(final_path) {
+        .Ok(.Some(est)) => {
+            if est.kind is .Symlink || !(est.kind is .File) {
+                return .Err("unsafe_target")
+            }
+            let flavor = std.path.host_flavor()
+            let res_root = try {
+                std.sys.Fs.resolve(root_dir)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    return .Err("resolve_root_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+                },
+            }
+            let res_arenas = try {
+                std.sys.Fs.resolve(arenas_dir)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    return .Err("resolve_dir_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+                },
+            }
+            let res_final = try {
+                std.sys.Fs.resolve(final_path)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    return .Err("resolve_target_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+                },
+            }
+            if res_arenas == res_root
+                || !std.path.is_under_in(flavor, res_arenas, res_root)
+                || res_final == res_arenas
+                || !std.path.is_under_in(flavor, res_final, res_arenas)
+            {
+                return .Err("path_escape")
+            }
+            let existing_ok = match mr_open_read_nofollow(final_path) {
+                .Some(fd) => {
+                    let check_ok = try {
+                        let fst = std.sys.Fs.stat_fd(fd)?
+                        let ok = (fst.kind is .File)
+                            && wimp_file_ids_match(est, fst)
+                            && fst.len >= 18u64
+                        if ok {
+                            let head = std.sys.Fs.read_exact_at(fd, 0u64, 3u64)?
+                            mr_bytes_eq(head.view_of(), MR_GZIP_MAGIC)
+                        } else {
+                            false
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let _ = mr_close_fd_err(move fd)
+                    check_ok
+                },
+                .None => false,
+            }
+            if existing_ok {
+                return .Ok(move rel_path)
+            }
+        },
+        .Ok(.None) => {},
+        .Err(tag) => return .Err("stat_target_$tag"),
+    }
+
+    mr_write_bytes_atomic_verified(root_dir, arenas_dir, final_path, gz_arena, ".bcarena", MR_GZIP_MAGIC)?
+    .Ok(move rel_path)
 }
 
 priv fn mr_is_safe_path_segment(name: str) -> bool {
@@ -1582,11 +1550,12 @@ priv fn mr_delete_replay_verified(
     .Ok(move matched_rel)
 }
 
-/// Encodes, gzip-compresses, atomically writes, verifies queued finished replays
-/// under `<root>/<safe-owner>/<safe-mode>/<safe-id>.bcreplay`, and executes queued
-/// owner-safe single-file deletions.
-/// Saves report `ok:<rel-path>`; deletes report `deleted:<rel-path>`; rejections report `error:<reason>`.
-pub fn match_record_flush(mut srv: ServerState) needs { std.sys.Fs } {
+/// Synchronously builds and delivers all queued finish/delete items through the provided
+/// `MatchReplayHttp` layer using the exact same pipeline as `MatchRecordPool`.
+pub fn match_record_flush_with_http(
+    mut srv: ServerState,
+    targets: [xb_http_tls.ReplayUploadTarget],
+) needs { std.sys.Fs, MatchReplayHttp } {
     if srv.match_recorder.pending_finish.is_empty() && srv.match_recorder.pending_delete.is_empty() {
         return
     }
@@ -1595,65 +1564,29 @@ pub fn match_record_flush(mut srv: ServerState) needs { std.sys.Fs } {
     if !srv.match_recorder.pending_finish.is_empty() {
         let queue = std.mem.replace(mut srv.match_recorder.pending_finish, [])
         for item in move queue {
-            if item.arena_missing {
-                let reason = "no_arena_data"
-                srv.match_recorder.failed_count += 1u64
-                srv.match_recorder.last_error = xb_api.own_str(reason)
-                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
-                continue
-            }
-            let raw = xb_replay.bc_encode_raw(item.file)
-            if !mr_is_valid_bcrp_v7(raw.view_of()) {
-                let reason = "encode_failed"
-                srv.match_recorder.failed_count += 1u64
-                srv.match_recorder.last_error = xb_api.own_str(reason)
-                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
-                continue
-            }
-            let gz = std.compress.gzip.compress(raw.view_of())
-            if !mr_is_valid_gzip(gz.view_of()) || !mr_gzip_isize_matches(gz.view_of(), raw.len()) {
-                let reason = "gzip_failed"
-                srv.match_recorder.failed_count += 1u64
-                srv.match_recorder.last_error = xb_api.own_str(reason)
-                mr_report_result(mut srv, item.owner, item.result_id, "error:$reason")
-                continue
-            }
-            let owner_dir = std.path.join(root_dir, item.safe_owner)
-            let owner_check: Result<(), str> = match mr_lstat_opt(owner_dir) {
-                .Ok(.Some(ost)) => {
-                    if ost.kind is .Symlink || !(ost.kind is .Dir) {
-                        .Err("unsafe_owner_target")
-                    } else {
-                        .Ok(())
+            let owner = item.owner.clone()
+            let result_id = item.result_id.clone()
+            let safe_mode = item.safe_mode.clone()
+            let safe_id = item.safe_id.clone()
+            srv.match_recorder.pending_bytes = mr_sub_sat(srv.match_recorder.pending_bytes, item.approx_bytes)
+            match mr_build_finish_artifact(move item, xb_replay.BC_V8_DEFAULT_WINDOW_TICKS) {
+                .Ok(artifact) => {
+                    match mr_deliver_artifact_detailed(root_dir, targets, artifact) {
+                        .Ok(delivery) => {
+                            mr_apply_delivery_ok(mut srv, owner, result_id, safe_mode, safe_id, delivery)
+                        },
+                        .Err(err) => {
+                            mr_apply_delivery_err(mut srv, owner, result_id, err)
+                        },
                     }
                 },
-                .Ok(.None) => .Ok(()),
-                .Err(tag) => .Err("stat_owner_$tag"),
-            }
-            if owner_check is .Err(reason) {
-                let clean = mr_sanitize_reason(reason)
-                srv.match_recorder.failed_count += 1u64
-                srv.match_recorder.last_error = xb_api.own_str(clean)
-                mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
-                continue
-            }
-            let runs_dir = std.path.join(owner_dir, item.safe_mode)
-            let filename = "${item.safe_id}.bcreplay"
-            let final_path = std.path.join(runs_dir, filename)
-            let rel_path = "${item.safe_owner}/${item.safe_mode}/$filename"
-
-            match mr_write_gzip_atomic_verified(root_dir, runs_dir, final_path, gz.view_of()) {
-                .Ok(()) => {
-                    srv.match_recorder.completed_count += 1u64
-                    srv.match_recorder.last_written_path = rel_path.clone()
-                    srv.match_recorder.last_error = ""
-                    mr_report_result(mut srv, item.owner, item.result_id, "ok:$rel_path")
-                },
                 .Err(reason) => {
-                    let clean = mr_sanitize_reason(reason)
-                    srv.match_recorder.failed_count += 1u64
-                    srv.match_recorder.last_error = xb_api.own_str(clean)
-                    mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
+                    mr_apply_delivery_err(
+                        mut srv,
+                        owner,
+                        result_id,
+                        MrDeliveryError { reason: reason.clone(), upload_failed: false },
+                    )
                 },
             }
         }
@@ -1662,19 +1595,34 @@ pub fn match_record_flush(mut srv: ServerState) needs { std.sys.Fs } {
     if !srv.match_recorder.pending_delete.is_empty() {
         let del_queue = std.mem.replace(mut srv.match_recorder.pending_delete, [])
         for item in move del_queue {
-            match mr_delete_replay_verified(root_dir, item.safe_owner, item.safe_id) {
-                .Ok(rel_path) => {
-                    srv.match_recorder.deleted_count += 1u64
-                    srv.match_recorder.last_error = ""
-                    mr_report_result(mut srv, item.owner, item.result_id, "deleted:$rel_path")
-                },
-                .Err(reason) => {
-                    let clean = mr_sanitize_reason(reason)
-                    srv.match_recorder.failed_count += 1u64
-                    srv.match_recorder.last_error = xb_api.own_str(clean)
-                    mr_report_result(mut srv, item.owner, item.result_id, "error:$clean")
-                },
+            let outcome: Result<str, str> = if !item.stage_flat_mode.is_empty() {
+                mr_delete_staged_verified(root_dir, item.stage_flat_mode, item.safe_id)
+            } else {
+                mr_delete_replay_verified(root_dir, item.safe_owner, item.safe_id)
             }
+            mr_apply_delete_outcome(
+                mut srv,
+                item.owner,
+                item.result_id,
+                item.safe_id,
+                item.stage_flat_mode,
+                outcome,
+            )
         }
+    }
+}
+
+/// Flushes match recordings: pumps the attached off-tick `MatchRecordPool` when configured,
+/// otherwise drains synchronously with local-only staging (`MatchReplayHttp.Disabled`).
+/// Saves report `ok:<rel-path>`; deletes report `deleted:<rel-path>`; rejections report `error:<reason>`.
+pub fn match_record_flush(mut srv: ServerState) needs { std.sys.Fs } {
+    let pool_key = srv.config.match_record_pool
+    if pool_key != 0u64 {
+        match_record_pump_key(mut srv, pool_key)
+        return
+    }
+    let empty_targets: Vec<xb_http_tls.ReplayUploadTarget> = []
+    provide { MatchReplayHttp.Disabled } {
+        match_record_flush_with_http(mut srv, empty_targets.view_of())
     }
 }
