@@ -75,7 +75,7 @@ priv fn deliver_death_loot(
 
 /// Deferred plugin side-effect executed in `flush_pending_console_cmds` where `std.sys.Fs` is available.
 pub enum PendingPluginOp {
-    Command(str)
+    Command { owner: str, owner_epoch: u64, command: str }
     TargetTaggedMob { world: str, tag: str, target: u64 }
     TeleportDimension {
         target: u64,
@@ -112,6 +112,8 @@ pub enum PendingPluginEvent {
     }
     PlayerDeath {
         conn_raw: u64,
+        death_world: str,
+        death_pos: (f64, f64, f64),
         name: str,
         uuid: str,
         detail: str,
@@ -663,6 +665,7 @@ pub fn sync_plugin_wall_clock(mut srv: ServerState) {
 
 priv fn take_actions_buf(mut srv: ServerState) -> Vec<xb_api.PluginAction> {
     sync_plugin_wall_clock(mut srv)
+    srv.hot_plugins.clear_action_owners()
     let buf = std.mem.replace(mut srv.plugin_actions_buf, [])
     buf.clear()
     buf
@@ -928,11 +931,7 @@ priv fn teleport_player_raw(
     s.pitch = sp
     let eid = s.entity_id
     let sg = s.on_ground
-    let tid = srv.next_teleport_id
-    srv.next_teleport_id += 1
-    if srv.next_teleport_id <= 0 {
-        srv.next_teleport_id = 1
-    }
+    let tid = dt_next_teleport_id(mut srv)
     srv.writer.clear()
     xb_proto.PlayerPosition {
         teleport_id: tid,
@@ -941,7 +940,7 @@ priv fn teleport_player_raw(
         },
         relatives: 0,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    let _ = send_player_position(mut srv, s.conn_id, tid)
     players_cache_update_pose(mut srv.players_cache, cid, tx, ty, tz, sy, sp, sg)
     srv.sessions.insert(cid, move s)
     let new_cpos = xb_math.BlockPos.new(floor_to_i32(tx), floor_to_i32(ty), floor_to_i32(tz)).chunk_pos()
@@ -1004,6 +1003,7 @@ priv fn plugin_set_velocity(
 }
 
 /// Applies deferred `PluginAction`s to `srv` safely in the write phase.
+/// Ownerless calls fail closed on `.RunConsoleCommand`.
 pub fn apply_plugin_actions(
     mut srv: ServerState,
     actions: [xb_api.PluginAction],
@@ -1011,6 +1011,7 @@ pub fn apply_plugin_actions(
     apply_plugin_actions_with_guard(mut srv, actions, .AllowTop)
 }
 
+/// Applies deferred actions from a single host-selected plugin.
 priv fn apply_plugin_actions_owned(
     mut srv: ServerState,
     actions: [xb_api.PluginAction],
@@ -1033,6 +1034,17 @@ priv fn apply_plugin_actions_with_guard_and_owner(
     guest_guard: GuestDispatchGuard,
     action_owner: str,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let no_origins: Vec<(str, u64)> = []
+    apply_plugin_actions_with_origins(mut srv, actions, guest_guard, action_owner, no_origins.view_of())
+}
+
+priv fn apply_plugin_actions_with_origins(
+    mut srv: ServerState,
+    actions: [xb_api.PluginAction],
+    guest_guard: GuestDispatchGuard,
+    action_owner: str,
+    action_origins: [(str, u64)],
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let guest_reply_used = false
     let dirty_perm_subjects: Vec<str> = []
     let dirty_perm_all = false
@@ -1041,6 +1053,15 @@ priv fn apply_plugin_actions_with_guard_and_owner(
     while action_cursor < actions.len() {
         let i = action_cursor
         action_cursor += 1u64
+        let (eff_owner, eff_epoch): (str, u64) = if !action_origins.is_empty() {
+            if action_origins.len() == actions.len() {
+                (action_origins[i].0.clone(), action_origins[i].1)
+            } else {
+                ("", 0u64)
+            }
+        } else {
+            (action_owner.clone(), 0u64)
+        }
         match actions[i] {
             .Broadcast { text } => {
                 send_plugin_system_chat(mut srv, 0u64, text, false)
@@ -1287,11 +1308,39 @@ priv fn apply_plugin_actions_with_guard_and_owner(
                 hud_set_vanished(mut srv, target, vanished, see_level)
             },
             .RunConsoleCommand { command } => {
-                let cmd_trim = command.trim()
-                if is_blocked_plugin_console_cmd(cmd_trim) {
-                    srv.log_line("blocked privileged plugin console command: $cmd_trim")
-                } else if !cmd_trim.is_empty() && srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
-                    srv.pending_console_cmds.push(.Command(cmd_trim))
+                match resolve_enqueue_owner_epoch(srv, eff_owner, eff_epoch) {
+                    .None => {
+                        srv.log_line("dropped plugin console command from missing, malformed, or inactive owner")
+                    },
+                    .Some(bound_epoch) => {
+                        match authorize_plugin_console_cmd(srv, eff_owner, command) {
+                            .Deny { reason } => {
+                                srv.log_line("blocked plugin console command for '$eff_owner': $reason")
+                            },
+                            .AllowConsole { norm_cmd } => {
+                                if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+                                    srv.pending_console_cmds.push(.Command {
+                                        owner: xb_api.own_str(eff_owner),
+                                        owner_epoch: bound_epoch,
+                                        command: move norm_cmd,
+                                    })
+                                } else {
+                                    srv.log_line("plugin pending queue limit reached; dropping command for '$eff_owner'")
+                                }
+                            },
+                            .AllowAsPlayer { target_conn, norm_cmd } => {
+                                if srv.pending_console_cmds.len() < MAX_PENDING_CONSOLE_CMDS {
+                                    srv.pending_console_cmds.push(.Command {
+                                        owner: xb_api.own_str(eff_owner),
+                                        owner_epoch: bound_epoch,
+                                        command: "__xb_as_player__:${target_conn}:${norm_cmd}",
+                                    })
+                                } else {
+                                    srv.log_line("plugin pending queue limit reached; dropping as-player command for '$eff_owner'")
+                                }
+                            },
+                        }
+                    },
                 }
             },
             .SetPermissionNode { subject, node, allowed } => {
@@ -1617,7 +1666,7 @@ priv fn apply_plugin_actions_with_guard_and_owner(
             | .SpawnCustomEntity { .. }
             | .SendModPayload { .. }
             | .PushResourcePack { .. } => {
-                let _ = mod_apply_action_for_owner(mut srv, action_owner, actions[i])
+                let _ = mod_apply_action_for_owner(mut srv, eff_owner, actions[i])
             },
         }
     }
@@ -1893,8 +1942,21 @@ priv fn apply_and_restore_actions(
     mut srv: ServerState,
     move actions: Vec<xb_api.PluginAction>,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let origins = srv.hot_plugins.take_action_owners()
     if !actions.is_empty() {
-        apply_plugin_actions(mut srv, actions.view_of())
+        apply_plugin_actions_with_origins(mut srv, actions.view_of(), .AllowTop, "", origins.view_of())
+    }
+    restore_actions_buf(mut srv, move actions)
+}
+
+priv fn apply_and_restore_actions_for_owner(
+    mut srv: ServerState,
+    move actions: Vec<xb_api.PluginAction>,
+    owner: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.hot_plugins.clear_action_owners()
+    if !actions.is_empty() {
+        apply_plugin_actions_owned(mut srv, actions.view_of(), owner)
     }
     restore_actions_buf(mut srv, move actions)
 }
@@ -1912,84 +1974,11 @@ priv fn ascii_lower_str(s: str) -> str {
     out.into_str_lossy()
 }
 
-/// Blocks privileged server-control commands from plugin `RunConsoleCommand` actions.
+/// Returns `true` when `raw_cmd` is blocked under default public plugin console policy
+/// (malformed, control chars, separators, namespaced aliases, absolute server/process
+/// management blocks, or any privileged/unknown command outside the narrow public built-in subset).
 pub fn is_blocked_plugin_console_cmd(raw_cmd: str) -> bool {
-    let trimmed = raw_cmd.trim()
-    let body = if trimmed.starts_with("/") {
-        trimmed[1..trimmed.len()].trim()
-    } else {
-        trimmed
-    }
-    if body.is_empty() {
-        return false
-    }
-    let toks = split_ws_tokens(body)
-    if toks.is_empty() {
-        return false
-    }
-    let head_raw = ascii_lower_str(toks[0])
-    let start = if head_raw.starts_with("minecraft:") { 10u64 } else { 0u64 }
-    let head = head_raw[start..head_raw.len()]
-    head == "stop" || head == "op" || head == "deop" || head == "xload" || head == "xreload" || head == "xunload"
-}
-
-priv fn normalize_plugin_path_seps(path: str) -> str {
-    path.replace("\\", "/")
-}
-
-priv fn plugin_path_basename(norm_path: str) -> str {
-    let start: u64 = 0u64
-    for i in 0..norm_path.len() {
-        if norm_path.byte(i) == 47u8 {
-            start = i + 1u64
-        }
-    }
-    norm_path[start..norm_path.len()].clone()
-}
-
-priv fn plugin_library_stem(name: str) -> Option<str> {
-    let n = name.len()
-    if name.ends_with(".so") && n > 3u64 {
-        .Some(name[0..(n - 3u64)].clone())
-    } else if name.ends_with(".dll") && n > 4u64 {
-        .Some(name[0..(n - 4u64)].clone())
-    } else {
-        .None
-    }
-}
-
-/// Validates plugin dynamic-library paths for `xload`/`xreload`.
-/// Normalizes Windows `\` separators, rejects path traversal (`..`), NUL bytes,
-/// non-`.so`/`.dll` (or stemless) paths, and enforces confinement to
-/// `srv.config.plugin_dir` when configured.
-pub fn validate_plugin_path(srv: ServerState, path: str) -> Result<(), str> {
-    let trimmed = path.trim()
-    if trimmed.is_empty() {
-        return .Err("plugin path cannot be empty")
-    }
-    if trimmed.contains("\0") {
-        return .Err("plugin path contains interior NUL byte")
-    }
-    let norm = normalize_plugin_path_seps(trimmed)
-    if norm.contains("..") {
-        return .Err("plugin path must not contain '..' traversal")
-    }
-    let base_name = plugin_path_basename(norm)
-    if plugin_library_stem(base_name).is_none() {
-        return .Err("plugin path must end with '.so' or '.dll'")
-    }
-    if srv.config.plugin_dir is .Some(dir) {
-        let norm_dir = normalize_plugin_path_seps(dir)
-        let base = if norm_dir.ends_with("/") {
-            norm_dir
-        } else {
-            "$norm_dir/"
-        }
-        if !norm.starts_with(base) && !mod_is_allowed_mod_path(srv, norm) {
-            return .Err("plugin path must reside inside configured plugin_dir '$dir'")
-        }
-    }
-    .Ok(())
+    !is_default_public_plugin_console_cmd(raw_cmd)
 }
 
 /// Executes queued `RunConsoleCommand` actions safely with recursion depth guard `<= 32`
@@ -2016,59 +2005,46 @@ pub fn flush_pending_console_cmds(
     srv.console_cmd_depth += 1u32
     for i in 0..queued.len() {
         match queued[i] {
-            .Command(cmd) => {
-                if cmd.starts_with("__xb_as_player__:") {
-                    let rest = cmd[17u64..cmd.len()]
-                    let sep = rest.find(":") catch { NotFound { .. } => std.u64.MAX }
-                    if sep == std.u64.MAX {
-                        srv.log_line("dropped malformed plugin as-player command")
-                        continue
-                    }
-                    let cid_opt: Option<u64> = try {
-                        .Some(std.num.parse_u64(rest[0u64..sep])?)
-                    } catch {
-                        std.Malformed { .. } | std.Overflow { .. } => .None,
-                    }
-                    let .Some(conn_raw) = cid_opt else {
-                        srv.log_line("dropped plugin as-player command with invalid conn id")
-                        continue
-                    }
-                    let player_cmd = rest[(sep + 1u64)..rest.len()].trim()
-                    if player_cmd.is_empty() || is_blocked_plugin_console_cmd(player_cmd) {
-                        srv.log_line("blocked plugin as-player command: $player_cmd")
-                        continue
-                    }
-                    if conn_raw == 0u64 || !srv.play_conns.contains(conn_raw) {
-                        continue
-                    }
-                    let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(conn_raw) {
-                        .Some(s) => .Some(player_snapshot_from_session(s)),
-                        .None => .None,
-                    }
-                    if snap_opt is .Some(snap) {
-                        let _ = execute_command_line(
-                            mut srv,
-                            xb_net.ConnId { raw: conn_raw },
-                            snap.name,
-                            snap.x,
-                            snap.y,
-                            snap.z,
-                            snap.yaw,
-                            snap.pitch,
-                            player_cmd,
-                            false,
-                            false,
-                        )
-                    }
+            .Command { owner, owner_epoch, command } => {
+                if !verify_flush_owner_epoch(srv, owner, owner_epoch) {
+                    srv.log_line("dropped stale or unauthorized deferred plugin console command for '$owner'")
                     continue
                 }
-                if is_blocked_plugin_console_cmd(cmd) {
-                    srv.log_line("blocked privileged plugin console command: $cmd")
-                    continue
-                }
-                let (reply, _) = run_server_command(mut srv, cmd, false)
-                if !reply.is_empty() {
-                    srv.log_line("[plugin-cmd] $reply")
+                match authorize_plugin_console_cmd(srv, owner, command) {
+                    .Deny { reason } => {
+                        srv.log_line("blocked deferred plugin console command for '$owner': $reason")
+                        continue
+                    },
+                    .AllowAsPlayer { target_conn, norm_cmd } => {
+                        if target_conn == 0u64 || !srv.play_conns.contains(target_conn) {
+                            continue
+                        }
+                        let snap_opt: Option<xb_api.PlayerSnapshot> = match srv.sessions.get_view(target_conn) {
+                            .Some(s) => .Some(player_snapshot_from_session(s)),
+                            .None => .None,
+                        }
+                        if snap_opt is .Some(snap) {
+                            let _ = execute_command_line(
+                                mut srv,
+                                xb_net.ConnId { raw: target_conn },
+                                snap.name,
+                                snap.x,
+                                snap.y,
+                                snap.z,
+                                snap.yaw,
+                                snap.pitch,
+                                norm_cmd,
+                                false,
+                                false,
+                            )
+                        }
+                    },
+                    .AllowConsole { norm_cmd } => {
+                        let reply = run_plugin_console_builtin(mut srv, norm_cmd)
+                        if !reply.is_empty() {
+                            srv.log_line("[plugin-cmd] $reply")
+                        }
+                    },
                 }
             },
             .TargetTaggedMob { world, tag, target } => {
@@ -2112,7 +2088,7 @@ pub fn flush_pending_plugin_events(
                 dim_leave(mut srv)
                 dim_resume(mut srv, resume)
             },
-            .PlayerDeath { conn_raw, name, uuid, detail, inv_snap, killer_conn, killer_name, screen } => {
+            .PlayerDeath { conn_raw, death_world, death_pos, name, uuid, detail, inv_snap, killer_conn, killer_name, screen } => {
                 if srv.hot_plugins.is_empty() {
                     if screen is .Some(payload) { send_combat_kill(mut srv, xb_net.ConnId { raw: conn_raw }, payload.0, payload.1) }
                     continue
@@ -2127,13 +2103,19 @@ pub fn flush_pending_plugin_events(
                     },
                 }
                 actor.actor_inventory_snap = xb_api.own_str(inv_snap)
+                // The event describes the death. The player directory must
+                // still describe the live actor, who may already be elsewhere.
+                actor.pos_x = death_pos.0
+                actor.pos_y = death_pos.1
+                actor.pos_z = death_pos.2
+                actor.actor_health = 0.0f32
                 let (safe_kconn, safe_kname) = sanitize_deferred_death_killer(conn_raw, killer_conn, killer_name)
                 refresh_plugin_actor_if_loaded(mut srv, conn_raw)
                 if safe_kconn != 0u64 && safe_kconn != conn_raw {
                     refresh_plugin_actor_if_loaded(mut srv, safe_kconn)
                 }
                 let actions = take_actions_buf(mut srv)
-                let death_dec = srv.hot_plugins.dispatch_combat_event(
+                let (death_dec, _) = srv.hot_plugins.dispatch_combat_event_with_direct(
                     xb_api.HOT_EVENT_PLAYER_DEATH,
                     srv.tick,
                     srv.play_conns.len(),
@@ -2141,7 +2123,7 @@ pub fn flush_pending_plugin_events(
                     safe_kconn,
                     safe_kname,
                     0.0,
-                    detail,
+                    detail, "", "", 0, .Some(death_world.clone()),
                     mut actions,
                 )
                 apply_and_restore_actions(mut srv, move actions)
@@ -2277,11 +2259,14 @@ pub fn load_startup_plugins(
     }
     for i in 0..specs.len() {
         let (pname, ppath) = specs[i]
+        if validate_plugin_path_for(srv, pname, ppath) is .Err(err) {
+            return .Err("failed to load startup plugin '$pname': $err")
+        }
         preload_plugin_data_from_disk(mut srv, pname)
-        match srv.hot_plugins.load_plugin(pname, ppath, srv.tick, srv.play_conns.len()) {
-            .Ok(actions) => {
+        match plugin_load_verified(mut srv, pname, ppath) {
+            .Ok((loaded_path, actions)) => {
                 finish_plugin_load(mut srv, pname, actions.view_of(), true)
-                srv.log_line("Loaded startup plugin $pname from $ppath")
+                srv.log_line("Loaded startup plugin $pname from $loaded_path")
             },
             .Err(err) => {
                 return .Err("failed to load startup plugin '$pname': $err")
@@ -2295,13 +2280,40 @@ pub fn load_startup_plugins(
 }
 
 /// Scans `dir` for `*.so` and `*.dll` files sorted alphabetically, derives plugin name from the
-/// filename stem, and loads each via `srv.hot_plugins.load_plugin`.
+/// filename stem, and loads each via verified acquisition under the effective plugins root.
 pub fn load_plugin_dir(
     mut srv: ServerState,
     dir: str,
 ) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let flavor = std.path.host_flavor()
+    let norm_dir = plugin_root_syntax_valid(flavor, dir, "plugin directory")?
+    let eff_root = plugin_effective_root_in(flavor, srv)?
+    let norm_wd = plugin_work_dir_in(flavor, srv)?
+    plugin_check_root_chain_nofollow(flavor, norm_wd, norm_dir)?
+    plugin_check_root_chain_nofollow(flavor, norm_wd, eff_root)?
+    if plugin_lexical_under_root_in(flavor, norm_dir, eff_root) {
+        let dir_segs = plugin_relative_segs_under_root_in(flavor, norm_dir, eff_root)?
+        let cur_dir = xb_api.own_str(eff_root)
+        for i in 0u64..dir_segs.len() {
+            cur_dir = std.path.join_in(flavor, cur_dir, dir_segs[i])
+            let _ = plugin_require_dir_nofollow(cur_dir, "plugin directory")?
+        }
+    }
+    let res_dir = try {
+        std.sys.Fs.resolve(norm_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin directory", err)),
+    }
+    let res_eff = try {
+        std.sys.Fs.resolve(eff_root)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve effective plugins root", err)),
+    }
+    if res_dir != res_eff && !std.path.is_under_in(flavor, res_dir, res_eff) {
+        return .Err("plugin directory must reside inside effective plugins root '$eff_root'")
+    }
     let entries_opt: Result<Vec<std.sys.DirEntry>, str> = try {
-        .Ok(std.sys.Fs.list(dir)?)
+        .Ok(std.sys.Fs.list(norm_dir)?)
     } catch {
         std.sys.IoError { .. } => .Err("failed to list plugin directory '$dir'"),
     }
@@ -2324,16 +2336,31 @@ pub fn load_plugin_dir(
         if srv.hot_plugins.has_plugin(stem) {
             continue
         }
-        let full_path = std.path.join(dir, fname)
+        let full_path = std.path.join_in(flavor, norm_dir, fname)
+        let vp = match plugin_acquire_verified_under_root(srv, eff_root, full_path) {
+            .Ok(v) => v,
+            .Err(err) => {
+                return .Err("failed to load plugin '$stem' from '$full_path': $err")
+            },
+        }
         preload_plugin_data_from_disk(mut srv, stem)
-        match srv.hot_plugins.load_plugin(stem, full_path, srv.tick, srv.play_conns.len()) {
+        let loaded_path = xb_api.own_str(vp.source_path)
+        let load_res = srv.hot_plugins.load_plugin_verified(
+            stem,
+            vp.source_path,
+            vp.open_path,
+            srv.tick,
+            srv.play_conns.len(),
+        )
+        plugin_release_verified_open(move vp)
+        match move load_res {
             .Ok(actions) => {
                 finish_plugin_load(mut srv, stem, actions.view_of(), true)
-                srv.log_line("Loaded plugin $stem from $full_path")
+                srv.log_line("Loaded plugin $stem from $loaded_path")
                 loaded += 1u64
             },
             .Err(err) => {
-                return .Err("failed to load plugin '$stem' from '$full_path': $err")
+                return .Err("failed to load plugin '$stem' from '$loaded_path': $err")
             },
         }
     }
@@ -2414,7 +2441,7 @@ pub fn dispatch_plugin_tick(mut srv: ServerState) needs { xb_net.NetTransport, x
                     release_players_cache_handle(mut srv, move rs_sh)
                     std.sync.Shared.release_mutex(move act_lay)
                     let actions = take_actions_handle(move act_sh)
-                    apply_and_restore_actions(mut srv, move actions)
+                    apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
                 }
                 if !srv.hot_plugins.is_empty() {
                     let actions = take_actions_buf(mut srv)
@@ -2452,7 +2479,7 @@ pub fn dispatch_plugin_tick(mut srv: ServerState) needs { xb_net.NetTransport, x
         release_players_cache_handle(mut srv, move rs_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
     }
 
     // 3. Tier-B hot-reload plugin tick hook
@@ -2570,7 +2597,7 @@ pub fn dispatch_plugin_player_join(
         release_scheduler_handle(mut srv, move sched_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
     }
 
     if !srv.hot_plugins.is_empty() {
@@ -2709,7 +2736,7 @@ pub fn dispatch_plugin_player_quit(
         release_players_cache_handle(mut srv, move rs_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
     }
 
     if !srv.hot_plugins.is_empty() {
@@ -2773,7 +2800,7 @@ pub fn dispatch_plugin_player_chat(
         release_players_cache_handle(mut srv, move rs_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
 
         match dec {
             .Cancel { reason } => return .Cancel { reason },
@@ -2909,7 +2936,7 @@ pub fn dispatch_plugin_block_place(
         release_players_cache_handle(mut srv, move rs_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
         if dec is .Cancel { .. } {
             return dec
         }
@@ -3031,12 +3058,15 @@ pub fn dispatch_plugin_player_move(
 ) -> xb_api.EventDecision needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.hot_plugins.is_empty() { return .Allow }
     refresh_plugin_actor_if_loaded(mut srv, conn_raw)
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return .Allow }
+    let mode = s.vitals.gamemode.to_wire_u8()
     let actions = take_actions_buf(mut srv)
     let dec = srv.hot_plugins.dispatch_player_move(
         srv.tick,
         srv.play_conns.len(),
         conn_raw,
         actor_name,
+        mode,
         x,
         y,
         z,
@@ -3115,6 +3145,7 @@ priv fn dispatch_plugin_combat_event_with_direct(
         weapon,
         direct_kind,
         direct_eid,
+        .None,
         mut actions,
     )
     apply_and_restore_actions(mut srv, move actions)
@@ -3697,7 +3728,7 @@ pub fn dispatch_plugin_command(
         release_storage_handle(mut srv, move kv_sh)
         std.sync.Shared.release_mutex(move act_lay)
         let actions = take_actions_handle(move act_sh)
-        apply_and_restore_actions(mut srv, move actions)
+        apply_and_restore_actions_for_owner(mut srv, move actions, "xb_demo_static")
         if handled {
             return true
         }
@@ -3808,19 +3839,21 @@ pub fn dispatch_registered_console_command(
         return .None
     }
     reindex_plugin_resources_for_command(mut srv, cmd)
-    let actor = resolve_actor_meta_by_name(srv, "CONSOLE")
+    let actor = build_console_actor_meta(srv)
     let res = dispatch_hot_command(mut srv, actor, cmd)
     if !res.reply_text.is_empty() { return .Some(res.reply_text) }
     if res.decision is .Cancel { reason } { return .Some(reason ?? "") }
     if res.handled { .Some("") } else { .None }
 }
 
+priv fn build_console_actor_meta(srv: ServerState) -> xb_plugins.HotActorMeta {
+    let online = collect_online_player_names(srv)
+    xb_plugins.HotActorMeta.console_with_online(online.view_of())
+}
+
 priv fn resolve_actor_meta_by_name(srv: ServerState, actor_name: str) -> xb_plugins.HotActorMeta {
-    if actor_name == "CONSOLE" {
-        let m = xb_plugins.HotActorMeta.basic(0u64, "CONSOLE")
-        m.actor_op_level = 4u8
-        m.online_players = collect_online_player_names(srv)
-        return m
+    if actor_name.is_empty() || xb_proto.is_reserved_player_name(actor_name) {
+        return xb_plugins.HotActorMeta.empty()
     }
     match find_conn_by_name(srv, actor_name) {
         .Some(cid) => match build_actor_meta_by_conn(srv, cid) {
@@ -3829,6 +3862,7 @@ priv fn resolve_actor_meta_by_name(srv: ServerState, actor_name: str) -> xb_plug
         },
         .None => {
             let m = xb_plugins.HotActorMeta.basic(0u64, actor_name)
+            m.actor_uuid = xb_proto.Uuid.offline_player(actor_name).to_dashed_str()
             m.meta_prefix = srv.plugin_prefixes.lookup(actor_name) ?? ""
             m.meta_suffix = srv.plugin_suffixes.lookup(actor_name) ?? ""
             m.meta_chat_color = srv.plugin_chat_colors.lookup(actor_name) ?? ""
@@ -4123,6 +4157,7 @@ priv fn handle_xplugin_event_rcon(
             srv.play_conns.len(),
             actor.actor_id,
             actor.actor_name,
+            actor.actor_gamemode,
             mx,
             my,
             mz,
@@ -4174,18 +4209,17 @@ pub fn handle_plugin_rcon_command(
         if name.is_empty() || path.is_empty() {
             return .Some("Usage: xload <name> <path.so|path.dll>")
         }
-        if validate_plugin_path(srv, path) is .Err(msg) {
+        if validate_plugin_path_for(srv, name, path) is .Err(msg) {
             return .Some("Error loading plugin $name: $msg")
         }
-        let norm_path = normalize_plugin_path_seps(path)
         preload_plugin_data_from_disk(mut srv, name)
-        return match srv.hot_plugins.load_plugin(name, norm_path, srv.tick, srv.play_conns.len()) {
-            .Ok(actions) => {
+        return match plugin_load_verified(mut srv, name, path) {
+            .Ok((loaded_path, actions)) => {
                 srv.hot_plugins.publish_wall_clock(srv.unix_millis)
                 finish_plugin_load(mut srv, name, actions.view_of(), false)
                 srv.hot_plugins.refresh_dedicated_flags()
                 perm_sync_after_mutation(mut srv)
-                .Some("Loaded plugin $name from $norm_path")
+                .Some("Loaded plugin $name from $loaded_path")
             },
             .Err(e) => .Some("Error loading plugin $name: $e"),
         }
@@ -4197,16 +4231,22 @@ pub fn handle_plugin_rcon_command(
             return .Some("Usage: xreload <name> [path.so|path.dll]")
         }
         let path_opt: Option<str> = if !rest_path.is_empty() {
-            if validate_plugin_path(srv, rest_path) is .Err(msg) {
+            if validate_plugin_path_for(srv, name, rest_path) is .Err(msg) {
                 return .Some("Error reloading plugin $name: $msg")
             }
-            .Some(normalize_plugin_path_seps(rest_path))
+            .Some(xb_api.own_str(rest_path))
         } else {
+            let .Some(stored) = srv.hot_plugins.plugin_path(name) else {
+                return .Some("Error reloading plugin $name: plugin '$name' is not loaded")
+            }
+            if validate_plugin_path_for(srv, name, stored) is .Err(msg) {
+                return .Some("Error reloading plugin $name: $msg")
+            }
             .None
         }
         plugin_editors_finish_owner(mut srv, name)
-        return match srv.hot_plugins.reload_plugin(name, path_opt, srv.tick, srv.play_conns.len()) {
-            .Ok(actions) => {
+        return match plugin_reload_verified(mut srv, name, path_opt) {
+            .Ok((_, actions)) => {
                 srv.hot_plugins.publish_wall_clock(srv.unix_millis)
                 voice_forget_owner(mut srv, name)
                 forget_plugin_session_state(mut srv, name)
@@ -4256,7 +4296,7 @@ pub fn handle_plugin_rcon_command(
             .Ok(actions) => {
                 srv.hot_plugins.sync_wall_clock(srv.unix_millis)
                 if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
+                    apply_plugin_actions_owned(mut srv, actions.view_of(), name)
                 }
                 let _ = mod_remove_owner_recipes(mut srv, name)
                 voice_forget_owner(mut srv, name)
@@ -4322,7 +4362,11 @@ pub fn handle_plugin_rcon_command(
         if actor_name.is_empty() || raw_cmd.is_empty() {
             return .Some("Usage: xplugin_cmd <actor> <command...>")
         }
-        let actor = resolve_actor_meta_by_name(srv, actor_name)
+        let actor = if actor_name == "CONSOLE" {
+            build_console_actor_meta(srv)
+        } else {
+            resolve_actor_meta_by_name(srv, actor_name)
+        }
         refresh_plugin_actor_if_loaded(mut srv, actor.actor_id)
         let cmd = normalize_command(raw_cmd)
         let actions = take_actions_buf(mut srv)

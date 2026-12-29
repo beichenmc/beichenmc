@@ -29,11 +29,44 @@ pub struct NoiseChunkScratch {
     pub once_valid: [bool; 16],
     pub aquifer: NoiseAquifer,
     pub df_cache: xb_worldgen_noise.DfEvalCache264,
+    pub bh_c10: xb_worldgen_noise.DfEvalCache264,
+    pub bh_c01: xb_worldgen_noise.DfEvalCache264,
+    pub bh_c11: xb_worldgen_noise.DfEvalCache264,
     pub vein_toggle_cache: xb_worldgen_noise.DfEvalCache264,
     pub vein_copper_cache: xb_worldgen_noise.DfEvalCache264,
     pub vein_iron_cache: xb_worldgen_noise.DfEvalCache264,
     pub vein_rich_cache: xb_worldgen_noise.DfEvalCache264,
     pub vein_gap_cache: xb_worldgen_noise.DfEvalCache264,
+    pub prelim_memo_valid: Vec<bool>,
+    pub prelim_memo_x: Vec<i32>,
+    pub prelim_memo_z: Vec<i32>,
+    pub prelim_memo_val: Vec<i32>,
+    pub prelim_memo_inited: bool,
+    pub prelim_memo_seed: i64,
+    pub prelim_memo_legacy: bool,
+    pub prelim_memo_sea: i32,
+    pub prelim_memo_min_y: i32,
+    pub prelim_memo_height: i32,
+    pub prelim_memo_from_aq: bool,
+    pub prelim_memo_settings: str,
+    pub prelim_memo_surf_hash: u64,
+    pub prelim_memo_pk_kind: u8,
+    pub prelim_memo_pk_lo: u64,
+    pub prelim_memo_pk_hi: u64,
+    pub bh_memo_valid: Vec<bool>,
+    pub bh_memo_x: Vec<i32>,
+    pub bh_memo_y: Vec<i32>,
+    pub bh_memo_z: Vec<i32>,
+    pub bh_memo_val: Vec<f32>,
+    pub bh_memo_inited: bool,
+    pub bh_memo_seed: i64,
+    pub bh_memo_legacy: bool,
+    pub bh_memo_settings: str,
+    pub bh_memo_df_hash: u64,
+    pub bh_memo_inner_node: u32,
+    pub bh_memo_pk_kind: u8,
+    pub bh_memo_pk_lo: u64,
+    pub bh_memo_pk_hi: u64,
 }
 
 pub fn NoiseChunkScratch.new(
@@ -75,11 +108,44 @@ pub fn NoiseChunkScratch.new(
         once_valid: [false; 16],
         aquifer: NoiseAquifer.new(SampleVolume.chunk(0, 0, -64, 384), positional, default_picker, 64),
         df_cache: xb_worldgen_noise.DfEvalCache264.new(512),
+        bh_c10: xb_worldgen_noise.DfEvalCache264.new(64),
+        bh_c01: xb_worldgen_noise.DfEvalCache264.new(64),
+        bh_c11: xb_worldgen_noise.DfEvalCache264.new(64),
         vein_toggle_cache: xb_worldgen_noise.DfEvalCache264.new(64),
         vein_copper_cache: xb_worldgen_noise.DfEvalCache264.new(64),
         vein_iron_cache: xb_worldgen_noise.DfEvalCache264.new(64),
         vein_rich_cache: xb_worldgen_noise.DfEvalCache264.new(64),
         vein_gap_cache: xb_worldgen_noise.DfEvalCache264.new(64),
+        prelim_memo_valid: [],
+        prelim_memo_x: [],
+        prelim_memo_z: [],
+        prelim_memo_val: [],
+        prelim_memo_inited: false,
+        prelim_memo_seed: 0i64,
+        prelim_memo_legacy: false,
+        prelim_memo_sea: 0,
+        prelim_memo_min_y: 0,
+        prelim_memo_height: 0,
+        prelim_memo_from_aq: false,
+        prelim_memo_settings: "",
+        prelim_memo_surf_hash: 0u64,
+        prelim_memo_pk_kind: 0u8,
+        prelim_memo_pk_lo: 0u64,
+        prelim_memo_pk_hi: 0u64,
+        bh_memo_valid: [],
+        bh_memo_x: [],
+        bh_memo_y: [],
+        bh_memo_z: [],
+        bh_memo_val: [],
+        bh_memo_inited: false,
+        bh_memo_seed: 0i64,
+        bh_memo_legacy: false,
+        bh_memo_settings: "",
+        bh_memo_df_hash: 0u64,
+        bh_memo_inner_node: 0u32,
+        bh_memo_pk_kind: 0u8,
+        bh_memo_pk_lo: 0u64,
+        bh_memo_pk_hi: 0u64,
     }
 }
 
@@ -498,6 +564,271 @@ priv fn fill_density_cell(
     }
 }
 
+const DA_PRELIM_MEMO_SIZE: u64 = 4096u64
+const DA_PRELIM_MEMO_MASK: i32 = 4095
+const DA_BH_MEMO_SIZE: u64 = 4096u64
+const DA_BH_MEMO_MASK: i32 = 4095
+
+priv fn da_nc_pos_key(p: xb_rng.PositionalRandomFactory) -> (u8, u64, u64) {
+    match p {
+        .Legacy { seed } => (0u8, seed.cast_unsigned(), 0u64),
+        .Xoroshiro { seed_lo, seed_hi } => (1u8, seed_lo.cast_unsigned(), seed_hi.cast_unsigned()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn da_prelim_memo_slot(bx: i32, bz: i32) -> u64 {
+    ((((bx >> 2) * 73856093) ^ ((bz >> 2) * 19349663)) & DA_PRELIM_MEMO_MASK).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn da_bh_memo_slot(x: i32, y: i32, z: i32) -> u64 {
+    ((((x >> 2) * 73856093) ^ ((y >> 3) * 19349663) ^ ((z >> 2) * 83492791)) & DA_BH_MEMO_MASK).to_u64()
+}
+
+priv fn da_prelim_memo_prepare(
+    rs: xb_worldgen_noise.RandomState264,
+    opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264>,
+    from_aq_field: bool,
+    mut sc: NoiseChunkScratch,
+) {
+    let .Some(df) = opt_aq_surface else { return }
+    if sc.prelim_memo_valid.len() < DA_PRELIM_MEMO_SIZE {
+        sc.prelim_memo_valid.clear()
+        sc.prelim_memo_x.clear()
+        sc.prelim_memo_z.clear()
+        sc.prelim_memo_val.clear()
+        for _ in 0u64..DA_PRELIM_MEMO_SIZE {
+            sc.prelim_memo_valid.push(false)
+            sc.prelim_memo_x.push(0)
+            sc.prelim_memo_z.push(0)
+            sc.prelim_memo_val.push(0)
+        }
+        sc.prelim_memo_inited = false
+    }
+    let surf_hash = df.fingerprint()
+    let (pk_k, pk_lo, pk_hi) = da_nc_pos_key(rs.positional)
+    let same = sc.prelim_memo_inited
+        && sc.prelim_memo_seed == rs.seed
+        && sc.prelim_memo_legacy == rs.legacy_random_source
+        && sc.prelim_memo_sea == rs.sea_level
+        && sc.prelim_memo_min_y == rs.min_y
+        && sc.prelim_memo_height == rs.height
+        && sc.prelim_memo_from_aq == from_aq_field
+        && sc.prelim_memo_settings == rs.settings_id
+        && sc.prelim_memo_surf_hash == surf_hash
+        && sc.prelim_memo_pk_kind == pk_k
+        && sc.prelim_memo_pk_lo == pk_lo
+        && sc.prelim_memo_pk_hi == pk_hi
+    if !same {
+        for i in 0u64..DA_PRELIM_MEMO_SIZE {
+            sc.prelim_memo_valid[i] = false
+        }
+        sc.prelim_memo_inited = true
+        sc.prelim_memo_seed = rs.seed
+        sc.prelim_memo_legacy = rs.legacy_random_source
+        sc.prelim_memo_sea = rs.sea_level
+        sc.prelim_memo_min_y = rs.min_y
+        sc.prelim_memo_height = rs.height
+        sc.prelim_memo_from_aq = from_aq_field
+        sc.prelim_memo_settings = rs.settings_id.clone()
+        sc.prelim_memo_surf_hash = surf_hash
+        sc.prelim_memo_pk_kind = pk_k
+        sc.prelim_memo_pk_lo = pk_lo
+        sc.prelim_memo_pk_hi = pk_hi
+    }
+}
+
+priv fn da_prelim_memo_eval(
+    opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264>,
+    sea_level: i32,
+    wx: i32,
+    wz: i32,
+    did_reset_prelim: bool,
+    mut sc: NoiseChunkScratch,
+) -> (i32, bool) {
+    let .Some(df) = opt_aq_surface else {
+        return (sea_level, did_reset_prelim)
+    }
+    let is_quart = (wx & 3) == 0 && (wz & 3) == 0
+    if is_quart {
+        let slot = da_prelim_memo_slot(wx, wz)
+        if sc.prelim_memo_valid[slot] && sc.prelim_memo_x[slot] == wx && sc.prelim_memo_z[slot] == wz {
+            return (sc.prelim_memo_val[slot], did_reset_prelim)
+        }
+    }
+    let dr = did_reset_prelim
+    if !dr {
+        sc.aquifer.prelim_df_cache.reset_graph()
+        dr = true
+    }
+    let p = xb_worldgen_noise.floor_263_f32(
+        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
+    )
+    if is_quart {
+        let slot = da_prelim_memo_slot(wx, wz)
+        sc.prelim_memo_valid[slot] = true
+        sc.prelim_memo_x[slot] = wx
+        sc.prelim_memo_z[slot] = wz
+        sc.prelim_memo_val[slot] = p
+    }
+    (p, dr)
+}
+
+priv fn da_bh_memo_prepare(
+    rs: xb_worldgen_noise.RandomState264,
+    fdf: view xb_worldgen_noise.CompiledDensity264,
+    inner_node: u32,
+    mut sc: NoiseChunkScratch,
+) {
+    if sc.bh_memo_valid.len() < DA_BH_MEMO_SIZE {
+        sc.bh_memo_valid.clear()
+        sc.bh_memo_x.clear()
+        sc.bh_memo_y.clear()
+        sc.bh_memo_z.clear()
+        sc.bh_memo_val.clear()
+        for _ in 0u64..DA_BH_MEMO_SIZE {
+            sc.bh_memo_valid.push(false)
+            sc.bh_memo_x.push(0)
+            sc.bh_memo_y.push(0)
+            sc.bh_memo_z.push(0)
+            sc.bh_memo_val.push(0.0f32)
+        }
+        sc.bh_memo_inited = false
+    }
+    let df_hash = fdf.fingerprint()
+    let (pk_k, pk_lo, pk_hi) = da_nc_pos_key(rs.positional)
+    let same = sc.bh_memo_inited
+        && sc.bh_memo_seed == rs.seed
+        && sc.bh_memo_legacy == rs.legacy_random_source
+        && sc.bh_memo_settings == rs.settings_id
+        && sc.bh_memo_df_hash == df_hash
+        && sc.bh_memo_inner_node == inner_node
+        && sc.bh_memo_pk_kind == pk_k
+        && sc.bh_memo_pk_lo == pk_lo
+        && sc.bh_memo_pk_hi == pk_hi
+    if !same {
+        for i in 0u64..DA_BH_MEMO_SIZE {
+            sc.bh_memo_valid[i] = false
+        }
+        sc.bh_c10.reset_graph()
+        sc.bh_c01.reset_graph()
+        sc.bh_c11.reset_graph()
+        sc.bh_memo_inited = true
+        sc.bh_memo_seed = rs.seed
+        sc.bh_memo_legacy = rs.legacy_random_source
+        sc.bh_memo_settings = rs.settings_id.clone()
+        sc.bh_memo_df_hash = df_hash
+        sc.bh_memo_inner_node = inner_node
+        sc.bh_memo_pk_kind = pk_k
+        sc.bh_memo_pk_lo = pk_lo
+        sc.bh_memo_pk_hi = pk_hi
+    }
+}
+
+priv fn da_bh_eval_inner(
+    fdf: view xb_worldgen_noise.CompiledDensity264,
+    inner_node: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    corner_slot: u8,
+    mut sc: NoiseChunkScratch,
+) -> f32 {
+    let slot = da_bh_memo_slot(x, y, z)
+    if sc.bh_memo_valid[slot]
+        && sc.bh_memo_x[slot] == x
+        && sc.bh_memo_y[slot] == y
+        && sc.bh_memo_z[slot] == z
+    {
+        return sc.bh_memo_val[slot]
+    }
+    let v = if corner_slot == 0u8 {
+        fdf.eval_at_node_cached(inner_node, x, y, z, 0.0f32, mut sc.df_cache)
+    } else if corner_slot == 1u8 {
+        fdf.eval_at_node_cached(inner_node, x, y, z, 0.0f32, mut sc.bh_c10)
+    } else if corner_slot == 2u8 {
+        fdf.eval_at_node_cached(inner_node, x, y, z, 0.0f32, mut sc.bh_c01)
+    } else {
+        fdf.eval_at_node_cached(inner_node, x, y, z, 0.0f32, mut sc.bh_c11)
+    }
+    sc.bh_memo_valid[slot] = true
+    sc.bh_memo_x[slot] = x
+    sc.bh_memo_y[slot] = y
+    sc.bh_memo_z[slot] = z
+    sc.bh_memo_val[slot] = v
+    v
+}
+
+priv fn da_bh_check_noodle_inactive(
+    fdf: view xb_worldgen_noise.CompiledDensity264,
+    ns: xb_worldgen_noise.RangeUpscaleSkip264,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    need_x1: bool,
+    need_z1: bool,
+    mut sc: NoiseChunkScratch,
+) -> bool {
+    if !(ns.const_val >= 0.5f32) {
+        return false
+    }
+    let t00 = fdf.eval_at_node_cached(ns.toggle_inner, x0, y0, z0, 0.0f32, mut sc.df_cache)
+    let u00 = fdf.eval_at_node_cached(ns.toggle_inner, x0, y0 + 8, z0, 0.0f32, mut sc.df_cache)
+    let t10: f32 = 0.0f32
+    let u10: f32 = 0.0f32
+    let t01: f32 = 0.0f32
+    let u01: f32 = 0.0f32
+    let t11: f32 = 0.0f32
+    let u11: f32 = 0.0f32
+    let tmin = if t00 < u00 { t00 } else { u00 }
+    let tmax = if t00 > u00 { t00 } else { u00 }
+    let all_fin = std.f32.is_finite(t00) && std.f32.is_finite(u00)
+    if need_x1 {
+        t10 = fdf.eval_at_node_cached(ns.toggle_inner, x0 + 4, y0, z0, 0.0f32, mut sc.bh_c10)
+        u10 = fdf.eval_at_node_cached(ns.toggle_inner, x0 + 4, y0 + 8, z0, 0.0f32, mut sc.bh_c10)
+        if t10 < tmin { tmin = t10 }
+        if u10 < tmin { tmin = u10 }
+        if t10 > tmax { tmax = t10 }
+        if u10 > tmax { tmax = u10 }
+        if !std.f32.is_finite(t10) || !std.f32.is_finite(u10) { all_fin = false }
+    }
+    if need_z1 {
+        t01 = fdf.eval_at_node_cached(ns.toggle_inner, x0, y0, z0 + 4, 0.0f32, mut sc.bh_c01)
+        u01 = fdf.eval_at_node_cached(ns.toggle_inner, x0, y0 + 8, z0 + 4, 0.0f32, mut sc.bh_c01)
+        if t01 < tmin { tmin = t01 }
+        if u01 < tmin { tmin = u01 }
+        if t01 > tmax { tmax = t01 }
+        if u01 > tmax { tmax = u01 }
+        if !std.f32.is_finite(t01) || !std.f32.is_finite(u01) { all_fin = false }
+    }
+    if need_x1 && need_z1 {
+        t11 = fdf.eval_at_node_cached(ns.toggle_inner, x0 + 4, y0, z0 + 4, 0.0f32, mut sc.bh_c11)
+        u11 = fdf.eval_at_node_cached(ns.toggle_inner, x0 + 4, y0 + 8, z0 + 4, 0.0f32, mut sc.bh_c11)
+        if t11 < tmin { tmin = t11 }
+        if u11 < tmin { tmin = u11 }
+        if t11 > tmax { tmax = t11 }
+        if u11 > tmax { tmax = u11 }
+        if !std.f32.is_finite(t11) || !std.f32.is_finite(u11) { all_fin = false }
+    }
+    let safe_min = ns.min_inc + 1.0e-4f32
+    let safe_max = ns.max_exc - 1.0e-4f32
+    if all_fin && tmin > -16.0f32 && tmax < 16.0f32 && tmin >= safe_min && tmax <= safe_max {
+        return true
+    }
+    if need_x1 && need_z1 {
+        let sidx = (ns.toggle_node & 63u32).to_u64()
+        sc.df_cache.interp_slots[sidx] = xb_worldgen_noise.InterpCellSlot264 {
+            valid: true, node: ns.toggle_node, x0, y0, z0,
+            c000: t00, c100: t10, c010: u00, c110: u10,
+            c001: t01, c101: t11, c011: u01, c111: u11,
+        }
+    }
+    false
+}
+
 /// Exact Vanilla MC 26.4.1 `NoiseBasedChunkGenerator.getBaseHeight` for a single column `(bx, bz)`.
 /// Matches `tests/fixtures/base-height-*-{WORLD_SURFACE_WG,OCEAN_FLOOR_WG}.json`.
 pub fn get_base_height_264(
@@ -516,30 +847,34 @@ pub fn get_base_height_264(
     let max_y = min_y + rs.height
     let picker = FluidPicker.new(rs.sea_level, default_fluid, water, lava, air)
     let use_aq = rs.aquifers_enabled
+    let opt_aq_barrier = rs.aquifer_fields.get_view("barrier")
+    let opt_aq_flooded = rs.aquifer_fields.get_view("fluid_level_floodedness")
+    let opt_aq_spread = rs.aquifer_fields.get_view("fluid_level_spread")
+    let opt_aq_lava = rs.aquifer_fields.get_view("lava")
+    let opt_aq_excl = rs.aquifer_fields.get_view("exclusion")
+    let aq_surf_field = rs.aquifer_fields.get_view("surface_level")
+    let from_aq_field = aq_surf_field.is_some()
+    let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match aq_surf_field {
+        .Some(df) => .Some(df),
+        .None => rs.router_fields.get_view("chunk_surface_level"),
+    }
     if use_aq {
         let vol = SampleVolume.column(bx, bz, min_y, rs.height)
         let grid = vol.aquifer_grid()
-        let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
-            .Some(df) => .Some(df),
-            .None => rs.router_fields.get_view("chunk_surface_level"),
-        }
+        da_prelim_memo_prepare(rs, opt_aq_surface, from_aq_field, mut sc)
         let scan_x0 = grid.min_x << 4
         let scan_x1 = (grid.max_x << 4) + 9
         let scan_z0 = grid.min_z << 4
         let scan_z1 = (grid.max_z << 4) + 9
         let have_max = false
         let max_prelim = min_y
-        sc.aquifer.prelim_df_cache.reset_graph()
+        let did_reset_prelim = false
         let wz = scan_z0
         while wz <= scan_z1 {
             let wx = scan_x0
             while wx <= scan_x1 {
-                let p = match opt_aq_surface {
-                    .Some(df) => xb_worldgen_noise.floor_263_f32(
-                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
-                    ),
-                    .None => rs.sea_level,
-                }
+                let (p, dr) = da_prelim_memo_eval(opt_aq_surface, rs.sea_level, wx, wz, did_reset_prelim, mut sc)
+                did_reset_prelim = dr
                 if !have_max || p > max_prelim {
                     max_prelim = p
                     have_max = true
@@ -550,12 +885,225 @@ pub fn get_base_height_264(
         }
         sc.aquifer.reset(vol, rs.aquifer_random, picker, max_prelim)
     }
+    if max_y <= min_y {
+        return min_y
+    }
+    let solid_occupied = if is_ocean_floor {
+        default_block != air && default_block != water && default_block != lava && default_block != default_fluid
+    } else {
+        default_block != air
+    }
+    let opt_final_df = rs.router_fields.get_view("final_density")
+    let split = rs.match_overworld_final_split()
     sc.df_cache.reset_graph()
-    let wy = max_y - 1
-    while wy >= min_y {
-        let dens = rs.eval_final_density_cached(bx, wy, bz, 0.0f32, mut sc.df_cache)
+    if split is .Some(sp) {
+        if opt_final_df is .Some(fdf) {
+            da_bh_memo_prepare(rs, fdf, sp.inner_node, mut sc)
+            let noodle_skip = fdf.match_range_upscale_skip(sp.right_node)
+            let rx = xb_worldgen_noise.rem_euclid_i32(bx, 4)
+            let rz = xb_worldgen_noise.rem_euclid_i32(bz, 4)
+            let x0 = bx - rx
+            let z0 = bz - rz
+            let need_x1 = rx != 0
+            let need_z1 = rz != 0
+            let ax = rx.to_f32() / 4.0f32
+            let az = rz.to_f32() / 4.0f32
+            let sea_level = rs.sea_level
+            let deep_cap = if -54 < sea_level { -54 } else { sea_level }
+            let aq_skip_y = sc.aquifer.skip_sampling_above_y
+            let top_y = max_y - 1
+            let cell_y0 = top_y - xb_worldgen_noise.rem_euclid_i32(top_y, 8)
+            let u00: f32 = 0.0f32
+            let u10: f32 = 0.0f32
+            let u01: f32 = 0.0f32
+            let u11: f32 = 0.0f32
+            let have_upper = false
+            loop () {
+                let wy_lo = if cell_y0 > min_y { cell_y0 } else { min_y }
+                let wy_hi = if cell_y0 + 7 < top_y { cell_y0 + 7 } else { top_y }
+                if !is_ocean_floor && solid_occupied {
+                    if wy_hi < deep_cap && lava != air {
+                        return wy_hi + 1
+                    }
+                    if (!use_aq || wy_lo > aq_skip_y) && wy_hi < sea_level && wy_lo >= deep_cap && default_fluid != air {
+                        return wy_hi + 1
+                    }
+                }
+                if !have_upper {
+                    let y_hi = cell_y0 + 8
+                    u00 = da_bh_eval_inner(fdf, sp.inner_node, x0, y_hi, z0, 0u8, mut sc)
+                    if need_x1 {
+                        u10 = da_bh_eval_inner(fdf, sp.inner_node, x0 + 4, y_hi, z0, 1u8, mut sc)
+                    }
+                    if need_z1 {
+                        u01 = da_bh_eval_inner(fdf, sp.inner_node, x0, y_hi, z0 + 4, 2u8, mut sc)
+                    }
+                    if need_x1 && need_z1 {
+                        u11 = da_bh_eval_inner(fdf, sp.inner_node, x0 + 4, y_hi, z0 + 4, 3u8, mut sc)
+                    }
+                    have_upper = true
+                }
+                let l00 = da_bh_eval_inner(fdf, sp.inner_node, x0, cell_y0, z0, 0u8, mut sc)
+                let l10: f32 = if need_x1 { da_bh_eval_inner(fdf, sp.inner_node, x0 + 4, cell_y0, z0, 1u8, mut sc) } else { 0.0f32 }
+                let l01: f32 = if need_z1 { da_bh_eval_inner(fdf, sp.inner_node, x0, cell_y0, z0 + 4, 2u8, mut sc) } else { 0.0f32 }
+                let l11: f32 = if need_x1 && need_z1 { da_bh_eval_inner(fdf, sp.inner_node, x0 + 4, cell_y0, z0 + 4, 3u8, mut sc) } else { 0.0f32 }
+                let min_d = if l00 < u00 { l00 } else { u00 }
+                let max_d = if l00 > u00 { l00 } else { u00 }
+                let corners_finite = std.f32.is_finite(l00) && std.f32.is_finite(u00)
+                if need_x1 {
+                    if l10 < min_d { min_d = l10 }
+                    if u10 < min_d { min_d = u10 }
+                    if l10 > max_d { max_d = l10 }
+                    if u10 > max_d { max_d = u10 }
+                    if !std.f32.is_finite(l10) || !std.f32.is_finite(u10) { corners_finite = false }
+                }
+                if need_z1 {
+                    if l01 < min_d { min_d = l01 }
+                    if u01 < min_d { min_d = u01 }
+                    if l01 > max_d { max_d = l01 }
+                    if u01 > max_d { max_d = u01 }
+                    if !std.f32.is_finite(l01) || !std.f32.is_finite(u01) { corners_finite = false }
+                }
+                if need_x1 && need_z1 {
+                    if l11 < min_d { min_d = l11 }
+                    if u11 < min_d { min_d = u11 }
+                    if l11 > max_d { max_d = l11 }
+                    if u11 > max_d { max_d = u11 }
+                    if !std.f32.is_finite(l11) || !std.f32.is_finite(u11) { corners_finite = false }
+                }
+                let uniform_aq: Option<UniformCellStatus> = .None
+                let skip_cell = false
+                if corners_finite && max_d <= 0.0f32 {
+                    if is_ocean_floor {
+                        if !use_aq || wy_lo > aq_skip_y || wy_hi < deep_cap {
+                            skip_cell = true
+                        } else if wy_lo >= deep_cap && wy_hi <= aq_skip_y {
+                            uniform_aq = sc.aquifer.try_uniform_cell_status(
+                                bx, wy_lo, bz, 1, wy_hi - wy_lo + 1,
+                                opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
+                            )
+                            if uniform_aq is .Some(_) { skip_cell = true }
+                        }
+                    } else if wy_lo >= sea_level && (wy_lo >= deep_cap || lava == air) && (!use_aq || wy_lo > aq_skip_y) {
+                        skip_cell = true
+                    } else if wy_hi < deep_cap && lava != air {
+                        return wy_hi + 1
+                    } else if (!use_aq || wy_lo > aq_skip_y) && wy_hi < sea_level && wy_lo >= deep_cap && default_fluid != air {
+                        return wy_hi + 1
+                    } else if use_aq && wy_lo >= deep_cap && wy_hi <= aq_skip_y {
+                        uniform_aq = sc.aquifer.try_uniform_cell_status(
+                            bx, wy_lo, bz, 1, wy_hi - wy_lo + 1,
+                            opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
+                        )
+                        if uniform_aq is .Some(.Uniform(us)) {
+                            if us.fluid_type == air || us.fluid_level <= wy_lo {
+                                skip_cell = true
+                            } else {
+                                let hit = if us.fluid_level - 1 < wy_hi { us.fluid_level - 1 } else { wy_hi }
+                                return hit + 1
+                            }
+                        }
+                    }
+                }
+                if !skip_cell {
+                    let cell_noodle_inactive = false
+                    if noodle_skip is .Some(ns) {
+                        let may_need_noodle = !corners_finite
+                            || max_d > 0.0f32
+                            || (use_aq && uniform_aq.is_none() && wy_lo <= aq_skip_y && wy_hi >= deep_cap)
+                        if may_need_noodle {
+                            cell_noodle_inactive = da_bh_check_noodle_inactive(
+                                fdf, ns, x0, cell_y0, z0, need_x1, need_z1, mut sc,
+                            )
+                        }
+                    }
+                    if solid_occupied && corners_finite && min_d > 1.0e-6f32 && cell_noodle_inactive {
+                        return wy_hi + 1
+                    }
+                    if use_aq && uniform_aq.is_none() && wy_lo >= deep_cap && wy_hi <= aq_skip_y {
+                        uniform_aq = sc.aquifer.try_uniform_cell_status(
+                            bx, wy_lo, bz, 1, wy_hi - wy_lo + 1,
+                            opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
+                        )
+                    }
+                    loop (wy: i32 = wy_hi) {
+                        if wy < wy_lo { break }
+                        let ry = wy - cell_y0
+                        let raw_d: f32 = if !need_x1 && !need_z1 {
+                            if ry == 0 { l00 } else { xb_worldgen_noise.lerp_f32_263(ry.to_f32() / 8.0f32, l00, u00) }
+                        } else if need_x1 && !need_z1 {
+                            xb_worldgen_noise.lerp2_f32_263(ax, ry.to_f32() / 8.0f32, l00, l10, u00, u10)
+                        } else if !need_x1 && need_z1 {
+                            let ay = ry.to_f32() / 8.0f32
+                            xb_worldgen_noise.lerp_f32_263(
+                                az,
+                                xb_worldgen_noise.lerp_f32_263(ay, l00, u00),
+                                xb_worldgen_noise.lerp_f32_263(ay, l01, u01),
+                            )
+                        } else {
+                            xb_worldgen_noise.lerp3_f32_263(ax, ry.to_f32() / 8.0f32, az, l00, l10, u00, u10, l01, l11, u01, u11)
+                        }
+                        let sq = xb_worldgen_noise.squeeze_f32_264(raw_d)
+                        let need_aq_pressure = use_aq && uniform_aq.is_none() && wy <= aq_skip_y && wy >= deep_cap
+                        let dens: f32 = if cell_noodle_inactive {
+                            sq
+                        } else if !(sq <= 0.0f32) || need_aq_pressure {
+                            let noodle = fdf.eval_at_node_cached(sp.right_node, bx, wy, bz, 0.0f32, mut sc.df_cache)
+                            xb_worldgen_noise.f32_min_263(sq, noodle)
+                        } else {
+                            sq
+                        }
+                        let state = if dens > 0.0f32 {
+                            default_block
+                        } else if uniform_aq is .Some(ua) {
+                            let st_y = match ua {
+                                .Uniform(s) => s,
+                                .SplitY { split_y, lo, hi } => if wy < split_y { lo } else { hi },
+                            }
+                            st_y.at(wy, air)
+                        } else if use_aq {
+                            match sc.aquifer.compute_substance_resolved(
+                                bx, wy, bz, dens.to_f64(),
+                                opt_aq_barrier, opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
+                            ) {
+                                .Some(fluid) => fluid,
+                                .None => default_block,
+                            }
+                        } else {
+                            picker.compute_fluid(bx, wy, bz).at(wy, air)
+                        }
+                        let occupied = if is_ocean_floor {
+                            state != air && state != water && state != lava && state != default_fluid
+                        } else {
+                            state != air
+                        }
+                        if occupied { return wy + 1 }
+                        if wy == wy_lo { break }
+                        continue(wy - 1)
+                    }
+                }
+                if cell_y0 <= min_y { break }
+                u00 = l00
+                u10 = l10
+                u01 = l01
+                u11 = l11
+                cell_y0 -= 8
+                continue()
+            }
+            return min_y
+        }
+    }
+    loop (wy: i32 = max_y - 1) {
+        if wy < min_y { break }
+        let dens = match opt_final_df {
+            .Some(fdf) => fdf.compute_cached(bx, wy, bz, 0.0f32, mut sc.df_cache),
+            .None => 0.0f32,
+        }
         let state = if use_aq {
-            match sc.aquifer.compute_substance(bx, wy, bz, dens.to_f64(), rs) {
+            match sc.aquifer.compute_substance_resolved(
+                bx, wy, bz, dens.to_f64(),
+                opt_aq_barrier, opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
+            ) {
                 .Some(fluid) => fluid,
                 .None => default_block,
             }
@@ -570,10 +1118,9 @@ pub fn get_base_height_264(
         } else {
             state != air
         }
-        if occupied {
-            return wy + 1
-        }
-        wy -= 1
+        if occupied { return wy + 1 }
+        if wy == min_y { break }
+        continue(wy - 1)
     }
     min_y
 }
@@ -652,6 +1199,111 @@ priv fn da_ore_veinifier_with_toggle(
     .Some(da_vein_select_block(is_copper, false, false, vein_blocks))
 }
 
+priv fn da_cell_has_beard(
+    beard: BeardifierGrid264,
+    nc: NoiseChunk264,
+    lx_base: u64,
+    lz_base: u64,
+    cw: u64,
+    ch: u64,
+    wy_base: i32,
+) -> bool {
+    if !beard.active { return false }
+    if beard.min_bx == nc.min_bx && beard.min_bz == nc.min_bz && beard.min_y == nc.min_y && beard.height == nc.height {
+        let h = beard.height.to_u64()
+        if beard.offsets.len() >= 256u64 * h && wy_base >= nc.min_y && lx_base + cw <= 16u64 && lz_base + cw <= 16u64 {
+            let ly0 = (wy_base - nc.min_y).to_u64()
+            let ly1 = ly0 + ch
+            if ly1 <= h {
+                for dx in 0u64..cw {
+                    let lx = lx_base + dx
+                    for dz in 0u64..cw {
+                        let lz = lz_base + dz
+                        let col_base = (lx * 16u64 + lz) * h
+                        for ly in ly0..ly1 {
+                            if beard.offsets[col_base + ly] != 0.0f32 { return true }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+    for dx in 0u64..cw {
+        let wx = nc.min_bx + (lx_base + dx).to_i32()
+        for dz in 0u64..cw {
+            let wz = nc.min_bz + (lz_base + dz).to_i32()
+            for dy in 0u64..ch {
+                if beard.at(wx, wy_base + dy.to_i32(), wz) != 0.0f32 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn da_check_noodle_inactive(
+    fdf: view xb_worldgen_noise.CompiledDensity264,
+    ns: xb_worldgen_noise.RangeUpscaleSkip264,
+    wx0: i32,
+    base_wy: i32,
+    wz0: i32,
+    cw_i: i32,
+    ch_i: i32,
+    base: u64,
+    row: u64,
+    ny: u64,
+    mut noodle_corners: Vec<f32>,
+    mut noodle_valid: Vec<bool>,
+    mut df_cache: xb_worldgen_noise.DfEvalCache264,
+) -> bool {
+    if !(ns.const_val >= 0.5f32) { return false }
+    let t000 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy, wz0, base, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t100 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy, wz0, base + row, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t010 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy + ch_i, wz0, base + 1, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t110 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy + ch_i, wz0, base + row + 1, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t001 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy, wz0 + cw_i, base + ny, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t101 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy, wz0 + cw_i, base + row + ny, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t011 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy + ch_i, wz0 + cw_i, base + ny + 1, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let t111 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy + ch_i, wz0 + cw_i, base + row + ny + 1, mut noodle_corners, mut noodle_valid, mut df_cache)
+    let all_fin = std.f32.is_finite(t000) && std.f32.is_finite(t100)
+        && std.f32.is_finite(t010) && std.f32.is_finite(t110)
+        && std.f32.is_finite(t001) && std.f32.is_finite(t101)
+        && std.f32.is_finite(t011) && std.f32.is_finite(t111)
+    let tmin = t000
+    if t100 < tmin { tmin = t100 }
+    if t010 < tmin { tmin = t010 }
+    if t110 < tmin { tmin = t110 }
+    if t001 < tmin { tmin = t001 }
+    if t101 < tmin { tmin = t101 }
+    if t011 < tmin { tmin = t011 }
+    if t111 < tmin { tmin = t111 }
+    let tmax = t000
+    if t100 > tmax { tmax = t100 }
+    if t010 > tmax { tmax = t010 }
+    if t110 > tmax { tmax = t110 }
+    if t001 > tmax { tmax = t001 }
+    if t101 > tmax { tmax = t101 }
+    if t011 > tmax { tmax = t011 }
+    if t111 > tmax { tmax = t111 }
+    let safe_min = ns.min_inc + 1.0e-4f32
+    let safe_max = ns.max_exc - 1.0e-4f32
+    if all_fin && tmin > -16.0f32 && tmax < 16.0f32 && tmin >= safe_min && tmax <= safe_max {
+        return true
+    }
+    if xb_worldgen_noise.rem_euclid_i32(wx0, 4) == 0
+        && xb_worldgen_noise.rem_euclid_i32(base_wy, 8) == 0
+        && xb_worldgen_noise.rem_euclid_i32(wz0, 4) == 0
+    {
+        let sidx = (ns.toggle_node & 63u32).to_u64()
+        df_cache.interp_slots[sidx] = xb_worldgen_noise.InterpCellSlot264 {
+            valid: true, node: ns.toggle_node, x0: wx0, y0: base_wy, z0: wz0,
+            c000: t000, c100: t100, c010: t010, c110: t110,
+            c001: t001, c101: t101, c011: t011, c111: t111,
+        }
+    }
+    false
+}
+
 /// Initializes `sc.aquifer` and the chunk's 5x5 `sc.prelim_cache` using the full
 /// `SampleVolume.aquifer_grid()` surface scan bounds (matching `maxPreliminarySurfaceLevel`).
 @overflow(wrap)
@@ -670,12 +1322,15 @@ pub fn init_chunk_aquifer_264(
     if !rs.aquifers_enabled {
         return picker
     }
-    let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+    let aq_surf_field = rs.aquifer_fields.get_view("surface_level")
+    let from_aq_field = aq_surf_field.is_some()
+    let opt_aq_surface: Option<view xb_worldgen_noise.CompiledDensity264> = match aq_surf_field {
         .Some(df) => .Some(df),
         .None => rs.router_fields.get_view("chunk_surface_level"),
     }
     let vol = SampleVolume.chunk(cx, cz, rs.min_y, rs.height)
     let grid = vol.aquifer_grid()
+    da_prelim_memo_prepare(rs, opt_aq_surface, from_aq_field, mut sc)
     let scan_x0 = grid.min_x << 4
     let scan_x1 = (grid.max_x << 4) + 9
     let scan_z0 = grid.min_z << 4
@@ -683,17 +1338,13 @@ pub fn init_chunk_aquifer_264(
     let cw_i = nc.cell_width
     let have_max = false
     let max_prelim = rs.min_y
-    sc.aquifer.prelim_df_cache.reset_graph()
+    let did_reset_prelim = false
     let wz = scan_z0
     while wz <= scan_z1 {
         let wx = scan_x0
         while wx <= scan_x1 {
-            let p = match opt_aq_surface {
-                .Some(df) => xb_worldgen_noise.floor_263_f32(
-                    df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
-                ),
-                .None => rs.sea_level,
-            }
+            let (p, dr) = da_prelim_memo_eval(opt_aq_surface, rs.sea_level, wx, wz, did_reset_prelim, mut sc)
+            did_reset_prelim = dr
             if !have_max || p > max_prelim {
                 max_prelim = p
                 have_max = true
@@ -715,12 +1366,8 @@ pub fn init_chunk_aquifer_264(
                 let slot = (gx * 5 + gz).to_u64()
                 let wx = nc.min_bx + gx * cw_i
                 let wz = nc.min_bz + gz * cw_i
-                let p = match opt_aq_surface {
-                    .Some(df) => xb_worldgen_noise.floor_263_f32(
-                        df.compute_cached(wx, 0, wz, 0.0f32, mut sc.aquifer.prelim_df_cache),
-                    ),
-                    .None => rs.sea_level,
-                }
+                let (p, dr) = da_prelim_memo_eval(opt_aq_surface, rs.sea_level, wx, wz, did_reset_prelim, mut sc)
+                did_reset_prelim = dr
                 sc.prelim_cache[slot] = p
                 sc.prelim_valid[slot] = true
             }
@@ -813,6 +1460,7 @@ pub fn fill_chunk_vanilla_264(
     let cw_i = nc.cell_width
     let ch_i = nc.cell_height
     let can_bulk_fill = air == 0u32 && cw == 4 && ch == 8 && default_block != air
+    let def_is_rock = default_block != air && default_block != water && default_block != lava && default_block != default_fluid
     let ny = nc.corners_y
     let row = nc.corners_xz * ny
     let sea_level = rs.sea_level
@@ -860,9 +1508,19 @@ pub fn fill_chunk_vanilla_264(
                 if d011 > max_d { max_d = d011 }
                 if d111 > max_d { max_d = d111 }
 
+                let corners_finite = std.f32.is_finite(d000) && std.f32.is_finite(d100)
+                    && std.f32.is_finite(d010) && std.f32.is_finite(d110)
+                    && std.f32.is_finite(d001) && std.f32.is_finite(d101)
+                    && std.f32.is_finite(d011) && std.f32.is_finite(d111)
+                let cell_has_beard = if use_beard {
+                    da_cell_has_beard(beard, nc, lx_base, lz_base, cw, ch, base_wy)
+                } else {
+                    false
+                }
+
                 // Fast skip 1: uniform non-solid cells (dry air, open ocean water, deep lava, uniform aquifer).
                 let uniform_aq: Option<UniformCellStatus> = .None
-                if !use_beard && max_d <= 0.0f32 {
+                if !cell_has_beard && corners_finite && max_d <= 0.0f32 {
                     if cell_above_water {
                         if use_aq {
                             sc.aquifer.clear_should_schedule()
@@ -902,43 +1560,17 @@ pub fn fill_chunk_vanilla_264(
                     }
                 }
 
-                // Fast skip 2: convex noodle toggle check (100% bit-exact).
+                // Fast skip 2: convex noodle toggle check (100% bit-exact, valid even with beardifier).
                 let cell_noodle_inactive = false
-                if use_split && !use_beard && max_d > 0.0f32 {
+                let noodle_checked = false
+                if use_split && (max_d > 0.0f32 || !corners_finite || cell_has_beard) {
                     if noodle_skip is .Some(ns) {
-                        if ns.const_val >= 0.5f32 {
-                            if opt_final_df is .Some(fdf) {
-                                let t000 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy, wz0, base, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t100 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy, wz0, base + row, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t010 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy + ch_i, wz0, base + 1, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t110 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy + ch_i, wz0, base + row + 1, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t001 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy, wz0 + cw_i, base + ny, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t101 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy, wz0 + cw_i, base + row + ny, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t011 = da_ensure_corner(fdf, ns.toggle_inner, wx0, base_wy + ch_i, wz0 + cw_i, base + ny + 1, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let t111 = da_ensure_corner(fdf, ns.toggle_inner, wx0 + cw_i, base_wy + ch_i, wz0 + cw_i, base + row + ny + 1, mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
-                                let tmin = t000
-                                if t100 < tmin { tmin = t100 }
-                                if t010 < tmin { tmin = t010 }
-                                if t110 < tmin { tmin = t110 }
-                                if t001 < tmin { tmin = t001 }
-                                if t101 < tmin { tmin = t101 }
-                                if t011 < tmin { tmin = t011 }
-                                if t111 < tmin { tmin = t111 }
-                                let tmax = t000
-                                if t100 > tmax { tmax = t100 }
-                                if t010 > tmax { tmax = t010 }
-                                if t110 > tmax { tmax = t110 }
-                                if t001 > tmax { tmax = t001 }
-                                if t101 > tmax { tmax = t101 }
-                                if t011 > tmax { tmax = t011 }
-                                if t111 > tmax { tmax = t111 }
-                                // Strict margin keeps IEEE-754 trilinear rounding strictly inside [min_inc, max_exc).
-                                let safe_min = ns.min_inc + 1.0e-4f32
-                                let safe_max = ns.max_exc - 1.0e-4f32
-                                if std.f32.is_finite(tmin) && std.f32.is_finite(tmax) && tmin >= safe_min && tmax <= safe_max {
-                                    cell_noodle_inactive = true
-                                }
-                            }
+                        if opt_final_df is .Some(fdf) {
+                            noodle_checked = true
+                            cell_noodle_inactive = da_check_noodle_inactive(
+                                fdf, ns, wx0, base_wy, wz0, cw_i, ch_i, base, row, ny,
+                                mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache,
+                            )
                         }
                     }
                 }
@@ -954,7 +1586,9 @@ pub fn fill_chunk_vanilla_264(
                 let v101: f32 = 0.0f32
                 let v011: f32 = 0.0f32
                 let v111: f32 = 0.0f32
-                if cell_in_vein_y && (max_d > 0.0f32 || use_beard || use_aq) {
+                let vein_could_run = max_d > 0.0f32 || !corners_finite || cell_has_beard || !def_is_rock
+                    || (use_aq && base_wy <= aq_skip_y && top_wy >= deep_cap && uniform_aq.is_none())
+                if cell_in_vein_y && vein_could_run {
                     if vein_inner_opt is .Some(v_inner) {
                         if opt_vt is .Some(vt) {
                             v000 = da_ensure_corner(vt, v_inner, wx0, base_wy, wz0, base, mut sc.vein_corners, mut sc.vein_valid, mut sc.vein_toggle_cache)
@@ -995,7 +1629,7 @@ pub fn fill_chunk_vanilla_264(
                 }
 
                 // Fast fill 4: uniform solid 4x8x4 cell -> single bulk fill_cell_4x8x4 call.
-                let cell_all_solid = !use_beard && min_d > 1.0e-6f32 && (!use_split || cell_noodle_inactive)
+                let cell_all_solid = !cell_has_beard && corners_finite && min_d > 1.0e-6f32 && (!use_split || cell_noodle_inactive)
                 if can_bulk_fill && cell_all_solid && !cell_vein_active {
                     chunk.sections[si].fill_cell_4x8x4(lx_base, ly_base, lz_base, default_block)
                     if use_aq {
@@ -1010,6 +1644,16 @@ pub fn fill_chunk_vanilla_264(
                         wx0, base_wy, wz0, cw_i, ch_i,
                         opt_aq_flooded, opt_aq_spread, opt_aq_lava, opt_aq_excl, opt_aq_surface,
                     )
+                }
+                if use_split && !noodle_checked && !cell_noodle_inactive && use_aq && uniform_aq.is_none() && base_wy <= aq_skip_y && top_wy >= deep_cap {
+                    if noodle_skip is .Some(ns) {
+                        if opt_final_df is .Some(fdf) {
+                            cell_noodle_inactive = da_check_noodle_inactive(
+                                fdf, ns, wx0, base_wy, wz0, cw_i, ch_i, base, row, ny,
+                                mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache,
+                            )
+                        }
+                    }
                 }
 
                 fill_density_cell(mut sc.density_cell, cw, ch, d000, d100, d010, d110, d001, d101, d011, d111)
@@ -1043,21 +1687,20 @@ pub fn fill_chunk_vanilla_264(
                             let wz = nc.min_bz + lz.to_i32()
                             let raw_d = sc.density_cell[row_start + dz]
                             let vt_val = if has_vein_grid { sc.vein_cell[row_start + dz] } else { 0.0f32 }
-                            let beard_v = if use_beard { beard.at(wx, wy, wz) } else { 0.0f32 }
+                            let beard_v = if cell_has_beard { beard.at(wx, wy, wz) } else { 0.0f32 }
                             let need_aq_pressure = use_aq && !has_y_uniform && wy <= aq_skip_y && wy >= deep_cap
                             let dens: f32 = if use_split {
                                 let sq = xb_worldgen_noise.squeeze_f32_264(raw_d)
                                 if cell_noodle_inactive {
-                                    sq
-                                } else if sq > 0.0f32 || beard_v != 0.0f32 || need_aq_pressure {
+                                    if cell_has_beard { sq + beard_v } else { sq }
+                                } else if !(sq + beard_v <= 0.0f32) || need_aq_pressure {
                                     let noodle = match opt_final_df {
                                         .Some(fdf) => fdf.eval_at_node_cached(noodle_node, wx, wy, wz, 0.0f32, mut sc.df_cache),
                                         .None => 64.0f32,
                                     }
-                                    let m = if sq < noodle { sq } else { noodle }
-                                    m + beard_v
+                                    xb_worldgen_noise.f32_min_263(sq, noodle) + beard_v
                                 } else {
-                                    sq
+                                    sq + beard_v
                                 }
                             } else {
                                 raw_d + beard_v

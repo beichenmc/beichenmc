@@ -1,0 +1,188 @@
+namespace xb_server
+
+test "xprof bounded tick export retains raw outer frames and rejects truncated windows and overflow" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        ops_record_tick_ns(mut srv, 77u64)
+        assert handle_ops_rcon_command(mut srv, "xprof window") == .Some(("ERR no samples", false))
+        let _ = handle_ops_rcon_command(mut srv, "xprof start")
+        for i in 1u64..=4097u64 {
+            srv.tick = i
+            ops_record_tick_ns(mut srv, i * 10u64)
+        }
+        assert handle_ops_rcon_command(mut srv, "xprof window") == .Some(("2,4097", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 1 1") == .Some(("ERR gap", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 2 65") == .Some(("ERR count", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 4096 2") == .Some(("4096,40960\n4097,40970", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 18446744073709551615 2") == .Some(("ERR gap", false))
+        srv.tick = 4099u64
+        ops_record_tick_ns(mut srv, 33u64)
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 4097 3") == .Some(("ERR gap", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ticks 4099 1") == .Some(("4099,33", false))
+    }
+}
+
+priv fn pw_test_record_receipt(
+    mut srv: ServerState,
+    owner: str,
+    epoch: u64,
+    request: u64,
+    tick: u64,
+    begin: bool,
+    status: u8,
+    requested: u32,
+    applied: u32,
+    unchanged: u32,
+    missed: u32,
+    denied: u32,
+    invalid: u32,
+    unloaded: u32,
+) {
+    let r = scope_receipt("world", epoch, request, if begin && status != xb_api.CELL_OK { 0u64 } else { 7u64 }, tick)
+    r.status = status
+    r.requested = requested
+    r.applied = applied
+    r.unchanged = unchanged
+    r.missed = missed
+    r.denied = denied
+    r.invalid = invalid
+    r.unloaded = unloaded
+    profile_receipt(mut srv.ops_state, owner, begin, r)
+}
+
+test "xprof epoch rejects inactive profiler and malformed arguments" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1") == .Some(("ERR profiler inactive", false))
+        assert handle_ops_rcon_command(mut srv, "xprof start") == .Some(("xprof started", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch") == .Some(("ERR arguments", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha") == .Some(("ERR arguments", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1 extra") == .Some(("ERR arguments", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch ../bad 1") == .Some(("ERR owner", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch bad.name 1") == .Some(("ERR owner", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha:1 1") == .Some(("ERR owner", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1") == .Some(("ERR owner", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 0") == .Some(("ERR epoch", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha abc") == .Some(("ERR epoch", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha -1") == .Some(("ERR epoch", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 18446744073709551616") == .Some(("ERR epoch", false))
+        assert handle_ops_rcon_command(mut srv, "xprof stop") == .Some(("xprof stopped", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1") == .Some(("ERR profiler inactive", false))
+    }
+}
+
+test "xprof epoch fails closed without samples or successful begin and aggregates cleanly" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv, "xprof start")
+        srv.tick = 10u64
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1") == .Some(("ERR no samples", false))
+        ops_record_tick_ns(mut srv, 1000u64)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1") == .Some(("ERR no marker", false))
+        // Failed-only Begin and Ack-only marks do not establish an epoch.
+        pw_test_record_receipt(mut srv, "alpha", 2u64, 1u64, 10u64, true, xb_api.SCOPE_BUSY, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 2") == .Some(("ERR no marker", false))
+        profile_mark(mut srv.ops_state, 10u64, "alpha", "", 3u64, 1u64)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 3") == .Some(("ERR no marker", false))
+        // Begin-only epoch.
+        pw_test_record_receipt(mut srv, "alpha", 4u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 4") == .Some(("1,0,0,0,0,0,0", false))
+        // Clean epoch with Ack mark creating non-contiguous request numbers and End receipt.
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 2u64, 10u64, false, xb_api.CELL_OK, 4u32, 3u32, 1u32, 0u32, 0u32, 0u32, 0u32)
+        profile_mark(mut srv.ops_state, 10u64, "alpha", "", 5u64, 2u64)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 4u64, 10u64, false, xb_api.CELL_OK, 2u32, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 5u64, 10u64, false, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 5") == .Some(("4,4,0,0,0,0,0", false))
+    }
+}
+
+test "xprof epoch counts adverse receipts in u64 and isolates owners and epochs" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv, "xprof start")
+        srv.tick = 10u64
+        ops_record_tick_ns(mut srv, 1000u64)
+        // Other owner (same epoch) and other epoch (same owner) with adverse counts.
+        pw_test_record_receipt(mut srv, "beta", 5u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "beta", 5u64, 2u64, 10u64, false, xb_api.SCOPE_STALE, 500u32, 0u32, 0u32, 99u32, 98u32, 97u32, 96u32)
+        pw_test_record_receipt(mut srv, "alpha", 4u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 4u64, 2u64, 10u64, false, xb_api.SCOPE_MISSING, 400u32, 0u32, 0u32, 88u32, 87u32, 86u32, 85u32)
+        // Target (alpha, 5): failed Begin retry + ok Begin + adverse receipts exceeding u32::MAX sum.
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 1u64, 10u64, true, xb_api.SCOPE_BUSY, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 2u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 3u64, 10u64, false, xb_api.CELL_OK, 5u32, 1u32, 0u32, 2u32, 1u32, 0u32, 1u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 4u64, 10u64, false, xb_api.SCOPE_BUDGET, 10u32, 0u32, 0u32, 0u32, 0u32, 3u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 5u64, 10u64, false, xb_api.CELL_INVALID, 3000000000u32, 0u32, 0u32, 3000000000u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv, "alpha", 5u64, 6u64, 10u64, false, xb_api.SCOPE_EXPIRED, 1u32, 0u32, 0u32, 3000000000u32, 2u32, 4u32, 5u32)
+        // Same owner epoch 6 has only a non-Begin receipt; must not inherit epoch 5's Begin.
+        pw_test_record_receipt(mut srv, "alpha", 6u64, 1u64, 10u64, false, xb_api.CELL_OK, 1u32, 0u32, 0u32, 50u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 5") == .Some(("6,3000000000,6000000002,3,7,6,4", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 6") == .Some(("ERR no marker", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch beta 6") == .Some(("ERR no marker", false))
+        assert handle_ops_rcon_command(mut srv, "xprof epoch beta 5") == .Some(("2,500,99,98,97,96,1", false))
+    }
+}
+
+test "xprof epoch fails closed on window rollover, tick gap, future receipt, and mark truncation" {
+    provide { std.sys.MemFs } {
+        // Elapsed ring rollover past Begin tick (lost_through stays None).
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv, "xprof start")
+        srv.tick = 10u64
+        ops_record_tick_ns(mut srv, 100u64)
+        pw_test_record_receipt(mut srv, "alpha", 1u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        for i in 11u64..=4106u64 {
+            srv.tick = i
+            ops_record_tick_ns(mut srv, i)
+        }
+        assert handle_ops_rcon_command(mut srv, "xprof epoch alpha 1") == .Some(("ERR markers truncated", false))
+
+        // Elapsed reset on tick gap past Begin tick and receipt ahead of newest recorded tick.
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv2, "xprof start")
+        srv2.tick = 10u64
+        ops_record_tick_ns(mut srv2, 100u64)
+        pw_test_record_receipt(mut srv2, "alpha", 1u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv2, "alpha", 1u64, 2u64, 11u64, false, xb_api.CELL_OK, 1u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv2, "xprof epoch alpha 1") == .Some(("ERR gap", false))
+        // Epoch whose start itself is ahead of newest recorded tick fails closed with ERR no marker.
+        pw_test_record_receipt(mut srv2, "delta", 1u64, 1u64, 11u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv2, "xprof epoch delta 1") == .Some(("ERR no marker", false))
+        srv2.tick = 12u64
+        ops_record_tick_ns(mut srv2, 120u64)
+        assert handle_ops_rcon_command(mut srv2, "xprof epoch alpha 1") == .Some(("ERR markers truncated", false))
+
+        // Mark ring wrap evicting Begin while elapsed window still covers Begin tick.
+        let srv3 = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv3, "xprof start")
+        srv3.tick = 10u64
+        ops_record_tick_ns(mut srv3, 100u64)
+        pw_test_record_receipt(mut srv3, "alpha", 1u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        for i in 1u64..=2048u64 {
+            srv3.tick = 10u64 + i
+            ops_record_tick_ns(mut srv3, 100u64 + i)
+            profile_mark(mut srv3.ops_state, srv3.tick, "beta", "t", 0u64, 0u64)
+        }
+        assert handle_ops_rcon_command(mut srv3, "xprof epoch alpha 1") == .Some(("ERR markers truncated", false))
+
+        // Mark ring wrap evicting same-tick mark while Begin survives; later epoch remains readable.
+        let srv4 = ServerState.minimal(ServerConfig.default())
+        let _ = handle_ops_rcon_command(mut srv4, "xprof start")
+        srv4.tick = 10u64
+        ops_record_tick_ns(mut srv4, 100u64)
+        profile_mark(mut srv4.ops_state, 10u64, "beta", "t0", 0u64, 0u64)
+        pw_test_record_receipt(mut srv4, "alpha", 1u64, 1u64, 10u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        srv4.tick = 11u64
+        ops_record_tick_ns(mut srv4, 110u64)
+        for _ in 0u64..2047u64 {
+            profile_mark(mut srv4.ops_state, 11u64, "beta", "t1", 0u64, 0u64)
+        }
+        assert handle_ops_rcon_command(mut srv4, "xprof epoch alpha 1") == .Some(("ERR markers truncated", false))
+        srv4.tick = 12u64
+        ops_record_tick_ns(mut srv4, 120u64)
+        pw_test_record_receipt(mut srv4, "gamma", 2u64, 1u64, 12u64, true, xb_api.CELL_OK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        pw_test_record_receipt(mut srv4, "gamma", 2u64, 2u64, 12u64, false, xb_api.CELL_OK, 3u32, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert handle_ops_rcon_command(mut srv4, "xprof epoch gamma 2") == .Some(("2,3,0,0,0,0,0", false))
+    }
+}

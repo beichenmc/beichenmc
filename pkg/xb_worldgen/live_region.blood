@@ -292,8 +292,33 @@ priv fn lr_sample_start_biome(
     }
 }
 
-/// Generates all pure (non-Jigsaw) Vanilla 26.4.1 `StructureStart264`s anchored in `(cx, cz)`.
-/// Zero `std.sys.Fs` capability required; resets the biome R-tree cursor for order independence.
+priv fn lr_eval_base_height(
+    rs: xb_worldgen_noise.RandomState264,
+    dim: DimensionKind,
+    bx: i32,
+    bz: i32,
+    ocean: bool,
+    mut scratch_opt: Option<NoiseChunkScratch>,
+) -> i32 {
+    let b = WorldgenBlocks.default_fallback()
+    let rock = match dim { .Overworld => b.stone, .Nether => b.netherrack, .TheEnd => b.end_stone }
+    let fluid = match dim { .Overworld => b.water, .Nether => b.lava, .TheEnd => b.air }
+    if scratch_opt is .None {
+        scratch_opt = .Some(NoiseChunkScratch.new(
+            FluidPicker.new(rs.sea_level, fluid, b.water, b.lava, b.air),
+            rs.aquifer_random,
+        ))
+    }
+    let .Some(sc) = std.mem.replace(mut scratch_opt, .None) else {
+        return rs.min_y
+    }
+    let h = get_base_height_264(rs, bx, bz, ocean, rock, fluid, b.water, b.lava, b.air, mut sc)
+    scratch_opt = .Some(move sc)
+    h
+}
+
+/// Reserve a winning template's place before trying lower-priority procedural
+/// entries. The file-backed pass assembles that template, never a second winner.
 pub fn generate_procedural_chunk_structure_starts(
     pack: StructureDataPack,
     state: StructureState264,
@@ -308,11 +333,14 @@ pub fn generate_procedural_chunk_structure_starts(
 ) -> Vec<StructureStart264> {
     let starts: Vec<StructureStart264> = Vec.new()
     let dim_bit = lr_dim_bit(dim)
+    let min_y = dim.min_y()
+    let max_y = min_y + dim.height() - 1
     let probe_x = (cx << 4) + 8
     let probe_z = (cz << 4) + 8
     let has_probe = false
     let probe_y: i32 = 0
     let center_biome: u32 = 0u32
+    let h_scratch: Option<NoiseChunkScratch> = .None
 
     for si in 0..state.fast_sets.len() {
         if (state.fast_sets[si].dim_mask & dim_bit) == 0u8 {
@@ -321,37 +349,57 @@ pub fn generate_procedural_chunk_structure_starts(
         if !state.is_structure_chunk_at(si, cx, cz) {
             continue
         }
-        if !has_probe {
-            probe_y = rs.preliminary_surface_level_cached(probe_x, probe_z, mut prelim_cache)
-            center_biome = lr_sample_start_biome(rs, mut bsrc, mut biome_cache, probe_x, probe_y, probe_z)
-            has_probe = true
-        }
         let sset = state.sets[si]
         let order = select_weighted_structure_order(sset.structures, seed, cx, cz)
-        for oi in 0..order.len() {
-            let sid = order[oi]
-            let .Some(sidx) = pack.structure_idx(sid) else {
-                continue
+        // No filesystem work and no stub sampling for all-template sets, or
+        // for templates following the last possible procedural fallback.
+        let end = order.len()
+        while end > 0u64 {
+            if pack.structure_idx(order[end - 1u64]) is .Some(idx)
+                && pack.structures[idx].structure_type != StructureType.Jigsaw {
+                break
             }
-            if !pack.is_biome_allowed_by_idx(sidx, center_biome) {
-                continue
-            }
+            end -= 1u64
+        }
+        for oi in 0u64..end {
+            let .Some(sidx) = pack.structure_idx(order[oi]) else { continue }
             let sdef = pack.structures[sidx]
-            let st_opt: Option<StructureStart264> = match sdef.structure_type {
-                .Jigsaw => .None,
-                .Stronghold => .Some(build_stronghold_start(seed, cx, cz, sset.id.clone())),
-                .Fortress => .Some(build_nether_fortress_start(seed, cx, cz, sset.id.clone())),
-                .Mineshaft => .Some(build_mineshaft_start(seed, cx, cz, sset.id.clone(), false)),
-                .MineshaftMesa => .Some(build_mineshaft_start(seed, cx, cz, sset.id.clone(), true)),
-                .OceanMonument => .Some(build_ocean_monument_start(seed, cx, cz, sset.id.clone())),
-                .WoodlandMansion => .Some(build_woodland_mansion_start(seed, cx, cz, sset.id.clone(), probe_y)),
-                _ => .Some(build_single_scattered_start(sdef, sset.id.clone(), seed, cx, cz, probe_y)),
-            }
-            if st_opt is .Some(st) {
-                if st.is_valid() {
-                    starts.push(move st)
-                    break
+            if sdef.structure_type == StructureType.Jigsaw {
+                let gate = jigsaw_start_stub_gate_cached(
+                    pack, sdef, seed, cx, cz,
+                    { x, z, ocean => lr_eval_base_height(rs, dim, x, z, ocean, mut h_scratch) },
+                    { x, y, z => lr_sample_start_biome(rs, mut bsrc, mut biome_cache, x, y, z) },
+                    min_y, max_y,
+                )
+                match gate {
+                    .Ready(_) | .UncachedEligible => break,
+                    .Rejected => continue,
                 }
+            }
+            let biome = if sdef.structure_type == StructureType.Fortress {
+                // Use the same anchor as the file-backed weighted pass.
+                lr_sample_start_biome(rs, mut bsrc, mut biome_cache, cx << 4, 64, cz << 4)
+            } else {
+                if !has_probe {
+                    probe_y = rs.preliminary_surface_level_cached(probe_x, probe_z, mut prelim_cache)
+                    center_biome = lr_sample_start_biome(rs, mut bsrc, mut biome_cache, probe_x, probe_y, probe_z)
+                    has_probe = true
+                }
+                center_biome
+            }
+            if !pack.is_biome_allowed_by_idx(sidx, biome) { continue }
+            let st = match sdef.structure_type {
+                .Stronghold => build_stronghold_start(seed, cx, cz, sset.id.clone()),
+                .Fortress => build_nether_fortress_start(seed, cx, cz, sset.id.clone()),
+                .Mineshaft => build_mineshaft_start(seed, cx, cz, sset.id.clone(), false),
+                .MineshaftMesa => build_mineshaft_start(seed, cx, cz, sset.id.clone(), true),
+                .OceanMonument => build_ocean_monument_start(seed, cx, cz, sset.id.clone()),
+                .WoodlandMansion => build_woodland_mansion_start(seed, cx, cz, sset.id.clone(), probe_y),
+                _ => build_single_scattered_start(sdef, sset.id.clone(), seed, cx, cz, probe_y),
+            }
+            if st.is_valid() {
+                starts.push(move st)
+                break
             }
         }
     }
@@ -693,6 +741,384 @@ pub fn place_procedural_chunk_structures_with_loot(
     (placed, markers)
 }
 
+priv const LIVE_START_HEIGHT_CACHE_CAP: u64 = 2048u64
+
+priv fn lr_dim_rock_fluid(dim: DimensionKind, b: WorldgenBlocks) -> (u32, u32) {
+    match dim {
+        .Overworld => (b.stone, b.water),
+        .Nether => (b.netherrack, b.lava),
+        .TheEnd => (b.end_stone, b.air),
+    }
+}
+
+priv fn lr_prf_key(p: xb_rng.PositionalRandomFactory) -> (u8, u64, u64) {
+    match p {
+        .Legacy { seed } => (0u8, seed.cast_unsigned(), 0u64),
+        .Xoroshiro { seed_lo, seed_hi } => (1u8, seed_lo.cast_unsigned(), seed_hi.cast_unsigned()),
+    }
+}
+
+priv fn lr_prf_eq(a: xb_rng.PositionalRandomFactory, b: xb_rng.PositionalRandomFactory) -> bool {
+    let ka = lr_prf_key(a)
+    let kb = lr_prf_key(b)
+    ka.0 == kb.0 && ka.1 == kb.1 && ka.2 == kb.2
+}
+
+/// Reusable worker-local scratch and bounded `(x, z, ocean)` base-height memo
+/// for `live_generate_full_structure_starts_cached`. Never share across workers.
+pub struct LiveStartScratch {
+    priv initialized: bool,
+    priv seed: i64,
+    priv rs_seed: i64,
+    priv dim: DimensionKind,
+    priv vanilla_root: str,
+    priv settings_id: str,
+    priv legacy_random_source: bool,
+    priv min_y: i32,
+    priv height: i32,
+    priv sea_level: i32,
+    priv cell_width: i32,
+    priv cell_height: i32,
+    priv aquifers_enabled: bool,
+    priv default_fluid: str,
+    priv router_len: u64,
+    priv aquifer_len: u64,
+    priv final_df_hash: u64,
+    priv surface_df_hash: u64,
+    priv positional: xb_rng.PositionalRandomFactory,
+    priv aquifer_random: xb_rng.PositionalRandomFactory,
+    priv blocks: WorldgenBlocks,
+    priv rock: u32,
+    priv fluid: u32,
+    priv water: u32,
+    priv lava: u32,
+    priv air: u32,
+    priv scratch: NoiseChunkScratch,
+    priv column: Option<NoiseChunkScratch>,
+    priv ws_heights: Map<i64, i32>,
+    priv ws_order: std.VecDeque<i64>,
+    priv of_heights: Map<i64, i32>,
+    priv of_order: std.VecDeque<i64>,
+    priv height_cap: u64,
+}
+
+pub fn LiveStartScratch.new(
+    rs: xb_worldgen_noise.RandomState264,
+    dim: DimensionKind,
+    blocks: WorldgenBlocks,
+) -> LiveStartScratch {
+    let (rock, fluid) = lr_dim_rock_fluid(dim, blocks)
+    let (fh, sh) = rs.density_graph_hashes()
+    let picker_s = FluidPicker.new(rs.sea_level, fluid, blocks.water, blocks.lava, blocks.air)
+    LiveStartScratch {
+        initialized: false,
+        seed: 0i64,
+        rs_seed: rs.seed,
+        dim,
+        vanilla_root: "",
+        settings_id: rs.settings_id.clone(),
+        legacy_random_source: rs.legacy_random_source,
+        min_y: rs.min_y,
+        height: rs.height,
+        sea_level: rs.sea_level,
+        cell_width: rs.cell_width,
+        cell_height: rs.cell_height,
+        aquifers_enabled: rs.aquifers_enabled,
+        default_fluid: rs.default_fluid.clone(),
+        router_len: rs.router_fields.len(),
+        aquifer_len: rs.aquifer_fields.len(),
+        final_df_hash: fh,
+        surface_df_hash: sh,
+        positional: rs.positional,
+        aquifer_random: rs.aquifer_random,
+        blocks: blocks.duplicate(),
+        rock,
+        fluid,
+        water: blocks.water,
+        lava: blocks.lava,
+        air: blocks.air,
+        scratch: NoiseChunkScratch.new(picker_s, rs.aquifer_random),
+        column: .None,
+        ws_heights: Map.new(),
+        ws_order: std.VecDeque.new(),
+        of_heights: Map.new(),
+        of_order: std.VecDeque.new(),
+        height_cap: LIVE_START_HEIGHT_CACHE_CAP,
+    }
+}
+
+pub fn LiveStartScratch.ensure_for(
+    mut s: LiveStartScratch,
+    rs: xb_worldgen_noise.RandomState264,
+    dim: DimensionKind,
+    blocks: WorldgenBlocks,
+    seed: i64,
+    vanilla_root: str,
+) {
+    let (rock, fluid) = lr_dim_rock_fluid(dim, blocks)
+    let (fh, sh) = rs.density_graph_hashes()
+    let same = s.initialized
+        && s.seed == seed
+        && s.rs_seed == rs.seed
+        && s.dim == dim
+        && s.vanilla_root == vanilla_root
+        && s.settings_id == rs.settings_id
+        && s.legacy_random_source == rs.legacy_random_source
+        && s.min_y == rs.min_y
+        && s.height == rs.height
+        && s.sea_level == rs.sea_level
+        && s.cell_width == rs.cell_width
+        && s.cell_height == rs.cell_height
+        && s.aquifers_enabled == rs.aquifers_enabled
+        && s.default_fluid == rs.default_fluid
+        && s.router_len == rs.router_fields.len()
+        && s.aquifer_len == rs.aquifer_fields.len()
+        && s.final_df_hash == fh
+        && s.surface_df_hash == sh
+        && lr_prf_eq(s.positional, rs.positional)
+        && lr_prf_eq(s.aquifer_random, rs.aquifer_random)
+        && s.blocks == blocks
+        && s.rock == rock
+        && s.fluid == fluid
+        && s.water == blocks.water
+        && s.lava == blocks.lava
+        && s.air == blocks.air
+    if same {
+        return
+    }
+    s.initialized = true
+    s.seed = seed
+    s.rs_seed = rs.seed
+    s.dim = dim
+    s.vanilla_root = vanilla_root.clone()
+    s.settings_id = rs.settings_id.clone()
+    s.legacy_random_source = rs.legacy_random_source
+    s.min_y = rs.min_y
+    s.height = rs.height
+    s.sea_level = rs.sea_level
+    s.cell_width = rs.cell_width
+    s.cell_height = rs.cell_height
+    s.aquifers_enabled = rs.aquifers_enabled
+    s.default_fluid = rs.default_fluid.clone()
+    s.router_len = rs.router_fields.len()
+    s.aquifer_len = rs.aquifer_fields.len()
+    s.final_df_hash = fh
+    s.surface_df_hash = sh
+    s.positional = rs.positional
+    s.aquifer_random = rs.aquifer_random
+    s.blocks = blocks.duplicate()
+    s.rock = rock
+    s.fluid = fluid
+    s.water = blocks.water
+    s.lava = blocks.lava
+    s.air = blocks.air
+    s.ws_heights.clear()
+    s.ws_order.clear()
+    s.of_heights.clear()
+    s.of_order.clear()
+    let picker_s = FluidPicker.new(rs.sea_level, fluid, blocks.water, blocks.lava, blocks.air)
+    s.scratch = NoiseChunkScratch.new(picker_s, rs.aquifer_random)
+    s.column = .None
+}
+
+priv fn lr_insert_height_cache(
+    mut map: Map<i64, i32>,
+    mut order: std.VecDeque<i64>,
+    cap: u64,
+    key: i64,
+    val: i32,
+) {
+    if !map.contains(key) {
+        while cap > 0u64 && map.len() >= cap {
+            let .Some(oldest) = order.pop_front() else {
+                break
+            }
+            let _ = map.remove(oldest)
+        }
+        order.push_back(key)
+    }
+    map.insert(key, val)
+}
+
+priv fn lr_cached_base_height(
+    rs: xb_worldgen_noise.RandomState264,
+    mut start_scratch: LiveStartScratch,
+    bx: i32,
+    bz: i32,
+    ocean: bool,
+) -> i32 {
+    let key = lr_pack(bx, bz)
+    if ocean {
+        if start_scratch.of_heights.lookup(key) is .Some(cached) {
+            return cached
+        }
+    } else if start_scratch.ws_heights.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let h = get_base_height_264(
+        rs,
+        bx,
+        bz,
+        ocean,
+        start_scratch.rock,
+        start_scratch.fluid,
+        start_scratch.water,
+        start_scratch.lava,
+        start_scratch.air,
+        mut start_scratch.scratch,
+    )
+    if ocean {
+        lr_insert_height_cache(
+            mut start_scratch.of_heights,
+            mut start_scratch.of_order,
+            start_scratch.height_cap,
+            key,
+            h,
+        )
+    } else {
+        lr_insert_height_cache(
+            mut start_scratch.ws_heights,
+            mut start_scratch.ws_order,
+            start_scratch.height_cap,
+            key,
+            h,
+        )
+    }
+    h
+}
+
+priv fn lr_needs_center_probe(
+    pack: StructureDataPack,
+    state: StructureState264,
+    dim: DimensionKind,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    let dim_bit = lr_dim_bit(dim)
+    for si in 0..state.fast_sets.len() {
+        if (state.fast_sets[si].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        if !state.is_structure_chunk_at(si, cx, cz) {
+            continue
+        }
+        let sset = state.sets[si]
+        for ei in 0..sset.structures.len() {
+            if pack.structure_idx(sset.structures[ei].structure) is .Some(sidx) {
+                match pack.structures[sidx].structure_type {
+                    .Jigsaw | .WoodlandMansion | .EndCity | .DesertPyramid | .JungleTemple
+                    | .SwampHut | .Igloo | .RuinedPortal | .OceanRuinCold | .OceanRuinWarm => {},
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lr_eval_base_column_opaque_slice(
+    rs: xb_worldgen_noise.RandomState264,
+    bx: i32,
+    bz: i32,
+    lo_y: i32,
+    hi_y: i32,
+    is_ocean_floor: bool,
+    rock: u32,
+    fluid: u32,
+    water: u32,
+    lava: u32,
+    air: u32,
+    mut scratch_opt: Option<NoiseChunkScratch>,
+) -> Vec<bool> {
+    if hi_y < lo_y {
+        return []
+    }
+    if scratch_opt is .None {
+        scratch_opt = .Some(NoiseChunkScratch.new(
+            FluidPicker.new(rs.sea_level, fluid, water, lava, air),
+            rs.aquifer_random,
+        ))
+    }
+    let .Some(sc) = std.mem.replace(mut scratch_opt, .None) else {
+        return []
+    }
+    let out = get_base_column_opaque_slice_264(
+        rs, bx, bz, lo_y, hi_y, is_ocean_floor, rock, fluid, water, lava, air, mut sc,
+    )
+    scratch_opt = .Some(move sc)
+    out
+}
+
+/// Generates all Vanilla 26.4.1 `StructureStart264`s (including Jigsaw `.nbt` assemblies)
+/// anchored at `(cx, cz)`, reusing caller-owned worker-local `start_scratch`.
+pub fn live_generate_full_structure_starts_cached(
+    mut pack: StructureDataPack,
+    state: StructureState264,
+    resolver: BlockStateResolver,
+    rs: xb_worldgen_noise.RandomState264,
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    mut prelim_cache: xb_worldgen_noise.DfEvalCache264,
+    mut biome_cache: xb_worldgen_noise.DfEvalCache264,
+    mut start_scratch: LiveStartScratch,
+    seed: i64,
+    dim: DimensionKind,
+    cx: i32,
+    cz: i32,
+) -> Vec<StructureStart264> needs { std.sys.Fs } {
+    if !state.is_any_structure_chunk_in_dim(dim, cx, cz) {
+        return Vec.new()
+    }
+    start_scratch.ensure_for(rs, dim, resolver.blocks, seed, pack.vanilla_root)
+    let has_probe = lr_needs_center_probe(pack, state, dim, cx, cz)
+    let px = (cx << 4) + 8
+    let pz = (cz << 4) + 8
+    let py: i32 = if has_probe {
+        rs.preliminary_surface_level_cached(px, pz, mut prelim_cache)
+    } else {
+        0
+    }
+    let pbid: u32 = if has_probe {
+        lr_sample_start_biome(rs, mut bsrc, mut biome_cache, px, py, pz)
+    } else {
+        0u32
+    }
+    let rock = start_scratch.rock
+    let fluid = start_scratch.fluid
+    let water = start_scratch.water
+    let lava = start_scratch.lava
+    let air = start_scratch.air
+    let col_opt: Option<NoiseChunkScratch> = std.mem.replace(mut start_scratch.column, .None)
+    let cs = generate_chunk_structure_starts_with_heights(
+        mut pack,
+        state,
+        resolver,
+        seed,
+        dim,
+        cx,
+        cz,
+        { bx, bz =>
+            if has_probe && bx == px && bz == pz {
+                py
+            } else {
+                rs.preliminary_surface_level_cached(bx, bz, mut prelim_cache)
+            }
+        },
+        { bx, by, bz =>
+            if has_probe && bx == px && by == py && bz == pz {
+                pbid
+            } else {
+                lr_sample_start_biome(rs, mut bsrc, mut biome_cache, bx, by, bz)
+            }
+        },
+        { x, z, ocean => lr_cached_base_height(rs, mut start_scratch, x, z, ocean) },
+        { x, z, lo, hi, ocean =>
+            lr_eval_base_column_opaque_slice(rs, x, z, lo, hi, ocean, rock, fluid, water, lava, air, mut col_opt)
+        },
+    )
+    start_scratch.column = move col_opt
+    cs.starts
+}
+
 /// Generates all Vanilla 26.4.1 `StructureStart264`s (including Jigsaw `.nbt` assemblies)
 /// anchored at `(cx, cz)` with order-independent biome cursor resets.
 pub fn live_generate_full_structure_starts(
@@ -711,48 +1137,26 @@ pub fn live_generate_full_structure_starts(
     if !state.is_any_structure_chunk_in_dim(dim, cx, cz) {
         return Vec.new()
     }
-    let px = (cx << 4) + 8
-    let pz = (cz << 4) + 8
-    let py = rs.preliminary_surface_level_cached(px, pz, mut prelim_cache)
-    let pbid = lr_sample_start_biome(rs, mut bsrc, mut biome_cache, px, py, pz)
-    let b = resolver.blocks
-    let rock = match dim { .Overworld => b.stone, .Nether => b.netherrack, .TheEnd => b.end_stone }
-    let fluid = match dim { .Overworld => b.water, .Nether => b.lava, .TheEnd => b.air }
-    let scratch = NoiseChunkScratch.new(FluidPicker.new(rs.sea_level, fluid, b.water, b.lava, b.air), rs.aquifer_random)
-    let column = NoiseChunkScratch.new(FluidPicker.new(rs.sea_level, fluid, b.water, b.lava, b.air), rs.aquifer_random)
-    let cs = generate_chunk_structure_starts_with_heights(
+    let start_scratch = LiveStartScratch.new(rs, dim, resolver.blocks)
+    live_generate_full_structure_starts_cached(
         mut pack,
         state,
         resolver,
+        rs,
+        mut bsrc,
+        mut prelim_cache,
+        mut biome_cache,
+        mut start_scratch,
         seed,
         dim,
         cx,
         cz,
-        { bx, bz =>
-            if bx == px && bz == pz {
-                py
-            } else {
-                rs.preliminary_surface_level_cached(bx, bz, mut prelim_cache)
-            }
-        },
-        { bx, by, bz =>
-            if bx == px && by == py && bz == pz {
-                pbid
-            } else {
-                lr_sample_start_biome(rs, mut bsrc, mut biome_cache, bx, by, bz)
-            }
-        },
-        { x, z, ocean => get_base_height_264(rs, x, z, ocean, rock, fluid, b.water, b.lava, b.air, mut scratch) },
-        { x, z, lo, hi, ocean =>
-            get_base_column_opaque_slice_264(rs, x, z, lo, hi, ocean, rock, fluid, b.water, b.lava, b.air, mut column)
-        },
     )
-    cs.starts
 }
 
 /// Places full structure starts (or Jigsaw-only starts when `jigsaw_only` is `true`)
-/// intersecting `chunk`. Avoids re-placing procedural pieces after pure staging.
-pub fn live_place_full_chunk_structures(
+/// intersecting `chunk`, returning `resolver` so callers avoid cloning `BlockRegistry`.
+pub fn live_place_full_chunk_structures_returning_resolver(
     mut pack: StructureDataPack,
     move resolver: BlockStateResolver,
     mut chunk: xb_world_core.ChunkColumn,
@@ -760,11 +1164,11 @@ pub fn live_place_full_chunk_structures(
     seed: i64,
     blocks: WorldgenBlocks,
     jigsaw_only: bool,
-) -> (Vec<StructureKind>, Vec<StructureChestMarker>) needs { std.sys.Fs } {
+) -> (Vec<StructureKind>, Vec<StructureChestMarker>, BlockStateResolver) needs { std.sys.Fs } {
     let placed: Vec<StructureKind> = Vec.new()
     let markers: Vec<StructureChestMarker> = Vec.new()
     if starts.len() == 0u64 {
-        return (placed, markers)
+        return (placed, markers, move resolver)
     }
     let min_bx = chunk.pos.x << 4
     let min_bz = chunk.pos.z << 4
@@ -792,7 +1196,7 @@ pub fn live_place_full_chunk_structures(
         }
     }
     if !any_overlap {
-        return (placed, markers)
+        return (placed, markers, move resolver)
     }
     let cave_air = resolver.cave_air
     let use_cave_canvas = !jigsaw_only && has_cave_piece && cave_air != blocks.air
@@ -834,13 +1238,18 @@ pub fn live_place_full_chunk_structures(
                 }
             }
             if any_hit {
+                if st.structure_type == StructureType.WoodlandMansion {
+                    wm_after_place_foundation_in_chunk(mut chunk, canvas, st)
+                }
                 let kind = structure_kind_from_id(st.structure_id)
                 if !placed.contains(kind) {
                     placed.push(kind)
                 }
             }
         }
-        return (placed, markers)
+        let dummy_res = canvas.resolver.without_registry()
+        let out_res = std.mem.replace(mut canvas.resolver, move dummy_res)
+        return (placed, markers, move out_res)
     }
     for si in 0..starts.len() {
         let st = starts[si]
@@ -875,18 +1284,306 @@ pub fn live_place_full_chunk_structures(
             }
         }
         if any_hit {
+            if st.structure_type == StructureType.WoodlandMansion {
+                wm_after_place_foundation_in_chunk(mut chunk, canvas, st)
+            }
             let kind = structure_kind_from_id(st.structure_id)
             if !placed.contains(kind) {
                 placed.push(kind)
             }
         }
     }
+    let dummy_res = canvas.resolver.without_registry()
+    let out_res = std.mem.replace(mut canvas.resolver, move dummy_res)
+    (placed, markers, move out_res)
+}
+
+/// Places full structure starts (or Jigsaw-only starts when `jigsaw_only` is `true`)
+/// intersecting `chunk`. Avoids re-placing procedural pieces after pure staging.
+pub fn live_place_full_chunk_structures(
+    mut pack: StructureDataPack,
+    move resolver: BlockStateResolver,
+    mut chunk: xb_world_core.ChunkColumn,
+    starts: [StructureStart264],
+    seed: i64,
+    blocks: WorldgenBlocks,
+    jigsaw_only: bool,
+) -> (Vec<StructureKind>, Vec<StructureChestMarker>) needs { std.sys.Fs } {
+    let (placed, markers, _out_res) = live_place_full_chunk_structures_returning_resolver(
+        mut pack,
+        move resolver,
+        mut chunk,
+        starts,
+        seed,
+        blocks,
+        jigsaw_only,
+    )
     (placed, markers)
 }
 
 // ---------------------------------------------------------------------------
 // Bounded LiveTerrainCache (mirrors Rust `GenCache` with bounded memory)
 // ---------------------------------------------------------------------------
+
+priv const LIVE_POOL_STARTS_CACHE_CAP: u64 = 256u64
+
+priv fn lr_start_has_pool_piece_with_template(st: StructureStart264) -> bool {
+    if !st.is_valid() {
+        return false
+    }
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if p.kind is .PoolElement
+            && (p.template_id.len() > 0u64 || p.extra_templates.len() > 0u64)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lr_start_overlaps_chunk_pool_piece(
+    st: StructureStart264,
+    min_bx: i32,
+    min_bz: i32,
+    max_bx: i32,
+    max_bz: i32,
+) -> bool {
+    if !st.is_valid() || !st.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+        return false
+    }
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if p.kind is .PoolElement
+            && (p.template_id.len() > 0u64 || p.extra_templates.len() > 0u64)
+            && p.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lr_reg_lens(resolver: BlockStateResolver) -> (bool, u64, u64, u64) {
+    if resolver.registry is .Some(reg) {
+        (true, reg.blocks.len(), reg.states.len(), reg.by_name.len())
+    } else {
+        (false, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn lr_insert_pool_starts(
+    mut map: Map<i64, Vec<StructureStart264>>,
+    mut order: std.VecDeque<i64>,
+    cap: u64,
+    key: i64,
+    move list: Vec<StructureStart264>,
+) {
+    if !map.contains(key) {
+        while cap > 0u64 && map.len() >= cap {
+            let .Some(oldest) = order.pop_front() else {
+                break
+            }
+            let _ = map.remove(oldest)
+        }
+        order.push_back(key)
+    }
+    map.insert(key, move list)
+}
+
+priv struct LivePoolStartCache {
+    seed: i64,
+    eff_seed: i64,
+    dim: DimensionKind,
+    config: WorldgenConfig,
+    settings_id: str,
+    default_block: u32,
+    default_fluid: u32,
+    vanilla_root: str,
+    rs_seed: i64,
+    rs_settings_id: str,
+    rs_legacy_rng: bool,
+    rs_min_y: i32,
+    rs_height: i32,
+    rs_sea_level: i32,
+    rs_cell_w: i32,
+    rs_cell_h: i32,
+    rs_aquifers: bool,
+    rs_ore_veins: bool,
+    rs_disable_mobs: bool,
+    rs_default_fluid: str,
+    rs_router_len: u64,
+    rs_aquifer_len: u64,
+    rs_ore_len: u64,
+    rs_final_df_hash: u64,
+    rs_surface_df_hash: u64,
+    rs_positional: xb_rng.PositionalRandomFactory,
+    rs_aquifer_random: xb_rng.PositionalRandomFactory,
+    biome_is_end: bool,
+    biome_has_params: bool,
+    state_level_seed: i64,
+    state_sets_len: u64,
+    state_fast_sets_len: u64,
+    state_ow_len: u64,
+    state_n_len: u64,
+    state_e_len: u64,
+    state_has_rings: bool,
+    pack_sets_len: u64,
+    pack_structs_len: u64,
+    pack_pools_len: u64,
+    pack_procs_len: u64,
+    pack_tags_len: u64,
+    last_tpl_cache_len: u64,
+    last_tpl_missing_len: u64,
+    blocks: WorldgenBlocks,
+    res_blocks: WorldgenBlocks,
+    res_cave_air: u32,
+    res_void_air: u32,
+    res_has_reg: bool,
+    res_reg_blocks_len: u64,
+    res_reg_states_len: u64,
+    res_reg_by_name_len: u64,
+    start_scratch: Option<LiveStartScratch>,
+    prelim_cache: xb_worldgen_noise.DfEvalCache264,
+    biome_cache: xb_worldgen_noise.DfEvalCache264,
+    starts_cache: Map<i64, Vec<StructureStart264>>,
+    starts_order: std.VecDeque<i64>,
+    starts_capacity: u64,
+}
+
+priv fn lr_new_pool_start_cache(
+    vgen: VanillaWorldGenerator,
+    eff_seed: i64,
+    cap: u64,
+) -> LivePoolStartCache {
+    let rs = vgen.data.rs
+    let pack = vgen.data.structure_pack
+    let st = vgen.data.structure_state
+    let (fh, sh) = rs.density_graph_hashes()
+    let (has_reg, reg_blocks, reg_states, reg_by_name) = lr_reg_lens(vgen.data.resolver)
+    LivePoolStartCache {
+        seed: vgen.seed,
+        eff_seed,
+        dim: vgen.dim,
+        config: vgen.config,
+        settings_id: vgen.data.settings_id.clone(),
+        default_block: vgen.data.default_block,
+        default_fluid: vgen.data.default_fluid,
+        vanilla_root: pack.vanilla_root.clone(),
+        rs_seed: rs.seed,
+        rs_settings_id: rs.settings_id.clone(),
+        rs_legacy_rng: rs.legacy_random_source,
+        rs_min_y: rs.min_y,
+        rs_height: rs.height,
+        rs_sea_level: rs.sea_level,
+        rs_cell_w: rs.cell_width,
+        rs_cell_h: rs.cell_height,
+        rs_aquifers: rs.aquifers_enabled,
+        rs_ore_veins: rs.ore_veins_enabled,
+        rs_disable_mobs: rs.disable_mob_generation,
+        rs_default_fluid: rs.default_fluid.clone(),
+        rs_router_len: rs.router_fields.len(),
+        rs_aquifer_len: rs.aquifer_fields.len(),
+        rs_ore_len: rs.ore_vein_fields.len(),
+        rs_final_df_hash: fh,
+        rs_surface_df_hash: sh,
+        rs_positional: rs.positional,
+        rs_aquifer_random: rs.aquifer_random,
+        biome_is_end: vgen.data.biome_source.is_end,
+        biome_has_params: vgen.data.biome_source.params.is_some(),
+        state_level_seed: st.level_seed,
+        state_sets_len: st.sets.len(),
+        state_fast_sets_len: st.fast_sets.len(),
+        state_ow_len: st.overworld_set_indices.len(),
+        state_n_len: st.nether_set_indices.len(),
+        state_e_len: st.end_set_indices.len(),
+        state_has_rings: st.has_any_rings,
+        pack_sets_len: pack.structure_sets.len(),
+        pack_structs_len: pack.structures.len(),
+        pack_pools_len: pack.template_pools.len(),
+        pack_procs_len: pack.processor_lists.len(),
+        pack_tags_len: pack.biome_tags.len(),
+        last_tpl_cache_len: pack.template_cache.len(),
+        last_tpl_missing_len: pack.template_missing.len(),
+        blocks: vgen.data.blocks.duplicate(),
+        res_blocks: vgen.data.resolver.blocks.duplicate(),
+        res_cave_air: vgen.data.resolver.cave_air,
+        res_void_air: vgen.data.resolver.void_air,
+        res_has_reg: has_reg,
+        res_reg_blocks_len: reg_blocks,
+        res_reg_states_len: reg_states,
+        res_reg_by_name_len: reg_by_name,
+        start_scratch: .None,
+        prelim_cache: xb_worldgen_noise.DfEvalCache264.new(512),
+        biome_cache: xb_worldgen_noise.DfEvalCache264.new(512),
+        starts_cache: Map.new(),
+        starts_order: std.VecDeque.new(),
+        starts_capacity: cap,
+    }
+}
+
+priv fn lr_pool_start_cache_matches(
+    ps: LivePoolStartCache,
+    vgen: VanillaWorldGenerator,
+    eff_seed: i64,
+) -> bool {
+    let rs = vgen.data.rs
+    let pack = vgen.data.structure_pack
+    let st = vgen.data.structure_state
+    let (fh, sh) = rs.density_graph_hashes()
+    let (has_reg, reg_blocks, reg_states, reg_by_name) = lr_reg_lens(vgen.data.resolver)
+    ps.seed == vgen.seed
+        && ps.eff_seed == eff_seed
+        && ps.dim == vgen.dim
+        && ps.config == vgen.config
+        && ps.settings_id == vgen.data.settings_id
+        && ps.default_block == vgen.data.default_block
+        && ps.default_fluid == vgen.data.default_fluid
+        && ps.vanilla_root == pack.vanilla_root
+        && ps.rs_seed == rs.seed
+        && ps.rs_settings_id == rs.settings_id
+        && ps.rs_legacy_rng == rs.legacy_random_source
+        && ps.rs_min_y == rs.min_y
+        && ps.rs_height == rs.height
+        && ps.rs_sea_level == rs.sea_level
+        && ps.rs_cell_w == rs.cell_width
+        && ps.rs_cell_h == rs.cell_height
+        && ps.rs_aquifers == rs.aquifers_enabled
+        && ps.rs_ore_veins == rs.ore_veins_enabled
+        && ps.rs_disable_mobs == rs.disable_mob_generation
+        && ps.rs_default_fluid == rs.default_fluid
+        && ps.rs_router_len == rs.router_fields.len()
+        && ps.rs_aquifer_len == rs.aquifer_fields.len()
+        && ps.rs_ore_len == rs.ore_vein_fields.len()
+        && ps.rs_final_df_hash == fh
+        && ps.rs_surface_df_hash == sh
+        && lr_prf_eq(ps.rs_positional, rs.positional)
+        && lr_prf_eq(ps.rs_aquifer_random, rs.aquifer_random)
+        && ps.biome_is_end == vgen.data.biome_source.is_end
+        && ps.biome_has_params == vgen.data.biome_source.params.is_some()
+        && ps.state_level_seed == st.level_seed
+        && ps.state_sets_len == st.sets.len()
+        && ps.state_fast_sets_len == st.fast_sets.len()
+        && ps.state_ow_len == st.overworld_set_indices.len()
+        && ps.state_n_len == st.nether_set_indices.len()
+        && ps.state_e_len == st.end_set_indices.len()
+        && ps.state_has_rings == st.has_any_rings
+        && ps.pack_sets_len == pack.structure_sets.len()
+        && ps.pack_structs_len == pack.structures.len()
+        && ps.pack_pools_len == pack.template_pools.len()
+        && ps.pack_procs_len == pack.processor_lists.len()
+        && ps.pack_tags_len == pack.biome_tags.len()
+        && ps.last_tpl_cache_len == pack.template_cache.len()
+        && ps.last_tpl_missing_len == pack.template_missing.len()
+        && ps.blocks == vgen.data.blocks
+        && ps.res_blocks == vgen.data.resolver.blocks
+        && ps.res_cave_air == vgen.data.resolver.cave_air
+        && ps.res_void_air == vgen.data.resolver.void_air
+        && ps.res_has_reg == has_reg
+        && ps.res_reg_blocks_len == reg_blocks
+        && ps.res_reg_states_len == reg_states
+        && ps.res_reg_by_name_len == reg_by_name
+}
 
 /// Bounded chunk + structure-shell cache for live on-demand Vanilla terrain generation.
 /// Ensures each chunk's `Biomes -> Noise -> Surface -> Carvers` and each `3x3` decoration
@@ -912,6 +1609,7 @@ pub struct LiveTerrainCache {
     shell_order: Vec<i64>,
     proc_starts: Map<i64, Vec<StructureStart264>>,
     requested_rect: Option<PregenRect>,
+    priv pool_start_cache: Option<LivePoolStartCache>,
 }
 
 pub fn LiveTerrainCache.new(proto_capacity: u64, shell_capacity: u64) -> LiveTerrainCache {
@@ -939,6 +1637,7 @@ pub fn LiveTerrainCache.new(proto_capacity: u64, shell_capacity: u64) -> LiveTer
         shell_order: Vec.new(),
         proc_starts: Map.new(),
         requested_rect: .None,
+        pool_start_cache: .None,
     }
 }
 
@@ -1006,6 +1705,117 @@ pub fn LiveTerrainCache.clear(mut cache: LiveTerrainCache) {
     cache.proc_starts_done = Set.new()
     cache.shell_order.clear()
     cache.proc_starts = Map.new()
+    cache.pool_start_cache = .None
+}
+
+/// Reuses assembled pool-bearing `StructureStart264`s, `LiveStartScratch`, and
+/// climate/preliminary caches for sync `live_generate_vanilla_chunk_fs`, mutating
+/// `vgen.data.structure_pack` directly so all template side effects are preserved.
+/// Never touches `live_generate_chunk_vanilla_shared` or adds global state/locks.
+pub fn LiveTerrainCache.collect_overlapping_pool_starts_fs(
+    mut cache: LiveTerrainCache,
+    mut vgen: VanillaWorldGenerator,
+    hit_coords: [(i32, i32)],
+    min_bx: i32,
+    min_bz: i32,
+    max_bx: i32,
+    max_bz: i32,
+) -> Vec<StructureStart264> needs { std.sys.Fs } {
+    if hit_coords.len() == 0u64 {
+        return Vec.new()
+    }
+    let eff_seed = vgen.config.effective_seed(vgen.seed)
+    let cap = if cache.shell_capacity < LIVE_POOL_STARTS_CACHE_CAP {
+        cache.shell_capacity
+    } else {
+        LIVE_POOL_STARTS_CACHE_CAP
+    }
+    let ps_opt = std.mem.replace(mut cache.pool_start_cache, .None)
+    let ps = match move ps_opt {
+        .Some(existing) => {
+            if lr_pool_start_cache_matches(existing, vgen, eff_seed) {
+                move existing
+            } else {
+                lr_new_pool_start_cache(vgen, eff_seed, cap)
+            }
+        },
+        .None => lr_new_pool_start_cache(vgen, eff_seed, cap),
+    }
+    let start_scratch_opt: Option<LiveStartScratch> = std.mem.replace(mut ps.start_scratch, .None)
+    let did_reset_graphs = false
+    let overlapping: Vec<StructureStart264> = Vec.new()
+    for i in 0u64..hit_coords.len() {
+        let (hcx, hcz) = hit_coords[i]
+        let hkey = lr_pack(hcx, hcz)
+        if !ps.starts_cache.contains(hkey) {
+            if !did_reset_graphs {
+                ps.prelim_cache.reset_graph()
+                ps.biome_cache.reset_graph()
+                did_reset_graphs = true
+            }
+            if start_scratch_opt is .None {
+                start_scratch_opt = .Some(LiveStartScratch.new(
+                    vgen.data.rs,
+                    vgen.dim,
+                    vgen.data.resolver.blocks,
+                ))
+            }
+            let .Some(sc) = std.mem.replace(mut start_scratch_opt, .None) else {
+                continue
+            }
+            let raw_starts = live_generate_full_structure_starts_cached(
+                mut vgen.data.structure_pack,
+                vgen.data.structure_state,
+                vgen.data.resolver,
+                vgen.data.rs,
+                mut vgen.data.biome_source,
+                mut ps.prelim_cache,
+                mut ps.biome_cache,
+                mut sc,
+                eff_seed,
+                vgen.dim,
+                hcx,
+                hcz,
+            )
+            start_scratch_opt = .Some(move sc)
+            let pool_starts: Vec<StructureStart264> = Vec.new()
+            for st in move raw_starts {
+                if lr_start_has_pool_piece_with_template(st) {
+                    pool_starts.push(move st)
+                }
+            }
+            lr_insert_pool_starts(mut ps.starts_cache, mut ps.starts_order, ps.starts_capacity, hkey, move pool_starts)
+        }
+        if ps.starts_cache.get_view(hkey) is .Some(cached) {
+            for j in 0u64..cached.len() {
+                if lr_start_overlaps_chunk_pool_piece(cached[j], min_bx, min_bz, max_bx, max_bz) {
+                    overlapping.push(cached[j].clone())
+                }
+            }
+        }
+    }
+    ps.start_scratch = move start_scratch_opt
+    ps.last_tpl_cache_len = vgen.data.structure_pack.template_cache.len()
+    ps.last_tpl_missing_len = vgen.data.structure_pack.template_missing.len()
+    cache.pool_start_cache = .Some(move ps)
+    overlapping
+}
+
+/// Refreshes recorded `StructureDataPack` template map lengths after placement so
+/// append-only template loads do not cause false cache invalidations while external
+/// clears/swaps still invalidate cleanly.
+pub fn LiveTerrainCache.record_pool_template_counts(
+    mut cache: LiveTerrainCache,
+    pack: StructureDataPack,
+) {
+    match std.mem.replace(mut cache.pool_start_cache, .None) {
+        .Some(ps) => {
+            ps.last_tpl_cache_len = pack.template_cache.len()
+            ps.last_tpl_missing_len = pack.template_missing.len()
+            cache.pool_start_cache = .Some(move ps)
+        },
+        .None => {},
+    }
 }
 
 priv fn lr_evict_shells(mut cache: LiveTerrainCache, keep_cx: i32, keep_cz: i32, keep_radius: i32) {
@@ -1748,6 +2558,7 @@ priv fn lr_finalize_chunk_from_cache(
     lr_evict_shells(mut cache, cx, cz, 10)
     lr_evict_protos(mut cache, cx, cz, 2)
     lr_evict_biome_snaps(mut cache, cx, cz, 3)
+    let _ = apply_vanilla_initial_spawn_entities(mut out_chunk, eff_seed, dim, data.feature_pack, surface_primary, cx, cz)
     GeneratedChunk {
         chunk: move out_chunk,
         surface_y: sy,

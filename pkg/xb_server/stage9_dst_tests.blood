@@ -28,6 +28,95 @@ priv fn make_s9_vanilla_config(seed: i64, world_dir: Option<str>) -> ServerConfi
     cfg
 }
 
+test "generated spawners reach active ticks, stay level local and export the updated delay" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.BlockPos.new(164, 64, -151)
+    let cp = pos.chunk_pos()
+    let col = xb_world_core.ChunkColumn.empty(cp, -64, 24u64, 0u32)
+    let tag = sp_make_spawner_nbt("minecraft:blaze")
+    tag.put_int("x", pos.x)
+    tag.put_int("y", pos.y)
+    tag.put_int("z", pos.z)
+    tag.put_short("Delay", 0i16)
+    col.generated_entities.push(xb_world_core.GeneratedBlockEntity { pos, tag: move tag })
+    let disk = ap_generated_tags(srv, 12i64, mut col, [])
+    assert disk.len() == 1u64 && srv.stage6.block_entities.get_view(pos).is_none()
+    for raw in move disk {
+        col.generated_entities.push(xb_world_core.GeneratedBlockEntity { pos, tag: move raw })
+    }
+    assert dim_enter(mut srv, .Nether)
+    s9_install_generated(mut srv, move col)
+    let events: Vec<xb_block_entities.BeTickEvent> = []
+    let rng = xb_rng.LegacyRandom.new(12i64)
+    assert !srv.stage6.block_entities.tick_spawner_at(pos, false, 0u32, mut rng, mut events)
+    assert events.is_empty()
+    assert srv.stage6.block_entities.tick_spawner_at(pos, true, 0u32, mut rng, mut events)
+    assert events.len() == 1u64
+    assert events[0] is .SpawnerSpawn(req) && req.entity_type == "minecraft:blaze"
+    let saved = stage6_export_chunk_block_entities(srv, cp, [])
+    assert saved.len() == 1u64 && (saved[0].get_short("Delay") ?? 0i16) > 0i16
+    dim_leave(mut srv)
+    assert srv.stage6.block_entities.get_view(pos).is_none()
+    assert stage6_export_chunk_block_entities(srv, cp, []).is_empty()
+}
+
+@tag("vanilla")
+test "built-in dimension live terrain agrees with offline columns without cache or height aliasing" {
+    provide { std.sys.SystemFs } {
+        let cfg = ServerConfig.default()
+        cfg.vanilla_data_dir = .Some("vanilla-data")
+        let srv = ServerState.minimal(move cfg)
+        srv.stage9.enabled = true
+        srv.level_dat.seed = 42i64
+        srv.block_registry = try {
+            .Some(xb_data.BlockRegistry.load("vanilla-data")?)
+        } catch { _ => { assert false; return } }
+        let cp = xb_math.ChunkPos.new(0, 0)
+        let worker_cfg = DimWorkerConfig.from_server(srv)
+        let cache = DimWorkerCache.new()
+        for code in 1u8..=2u8 {
+            let disk = match ap_generate_nether_or_end(mut srv, code, 42i64, cp) {
+                .Ok((col, _)) => move col,
+                .Err(reason) => { srv.log_line(reason); assert false; return },
+            }
+            assert disk.min_y == 0 && disk.sections.len() == 16u64
+            assert disk.world_surface.bits == 9u8 && disk.ocean_floor.bits == 9u8
+            let .Some(job) = dim_async_build_job(srv, code, cp) else { assert false; return }
+            let .Dim(prepared) = dim_worker_result(worker_cfg, mut cache, job) else { assert false; return }
+            assert prepared.dim_code == code && prepared.seed == 42i64
+            assert prepared.col.sections.len() == disk.sections.len()
+            assert disk.get_block(8u64, 230, 8u64) == 0u32
+            let generated = match s9_builtin_chunk(mut srv, code, cp, 42i64) {
+                .Ok(gc) => move gc,
+                .Err(reason) => { srv.log_line(reason); assert false; return },
+            }
+            let biome = generated.chunk.sections[1].get_biome(0u64, 0u64, 0u64)
+            if code == 1u8 {
+                assert biome >= xb_worldgen.BIOME_NETHER_WASTES && biome <= xb_worldgen.BIOME_BASALT_DELTAS
+                assert disk.get_block(8u64, 127, 8u64) != 0u32
+            } else {
+                assert biome == xb_worldgen.BIOME_THE_END
+                assert disk.get_block(8u64, 127, 8u64) == 0u32
+                assert disk.get_block(8u64, 55, 8u64) != 0u32
+            }
+            assert dim_enter(mut srv, dim_of_code(code))
+            dim_install_chunk(mut srv, 42i64, move generated)
+            let .Some(live) = srv.world.get_chunk_view(cp) else { assert false; return }
+            for z in 0u64..16u64 {
+                for x in 0u64..16u64 {
+                    assert disk.world_surface.get_offset(x, z) == live.world_surface.get_offset(x, z)
+                    for y in 0i32..128i32 {
+                        assert disk.get_block(x, y, z) == prepared.col.get_block(x, y, z)
+                        assert disk.get_block(x, y, z) == live.get_block(x, y, z)
+                    }
+                }
+            }
+            dim_leave(mut srv)
+        }
+        assert srv.stage9.builtin_levels.len() == 2u64
+    }
+}
+
 test "stage9_vanilla_startup_chunk_info_determinism_and_safe_spawn" {
     let hub1 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
     let hub1_lay = hub1.share()

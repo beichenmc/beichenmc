@@ -1273,6 +1273,93 @@ pub struct InitialMobSpawn {
     pub z: i32,
 }
 
+/// Builds the vanilla entity compound (`id` + `Pos`) for one generated initial mob.
+pub fn initial_spawn_entity_nbt(spawn: InitialMobSpawn) -> xb_nbt.NbtCompound {
+    xb_world_core.pregen_entity(
+        spawn.entity_type,
+        spawn.x.to_f64(),
+        spawn.y.to_f64(),
+        spawn.z.to_f64(),
+        "",
+        0i64,
+    )
+}
+
+priv fn ft_initial_spawn_matches_entity(
+    existing: xb_nbt.NbtCompound,
+    spawn: InitialMobSpawn,
+) -> bool {
+    let .Some(id) = existing.get_str("id") else { return false }
+    if id != spawn.entity_type {
+        return false
+    }
+    let .Some(pos) = existing.get_list("Pos") else { return false }
+    if pos.len() != 3u64 {
+        return false
+    }
+    let x = match pos.get_cloned(0u64) {
+        .Some(.Double(v)) => v,
+        _ => return false,
+    }
+    let y = match pos.get_cloned(1u64) {
+        .Some(.Double(v)) => v,
+        _ => return false,
+    }
+    let z = match pos.get_cloned(2u64) {
+        .Some(.Double(v)) => v,
+        _ => return false,
+    }
+    x == spawn.x.to_f64() && y == spawn.y.to_f64() && z == spawn.z.to_f64()
+}
+
+/// Appends generated initial mobs to `chunk.pregen_entities` as vanilla entity NBT.
+/// Existing structure/template pregen entities are preserved in place. An entity
+/// already present with the same `id` and exact `Pos` is skipped so retrying a
+/// generation hook never duplicates a pack. Returns the number appended.
+pub fn append_initial_spawn_entities(
+    mut chunk: xb_world_core.ChunkColumn,
+    spawns: [InitialMobSpawn],
+) -> u64 {
+    let appended = 0u64
+    let prior = chunk.pregen_entities.len()
+    // Distinct pack members can roll the same coordinate. Match each row
+    // from an earlier pass at most once; never collapse siblings in this pass.
+    let matched: Set<u64> = Set.new()
+    for i in 0..spawns.len() {
+        let spawn = spawns[i]
+        let exists = false
+        for j in 0..prior {
+            if !matched.contains(j) && ft_initial_spawn_matches_entity(chunk.pregen_entities[j], spawn) {
+                let _ = matched.insert(j)
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            chunk.pregen_entities.push(initial_spawn_entity_nbt(spawn))
+            appended += 1u64
+        }
+    }
+    appended
+}
+
+/// Generates and appends the initial creature pack for `chunk` in one call.
+/// Uses the imported feature pack directly, so pack spawner/probability edits
+/// are traced into the emitted entities. Dimensions with mob generation
+/// disabled (the End) yield no entities.
+pub fn apply_vanilla_initial_spawn_entities(
+    mut chunk: xb_world_core.ChunkColumn,
+    seed: i64,
+    dim: DimensionKind,
+    pack: FeatureDataPack,
+    biome_id: u32,
+    cx: i32,
+    cz: i32,
+) -> u64 {
+    let spawns = apply_vanilla_initial_spawns(seed, dim, pack, chunk, biome_id, cx, cz)
+    append_initial_spawn_entities(mut chunk, spawns)
+}
+
 priv fn ft_weighted_spawner_pick(
     list: [SpawnerData],
     mut rng: xb_rng.LegacyRandom,
@@ -1294,8 +1381,97 @@ priv fn ft_weighted_spawner_pick(
     .None
 }
 
+priv fn ft_initial_spawn_state_is_air(pack: FeatureDataPack, state: u32) -> bool {
+    if state == 0u32 {
+        return true
+    }
+    if pack.tags.find_tag("minecraft:air") is .Some(tag_idx) {
+        return pack.tags.contains_id(tag_idx, state)
+    }
+    false
+}
+
+/// `SpawnPlacements.getHeightmapType`: ocelot/parrot read `MOTION_BLOCKING`;
+/// all other types (and the unregistered default) read `MOTION_BLOCKING_NO_LEAVES`.
+priv fn ft_initial_spawn_first_available(
+    chunk: xb_world_core.ChunkColumn,
+    entity_type: str,
+    sx: u64,
+    sz: u64,
+) -> i32 {
+    if entity_type == "minecraft:ocelot" || entity_type == "minecraft:parrot" {
+        chunk.motion_blocking.first_available(sx, sz)
+    } else {
+        chunk.motion_blocking_no_leaves.first_available(sx, sz)
+    }
+}
+
+/// `NaturalSpawner.getTopNonCollidingPos`: in a ceiling dimension (the Nether)
+/// descend through the roof to the first air, then to the first non-air block
+/// below the ceiling (lava for striders, terrain otherwise).
+priv fn ft_initial_spawn_y(
+    dim: DimensionKind,
+    pack: FeatureDataPack,
+    chunk: xb_world_core.ChunkColumn,
+    entity_type: str,
+    sx: u64,
+    sz: u64,
+) -> i32 {
+    let y = ft_initial_spawn_first_available(chunk, entity_type, sx, sz)
+    if dim != .Nether {
+        return y
+    }
+    y -= 1
+    while y >= chunk.min_y && !ft_initial_spawn_state_is_air(pack, chunk.get_block(sx, y, sz)) {
+        y -= 1
+    }
+    while y > chunk.min_y && ft_initial_spawn_state_is_air(pack, chunk.get_block(sx, y, sz)) {
+        y -= 1
+    }
+    y
+}
+
+/// Non-host placement portion of `SpawnPlacements`: block rules, collision,
+/// `canSummon`, light/difficulty and the instance predicates remain host work.
+priv fn ft_initial_spawn_pos_eligible(
+    pack: FeatureDataPack,
+    chunk: xb_world_core.ChunkColumn,
+    entity_type: str,
+    sx: u64,
+    sy: i32,
+    sz: u64,
+) -> bool {
+    if sy <= chunk.min_y || sy >= chunk.max_y() {
+        return false
+    }
+    if entity_type == "minecraft:strider" {
+        let st = chunk.get_block(sx, sy, sz)
+        if ft_initial_spawn_state_is_air(pack, st) {
+            return false
+        }
+        if pack.tags.find_tag("minecraft:replaceable") is .Some(tag_idx) {
+            return pack.tags.contains_id(tag_idx, st)
+        }
+        return true
+    }
+    if entity_type == "minecraft:fox" || entity_type == "minecraft:panda" {
+        return true
+    }
+    let floor = chunk.get_block(sx, sy - 1, sz)
+    let feet = chunk.get_block(sx, sy, sz)
+    let head = chunk.get_block(sx, sy + 1, sz)
+    !ft_initial_spawn_state_is_air(pack, floor)
+        && ft_initial_spawn_state_is_air(pack, feet)
+        && ft_initial_spawn_state_is_air(pack, head)
+}
+
 /// Generates initial creature packs for a newly generated chunk matching
-/// Vanilla `spawnOriginalMobs` (`creature_spawn_probability` loop + pack size).
+/// Vanilla `NoiseBasedChunkGenerator.spawnOriginalMobs` /
+/// `NaturalSpawner.spawnMobsForChunkGeneration` (`creature_spawn_probability`
+/// loop + weighted pack + count + placement RNG). Only `MobCategory.Creature`
+/// entries are eligible, and only in dimensions whose noise settings allow mob
+/// generation (`disable_mob_generation` is false for Overworld/Nether and true
+/// for the End): the Nether's striders are candidates below its ceiling.
 pub fn apply_vanilla_initial_spawns(
     seed: i64,
     dim: DimensionKind,
@@ -1306,13 +1482,12 @@ pub fn apply_vanilla_initial_spawns(
     cz: i32,
 ) -> Vec<InitialMobSpawn> {
     let out: Vec<InitialMobSpawn> = []
-    if dim != .Overworld {
+    if dim == .TheEnd {
         return out
     }
-    let bdata_opt = pack.biome_data(biome_id)
-    let prob: f32 = 0.1f32
+    let prob: f32 = 0.0f32
     let creatures: Vec<SpawnerData> = []
-    if bdata_opt is .Some(bd) {
+    if pack.biome_data(biome_id) is .Some(bd) {
         prob = bd.creature_spawn_probability
         creatures = bd.mobs_in_category(.Creature)
     }
@@ -1338,27 +1513,36 @@ pub fn apply_vanilla_initial_spawns(
         } else {
             entry.min_count + rng.next_int_bounded(entry.max_count - entry.min_count + 1)
         }
+        if count <= 0 {
+            continue()
+        }
         let lx = rng.next_int_bounded(16)
         let lz = rng.next_int_bounded(16)
         let start_x = lx
         let start_z = lz
         for _ in 0..count.to_u64() {
-            let sx = xb_math.clamp_i32(lx, 0, 15).to_u64()
-            let sz = xb_math.clamp_i32(lz, 0, 15).to_u64()
-            let sy = chunk.world_surface.first_available(sx, sz)
-            if sy > chunk.min_y && sy < chunk.max_y() {
-                out.push(InitialMobSpawn {
-                    entity_type: entry.entity_type.clone(),
-                    x: min_bx + sx.to_i32(),
-                    y: sy,
-                    z: min_bz + sz.to_i32(),
-                })
-            }
-            lx += rng.next_int_bounded(5) - rng.next_int_bounded(5)
-            lz += rng.next_int_bounded(5) - rng.next_int_bounded(5)
-            if lx < 0 || lx >= 16 || lz < 0 || lz >= 16 {
-                lx = start_x + rng.next_int_bounded(5) - rng.next_int_bounded(5)
-                lz = start_z + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+            let spawned = false
+            let attempts: i32 = 0
+            while !spawned && attempts < 4 {
+                attempts += 1
+                let sx = lx.to_u64()
+                let sz = lz.to_u64()
+                let sy = ft_initial_spawn_y(dim, pack, chunk, entry.entity_type, sx, sz)
+                if ft_initial_spawn_pos_eligible(pack, chunk, entry.entity_type, sx, sy, sz) {
+                    out.push(InitialMobSpawn {
+                        entity_type: entry.entity_type.clone(),
+                        x: min_bx + sx.to_i32(),
+                        y: sy,
+                        z: min_bz + sz.to_i32(),
+                    })
+                    spawned = true
+                }
+                lx += rng.next_int_bounded(5) - rng.next_int_bounded(5)
+                lz += rng.next_int_bounded(5) - rng.next_int_bounded(5)
+                while lx < 0 || lx >= 16 || lz < 0 || lz >= 16 {
+                    lz = start_z + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+                    lx = start_x + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+                }
             }
         }
     }

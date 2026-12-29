@@ -452,6 +452,7 @@ pub struct CompiledDensity264 {
     pub nodes: Vec<DfNode264>,
     pub node_y_dep: Vec<bool>,
     pub root: u32,
+    pub graph_hash: u64,
     pub noises: Vec<NoiseStack263>,
     pub blended: Vec<BlendedEntry264>,
     pub islands: Vec<EndIslandDensity263>,
@@ -610,6 +611,15 @@ pub fn DfEvalCache264.reset_graph(mut cache: DfEvalCache264) {
     cache.col_valid = false
     for s in mut cache.interp_slots {
         s.valid = false
+    }
+}
+
+@overflow(wrap)
+priv fn dc_bump_pt_stamp(mut cache: DfEvalCache264) {
+    cache.stamp = cache.stamp + 1u32
+    if cache.stamp == 0u32 {
+        for ns_slot in mut cache.node_stamp { ns_slot = 0u32 }
+        cache.stamp = 1u32
     }
 }
 
@@ -887,18 +897,25 @@ priv fn dc_eval_interp_cached(
         c011 = slot.c011
         c111 = slot.c111
     } else {
-        let cm0 = cache.col_valid && x0 == cache.col_x && z0 == cache.col_z
-        let cmx = cache.col_valid && (x0 + cell_xz) == cache.col_x && z0 == cache.col_z
-        let cmz = cache.col_valid && x0 == cache.col_x && (z0 + cell_xz) == cache.col_z
-        let cmxz = cache.col_valid && (x0 + cell_xz) == cache.col_x && (z0 + cell_xz) == cache.col_z
-        c000 = dc_eval_node_cached(df, input, x0, y0, z0, beard, false, cm0, mut cache)
-        c100 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0, beard, false, cmx, mut cache)
-        c010 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0, beard, false, cm0, mut cache)
-        c110 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0, beard, false, cmx, mut cache)
-        c001 = dc_eval_node_cached(df, input, x0, y0, z0 + cell_xz, beard, false, cmz, mut cache)
-        c101 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0 + cell_xz, beard, false, cmxz, mut cache)
-        c011 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0 + cell_xz, beard, false, cmz, mut cache)
-        c111 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0 + cell_xz, beard, false, cmxz, mut cache)
+        let n_nodes = df.nodes.len()
+        let n_noises = df.noises.len()
+        cache.begin_point(n_nodes, n_noises, x0, z0)
+        c000 = dc_eval_node_cached(df, input, x0, y0, z0, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0, z0)
+        c010 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0 + cell_xz, z0)
+        c100 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0 + cell_xz, z0)
+        c110 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0, z0 + cell_xz)
+        c001 = dc_eval_node_cached(df, input, x0, y0, z0 + cell_xz, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0, z0 + cell_xz)
+        c011 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0 + cell_xz, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0 + cell_xz, z0 + cell_xz)
+        c101 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0 + cell_xz, beard, true, true, mut cache)
+        cache.begin_point(n_nodes, n_noises, x0 + cell_xz, z0 + cell_xz)
+        c111 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0 + cell_xz, beard, true, true, mut cache)
+        dc_bump_pt_stamp(mut cache)
         cache.interp_slots[sidx] = InterpCellSlot264 {
             valid: true,
             node: idx,
@@ -943,9 +960,14 @@ priv fn dc_eval_find_top_surface_cached(
     if probe_y <= lower_bound {
         return lower_bound.to_f32()
     }
+    let n_nodes = df.nodes.len()
+    let n_noises = df.noises.len()
+    let did_probe = false
     let found = lower_bound.to_f32()
     while probe_y >= lower_bound {
-        if dc_eval_node_cached(df, density, bx, probe_y, bz, beard, false, cm, mut cache) > 0.0f32 {
+        cache.begin_point(n_nodes, n_noises, bx, bz)
+        did_probe = true
+        if dc_eval_node_cached(df, density, bx, probe_y, bz, beard, true, true, mut cache) > 0.0f32 {
             found = probe_y.to_f32()
             break
         }
@@ -953,6 +975,9 @@ priv fn dc_eval_find_top_surface_cached(
             break
         }
         probe_y -= cell_height
+    }
+    if did_probe {
+        dc_bump_pt_stamp(mut cache)
     }
     found
 }
@@ -973,7 +998,8 @@ priv fn dc_eval_node_cached(
     if use_pt_memo && cache.node_stamp[i] == cache.stamp {
         return cache.node_val[i]
     }
-    let use_col = col_match && !df.node_y_dep[i]
+    let cm = col_match && cache.col_valid && bx == cache.col_x && bz == cache.col_z
+    let use_col = cm && !df.node_y_dep[i]
     if use_col && cache.col_node_stamp[i] == cache.col_stamp {
         return cache.col_node_val[i]
     }
@@ -998,6 +1024,9 @@ priv fn dc_eval_node_cached(
             }
         },
         .BinaryConst { op, other, c, c_is_left } => {
+            if c_is_left && c == 0.0f32 && ((op is .Mul) || (op is .Div)) {
+                return 0.0f32
+            }
             let v = dc_eval_node_cached(df, other, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
             let a = if c_is_left { c } else { v }
             let b = if c_is_left { v } else { c }
@@ -1040,7 +1069,8 @@ priv fn dc_eval_node_cached(
             let qz = bz.to_f64() * xz_scale + sz
             let qy = by.to_f64() * y_scale
             let ni = noise_idx.to_u64()
-            if col_match && y_scale != 0.0 {
+            let cm_n = col_match && cache.col_valid && bx == cache.col_x && bz == cache.col_z
+            if cm_n && y_scale != 0.0 {
                 let n = df.noises[ni]
                 if cache.noise_col_stamp[ni] == cache.col_stamp
                     && std.f64.to_bits(cache.noise_cols[ni].x) == std.f64.to_bits(qx)
@@ -1063,7 +1093,8 @@ priv fn dc_eval_node_cached(
                     let qx = bx.to_f64() * 0.25
                     let qy = by.to_f64() * 0.25
                     let qz = bz.to_f64() * 0.25
-                    let sample = if col_match {
+                    let cm_s = col_match && cache.col_valid && bx == cache.col_x && bz == cache.col_z
+                    let sample = if cm_s {
                         if cache.noise_col_stamp[ni] == cache.col_stamp
                             && std.f64.to_bits(cache.noise_cols[ni].x) == std.f64.to_bits(qx)
                             && std.f64.to_bits(cache.noise_cols[ni].z) == std.f64.to_bits(qz) {
@@ -1105,7 +1136,8 @@ priv fn dc_eval_node_cached(
         .OldBlendedNoise(bi) => {
             let bu = bi.to_u64()
             let entry = df.blended[bu]
-            if col_match {
+            let cm_b = col_match && cache.col_valid && bx == cache.col_x && bz == cache.col_z
+            if cm_b {
                 while cache.blended_cols.len() <= bu {
                     cache.blended_cols.push(BlendedColumn263.empty())
                 }
@@ -1116,7 +1148,7 @@ priv fn dc_eval_node_cached(
         },
         .EndIsland(ei) => df.islands[ei.to_u64()].sample(bx, bz),
     }
-    if use_col {
+    if use_col && cache.col_valid && bx == cache.col_x && bz == cache.col_z {
         cache.col_node_stamp[i] = cache.col_stamp
         cache.col_node_val[i] = val
     }
@@ -1150,6 +1182,138 @@ pub fn CompiledDensity264.eval_at_node_cached(
 ) -> f32 {
     cache.begin_point(df.nodes.len(), df.noises.len(), bx, bz)
     dc_eval_node_cached(df, node_idx, bx, by, bz, beard, true, true, mut cache)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dc_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x00000100000001b3u64
+}
+
+@overflow(wrap)
+priv fn dc_compute_graph_hash(df: CompiledDensity264) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = dc_fnv_u64(h, df.root.to_u64())
+    h = dc_fnv_u64(h, df.nodes.len())
+    h = dc_fnv_u64(h, df.noises.len())
+    h = dc_fnv_u64(h, df.blended.len())
+    h = dc_fnv_u64(h, df.islands.len())
+    h = dc_fnv_u64(h, df.splines.headers.len())
+    h = dc_fnv_u64(h, df.thresholds.len())
+    h = dc_fnv_u64(h, df.func_indices.len())
+    for i in 0..df.nodes.len() {
+        match df.nodes[i] {
+            .Constant(v) => { h = dc_fnv_u64(dc_fnv_u64(h, 1u64), std.f32.to_bits(v).to_u64()) },
+            .Unary { op, input } => {
+                let t = match op {
+                    .Abs => 1u64, .Square => 2u64, .Cube => 3u64, .Sqrt => 4u64,
+                    .HalfNegative => 5u64, .QuarterNegative => 6u64, .Reciprocal => 7u64,
+                    .Negate => 8u64, .Squeeze => 9u64, .Log => 10u64, .Sign => 11u64,
+                }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 2u64), t), input.to_u64())
+            },
+            .Binary { op, left, right } => {
+                let t = match op { .Add => 1u64, .Sub => 2u64, .Mul => 3u64, .Div => 4u64, .Min => 5u64, .Max => 6u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 3u64), t), left.to_u64()), right.to_u64())
+            },
+            .BinaryConst { op, other, c, c_is_left } => {
+                let t = match op { .Add => 1u64, .Sub => 2u64, .Mul => 3u64, .Div => 4u64, .Min => 5u64, .Max => 6u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 4u64), t), other.to_u64()), std.f32.to_bits(c).to_u64())
+                h = dc_fnv_u64(h, if c_is_left { 1u64 } else { 0u64 })
+            },
+            .Clamp { input, lo, hi } => {
+                h = dc_fnv_u64(dc_fnv_u64(h, 5u64), input.to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, std.f32.to_bits(lo).to_u64()), std.f32.to_bits(hi).to_u64())
+            },
+            .Round { op, input, multiple } => {
+                let t = match op { .Floor => 1u64, .Round => 2u64, .Ceil => 3u64, .Truncate => 4u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 6u64), t), input.to_u64()), multiple.to_u64())
+            },
+            .Pow { base, exponent } => { h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 7u64), base.to_u64()), exponent.to_u64()) },
+            .Lerp { alpha, first, second } => { h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 8u64), alpha.to_u64()), first.to_u64()), second.to_u64()) },
+            .Gradient { axis, tiling, from_c, to_c, from_v, to_v } => {
+                let ax = match axis { .X => 1u64, .Y => 2u64, .Z => 3u64 }
+                let ti = match tiling { .ClampToEdge => 1u64, .Repeat => 2u64, .MirroredRepeat => 3u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 9u64), ax), ti)
+                h = dc_fnv_u64(dc_fnv_u64(h, from_c.cast_unsigned().to_u64()), to_c.cast_unsigned().to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, std.f32.to_bits(from_v).to_u64()), std.f32.to_bits(to_v).to_u64())
+            },
+            .Slice { axis, coord, input } => {
+                let ax = match axis { .X => 1u64, .Y => 2u64, .Z => 3u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 10u64), ax), coord.cast_unsigned().to_u64()), input.to_u64())
+            },
+            .Noise { noise_idx, xz_scale, y_scale, has_shift_x, shift_x, has_shift_z, shift_z } => {
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 11u64), noise_idx.to_u64()), std.f64.to_bits(xz_scale))
+                h = dc_fnv_u64(dc_fnv_u64(h, std.f64.to_bits(y_scale)), if has_shift_x { 1u64 } else { 0u64 })
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, shift_x.to_u64()), if has_shift_z { 1u64 } else { 0u64 }), shift_z.to_u64())
+            },
+            .Shift { kind, noise_idx } => {
+                let sk = match kind { .Shift => 1u64, .ShiftA => 2u64, .ShiftB => 3u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 12u64), sk), noise_idx.to_u64())
+            },
+            .BlendAlpha => { h = dc_fnv_u64(h, 13u64) },
+            .BlendOffset => { h = dc_fnv_u64(h, 14u64) },
+            .Beardifier => { h = dc_fnv_u64(h, 15u64) },
+            .BlendDensity(inner) => { h = dc_fnv_u64(dc_fnv_u64(h, 16u64), inner.to_u64()) },
+            .RangeChoice { input, min_inc, max_exc, in_range, out_range } => {
+                h = dc_fnv_u64(dc_fnv_u64(h, 17u64), input.to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, std.f32.to_bits(min_inc).to_u64()), std.f32.to_bits(max_exc).to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, in_range.to_u64()), out_range.to_u64())
+            },
+            .IntervalSelect { input, thresh_off, thresh_len, fn_off } => {
+                h = dc_fnv_u64(dc_fnv_u64(h, 18u64), input.to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, thresh_off.to_u64()), thresh_len.to_u64()), fn_off.to_u64())
+            },
+            .Spline(hdr_idx) => { h = dc_fnv_u64(dc_fnv_u64(h, 19u64), hdr_idx.to_u64()) },
+            .Cache(inner) => { h = dc_fnv_u64(dc_fnv_u64(h, 20u64), inner.to_u64()) },
+            .Interpolated { input, cell_xz, cell_y } => {
+                h = dc_fnv_u64(dc_fnv_u64(h, 21u64), input.to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, cell_xz.cast_unsigned().to_u64()), cell_y.cast_unsigned().to_u64())
+            },
+            .FindTopSurface { density, upper_bound, lower_bound, cell_height } => {
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 22u64), density.to_u64()), upper_bound.to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, lower_bound.cast_unsigned().to_u64()), cell_height.cast_unsigned().to_u64())
+            },
+            .OldBlendedNoise(bi) => { h = dc_fnv_u64(dc_fnv_u64(h, 23u64), bi.to_u64()) },
+            .EndIsland(ei) => { h = dc_fnv_u64(dc_fnv_u64(h, 24u64), ei.to_u64()) },
+            .DistanceToPoint { x, y, z, metric } => {
+                let mk = match metric { .Euclidean => 1u64, .EuclideanSquared => 2u64, .Manhattan => 3u64, .Chebyshev => 4u64 }
+                h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, 25u64), x.cast_unsigned().to_u64()), y.cast_unsigned().to_u64())
+                h = dc_fnv_u64(dc_fnv_u64(h, z.cast_unsigned().to_u64()), mk)
+            },
+        }
+    }
+    for i in 0..df.noises.len() {
+        let slots = df.noises[i].slots.view_of()
+        h = dc_fnv_u64(h, slots.len())
+        for j in 0..slots.len() {
+            let sl = slots[j]
+            h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, sl.kind.to_u64()), std.f64.to_bits(sl.frequency)), std.f32.to_bits(sl.amplitude).to_u64())
+        }
+    }
+    for i in 0..df.blended.len() {
+        let bn = df.blended[i].noise
+        h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, std.f64.to_bits(bn.xz_scale)), std.f64.to_bits(bn.y_scale)), std.f64.to_bits(bn.xz_factor))
+        h = dc_fnv_u64(dc_fnv_u64(h, std.f64.to_bits(bn.y_factor)), std.f64.to_bits(bn.smear_scale_multiplier))
+    }
+    for i in 0..df.splines.headers.len() {
+        let sh = df.splines.headers[i]
+        h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, sh.coordinate.to_u64()), sh.offset.to_u64()), sh.len.to_u64())
+    }
+    for i in 0..df.splines.locations.len() {
+        let sv = df.splines.values[i]
+        h = dc_fnv_u64(dc_fnv_u64(h, std.f32.to_bits(df.splines.locations[i]).to_u64()), std.f32.to_bits(df.splines.derivatives[i]).to_u64())
+        h = dc_fnv_u64(dc_fnv_u64(dc_fnv_u64(h, if sv.is_sub { 1u64 } else { 0u64 }), std.f32.to_bits(sv.constant).to_u64()), sv.sub_hdr.to_u64())
+    }
+    for i in 0..df.thresholds.len() { h = dc_fnv_u64(h, std.f32.to_bits(df.thresholds[i]).to_u64()) }
+    for i in 0..df.func_indices.len() { h = dc_fnv_u64(h, df.func_indices[i].to_u64()) }
+    h
+}
+
+/// Precomputed structural FNV-1a fingerprint of a compiled density graph.
+@inline(always)
+pub fn CompiledDensity264.fingerprint(df: CompiledDensity264) -> u64 {
+    df.graph_hash
 }
 
 @overflow(wrap)
@@ -2065,10 +2229,11 @@ priv fn dc_compute_y_deps(
 
 priv fn dc_finish(move st: DfCompilerState, root: u32) -> CompiledDensity264 {
     let node_y_dep = dc_compute_y_deps(st.nodes.view_of(), st.splines, st.func_indices.view_of())
-    CompiledDensity264 {
+    let df = CompiledDensity264 {
         nodes: st.nodes,
         node_y_dep,
         root,
+        graph_hash: 0u64,
         noises: st.noises,
         blended: st.blended,
         islands: st.islands,
@@ -2076,6 +2241,8 @@ priv fn dc_finish(move st: DfCompilerState, root: u32) -> CompiledDensity264 {
         thresholds: st.thresholds,
         func_indices: st.func_indices,
     }
+    df.graph_hash = dc_compute_graph_hash(df)
+    df
 }
 
 priv fn dc_new_state(
@@ -2411,6 +2578,22 @@ pub fn RandomState264.match_overworld_final_split(rs: RandomState264) -> Option<
         .Some(df) => df.match_overworld_split(),
         .None => .None,
     }
+}
+
+/// Returns O(1) structural fingerprints `(final_density_hash, surface_level_hash)` for cache invalidation.
+pub fn RandomState264.density_graph_hashes(rs: RandomState264) -> (u64, u64) {
+    let fh = match rs.router_fields.get_view("final_density") {
+        .Some(df) => df.graph_hash,
+        .None => 0u64,
+    }
+    let sh = match rs.aquifer_fields.get_view("surface_level") {
+        .Some(df) => df.graph_hash,
+        .None => match rs.router_fields.get_view("chunk_surface_level") {
+            .Some(df) => df.graph_hash,
+            .None => 0u64,
+        },
+    }
+    (fh, sh)
 }
 
 /// Evaluates `final_density` with a beardifier offset supplied directly.

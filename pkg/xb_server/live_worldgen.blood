@@ -1,7 +1,7 @@
 /// Live worldgen integration helpers bridging `xb_worldgen.live_region` and
 /// `xb_worldgen.pregen_rect_vanilla_core` into `xb_server.Stage9State` and `GenPool`.
 /// Aligns live spawn Y, boot ring, on-demand generation, and full Jigsaw overlays
-/// with native `xb_pregen` without adding `std.sys.Fs` or `std.sys.Clock` to pure workers.
+/// with native `xb_pregen` without adding `std.sys.Clock` or cross-thread FS sharing.
 namespace xb_server
 
 /// Detects whether `positions` is a duplicate-free, complete axis-aligned chunk rectangle.
@@ -105,52 +105,731 @@ priv fn lw_append_chests(
     }
 }
 
-/// Ordered parallel vanilla generation matching `xb_pregen` without requiring `Clock` or `Fs`:
-/// dense rectangles execute `pregen_rect_vanilla_core` directly; sparse slices share one
-/// bounded `LiveTerrainCache` across workers.
+priv const LW_WORKER_STARTS_CACHE_CAP: u64 = 256u64
+priv const LW_WORKER_TEMPLATE_CACHE_CAP: u64 = 512u64
+
+/// Private per-worker state for file-backed Jigsaw/template overlays.
+/// Lazily clones `StructureDataPack` at most once per worker (on first hit)
+/// and bounds cached pool-bearing starts per `(hcx, hcz)` and dynamic templates
+/// so neighboring chunks reuse assembled starts, height memos, and resolver
+/// without cloning the generator or locking across threads.
+pub struct LiveJigsawWorkerState {
+    priv pack: Option<xb_worldgen.StructureDataPack>,
+    priv protected_templates: Set<str>,
+    priv template_cap: u64,
+    priv resolver: Option<xb_worldgen.BlockStateResolver>,
+    priv start_scratch: Option<xb_worldgen.LiveStartScratch>,
+    priv cached_raw_seed: i64,
+    priv cached_seed: i64,
+    priv cached_dim: xb_worldgen.DimensionKind,
+    priv cached_config: xb_worldgen.WorldgenConfig,
+    priv cached_data_settings_id: str,
+    priv cached_default_block: u32,
+    priv cached_data_default_fluid: u32,
+    priv cached_root: str,
+    priv cached_rs_seed: i64,
+    priv cached_settings_id: str,
+    priv cached_legacy_rng: bool,
+    priv cached_min_y: i32,
+    priv cached_height: i32,
+    priv cached_sea_level: i32,
+    priv cached_cell_w: i32,
+    priv cached_cell_h: i32,
+    priv cached_aquifers: bool,
+    priv cached_ore_veins: bool,
+    priv cached_disable_mobs: bool,
+    priv cached_default_fluid: str,
+    priv cached_router_len: u64,
+    priv cached_aquifer_len: u64,
+    priv cached_ore_len: u64,
+    priv cached_final_df_hash: u64,
+    priv cached_surface_df_hash: u64,
+    priv cached_positional: Option<xb_rng.PositionalRandomFactory>,
+    priv cached_aquifer_random: Option<xb_rng.PositionalRandomFactory>,
+    priv cached_biome_is_end: bool,
+    priv cached_biome_has_params: bool,
+    priv cached_state_level_seed: i64,
+    priv cached_state_sets_len: u64,
+    priv cached_state_fast_sets_len: u64,
+    priv cached_state_ow_len: u64,
+    priv cached_state_n_len: u64,
+    priv cached_state_e_len: u64,
+    priv cached_state_has_rings: bool,
+    priv cached_pack_sets_len: u64,
+    priv cached_pack_structs_len: u64,
+    priv cached_pack_pools_len: u64,
+    priv cached_pack_procs_len: u64,
+    priv cached_pack_tags_len: u64,
+    priv cached_init_tpl_cache_len: u64,
+    priv cached_init_tpl_missing_len: u64,
+    priv cached_blocks: Option<xb_worldgen.WorldgenBlocks>,
+    priv cached_res_blocks: Option<xb_worldgen.WorldgenBlocks>,
+    priv cached_cave_air: u32,
+    priv cached_void_air: u32,
+    priv cached_has_registry: bool,
+    priv cached_reg_blocks_len: u64,
+    priv cached_reg_states_len: u64,
+    priv cached_reg_by_name_len: u64,
+    priv prelim_cache: xb_worldgen_noise.DfEvalCache264,
+    priv biome_cache: xb_worldgen_noise.DfEvalCache264,
+    priv starts_cache: Map<i64, Vec<xb_worldgen.StructureStart264>>,
+    priv starts_order: std.VecDeque<i64>,
+    priv starts_capacity: u64,
+}
+
+pub fn LiveJigsawWorkerState.new() -> LiveJigsawWorkerState {
+    LiveJigsawWorkerState {
+        pack: .None,
+        protected_templates: Set.new(),
+        template_cap: LW_WORKER_TEMPLATE_CACHE_CAP,
+        resolver: .None,
+        start_scratch: .None,
+        cached_raw_seed: 0i64,
+        cached_seed: 0i64,
+        cached_dim: .Overworld,
+        cached_config: xb_worldgen.WorldgenConfig.vanilla(),
+        cached_data_settings_id: "",
+        cached_default_block: 0u32,
+        cached_data_default_fluid: 0u32,
+        cached_root: "",
+        cached_rs_seed: 0i64,
+        cached_settings_id: "",
+        cached_legacy_rng: false,
+        cached_min_y: 0,
+        cached_height: 0,
+        cached_sea_level: 0,
+        cached_cell_w: 0,
+        cached_cell_h: 0,
+        cached_aquifers: false,
+        cached_ore_veins: false,
+        cached_disable_mobs: false,
+        cached_default_fluid: "",
+        cached_router_len: 0u64,
+        cached_aquifer_len: 0u64,
+        cached_ore_len: 0u64,
+        cached_final_df_hash: 0u64,
+        cached_surface_df_hash: 0u64,
+        cached_positional: .None,
+        cached_aquifer_random: .None,
+        cached_biome_is_end: false,
+        cached_biome_has_params: false,
+        cached_state_level_seed: 0i64,
+        cached_state_sets_len: 0u64,
+        cached_state_fast_sets_len: 0u64,
+        cached_state_ow_len: 0u64,
+        cached_state_n_len: 0u64,
+        cached_state_e_len: 0u64,
+        cached_state_has_rings: false,
+        cached_pack_sets_len: 0u64,
+        cached_pack_structs_len: 0u64,
+        cached_pack_pools_len: 0u64,
+        cached_pack_procs_len: 0u64,
+        cached_pack_tags_len: 0u64,
+        cached_init_tpl_cache_len: 0u64,
+        cached_init_tpl_missing_len: 0u64,
+        cached_blocks: .None,
+        cached_res_blocks: .None,
+        cached_cave_air: 0u32,
+        cached_void_air: 0u32,
+        cached_has_registry: false,
+        cached_reg_blocks_len: 0u64,
+        cached_reg_states_len: 0u64,
+        cached_reg_by_name_len: 0u64,
+        prelim_cache: xb_worldgen_noise.DfEvalCache264.new(512),
+        biome_cache: xb_worldgen_noise.DfEvalCache264.new(512),
+        starts_cache: Map.new(),
+        starts_order: std.VecDeque.new(),
+        starts_capacity: LW_WORKER_STARTS_CACHE_CAP,
+    }
+}
+
+priv fn lw_opt_blocks_eq(a: Option<xb_worldgen.WorldgenBlocks>, b: xb_worldgen.WorldgenBlocks) -> bool {
+    match a {
+        .Some(ab) => ab == b,
+        .None => false,
+    }
+}
+
+priv fn lw_prf_key(p: xb_rng.PositionalRandomFactory) -> (u8, u64, u64) {
+    match p {
+        .Legacy { seed } => (0u8, seed.cast_unsigned(), 0u64),
+        .Xoroshiro { seed_lo, seed_hi } => (1u8, seed_lo.cast_unsigned(), seed_hi.cast_unsigned()),
+    }
+}
+
+priv fn lw_opt_prf_eq(
+    a: Option<xb_rng.PositionalRandomFactory>,
+    b: xb_rng.PositionalRandomFactory,
+) -> bool {
+    match a {
+        .Some(ap) => {
+            let ka = lw_prf_key(ap)
+            let kb = lw_prf_key(b)
+            ka.0 == kb.0 && ka.1 == kb.1 && ka.2 == kb.2
+        },
+        .None => false,
+    }
+}
+
+priv fn lw_reg_lens(resolver: xb_worldgen.BlockStateResolver) -> (bool, u64, u64, u64) {
+    if resolver.registry is .Some(reg) {
+        (true, reg.blocks.len(), reg.states.len(), reg.by_name.len())
+    } else {
+        (false, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn lw_state_matches_vgen(
+    state: LiveJigsawWorkerState,
+    vgen: xb_worldgen.VanillaWorldGenerator,
+    eff_seed: i64,
+    dim: xb_worldgen.DimensionKind,
+) -> bool {
+    let rs = vgen.data.rs
+    let pack = vgen.data.structure_pack
+    let st = vgen.data.structure_state
+    let (fh, sh) = rs.density_graph_hashes()
+    let (has_reg, reg_blocks, reg_states, reg_by_name) = lw_reg_lens(vgen.data.resolver)
+    state.cached_raw_seed == vgen.seed
+        && state.cached_seed == eff_seed
+        && state.cached_dim == dim
+        && state.cached_config == vgen.config
+        && state.cached_data_settings_id == vgen.data.settings_id
+        && state.cached_default_block == vgen.data.default_block
+        && state.cached_data_default_fluid == vgen.data.default_fluid
+        && state.cached_root == pack.vanilla_root
+        && state.cached_rs_seed == rs.seed
+        && state.cached_settings_id == rs.settings_id
+        && state.cached_legacy_rng == rs.legacy_random_source
+        && state.cached_min_y == rs.min_y
+        && state.cached_height == rs.height
+        && state.cached_sea_level == rs.sea_level
+        && state.cached_cell_w == rs.cell_width
+        && state.cached_cell_h == rs.cell_height
+        && state.cached_aquifers == rs.aquifers_enabled
+        && state.cached_ore_veins == rs.ore_veins_enabled
+        && state.cached_disable_mobs == rs.disable_mob_generation
+        && state.cached_default_fluid == rs.default_fluid
+        && state.cached_router_len == rs.router_fields.len()
+        && state.cached_aquifer_len == rs.aquifer_fields.len()
+        && state.cached_ore_len == rs.ore_vein_fields.len()
+        && state.cached_final_df_hash == fh
+        && state.cached_surface_df_hash == sh
+        && lw_opt_prf_eq(state.cached_positional, rs.positional)
+        && lw_opt_prf_eq(state.cached_aquifer_random, rs.aquifer_random)
+        && state.cached_biome_is_end == vgen.data.biome_source.is_end
+        && state.cached_biome_has_params == vgen.data.biome_source.params.is_some()
+        && state.cached_state_level_seed == st.level_seed
+        && state.cached_state_sets_len == st.sets.len()
+        && state.cached_state_fast_sets_len == st.fast_sets.len()
+        && state.cached_state_ow_len == st.overworld_set_indices.len()
+        && state.cached_state_n_len == st.nether_set_indices.len()
+        && state.cached_state_e_len == st.end_set_indices.len()
+        && state.cached_state_has_rings == st.has_any_rings
+        && state.cached_pack_sets_len == pack.structure_sets.len()
+        && state.cached_pack_structs_len == pack.structures.len()
+        && state.cached_pack_pools_len == pack.template_pools.len()
+        && state.cached_pack_procs_len == pack.processor_lists.len()
+        && state.cached_pack_tags_len == pack.biome_tags.len()
+        && state.cached_init_tpl_cache_len == pack.template_cache.len()
+        && state.cached_init_tpl_missing_len == pack.template_missing.len()
+        && lw_opt_blocks_eq(state.cached_blocks, vgen.data.blocks)
+        && lw_opt_blocks_eq(state.cached_res_blocks, vgen.data.resolver.blocks)
+        && state.cached_cave_air == vgen.data.resolver.cave_air
+        && state.cached_void_air == vgen.data.resolver.void_air
+        && state.cached_has_registry == has_reg
+        && state.cached_reg_blocks_len == reg_blocks
+        && state.cached_reg_states_len == reg_states
+        && state.cached_reg_by_name_len == reg_by_name
+}
+
+priv fn lw_record_vgen_key(
+    mut state: LiveJigsawWorkerState,
+    vgen: xb_worldgen.VanillaWorldGenerator,
+    eff_seed: i64,
+    dim: xb_worldgen.DimensionKind,
+) {
+    let rs = vgen.data.rs
+    let pack = vgen.data.structure_pack
+    let st = vgen.data.structure_state
+    let (fh, sh) = rs.density_graph_hashes()
+    let (has_reg, reg_blocks, reg_states, reg_by_name) = lw_reg_lens(vgen.data.resolver)
+    state.cached_raw_seed = vgen.seed
+    state.cached_seed = eff_seed
+    state.cached_dim = dim
+    state.cached_config = vgen.config
+    state.cached_data_settings_id = vgen.data.settings_id.clone()
+    state.cached_default_block = vgen.data.default_block
+    state.cached_data_default_fluid = vgen.data.default_fluid
+    state.cached_root = pack.vanilla_root.clone()
+    state.cached_rs_seed = rs.seed
+    state.cached_settings_id = rs.settings_id.clone()
+    state.cached_legacy_rng = rs.legacy_random_source
+    state.cached_min_y = rs.min_y
+    state.cached_height = rs.height
+    state.cached_sea_level = rs.sea_level
+    state.cached_cell_w = rs.cell_width
+    state.cached_cell_h = rs.cell_height
+    state.cached_aquifers = rs.aquifers_enabled
+    state.cached_ore_veins = rs.ore_veins_enabled
+    state.cached_disable_mobs = rs.disable_mob_generation
+    state.cached_default_fluid = rs.default_fluid.clone()
+    state.cached_router_len = rs.router_fields.len()
+    state.cached_aquifer_len = rs.aquifer_fields.len()
+    state.cached_ore_len = rs.ore_vein_fields.len()
+    state.cached_final_df_hash = fh
+    state.cached_surface_df_hash = sh
+    state.cached_positional = .Some(rs.positional)
+    state.cached_aquifer_random = .Some(rs.aquifer_random)
+    state.cached_biome_is_end = vgen.data.biome_source.is_end
+    state.cached_biome_has_params = vgen.data.biome_source.params.is_some()
+    state.cached_state_level_seed = st.level_seed
+    state.cached_state_sets_len = st.sets.len()
+    state.cached_state_fast_sets_len = st.fast_sets.len()
+    state.cached_state_ow_len = st.overworld_set_indices.len()
+    state.cached_state_n_len = st.nether_set_indices.len()
+    state.cached_state_e_len = st.end_set_indices.len()
+    state.cached_state_has_rings = st.has_any_rings
+    state.cached_pack_sets_len = pack.structure_sets.len()
+    state.cached_pack_structs_len = pack.structures.len()
+    state.cached_pack_pools_len = pack.template_pools.len()
+    state.cached_pack_procs_len = pack.processor_lists.len()
+    state.cached_pack_tags_len = pack.biome_tags.len()
+    state.cached_init_tpl_cache_len = pack.template_cache.len()
+    state.cached_init_tpl_missing_len = pack.template_missing.len()
+    state.cached_blocks = .Some(vgen.data.blocks.duplicate())
+    state.cached_res_blocks = .Some(vgen.data.resolver.blocks.duplicate())
+    state.cached_cave_air = vgen.data.resolver.cave_air
+    state.cached_void_air = vgen.data.resolver.void_air
+    state.cached_has_registry = has_reg
+    state.cached_reg_blocks_len = reg_blocks
+    state.cached_reg_states_len = reg_states
+    state.cached_reg_by_name_len = reg_by_name
+}
+
+priv fn lw_collect_evict_templates(
+    cache: Map<str, xb_worldgen.StructureTemplate>,
+    protected: Set<str>,
+    excess: u64,
+) -> Vec<str> {
+    let to_drop: Vec<str> = Vec.with_capacity(excess)
+    let keys = cache.keys_view()
+    for i in 0u64..keys.len() {
+        if to_drop.len() >= excess {
+            break
+        }
+        let k = keys[i]
+        if !protected.contains(k) {
+            to_drop.push(k.clone())
+        }
+    }
+    to_drop
+}
+
+priv fn lw_bound_template_cache(
+    mut pack: xb_worldgen.StructureDataPack,
+    protected: Set<str>,
+    max_dynamic: u64,
+) {
+    let limit = protected.len() + max_dynamic
+    let total = pack.template_cache.len()
+    if total <= limit {
+        return
+    }
+    let to_drop = lw_collect_evict_templates(pack.template_cache, protected, total - limit)
+    for i in 0u64..to_drop.len() {
+        let _ = pack.template_cache.remove(to_drop[i])
+    }
+}
+
+priv fn lw_structure_type_can_emit_pool_piece(st: xb_worldgen.StructureType) -> bool {
+    match st {
+        .Jigsaw | .Igloo | .RuinedPortal | .OceanRuinCold | .OceanRuinWarm
+        | .Shipwreck | .ShipwreckBeached | .WoodlandMansion | .EndCity | .NetherFossil => true,
+        .Stronghold | .Fortress | .Mineshaft | .MineshaftMesa | .DesertPyramid
+        | .JungleTemple | .SwampHut | .OceanMonument | .BuriedTreasure => false,
+    }
+}
+
+priv fn lw_set_can_emit_pool_piece(
+    pack: xb_worldgen.StructureDataPack,
+    state: xb_worldgen.StructureState264,
+    set_idx: u64,
+) -> bool {
+    if set_idx >= state.sets.len() {
+        return true
+    }
+    let sset = state.sets[set_idx]
+    for ei in 0u64..sset.structures.len() {
+        match pack.structure_idx(sset.structures[ei].structure) {
+            .None => return true,
+            .Some(sidx) => {
+                if sidx >= pack.structures.len()
+                    || lw_structure_type_can_emit_pool_piece(pack.structures[sidx].structure_type)
+                {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn lw_dim_bit(dim: xb_worldgen.DimensionKind) -> u8 {
+    match dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+}
+
+priv fn lw_collect_pool_hit_coords(
+    state: xb_worldgen.StructureState264,
+    pack: xb_worldgen.StructureDataPack,
+    dim: xb_worldgen.DimensionKind,
+    min_cx: i32,
+    min_cz: i32,
+    max_cx: i32,
+    max_cz: i32,
+) -> Vec<(i32, i32)> {
+    let dim_bit = lw_dim_bit(dim)
+    let raw_hits = state.collect_starts_in_bounds(min_cx, min_cz, max_cx, max_cz)
+    let seen: Set<i64> = Set.new()
+    let hit_coords: Vec<(i32, i32)> = Vec.new()
+    for i in 0u64..raw_hits.len() {
+        let (hcx, hcz, hsi) = raw_hits[i]
+        if (state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        if !lw_set_can_emit_pool_piece(pack, state, hsi) {
+            continue
+        }
+        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+        if seen.insert(key) {
+            hit_coords.push((hcx, hcz))
+        }
+    }
+    hit_coords
+}
+
+priv fn lw_collect_jigsaw_hit_coords(
+    state: xb_worldgen.StructureState264,
+    dim: xb_worldgen.DimensionKind,
+    min_cx: i32,
+    min_cz: i32,
+    max_cx: i32,
+    max_cz: i32,
+) -> Vec<(i32, i32)> {
+    let dim_bit = lw_dim_bit(dim)
+    let raw_hits = state.collect_starts_in_bounds(min_cx, min_cz, max_cx, max_cz)
+    let seen: Set<i64> = Set.new()
+    let hit_coords: Vec<(i32, i32)> = Vec.new()
+    for i in 0u64..raw_hits.len() {
+        let (hcx, hcz, hsi) = raw_hits[i]
+        if (state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+        if seen.insert(key) {
+            hit_coords.push((hcx, hcz))
+        }
+    }
+    hit_coords
+}
+
+priv fn lw_start_has_pool_piece(st: xb_worldgen.StructureStart264) -> bool {
+    if !st.is_valid() {
+        return false
+    }
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if p.kind is .PoolElement
+            && (p.template_id.len() > 0u64 || p.extra_templates.len() > 0u64)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lw_start_overlaps_chunk_pool_piece(
+    st: xb_worldgen.StructureStart264,
+    min_bx: i32,
+    min_bz: i32,
+    max_bx: i32,
+    max_bz: i32,
+) -> bool {
+    if !st.is_valid() || !st.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+        return false
+    }
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if p.kind is .PoolElement
+            && (p.template_id.len() > 0u64 || p.extra_templates.len() > 0u64)
+            && p.bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lw_collect_full_pool_starts(
+    mut pack: xb_worldgen.StructureDataPack,
+    state: xb_worldgen.StructureState264,
+    resolver: xb_worldgen.BlockStateResolver,
+    rs: xb_worldgen_noise.RandomState264,
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    eff_seed: i64,
+    dim: xb_worldgen.DimensionKind,
+    hit_coords: [(i32, i32)],
+) -> Vec<xb_worldgen.StructureStart264> needs { std.sys.Fs } {
+    if hit_coords.len() == 0u64 {
+        return Vec.new()
+    }
+    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let start_scratch = xb_worldgen.LiveStartScratch.new(rs, dim, resolver.blocks)
+    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
+    for i in 0u64..hit_coords.len() {
+        let (hcx, hcz) = hit_coords[i]
+        let list = xb_worldgen.live_generate_full_structure_starts_cached(
+            mut pack,
+            state,
+            resolver,
+            rs,
+            mut bsrc,
+            mut prelim_cache,
+            mut biome_cache,
+            mut start_scratch,
+            eff_seed,
+            dim,
+            hcx,
+            hcz,
+        )
+        for st in move list {
+            if lw_start_has_pool_piece(st) {
+                all_starts.push(move st)
+            }
+        }
+    }
+    all_starts
+}
+
+priv fn lw_place_jigsaw_starts_on_chunk_reuse(
+    mut pack: xb_worldgen.StructureDataPack,
+    move resolver: xb_worldgen.BlockStateResolver,
+    blocks: xb_worldgen.WorldgenBlocks,
+    eff_seed: i64,
+    starts: [xb_worldgen.StructureStart264],
+    mut gc: xb_worldgen.GeneratedChunk,
+) -> xb_worldgen.BlockStateResolver needs { std.sys.Fs } {
+    if starts.len() == 0u64 {
+        return resolver
+    }
+    let min_bx = gc.chunk.pos.x << 4
+    let min_bz = gc.chunk.pos.z << 4
+    let max_bx = min_bx + 15
+    let max_bz = min_bz + 15
+    let any_overlap = false
+    for i in 0u64..starts.len() {
+        if lw_start_overlaps_chunk_pool_piece(starts[i], min_bx, min_bz, max_bx, max_bz) {
+            any_overlap = true
+            break
+        }
+    }
+    if !any_overlap {
+        return resolver
+    }
+    let (j_kinds, j_chests, out_resolver) = xb_worldgen.live_place_full_chunk_structures_returning_resolver(
+        mut pack,
+        move resolver,
+        mut gc.chunk,
+        starts,
+        eff_seed,
+        blocks,
+        true,
+    )
+    if !j_kinds.is_empty() || !j_chests.is_empty() {
+        lw_merge_structure_kinds(mut gc.structures, j_kinds.view_of())
+        lw_append_chests(mut gc.chest_markers, move j_chests)
+        gc.surface_y = xb_worldgen.compute_surface_and_heightmaps(mut gc.chunk, blocks)
+        gc.primary_biome = lw_read_surface_primary_biome(gc.chunk, gc.surface_y, gc.primary_biome)
+        gc.fingerprint = xb_worldgen.fingerprint_chunk(gc.chunk)
+    }
+    out_resolver
+}
+
+priv fn lw_cache_insert_starts(
+    mut state: LiveJigsawWorkerState,
+    key: i64,
+    move list: Vec<xb_worldgen.StructureStart264>,
+) {
+    if !state.starts_cache.contains(key) {
+        while state.starts_capacity > 0u64 && state.starts_cache.len() >= state.starts_capacity {
+            let .Some(oldest) = state.starts_order.pop_front() else {
+                break
+            }
+            let _ = state.starts_cache.remove(oldest)
+        }
+        state.starts_order.push_back(key)
+    }
+    state.starts_cache.insert(key, move list)
+}
+
+/// Overlays file-backed Jigsaw/template starts onto a single worker-generated
+/// Vanilla chunk using private worker-local state (`LiveJigsawWorkerState`)
+/// and worker-local `bsrc` (`scratch.biome_source`).
+pub fn live_apply_jigsaw_structures_to_chunk_worker(
+    vgen: xb_worldgen.VanillaWorldGenerator,
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    mut state: LiveJigsawWorkerState,
+    pos: xb_math.ChunkPos,
+    mut gc: xb_worldgen.GeneratedChunk,
+) needs { std.sys.Fs } {
+    let hit_coords = lw_collect_pool_hit_coords(
+        vgen.data.structure_state,
+        vgen.data.structure_pack,
+        vgen.dim,
+        pos.x - 8,
+        pos.z - 8,
+        pos.x + 8,
+        pos.z + 8,
+    )
+    if hit_coords.is_empty() {
+        return
+    }
+    let eff_seed = vgen.config.effective_seed(vgen.seed)
+    let dim = vgen.dim
+    let has_cached = state.pack.is_some()
+        || state.resolver.is_some()
+        || state.start_scratch.is_some()
+        || state.starts_cache.len() > 0u64
+    if has_cached && !lw_state_matches_vgen(state, vgen, eff_seed, dim) {
+        state.pack = .None
+        state.protected_templates = Set.new()
+        state.resolver = .None
+        state.start_scratch = .None
+        state.starts_cache.clear()
+        state.starts_order.clear()
+        state.prelim_cache.reset_graph()
+        state.biome_cache.reset_graph()
+    }
+    let pack = match std.mem.replace(mut state.pack, .None) {
+        .Some(existing) => move existing,
+        .None => {
+            lw_record_vgen_key(mut state, vgen, eff_seed, dim)
+            let prot: Set<str> = Set.new()
+            let init_keys = vgen.data.structure_pack.template_cache.keys_view()
+            for ki in 0u64..init_keys.len() {
+                prot.insert(init_keys[ki].clone())
+            }
+            state.protected_templates = move prot
+            vgen.data.structure_pack.clone()
+        },
+    }
+    let start_scratch_opt: Option<xb_worldgen.LiveStartScratch> = std.mem.replace(mut state.start_scratch, .None)
+    let did_reset_graphs = false
+    let min_bx = gc.chunk.pos.x << 4
+    let min_bz = gc.chunk.pos.z << 4
+    let max_bx = min_bx + 15
+    let max_bz = min_bz + 15
+    let overlapping: Vec<xb_worldgen.StructureStart264> = Vec.new()
+    for i in 0u64..hit_coords.len() {
+        let (hcx, hcz) = hit_coords[i]
+        let hkey = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+        if !state.starts_cache.contains(hkey) {
+            if !did_reset_graphs {
+                state.prelim_cache.reset_graph()
+                state.biome_cache.reset_graph()
+                did_reset_graphs = true
+            }
+            if start_scratch_opt is .None {
+                start_scratch_opt = .Some(xb_worldgen.LiveStartScratch.new(
+                    vgen.data.rs,
+                    dim,
+                    vgen.data.resolver.blocks,
+                ))
+            }
+            let .Some(sc) = std.mem.replace(mut start_scratch_opt, .None) else {
+                continue
+            }
+            let raw_starts = xb_worldgen.live_generate_full_structure_starts_cached(
+                mut pack,
+                vgen.data.structure_state,
+                vgen.data.resolver,
+                vgen.data.rs,
+                mut bsrc,
+                mut state.prelim_cache,
+                mut state.biome_cache,
+                mut sc,
+                eff_seed,
+                dim,
+                hcx,
+                hcz,
+            )
+            start_scratch_opt = .Some(move sc)
+            let pool_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
+            for st in move raw_starts {
+                if lw_start_has_pool_piece(st) {
+                    pool_starts.push(move st)
+                }
+            }
+            lw_cache_insert_starts(mut state, hkey, move pool_starts)
+        }
+        if state.starts_cache.get_view(hkey) is .Some(cached) {
+            for j in 0u64..cached.len() {
+                if lw_start_overlaps_chunk_pool_piece(cached[j], min_bx, min_bz, max_bx, max_bz) {
+                    overlapping.push(cached[j].clone())
+                }
+            }
+        }
+    }
+    state.start_scratch = move start_scratch_opt
+    if !overlapping.is_empty() {
+        let res_in = match std.mem.replace(mut state.resolver, .None) {
+            .Some(existing) => move existing,
+            .None => vgen.data.resolver.clone(),
+        }
+        let res_out = lw_place_jigsaw_starts_on_chunk_reuse(
+            mut pack,
+            move res_in,
+            vgen.data.blocks,
+            eff_seed,
+            overlapping.view_of(),
+            mut gc,
+        )
+        state.resolver = .Some(move res_out)
+    }
+    lw_bound_template_cache(mut pack, state.protected_templates, state.template_cap)
+    state.pack = .Some(move pack)
+}
+
+/// Ordered parallel vanilla generation matching `xb_pregen` (including file-backed
+/// Jigsaw overlays) without requiring `Clock`: dense rectangles delegate to
+/// `live_generate_boot_vanilla_fs`; sparse slices share one bounded `LiveTerrainCache`
+/// across workers with private per-worker `LiveJigsawWorkerState`.
 pub fn live_vanilla_generate_batch(
     vgen_arc: view std.sync.Shared<xb_worldgen.VanillaWorldGenerator>,
     light: xb_light.LightEngine,
     biome_ids: [u32],
     positions: [xb_math.ChunkPos],
     max_workers: u64,
-) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks, std.sys.Fs } {
     let n = positions.len()
     if n == 0u64 {
         return Vec.new()
     }
     if live_detect_contiguous_rect(positions) is .Some(rect) {
         let vgen_local = std.sync.Shared.with(vgen_arc) { vg => vg.clone() }
-        let workers = if max_workers == 0u64 { 1u64 } else { max_workers }
-        let pipe_cfg = xb_worldgen.PipelineConfig.new(
-            vgen_local.seed,
-            vgen_local.dim,
-            vgen_local.config,
-            vgen_local.data.blocks,
-            workers,
-        )
-        let batch = xb_worldgen.pregen_rect_vanilla_core(pipe_cfg, vgen_local.data, rect)
-        let slots: Vec<Option<xb_worldgen.GeneratedChunk>> = Vec.with_capacity(n)
-        for item in move batch.chunks {
-            slots.push(.Some(live_pregen_result_to_generated(move item)))
-        }
-        let w = rect.width().to_u64()
-        let out: Vec<S9PreparedChunk> = Vec.with_capacity(n)
-        for i in 0u64..n {
-            let pos = positions[i]
-            let idx = (pos.z - rect.z0).to_u64() * w + (pos.x - rect.x0).to_u64()
-            let s = slots.items.slice_mut(idx, idx + 1u64)
-            if std.mem.replace(mut s[0], .None) is .Some(gc) {
-                out.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
-            }
-        }
-        return out
+        return live_generate_boot_vanilla_fs(mut vgen_local, rect, positions, light, biome_ids, max_workers)
     }
 
     let lc_mtx = std.sync.Shared.new_mutex(xb_worldgen.LiveTerrainCache.default())
     let out: Vec<S9PreparedChunk> = if n <= 2u64 || max_workers <= 1u64 {
         std.sync.Shared.with(vgen_arc) { vgen =>
             let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+            let jigsaw_state = LiveJigsawWorkerState.new()
             let res: Vec<S9PreparedChunk> = Vec.with_capacity(n)
             for i in 0u64..n {
                 let pos = positions[i]
@@ -163,6 +842,13 @@ pub fn live_vanilla_generate_batch(
                     lc_mtx,
                     pos.x,
                     pos.z,
+                )
+                live_apply_jigsaw_structures_to_chunk_worker(
+                    vgen,
+                    mut scratch.biome_source,
+                    mut jigsaw_state,
+                    pos,
+                    mut gc,
                 )
                 res.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
             }
@@ -178,6 +864,7 @@ pub fn live_vanilla_generate_batch(
             let end = start + base + extra
             std.sync.Shared.with(vgen_arc) { vgen =>
                 let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+                let jigsaw_state = LiveJigsawWorkerState.new()
                 let part: Vec<S9PreparedChunk> = Vec.with_capacity(end - start)
                 for i in start..end {
                     let pos = positions[i]
@@ -190,6 +877,13 @@ pub fn live_vanilla_generate_batch(
                         lc_mtx,
                         pos.x,
                         pos.z,
+                    )
+                    live_apply_jigsaw_structures_to_chunk_worker(
+                        vgen,
+                        mut scratch.biome_source,
+                        mut jigsaw_state,
+                        pos,
+                        mut gc,
                     )
                     part.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
                 }
@@ -218,78 +912,51 @@ pub fn live_apply_jigsaw_structures_to_rect(
 ) needs { std.sys.Fs } {
     let eff_seed = vgen.config.effective_seed(vgen.seed)
     let dim = vgen.dim
-    let dim_bit: u8 = match dim {
-        .Overworld => 1u8,
-        .Nether => 2u8,
-        .TheEnd => 4u8,
-    }
     let padded = rect.grow(8)
-    let raw_hits = vgen.data.structure_state.collect_starts_in_bounds(padded.x0, padded.z0, padded.x1, padded.z1)
-    let seen: Set<i64> = Set.new()
-    let hit_coords: Vec<(i32, i32)> = Vec.new()
-    for i in 0..raw_hits.len() {
-        let (hcx, hcz, hsi) = raw_hits[i]
-        if (vgen.data.structure_state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
-            continue
-        }
-        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
-        if seen.insert(key) {
-            hit_coords.push((hcx, hcz))
-        }
-    }
+    let hit_coords = lw_collect_pool_hit_coords(
+        vgen.data.structure_state,
+        vgen.data.structure_pack,
+        dim,
+        padded.x0,
+        padded.z0,
+        padded.x1,
+        padded.z1,
+    )
     if hit_coords.is_empty() {
         return
     }
-    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
-    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
-    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
-    for i in 0..hit_coords.len() {
-        let (hcx, hcz) = hit_coords[i]
-        let list = xb_worldgen.live_generate_full_structure_starts(
-            mut vgen.data.structure_pack,
-            vgen.data.structure_state,
-            vgen.data.resolver,
-            vgen.data.rs,
-            mut vgen.data.biome_source,
-            mut prelim_cache,
-            mut biome_cache,
-            eff_seed,
-            dim,
-            hcx,
-            hcz,
-        )
-        for st in move list {
-            if st.is_valid() {
-                all_starts.push(move st)
-            }
-        }
-    }
+    let all_starts = lw_collect_full_pool_starts(
+        mut vgen.data.structure_pack,
+        vgen.data.structure_state,
+        vgen.data.resolver,
+        vgen.data.rs,
+        mut vgen.data.biome_source,
+        eff_seed,
+        dim,
+        hit_coords.view_of(),
+    )
     if all_starts.is_empty() {
         return
     }
+    let blocks = vgen.data.blocks.duplicate()
+    let dummy_res = vgen.data.resolver.without_registry()
+    let res_in = std.mem.replace(mut vgen.data.resolver, move dummy_res)
     let n = gc_slots.len()
     for i in 0u64..n {
         let s = gc_slots.items.slice_mut(i, i + 1u64)
         if std.mem.replace(mut s[0], .None) is .Some(gc) {
-            let (j_kinds, j_chests) = xb_worldgen.live_place_full_chunk_structures(
+            res_in = lw_place_jigsaw_starts_on_chunk_reuse(
                 mut vgen.data.structure_pack,
-                vgen.data.resolver.clone(),
-                mut gc.chunk,
-                all_starts.view_of(),
+                move res_in,
+                blocks,
                 eff_seed,
-                vgen.data.blocks,
-                true,
+                all_starts.view_of(),
+                mut gc,
             )
-            if !j_kinds.is_empty() || !j_chests.is_empty() {
-                lw_merge_structure_kinds(mut gc.structures, j_kinds.view_of())
-                lw_append_chests(mut gc.chest_markers, move j_chests)
-                gc.surface_y = xb_worldgen.compute_surface_and_heightmaps(mut gc.chunk, vgen.data.blocks)
-                gc.primary_biome = lw_read_surface_primary_biome(gc.chunk, gc.surface_y, gc.primary_biome)
-                gc.fingerprint = xb_worldgen.fingerprint_chunk(gc.chunk)
-            }
             s[0] = .Some(move gc)
         }
     }
+    vgen.data.resolver = move res_in
 }
 
 /// Full boot-ring generation path matching native `xb_pregen` (terrain + halo +
@@ -310,6 +977,7 @@ pub fn live_generate_boot_vanilla_fs(
         vgen.data.blocks,
         eff_workers,
     )
+    pipe_cfg.run_spawns = true
     let batch = xb_worldgen.pregen_rect_vanilla_core(pipe_cfg, vgen.data, rect)
     let gc_slots: Vec<Option<xb_worldgen.GeneratedChunk>> = Vec.with_capacity(batch.generated_count)
     for item in move batch.chunks {
@@ -347,74 +1015,44 @@ pub fn live_generate_vanilla_chunk_fs(
         pos.x,
         pos.z,
     )
-    let dim_bit: u8 = match vgen.dim {
-        .Overworld => 1u8,
-        .Nether => 2u8,
-        .TheEnd => 4u8,
-    }
-    let raw_hits = vgen.data.structure_state.collect_starts_in_bounds(
+    let hit_coords = lw_collect_pool_hit_coords(
+        vgen.data.structure_state,
+        vgen.data.structure_pack,
+        vgen.dim,
         pos.x - 8,
         pos.z - 8,
         pos.x + 8,
         pos.z + 8,
     )
-    let seen: Set<i64> = Set.new()
-    let hit_coords: Vec<(i32, i32)> = Vec.new()
-    for i in 0..raw_hits.len() {
-        let (hcx, hcz, hsi) = raw_hits[i]
-        if (vgen.data.structure_state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
-            continue
-        }
-        let key = xb_math.ChunkPos.new(hcx, hcz).pack_long()
-        if seen.insert(key) {
-            hit_coords.push((hcx, hcz))
-        }
-    }
     if hit_coords.is_empty() {
         return gc
     }
-    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
-    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
-    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
-    for i in 0..hit_coords.len() {
-        let (hcx, hcz) = hit_coords[i]
-        let list = xb_worldgen.live_generate_full_structure_starts(
-            mut vgen.data.structure_pack,
-            vgen.data.structure_state,
-            vgen.data.resolver,
-            vgen.data.rs,
-            mut vgen.data.biome_source,
-            mut prelim_cache,
-            mut biome_cache,
-            eff_seed,
-            vgen.dim,
-            hcx,
-            hcz,
-        )
-        for st in move list {
-            if st.is_valid() {
-                all_starts.push(move st)
-            }
-        }
-    }
-    if all_starts.is_empty() {
-        return gc
-    }
-    let (j_kinds, j_chests) = xb_worldgen.live_place_full_chunk_structures(
-        mut vgen.data.structure_pack,
-        vgen.data.resolver.clone(),
-        mut gc.chunk,
-        all_starts.view_of(),
-        eff_seed,
-        vgen.data.blocks,
-        true,
+    let min_bx = gc.chunk.pos.x << 4
+    let min_bz = gc.chunk.pos.z << 4
+    let max_bx = min_bx + 15
+    let max_bz = min_bz + 15
+    let overlapping = cache.collect_overlapping_pool_starts_fs(
+        mut vgen,
+        hit_coords.view_of(),
+        min_bx,
+        min_bz,
+        max_bx,
+        max_bz,
     )
-    if !j_kinds.is_empty() || !j_chests.is_empty() {
-        lw_merge_structure_kinds(mut gc.structures, j_kinds.view_of())
-        lw_append_chests(mut gc.chest_markers, move j_chests)
-        gc.surface_y = xb_worldgen.compute_surface_and_heightmaps(mut gc.chunk, vgen.data.blocks)
-        gc.primary_biome = lw_read_surface_primary_biome(gc.chunk, gc.surface_y, gc.primary_biome)
-        gc.fingerprint = xb_worldgen.fingerprint_chunk(gc.chunk)
+    if !overlapping.is_empty() {
+        let blocks = vgen.data.blocks.duplicate()
+        let dummy_res = vgen.data.resolver.without_registry()
+        let res_in = std.mem.replace(mut vgen.data.resolver, move dummy_res)
+        let res_out = lw_place_jigsaw_starts_on_chunk_reuse(
+            mut vgen.data.structure_pack,
+            move res_in,
+            blocks,
+            eff_seed,
+            overlapping.view_of(),
+            mut gc,
+        )
+        vgen.data.resolver = move res_out
+        cache.record_pool_template_counts(vgen.data.structure_pack)
     }
     gc
 }

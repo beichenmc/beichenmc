@@ -1,0 +1,814 @@
+/// Host-side discovery, confinement and staging of plugin libraries.
+namespace xb_server
+
+priv fn normalize_plugin_path_seps(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn plugin_path_basename(norm_path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..norm_path.len() {
+        if norm_path.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+    }
+    norm_path[start..norm_path.len()].clone()
+}
+
+priv fn plugin_library_stem(name: str) -> Option<str> {
+    let n = name.len()
+    if name.ends_with(".so") && n > 3u64 {
+        .Some(name[0..(n - 3u64)].clone())
+    } else if name.ends_with(".dll") && n > 4u64 {
+        .Some(name[0..(n - 4u64)].clone())
+    } else {
+        .None
+    }
+}
+
+priv const PLUGIN_HOT_COPY_MAX_BYTES: u64 = 268435456u64
+priv const PLUGIN_HOT_COPY_CHUNK_BYTES: u64 = 65536u64
+priv const PLUGIN_HOT_TMP_DIR_NAME: str = ".xb_hot_tmp"
+priv const PLUGIN_HOT_TMP_DIR_MODE: u32 = 448u32
+priv const PLUGIN_HOT_TMP_MAX_ATTEMPTS: u64 = 64u64
+
+/// Verified plugin acquisition returned by `plugin_acquire_verified_under_root`.
+/// On native OS filesystems `open_path` points to a freshly written private copy inside
+/// `<work_dir>/.xb_hot_tmp` (`is_temp_copy == true`); on virtual filesystems (`MemFs`/`SimFs`)
+/// `open_path` equals the validated logical path (`is_temp_copy == false`).
+pub struct VerifiedPluginOpen {
+    pub source_path: str,
+    pub open_path: str,
+    pub is_temp_copy: bool,
+}
+
+priv fn plugin_has_trailing_sep_in(flavor: std.path.PathFlavor, s: str) -> bool {
+    !s.is_empty() && std.path.is_sep_in(flavor, s.byte(s.len() - 1u64))
+}
+
+priv fn plugin_trim_trailing_seps(flavor: std.path.PathFlavor, s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && std.path.is_sep_in(flavor, s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn plugin_has_unsafe_win_syntax(raw: str) -> bool {
+    if std.path.win_is_verbatim_path(raw) {
+        return true
+    }
+    if raw.starts_with("\\\\?\\")
+        || raw.starts_with("\\\\?/")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//?\\")
+        || raw.starts_with("\\\\.\\")
+        || raw.starts_with("\\\\./")
+        || raw.starts_with("//./")
+        || raw.starts_with("//.\\")
+        || raw == "\\\\?"
+        || raw == "\\\\."
+    {
+        return true
+    }
+    let n = raw.len()
+    for i in 0u64..n {
+        if raw.byte(i) == 58u8 {
+            if i != 1u64 || !wimp_is_ascii_alpha(raw.byte(0u64)) {
+                return true
+            }
+        }
+    }
+    if n >= 2u64 && wimp_is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == 58u8 {
+        if n == 2u64 || (raw.byte(2u64) != 47u8 && raw.byte(2u64) != 92u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_normalize_for_flavor(flavor: std.path.PathFlavor, raw: str) -> str {
+    match flavor {
+        .Posix => std.path.normalize_in(.Posix, normalize_plugin_path_seps(raw)),
+        .Windows => std.path.normalize_in(.Windows, raw),
+    }
+}
+
+priv fn plugin_root_syntax_valid(
+    flavor: std.path.PathFlavor,
+    raw_dir: str,
+    label: str,
+) -> Result<str, str> {
+    let trimmed = raw_dir.trim()
+    if trimmed.is_empty() {
+        return .Err("$label cannot be empty")
+    }
+    if wimp_has_control_or_nul(trimmed) {
+        return .Err("$label contains control or NUL byte")
+    }
+    if wimp_has_dot_dot_segment(trimmed) {
+        return .Err("$label must not contain '..' traversal")
+    }
+    if flavor is .Windows && plugin_has_unsafe_win_syntax(trimmed) {
+        return .Err("$label uses unsupported Windows path prefix or stream syntax")
+    }
+    let norm = plugin_normalize_for_flavor(flavor, trimmed)
+    if norm.is_empty() || std.path.is_root_in(flavor, norm) {
+        return .Err("$label cannot be a filesystem root")
+    }
+    if wimp_has_dot_dot_segment(norm) {
+        return .Err("$label must not contain '..' traversal")
+    }
+    .Ok(move norm)
+}
+
+priv fn plugin_work_dir_in(flavor: std.path.PathFlavor, srv: ServerState) -> Result<str, str> {
+    let wd = srv.config.work_dir.trim()
+    if wd.is_empty() {
+        return .Err("server work_dir is empty")
+    }
+    if wimp_has_control_or_nul(wd) {
+        return .Err("server work_dir contains control or NUL byte")
+    }
+    if wimp_has_dot_dot_segment(wd) {
+        return .Err("server work_dir must not contain '..' traversal")
+    }
+    if flavor is .Windows && plugin_has_unsafe_win_syntax(wd) {
+        return .Err("server work_dir uses unsupported Windows path prefix or stream syntax")
+    }
+    let norm_wd = plugin_normalize_for_flavor(flavor, wd)
+    if norm_wd.is_empty() {
+        return .Err("server work_dir is empty")
+    }
+    if wimp_has_dot_dot_segment(norm_wd) {
+        return .Err("server work_dir must not contain '..' traversal")
+    }
+    .Ok(move norm_wd)
+}
+
+priv fn plugin_default_child_in(
+    flavor: std.path.PathFlavor,
+    norm_wd: str,
+    child: str,
+) -> str {
+    if norm_wd == "." {
+        xb_api.own_str(child)
+    } else {
+        std.path.join_in(flavor, norm_wd, child)
+    }
+}
+
+priv fn plugin_effective_root_in(flavor: std.path.PathFlavor, srv: ServerState) -> Result<str, str> {
+    match srv.config.plugin_dir {
+        .Some(dir) => plugin_root_syntax_valid(flavor, dir, "configured plugin_dir"),
+        .None => {
+            let norm_wd = plugin_work_dir_in(flavor, srv)?
+            let joined = plugin_default_child_in(flavor, norm_wd, "plugins")
+            plugin_root_syntax_valid(flavor, joined, "default plugins directory")
+        },
+    }
+}
+
+priv fn plugin_path_syntax_valid_in(flavor: std.path.PathFlavor, path: str) -> Result<str, str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Err("plugin path cannot be empty")
+    }
+    if trimmed.contains("\0") {
+        return .Err("plugin path contains interior NUL byte")
+    }
+    if wimp_has_control_or_nul(trimmed) {
+        return .Err("plugin path contains control byte")
+    }
+    if plugin_has_trailing_sep_in(flavor, trimmed) {
+        return .Err("plugin path must name a file, not a directory")
+    }
+    if flavor is .Windows && plugin_has_unsafe_win_syntax(trimmed) {
+        return .Err("plugin path uses unsupported Windows path prefix or stream syntax")
+    }
+    if wimp_has_dot_dot_segment(trimmed) {
+        return .Err("plugin path must not contain '..' traversal")
+    }
+    let norm = plugin_normalize_for_flavor(flavor, trimmed)
+    if norm.is_empty() || plugin_has_trailing_sep_in(flavor, norm) {
+        return .Err("plugin path must name a file, not a directory")
+    }
+    if wimp_has_dot_dot_segment(norm) {
+        return .Err("plugin path must not contain '..' traversal")
+    }
+    let base_name = plugin_path_basename(match flavor {
+        .Windows => normalize_plugin_path_seps(norm),
+        .Posix => norm,
+    })
+    if base_name == "." || base_name == ".." || plugin_library_stem(base_name).is_none() {
+        return .Err("plugin path must end with '.so' or '.dll'")
+    }
+    .Ok(move norm)
+}
+
+priv fn plugin_lexical_under_root_in(
+    flavor: std.path.PathFlavor,
+    norm_path: str,
+    norm_root: str,
+) -> bool {
+    norm_path != norm_root && std.path.is_under_in(flavor, norm_path, norm_root)
+}
+
+priv fn plugin_split_rel_segs_in(flavor: std.path.PathFlavor, rel: str) -> Result<Vec<str>, str> {
+    let segs: Vec<str> = []
+    let n = rel.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let at_sep = i == n || std.path.is_sep_in(flavor, rel.byte(i))
+        if at_sep {
+            if i > start {
+                let seg = rel[start..i]
+                if seg == ".." {
+                    return .Err("plugin path must not contain '..' traversal")
+                }
+                if seg == "." {
+                    return .Err("plugin path contains invalid relative segment")
+                }
+                segs.push(xb_api.own_str(seg))
+            }
+            start = i + 1u64
+        }
+    }
+    if segs.is_empty() {
+        return .Err("plugin path cannot be empty")
+    }
+    .Ok(move segs)
+}
+
+priv fn plugin_relative_segs_under_root_in(
+    flavor: std.path.PathFlavor,
+    norm_path: str,
+    norm_root: str,
+) -> Result<Vec<str>, str> {
+    if !plugin_lexical_under_root_in(flavor, norm_path, norm_root) {
+        return .Err("plugin path escapes root directory")
+    }
+    let root_trim = plugin_trim_trailing_seps(flavor, norm_root)
+    let idx = root_trim.len()
+    while idx < norm_path.len() && std.path.is_sep_in(flavor, norm_path.byte(idx)) {
+        idx += 1u64
+    }
+    plugin_split_rel_segs_in(flavor, norm_path[idx..norm_path.len()])
+}
+
+priv fn plugin_require_dir_nofollow(path: str, label: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let st_opt = wimp_lstat_opt(path, "stat $label")?
+    let .Some(st) = st_opt else {
+        return .Err("$label does not exist")
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory $label")
+    }
+    .Ok(st)
+}
+
+priv fn plugin_check_root_chain_nofollow(
+    flavor: std.path.PathFlavor,
+    norm_work_dir: str,
+    norm_root: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !std.path.is_abs_in(flavor, norm_root) {
+        if norm_work_dir != "." && plugin_lexical_under_root_in(flavor, norm_root, norm_work_dir) {
+            let _ = plugin_require_dir_nofollow(norm_work_dir, "work directory")?
+            let rel_segs = plugin_relative_segs_under_root_in(flavor, norm_root, norm_work_dir)?
+            let c = xb_api.own_str(norm_work_dir)
+            for i in 0u64..rel_segs.len() {
+                c = std.path.join_in(flavor, c, rel_segs[i])
+                let _ = plugin_require_dir_nofollow(c, "plugin directory")?
+            }
+            return .Ok(())
+        }
+        let segs = plugin_split_rel_segs_in(flavor, norm_root)?
+        let cur = ""
+        for i in 0u64..segs.len() {
+            cur = if cur.is_empty() {
+                xb_api.own_str(segs[i])
+            } else {
+                std.path.join_in(flavor, cur, segs[i])
+            }
+            let _ = plugin_require_dir_nofollow(cur, "plugin directory")?
+        }
+        return .Ok(())
+    }
+    if norm_work_dir != "." && plugin_lexical_under_root_in(flavor, norm_root, norm_work_dir) {
+        let _ = plugin_require_dir_nofollow(norm_work_dir, "work directory")?
+        let rel_segs = plugin_relative_segs_under_root_in(flavor, norm_root, norm_work_dir)?
+        let cur = xb_api.own_str(norm_work_dir)
+        for i in 0u64..rel_segs.len() {
+            cur = std.path.join_in(flavor, cur, rel_segs[i])
+            let _ = plugin_require_dir_nofollow(cur, "plugin directory")?
+        }
+        return .Ok(())
+    }
+    let _ = plugin_require_dir_nofollow(norm_root, "plugin directory")?
+    .Ok(())
+}
+
+priv fn plugin_check_chain_and_resolve(
+    flavor: std.path.PathFlavor,
+    norm_work_dir: str,
+    norm_root: str,
+    segs: [str],
+) -> Result<(std.sys.Stat, str, str, str), str> needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return .Err("plugin path cannot be empty")
+    }
+    plugin_check_root_chain_nofollow(flavor, norm_work_dir, norm_root)?
+    let cur = xb_api.own_str(norm_root)
+    for i in 0u64..(segs.len() - 1u64) {
+        cur = std.path.join_in(flavor, cur, segs[i])
+        let _ = plugin_require_dir_nofollow(cur, "plugin parent directory")?
+    }
+    let leaf_path = std.path.join_in(flavor, cur, segs[segs.len() - 1u64])
+    let lst_opt = wimp_lstat_opt(leaf_path, "stat plugin file")?
+    let .Some(lst) = lst_opt else {
+        return .Err("plugin file does not exist")
+    }
+    if lst.kind is .Symlink {
+        return .Err("refusing symlink plugin file")
+    }
+    if !(lst.kind is .File) {
+        return .Err("refusing non-regular plugin file")
+    }
+    let res_root = try {
+        std.sys.Fs.resolve(norm_root)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin directory", err)),
+    }
+    let res_leaf = try {
+        std.sys.Fs.resolve(leaf_path)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve plugin file", err)),
+    }
+    if res_leaf == res_root || !std.path.is_under_in(flavor, res_leaf, res_root) {
+        return .Err("plugin path escapes trusted root directory")
+    }
+    .Ok((lst, move res_root, move res_leaf, move leaf_path))
+}
+
+priv fn plugin_under_root_maybe_resolve(
+    flavor: std.path.PathFlavor,
+    norm_work_dir: str,
+    norm_path: str,
+    norm_root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if plugin_lexical_under_root_in(flavor, norm_path, norm_root) {
+        return .Some(xb_api.own_str(norm_root))
+    }
+    if plugin_check_root_chain_nofollow(flavor, norm_work_dir, norm_root) is .Err(_) {
+        return .None
+    }
+    let res_root = try {
+        std.sys.Fs.resolve(norm_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if plugin_lexical_under_root_in(flavor, norm_path, res_root) {
+        return .Some(move res_root)
+    }
+    if !std.path.is_abs_in(flavor, norm_path) {
+        let cwd_res = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        let abs_cand = plugin_normalize_for_flavor(flavor, std.path.join_in(flavor, cwd_res, norm_path))
+        if plugin_lexical_under_root_in(flavor, abs_cand, res_root) {
+            return .Some(move res_root)
+        }
+    }
+    .None
+}
+
+priv fn plugin_align_path_to_root(
+    flavor: std.path.PathFlavor,
+    norm_path: str,
+    matched_root: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if plugin_lexical_under_root_in(flavor, norm_path, matched_root) {
+        .Ok(xb_api.own_str(norm_path))
+    } else if !std.path.is_abs_in(flavor, norm_path) {
+        let cwd_res = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            err => return .Err(wimp_format_io_error("resolve working directory", err)),
+        }
+        .Ok(plugin_normalize_for_flavor(flavor, std.path.join_in(flavor, cwd_res, norm_path)))
+    } else {
+        .Ok(xb_api.own_str(norm_path))
+    }
+}
+
+priv fn plugin_authorized_root_for(
+    flavor: std.path.PathFlavor,
+    srv: ServerState,
+    owner: str,
+    norm_path: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let norm_wd = plugin_work_dir_in(flavor, srv)?
+    let eff_root = plugin_effective_root_in(flavor, srv)?
+    if plugin_under_root_maybe_resolve(flavor, norm_wd, norm_path, eff_root) is .Some(matched_root) {
+        let eff_path = plugin_align_path_to_root(flavor, norm_path, matched_root)?
+        return .Ok((move matched_root, move eff_path))
+    }
+    if !owner.is_empty() {
+        if mod_authorized_root_for_path(srv, norm_path, owner) is .Some(raw_mod_root) {
+            let norm_mod_root = plugin_root_syntax_valid(flavor, raw_mod_root, "mod root directory")?
+            let matched_mod_root = match plugin_under_root_maybe_resolve(flavor, norm_wd, norm_path, norm_mod_root) {
+                .Some(r) => r,
+                .None => return .Err("mod path escapes authorized mod root directory"),
+            }
+            let eff_path = plugin_align_path_to_root(flavor, norm_path, matched_mod_root)?
+            return .Ok((move matched_mod_root, move eff_path))
+        }
+    }
+    if srv.config.plugin_dir is .Some(dir) {
+        .Err("plugin path must reside inside configured plugin_dir '$dir'")
+    } else {
+        .Err("plugin path must reside inside default plugins directory '$eff_root'")
+    }
+}
+
+priv fn plugin_ensure_hot_tmp_dir(
+    flavor: std.path.PathFlavor,
+    norm_work_dir: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if norm_work_dir != "." {
+        let _ = plugin_require_dir_nofollow(norm_work_dir, "work directory")?
+    }
+    let tmp_dir = plugin_default_child_in(flavor, norm_work_dir, PLUGIN_HOT_TMP_DIR_NAME)
+    let st_opt = wimp_lstat_opt(tmp_dir, "stat private plugin staging directory")?
+    if st_opt is .None {
+        try {
+            std.sys.Fs.create_dir_mode(tmp_dir, PLUGIN_HOT_TMP_DIR_MODE)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if !(kind is .Exists) {
+                    return .Err(wimp_format_io_error("create private plugin staging directory", std.sys.IoError { kind, path: ep }))
+                }
+            },
+        }
+    }
+    let st = plugin_require_dir_nofollow(tmp_dir, "private plugin staging directory")?
+    if flavor is .Posix && st.mode != 0u16 && (st.mode & 63u16) != 0u16 {
+        return .Err("private plugin staging directory has unsafe permissions (expected 0700)")
+    }
+    let res_tmp = try {
+        std.sys.Fs.resolve(tmp_dir)?
+    } catch {
+        err => return .Err(wimp_format_io_error("resolve private plugin staging directory", err)),
+    }
+    if norm_work_dir != "." {
+        let res_work = try {
+            std.sys.Fs.resolve(norm_work_dir)?
+        } catch {
+            err => return .Err(wimp_format_io_error("resolve work directory", err)),
+        }
+        if res_tmp == res_work || !std.path.is_under_in(flavor, res_tmp, res_work) {
+            return .Err("private plugin staging directory escapes work directory")
+        }
+    } else {
+        let res_cwd = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            err => return .Err(wimp_format_io_error("resolve working directory", err)),
+        }
+        if res_tmp == res_cwd || !std.path.is_under_in(flavor, res_tmp, res_cwd) {
+            return .Err("private plugin staging directory escapes work directory")
+        }
+    }
+    .Ok((move tmp_dir, move res_tmp))
+}
+
+priv fn plugin_try_create_new_copy(path: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.open(path, .CreateNew)?))
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .Exists {
+                .Ok(.None)
+            } else {
+                .Err(wimp_format_io_error("create private plugin copy", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+}
+
+priv fn plugin_remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn plugin_write_and_verify_copy(
+    flavor: std.path.PathFlavor,
+    res_tmp: str,
+    cand: str,
+    src_fd: std.os.Fd,
+    move dst_fd: std.os.Fd,
+    file_len: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let off: u64 = 0u64
+    let write_res: Result<std.sys.Stat, str> = loop {
+        if off >= file_len {
+            break try {
+                let probe = std.bytes.Bytes.with_capacity(1u64)
+                let extra = std.sys.Fs.read_at(src_fd, file_len, 1u64, mut probe)?
+                if extra > 0u64 {
+                    .Err("plugin file grew while staging private copy")
+                } else {
+                    std.sys.Fs.sync(dst_fd, .Stable)?
+                    let dst_st = std.sys.Fs.stat_fd(dst_fd)?
+                    if !(dst_st.kind is .File) || dst_st.len != file_len {
+                        .Err("private plugin copy size or kind mismatch")
+                    } else {
+                        .Ok(dst_st)
+                    }
+                }
+            } catch {
+                err => .Err(wimp_format_io_error("finalize private plugin copy", err)),
+            }
+        }
+        let rem = file_len - off
+        let want = if rem > PLUGIN_HOT_COPY_CHUNK_BYTES { PLUGIN_HOT_COPY_CHUNK_BYTES } else { rem }
+        let chunk_res: Result<Vec<u8>, str> = try {
+            .Ok(std.sys.Fs.read_exact_at(src_fd, off, want)?)
+        } catch {
+            err => .Err(wimp_format_io_error("read verified plugin file", err)),
+        }
+        let chunk = match move chunk_res {
+            .Ok(c) => move c,
+            .Err(msg) => break .Err(msg),
+        }
+        if chunk.len() != want {
+            break .Err("short read while staging private plugin copy")
+        }
+        let put_res: Result<(), str> = try {
+            std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(wimp_format_io_error("write private plugin copy", err)),
+        }
+        if put_res is .Err(msg) {
+            break .Err(msg)
+        }
+        off += want
+    }
+    let dst_st = match move write_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move dst_fd)
+            plugin_remove_best_effort(cand)
+            return .Err(msg)
+        },
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move dst_fd)?
+        .Ok(())
+    } catch {
+        err => .Err(wimp_format_io_error("close private plugin copy", err)),
+    }
+    if close_res is .Err(msg) {
+        plugin_remove_best_effort(cand)
+        return .Err(msg)
+    }
+    let lst_opt_res = wimp_lstat_opt(cand, "verify private plugin copy")
+    let lst_opt = match move lst_opt_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            plugin_remove_best_effort(cand)
+            return .Err(msg)
+        },
+    }
+    let .Some(lst) = lst_opt else {
+        plugin_remove_best_effort(cand)
+        return .Err("private plugin copy vanished before open")
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) || !wimp_file_ids_match(dst_st, lst) {
+        plugin_remove_best_effort(cand)
+        return .Err("private plugin copy changed before open")
+    }
+    let res_copy_res: Result<str, str> = try {
+        .Ok(std.sys.Fs.resolve(cand)?)
+    } catch {
+        err => .Err(wimp_format_io_error("resolve private plugin copy", err)),
+    }
+    let res_copy = match move res_copy_res {
+        .Ok(p) => move p,
+        .Err(msg) => {
+            plugin_remove_best_effort(cand)
+            return .Err(msg)
+        },
+    }
+    if res_copy == res_tmp || !std.path.is_under_in(flavor, res_copy, res_tmp) {
+        plugin_remove_best_effort(cand)
+        return .Err("private plugin copy escapes staging directory")
+    }
+    .Ok(move res_copy)
+}
+
+priv fn plugin_copy_fd_to_private_tmp(
+    flavor: std.path.PathFlavor,
+    norm_work_dir: str,
+    src_fd: std.os.Fd,
+    file_len: u64,
+    ext: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let (tmp_dir, res_tmp) = plugin_ensure_hot_tmp_dir(flavor, norm_work_dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(ext)
+    for attempt in 0u64..PLUGIN_HOT_TMP_MAX_ATTEMPTS {
+        let cand = std.path.join_in(flavor, tmp_dir, "xbh_${pid}_${nonce}_${attempt}.$ext")
+        let created = plugin_try_create_new_copy(cand)?
+        match move created {
+            .None => continue,
+            .Some(dst_fd) => {
+                return plugin_write_and_verify_copy(flavor, res_tmp, cand, src_fd, move dst_fd, file_len)
+            },
+        }
+    }
+    .Err("failed to allocate unique private plugin copy")
+}
+
+/// Validates a plugin path for an authoritative `owner` (`""` disables mod-root fallback),
+/// enforcing default confinement to `<work_dir>/plugins` when `plugin_dir` is `.None`,
+/// rejecting symlink escapes at every checked component, directories, and non-regular files.
+pub fn validate_plugin_path_for(
+    srv: ServerState,
+    owner: str,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let norm_path = plugin_path_syntax_valid_in(flavor, path)?
+    let norm_wd = plugin_work_dir_in(flavor, srv)?
+    let (root_dir, eff_path) = plugin_authorized_root_for(flavor, srv, owner, norm_path)?
+    let segs = plugin_relative_segs_under_root_in(flavor, eff_path, root_dir)?
+    let _ = plugin_check_chain_and_resolve(flavor, norm_wd, root_dir, segs.view_of())?
+    .Ok(move norm_path)
+}
+
+/// Validates plugin dynamic-library paths for callers without a mod owner identity.
+/// Defaults confinement to `<work_dir>/plugins` when `srv.config.plugin_dir` is `.None`,
+/// rejects traversal, NUL/control bytes, non-`.so`/`.dll` (or stemless) paths, symlinks,
+/// directories, and non-regular files, and never allows `mods/` or `.xbmod_cache/`.
+pub fn validate_plugin_path(srv: ServerState, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = validate_plugin_path_for(srv, "", path)?
+    .Ok(())
+}
+
+/// Validates and acquires `path` strictly under `root_dir`, verifying no symlinks on
+/// `root_dir`, intermediate parents, or leaf, canonical containment via `std.sys.Fs.resolve`
+/// and `std.path.is_under_in`, `ReadNonBlockNoFollow` open, `stat_fd` `file_id` match, and a
+/// post-open parent/resolve re-check. On native OS filesystems copies the verified descriptor
+/// into a fresh `0700` `<work_dir>/.xb_hot_tmp` file so `dlopen`/`LoadLibraryW` never re-opens
+/// the source path.
+pub fn plugin_acquire_verified_under_root(
+    srv: ServerState,
+    root_dir: str,
+    path: str,
+) -> Result<VerifiedPluginOpen, str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let norm_wd = plugin_work_dir_in(flavor, srv)?
+    let norm_root = plugin_root_syntax_valid(flavor, root_dir, "plugin root directory")?
+    let norm_path = plugin_path_syntax_valid_in(flavor, path)?
+    let eff_root = match plugin_under_root_maybe_resolve(flavor, norm_wd, norm_path, norm_root) {
+        .Some(r) => r,
+        .None => return .Err("plugin path escapes trusted root directory"),
+    }
+    let eff_path = plugin_align_path_to_root(flavor, norm_path, eff_root)?
+    let segs = plugin_relative_segs_under_root_in(flavor, eff_path, eff_root)?
+    let (lst1, res_root1, res_leaf1, leaf_path) =
+        plugin_check_chain_and_resolve(flavor, norm_wd, eff_root, segs.view_of())?
+    let src_fd = try {
+        std.sys.Fs.open(leaf_path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err(wimp_format_io_error("open plugin file", err)),
+    }
+    let fst_res: Result<std.sys.Stat, str> = try {
+        .Ok(std.sys.Fs.stat_fd(src_fd)?)
+    } catch {
+        err => .Err(wimp_format_io_error("fstat plugin file", err)),
+    }
+    let fst = match move fst_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(msg)
+        },
+    }
+    if !(fst.kind is .File) || !wimp_file_ids_match(lst1, fst) {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err("plugin file changed or is not a regular file")
+    }
+    if fst.len > PLUGIN_HOT_COPY_MAX_BYTES {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err("plugin file exceeds maximum allowed size")
+    }
+    let recheck_res = plugin_check_chain_and_resolve(flavor, norm_wd, eff_root, segs.view_of())
+    let (lst2, res_root2, res_leaf2, _) = match move recheck_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(msg)
+        },
+    }
+    if res_root2 != res_root1 || res_leaf2 != res_leaf1 || !wimp_file_ids_match(fst, lst2) {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err("plugin path changed during open verification")
+    }
+    let is_native = std.sys.Fs.native_fd(src_fd).is_some()
+    if !is_native {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Ok(VerifiedPluginOpen {
+            source_path: norm_path.clone(),
+            open_path: norm_path,
+            is_temp_copy: false,
+        })
+    }
+    let ext = if leaf_path.ends_with(".dll") { "dll" } else { "so" }
+    let copy_res = plugin_copy_fd_to_private_tmp(flavor, norm_wd, src_fd, fst.len, ext)
+    std.sys.Fs.close_quiet(move src_fd)
+    match move copy_res {
+        .Ok(open_path) => .Ok(VerifiedPluginOpen {
+            source_path: move res_leaf1,
+            open_path: move open_path,
+            is_temp_copy: true,
+        }),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Releases a private hot-copy file after `dlopen`/`LoadLibraryW` completes (or fails).
+/// On POSIX unlinking keeps the mapped image alive; on Windows sharing locks are ignored.
+pub fn plugin_release_verified_open(move vp: VerifiedPluginOpen) needs { std.sys.Fs } {
+    if vp.is_temp_copy {
+        plugin_remove_best_effort(vp.open_path)
+    }
+}
+
+/// Validates, verifies, stages (on native OS filesystems), and loads plugin `name` from `path`.
+/// Returns `(logical_source_path, actions)`.
+pub fn plugin_load_verified(
+    mut srv: ServerState,
+    name: str,
+    path: str,
+) -> Result<(str, Vec<xb_api.PluginAction>), str> needs { std.sys.Fs, xb_plugins.HotLoader } {
+    let flavor = std.path.host_flavor()
+    let norm_path = plugin_path_syntax_valid_in(flavor, path)?
+    let (root_dir, eff_path) = plugin_authorized_root_for(flavor, srv, name, norm_path)?
+    let vp = plugin_acquire_verified_under_root(srv, root_dir, eff_path)?
+    let source_path = xb_api.own_str(vp.source_path)
+    let res = srv.hot_plugins.load_plugin_verified(
+        name,
+        vp.source_path,
+        vp.open_path,
+        srv.tick,
+        srv.play_conns.len(),
+    )
+    plugin_release_verified_open(move vp)
+    match move res {
+        .Ok(actions) => .Ok((move source_path, move actions)),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Re-validates, verifies, stages (on native OS filesystems), and reloads plugin `name`.
+/// When `path_opt` is `.None`, the plugin's stored path is re-validated against the current policy.
+/// Returns `(logical_source_path, actions)`.
+pub fn plugin_reload_verified(
+    mut srv: ServerState,
+    name: str,
+    path_opt: Option<str>,
+) -> Result<(str, Vec<xb_api.PluginAction>), str> needs { std.sys.Fs, xb_plugins.HotLoader } {
+    let target_path = match path_opt {
+        .Some(p) => xb_api.own_str(p),
+        .None => match srv.hot_plugins.plugin_path(name) {
+            .Some(stored) => stored,
+            .None => return .Err("plugin '$name' is not loaded"),
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let norm_path = plugin_path_syntax_valid_in(flavor, target_path)?
+    let (root_dir, eff_path) = plugin_authorized_root_for(flavor, srv, name, norm_path)?
+    let vp = plugin_acquire_verified_under_root(srv, root_dir, eff_path)?
+    let source_path = xb_api.own_str(vp.source_path)
+    let res = srv.hot_plugins.reload_plugin_verified(
+        name,
+        vp.source_path,
+        vp.open_path,
+        srv.tick,
+        srv.play_conns.len(),
+    )
+    plugin_release_verified_open(move vp)
+    match move res {
+        .Ok(actions) => .Ok((move source_path, move actions)),
+        .Err(err) => .Err(err),
+    }
+}

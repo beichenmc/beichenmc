@@ -1,0 +1,498 @@
+/// Deterministic tests for `scoped_cells.blood` column samples, guarded edits, and wakes.
+namespace xb_server
+
+priv fn sct_setup_chunk(mut srv: ServerState, cx: i32, cz: i32) {
+    let cp = xb_math.ChunkPos.new(cx, cz)
+    if !srv.world.contains_chunk(cp) {
+        srv.world.insert_chunk(xb_world_core.generate_flat_chunk(cp, srv.flat_spec))
+    }
+}
+
+@tag("vanilla")
+test "scoped ground sees through a canopy while natural edits allow trees and fluids but protect bedrock and builds" {
+    let registry = provide { std.sys.SystemFs } { xb_data.BlockRegistry.load("vanilla-data")? }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.SystemFs, xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage6 = Stage6State.new_seeded(.Some(registry), 0i64)
+        srv.block_registry = .Some(move registry)
+        let pos = xb_math.ChunkPos.new(0, 0)
+        srv.world.insert_chunk(xb_world_core.generate_void_chunk(pos, -64i32, 24u64, 0u32))
+        for (x, trunk, leaves) in [
+            (0i32, "oak_log", "oak_leaves"),
+            (1i32, "poplar_log", "yellow_poplar_leaves"),
+            (2i32, "poplar_log", "orange_poplar_leaves"),
+            (3i32, "poplar_log", "red_poplar_leaves"),
+        ] {
+            for y in 60i32..=62i32 {
+                let block = if y == 60 { "minecraft:stone" } else if y == 61 { "minecraft:$trunk" } else { "minecraft:$leaves" }
+                let .Ok((_, state)) = we_parse_block_spec(srv, block) else { assert false; continue }
+                assert srv.world.set_block_checked(xb_math.BlockPos.new(x, y, 0), state)
+            }
+            let sample = scoped_sample(srv, x, 0)
+            assert sample.actual_y == 62 && sample.natural_y == 60
+            for y in 61i32..=62i32 {
+                let result = scoped_edit(mut srv, xb_api.GuardedEdit { x, y, z: 0, guard: .Natural, block: "minecraft:air" })
+                assert result == xb_api.CELL_OK
+                assert srv.world.get_block(xb_math.BlockPos.new(x, y, 0)) == 0u32
+            }
+        }
+        let .Ok((_, dirt)) = we_parse_block_spec(srv, "minecraft:dirt") else { assert false; return }
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(4, 62, 0), dirt)
+        for (block, allowed) in [
+            ("water", true), ("lava", true), ("pumpkin", true), ("melon", true),
+            ("cactus", true), ("cactus_flower", true), ("bamboo", true), ("cocoa", true),
+            ("red_shrub", true), ("shelf_mushroom", true), ("sweet_berry_bush", true),
+            ("bedrock", false), ("bee_nest", false), ("carved_pumpkin", false), ("jack_o_lantern", false),
+            ("oak_planks", false), ("poplar_planks", false), ("stripped_poplar_log", false),
+        ] {
+            let .Ok((_, state)) = we_parse_block_spec(srv, "minecraft:$block") else { assert false; continue }
+            let p = xb_math.BlockPos.new(4, 63, 0)
+            assert srv.world.set_block_checked(p, state)
+            if allowed {
+                let ground = scoped_sample(srv, 4, 0)
+                assert ground.actual_y == 63 && ground.natural_y == 62
+            }
+            if block == "pumpkin" {
+                assert scoped_edit(mut srv, xb_api.GuardedEdit { x: 4, y: 63, z: 0, guard: .Replaceable, block: "minecraft:air" }) == xb_api.CELL_MISS
+            }
+            let result = scoped_edit(mut srv, xb_api.GuardedEdit { x: 4, y: 63, z: 0, guard: .Natural, block: "minecraft:air" })
+            if allowed { assert result == xb_api.CELL_OK } else { assert result == xb_api.CELL_DENIED }
+            assert srv.world.get_block(p) == (if allowed { 0u32 } else { state })
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scoped_sample reports invalid, unloaded, empty, and loaded terrain columns" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let bad = scoped_sample(srv, MAX_WORLD_COORD + 1i32, 0i32)
+    assert bad.status == xb_api.CELL_INVALID
+
+    let far = scoped_sample(srv, 1000000i32, 1000000i32)
+    assert far.status == xb_api.CELL_UNLOADED
+
+    let void_cp = xb_math.ChunkPos.new(60i32, 60i32)
+    srv.world.insert_chunk(xb_world_core.generate_void_chunk(void_cp, -64i32, 24u64, 0u32))
+    let empty = scoped_sample(srv, 60i32 * 16i32 + 3i32, 60i32 * 16i32 + 4i32)
+    assert empty.status == xb_api.CELL_EMPTY
+    assert empty.actual_state == 0u32
+    assert empty.natural_state == 0u32 && empty.natural_y == -65i32
+
+    let cp = xb_math.ChunkPos.new(3i32, 3i32)
+    srv.world.insert_chunk(xb_world_core.generate_flat_chunk(cp, srv.flat_spec))
+    let ok = scoped_sample(srv, 3i32 * 16i32 + 5i32, 3i32 * 16i32 + 5i32)
+    assert ok.status == xb_api.CELL_OK
+    assert ok.actual_y == -61i32
+    assert ok.actual_state == srv.flat_spec.layers[2].state_id
+    assert ok.natural_y == ok.actual_y
+    assert ok.natural_state == ok.actual_state
+}
+
+test "scoped_edit enforces guards, unchanged, bounds, unloaded, and protected block entities" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    sct_setup_chunk(mut srv, 0i32, 0i32)
+    let pos = xb_math.BlockPos.new(2i32, 60i32, 2i32)
+    let _ = srv.world.set_block_checked(pos, 1u32)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let miss = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Air,
+            block: "minecraft:air",
+        })
+        assert miss == xb_api.CELL_MISS
+
+        let edit = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Exact { state: 1u32 },
+            block: "minecraft:air",
+        })
+        assert edit == xb_api.CELL_OK
+        assert srv.world.get_block(pos) == 0u32
+
+        let unchanged = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Exact { state: 0u32 },
+            block: "minecraft:air",
+        })
+        assert unchanged == xb_api.CELL_UNCHANGED
+
+        let _ = srv.world.set_block_checked(pos, 2u32)
+        let denied = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Natural,
+            block: "minecraft:air",
+        })
+        assert denied == xb_api.CELL_DENIED
+        assert srv.world.get_block(pos) == 2u32
+
+        let _ = srv.world.set_block_checked(pos, 1u32)
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        let be_denied = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Exact { state: 1u32 },
+            block: "minecraft:air",
+        })
+        assert be_denied == xb_api.CELL_DENIED
+        assert srv.world.get_block(pos) == 1u32
+
+        let invalid = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: MAX_WORLD_COORD + 1i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Air,
+            block: "minecraft:air",
+        })
+        assert invalid == xb_api.CELL_INVALID
+
+        let unloaded = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 1000000i32,
+            y: 60i32,
+            z: 1000000i32,
+            guard: .Air,
+            block: "minecraft:air",
+        })
+        assert unloaded == xb_api.CELL_UNLOADED
+
+        let too_many: Vec<str> = []
+        for _ in 0..33u64 {
+            too_many.push("minecraft:stone")
+        }
+        let guard_invalid = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 2i32,
+            y: 60i32,
+            z: 2i32,
+            guard: .Blocks { names: move too_many },
+            block: "minecraft:air",
+        })
+        assert guard_invalid == xb_api.CELL_INVALID
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scoped_edit fluid guard and scoped_wake handle water and missing cells" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    sct_setup_chunk(mut srv, 0i32, 0i32)
+    let pos = xb_math.BlockPos.new(4i32, 61i32, 4i32)
+    let water = srv.stage6.fluids.table.water_state_for_level(0u8)
+    let _ = srv.world.set_block_checked(pos, water)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let fluid_ok = scoped_edit(mut srv, xb_api.GuardedEdit {
+            x: 4i32,
+            y: 61i32,
+            z: 4i32,
+            guard: .Fluid,
+            block: "minecraft:air",
+        })
+        assert fluid_ok == xb_api.CELL_OK
+        assert srv.world.get_block(pos) == 0u32
+
+        let _ = srv.world.set_block_checked(pos, water)
+        let wake_ok = scoped_wake(mut srv, 4i32, 61i32, 4i32)
+        assert wake_ok == xb_api.CELL_OK
+        let _ = srv.world.set_block_checked(pos, 0u32)
+        assert scoped_wake(mut srv, 4i32, 61i32, 4i32) == xb_api.CELL_MISS
+        assert scoped_wake(mut srv, 1000000i32, 61i32, 1000000i32) == xb_api.CELL_UNLOADED
+        assert scoped_wake(mut srv, MAX_WORLD_COORD + 1i32, 61i32, 0i32) == xb_api.CELL_INVALID
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn sct_attach_player(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    let s = Session.new(conn, "127.0.0.1:44001")
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.loaded = true
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vitals.gamemode = gm
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+test "scope_apply GuardedBatch caches repeated specs and sees intra-batch mutations without stale state" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let cp = xb_math.ChunkPos.new(0i32, 0i32)
+    srv.world.insert_chunk(xb_world_core.generate_void_chunk(cp, -64i32, 24u64, 0u32))
+    let stone = srv.stage6.blocks.ids.stone
+    let dirt = srv.stage6.blocks.ids.dirt
+    let bedrock = srv.stage6.blocks.ids.bedrock
+    let p_mut = xb_math.BlockPos.new(1i32, 60i32, 1i32)
+    let p_after_err = xb_math.BlockPos.new(2i32, 60i32, 1i32)
+    let p_prot = xb_math.BlockPos.new(4i32, 60i32, 1i32)
+    let p_be = xb_math.BlockPos.new(5i32, 60i32, 1i32)
+    let p_bed = xb_math.BlockPos.new(6i32, 60i32, 1i32)
+    let p_new_be1 = xb_math.BlockPos.new(7i32, 60i32, 1i32)
+    let p_new_be2 = xb_math.BlockPos.new(8i32, 60i32, 1i32)
+    let p_out = xb_math.BlockPos.new(12i32, 60i32, 1i32)
+    let _ = srv.world.set_block_checked(p_prot, 2u32)
+    let _ = srv.world.set_block_checked(p_be, stone)
+    srv.stage6.block_entities.insert(p_be, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+    let _ = srv.world.set_block_checked(p_bed, bedrock)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let begin_r = scope_receipt("world", 1u64, 1u64, 0u64, srv.tick)
+        let begin_op: xb_api.ScopedWorldOp = .Begin {
+            min_x: 0i32, min_y: 50i32, min_z: 0i32,
+            max_x: 8i32, max_y: 70i32, max_z: 8i32,
+            ttl_ticks: 20u32,
+        }
+        assert scope_run(mut srv, "alpha", begin_op, mut begin_r) == xb_api.CELL_OK
+        let gen = begin_r.generation
+        assert gen != 0u64
+
+        let edits: Vec<xb_api.GuardedEdit> = [
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Exact { state: stone }, block: "stone" },
+            // The symbolic fluid table resolves state 3 as obsidian, not dirt.
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Blocks { names: ["stone"] }, block: "minecraft:obsidian" },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Blocks { names: ["stone"] }, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Blocks { names: ["minecraft:obsidian"] }, block: " minecraft:stone " },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Natural, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 1i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 2i32, y: 60i32, z: 1i32, guard: .Natural, block: "bad::spec" },
+            xb_api.GuardedEdit { x: 2i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:dirt" },
+            xb_api.GuardedEdit { x: 12i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 4i32, y: 60i32, z: 1i32, guard: .Natural, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 5i32, y: 60i32, z: 1i32, guard: .Exact { state: stone }, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 6i32, y: 60i32, z: 1i32, guard: .Exact { state: bedrock }, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 7i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:chest" },
+            xb_api.GuardedEdit { x: 8i32, y: 60i32, z: 1i32, guard: .Air, block: "minecraft:chest" },
+        ]
+        let r = scope_receipt("world", 1u64, 2u64, gen, srv.tick)
+        assert scope_run(mut srv, "alpha", .GuardedBatch { edits: move edits }, mut r) == xb_api.CELL_OK
+        assert r.requested == 16u32
+        assert r.applied == 6u32
+        assert r.unchanged == 1u32
+        assert r.missed == 2u32
+        assert r.denied == 6u32
+        assert r.unloaded == 0u32
+        assert r.invalid == 1u32
+        let expected: Vec<u8> = [
+            xb_api.CELL_OK,
+            xb_api.CELL_MISS,
+            xb_api.CELL_UNCHANGED,
+            xb_api.CELL_OK,
+            xb_api.CELL_MISS,
+            xb_api.CELL_OK,
+            xb_api.CELL_OK,
+            xb_api.CELL_OK,
+            xb_api.CELL_INVALID,
+            xb_api.CELL_OK,
+            xb_api.CELL_DENIED,
+            xb_api.CELL_DENIED,
+            xb_api.CELL_DENIED,
+            xb_api.CELL_DENIED,
+            xb_api.CELL_DENIED,
+            xb_api.CELL_DENIED,
+        ]
+        assert r.cells.len() == expected.len()
+        for i in 0..expected.len() {
+            assert r.cells[i] == expected[i]
+        }
+        assert srv.world.get_block(p_mut) == stone
+        assert srv.world.get_block(p_after_err) == dirt
+        assert srv.world.get_block(p_out) == 0u32
+        assert srv.world.get_block(p_prot) == 2u32
+        assert srv.world.get_block(p_be) == stone
+        assert srv.world.get_block(p_bed) == bedrock
+        assert srv.world.get_block(p_new_be1) == 0u32
+        assert srv.world.get_block(p_new_be2) == 0u32
+        assert srv.world.dirty_tracker.pending_section_count() > 0u64
+        if srv.world.get_chunk_view(cp) is .Some(col) {
+            assert col.dirty
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scope_apply GuardedBatch preserves player protection, fluid guards, unloaded checks, and batch flush" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let _ = srv.world.unload_chunk(xb_math.ChunkPos.new(3, 3))
+    let cp = xb_math.ChunkPos.new(0i32, 0i32)
+    srv.world.insert_chunk(xb_world_core.generate_void_chunk(cp, -64i32, 24u64, 0u32))
+    let stone = srv.stage6.blocks.ids.stone
+    let water = srv.stage6.fluids.table.water_state_for_level(0u8)
+    let p_player = xb_math.BlockPos.new(3i32, 60i32, 3i32)
+    let p_above = xb_math.BlockPos.new(3i32, 63i32, 3i32)
+    let p_spec = xb_math.BlockPos.new(5i32, 60i32, 3i32)
+    let p_fluid = xb_math.BlockPos.new(6i32, 60i32, 3i32)
+    let p_revert = xb_math.BlockPos.new(7i32, 60i32, 3i32)
+    let _ = srv.world.set_block_checked(p_fluid, water)
+    srv.light.init_chunk(srv.world, cp)
+    srv.tickets.mark_loaded(cp, false)
+    assert srv.tickets.phase_of(cp) == .LoadedClean
+    sct_attach_player(mut srv, xb_net.ConnId { raw: 10u64 }, "guard", 101i32, 3.5, 60.0, 3.5, .Survival)
+    sct_attach_player(mut srv, xb_net.ConnId { raw: 11u64 }, "spec", 102i32, 5.5, 60.0, 3.5, .Spectator)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let begin_r = scope_receipt("world", 1u64, 1u64, 0u64, srv.tick)
+        let begin_op: xb_api.ScopedWorldOp = .Begin {
+            min_x: 0i32, min_y: 50i32, min_z: 0i32,
+            max_x: 64i32, max_y: 70i32, max_z: 64i32,
+            ttl_ticks: 20u32,
+        }
+        assert scope_run(mut srv, "alpha", begin_op, mut begin_r) == xb_api.CELL_OK
+        let gen = begin_r.generation
+
+        let edits: Vec<xb_api.GuardedEdit> = [
+            xb_api.GuardedEdit { x: 3i32, y: 60i32, z: 3i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 3i32, y: 60i32, z: 3i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 3i32, y: 63i32, z: 3i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 5i32, y: 60i32, z: 3i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 6i32, y: 60i32, z: 3i32, guard: .Fluid, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 6i32, y: 60i32, z: 3i32, guard: .Fluid, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 7i32, y: 60i32, z: 3i32, guard: .Air, block: "minecraft:stone" },
+            xb_api.GuardedEdit { x: 7i32, y: 60i32, z: 3i32, guard: .Natural, block: "minecraft:air" },
+            xb_api.GuardedEdit { x: 48i32, y: 60i32, z: 48i32, guard: .Air, block: "minecraft:stone" },
+        ]
+        let r = scope_receipt("world", 1u64, 2u64, gen, srv.tick)
+        assert scope_run(mut srv, "alpha", .GuardedBatch { edits: move edits }, mut r) == xb_api.CELL_OK
+        assert r.requested == 9u32
+        assert r.applied == 5u32
+        assert r.missed == 1u32
+        assert r.denied == 2u32
+        assert r.unloaded == 1u32
+        assert r.cells[0] == xb_api.CELL_DENIED
+        assert r.cells[1] == xb_api.CELL_DENIED
+        assert r.cells[2] == xb_api.CELL_OK
+        assert r.cells[3] == xb_api.CELL_OK
+        assert r.cells[4] == xb_api.CELL_OK
+        assert r.cells[5] == xb_api.CELL_MISS
+        assert r.cells[6] == xb_api.CELL_OK
+        assert r.cells[7] == xb_api.CELL_OK
+        assert r.cells[8] == xb_api.CELL_UNLOADED
+        assert srv.world.get_block(p_player) == 0u32
+        assert srv.world.get_block(p_above) == stone
+        assert srv.world.get_block(p_spec) == stone
+        assert srv.world.get_block(p_fluid) == 0u32
+        assert srv.world.get_block(p_revert) == 0u32
+        assert srv.tickets.phase_of(cp) == .LoadedDirty
+        assert !srv.light.has_pending_work()
+        if srv.world.get_chunk_view(cp) is .Some(col) {
+            assert col.dirty
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "scope_apply SampleColumns matches scoped_sample across empty, uniform, mixed, and mutated columns" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let _ = srv.world.unload_chunk(xb_math.ChunkPos.new(3, 0))
+    let stone = srv.stage6.blocks.ids.stone
+    let cobble = srv.stage6.blocks.ids.cobblestone
+
+    let void_cp = xb_math.ChunkPos.new(0i32, 0i32)
+    srv.world.insert_chunk(xb_world_core.generate_void_chunk(void_cp, -64i32, 24u64, 0u32))
+
+    let uni_cp = xb_math.ChunkPos.new(1i32, 0i32)
+    let uni_col = xb_world_core.generate_void_chunk(uni_cp, -64i32, 24u64, 0u32)
+    uni_col.sections[6] = xb_world_core.ChunkSection.uniform(stone, 0u32)
+    uni_col.sections[7] = xb_world_core.ChunkSection.uniform(cobble, 0u32)
+    srv.world.insert_chunk(move uni_col)
+
+    let flat_cp = xb_math.ChunkPos.new(2i32, 0i32)
+    srv.world.insert_chunk(xb_world_core.generate_flat_chunk(flat_cp, srv.flat_spec))
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let begin_r = scope_receipt("world", 1u64, 1u64, 0u64, srv.tick)
+        let begin_op: xb_api.ScopedWorldOp = .Begin {
+            min_x: 0i32, min_y: -64i32, min_z: 0i32,
+            max_x: 63i32, max_y: 319i32, max_z: 15i32,
+            ttl_ticks: 20u32,
+        }
+        assert scope_run(mut srv, "alpha", begin_op, mut begin_r) == xb_api.CELL_OK
+        let gen = begin_r.generation
+
+        let cols: Vec<xb_api.ColumnPoint> = [
+            xb_api.ColumnPoint { x: 2i32, z: 2i32 },
+            xb_api.ColumnPoint { x: 18i32, z: 3i32 },
+            xb_api.ColumnPoint { x: 18i32, z: 3i32 },
+            xb_api.ColumnPoint { x: 35i32, z: 4i32 },
+            xb_api.ColumnPoint { x: 50i32, z: 4i32 },
+            xb_api.ColumnPoint { x: 70i32, z: 4i32 },
+        ]
+        let r = scope_receipt("world", 1u64, 2u64, gen, srv.tick)
+        assert scope_run(mut srv, "alpha", .SampleColumns { columns: move cols }, mut r) == xb_api.CELL_OK
+        assert r.requested == 6u32
+        assert r.applied == 3u32
+        assert r.missed == 1u32
+        assert r.unloaded == 1u32
+        assert r.denied == 1u32
+        assert r.invalid == 0u32
+        assert r.samples.len() == 6u64
+        assert r.samples[0].status == xb_api.CELL_EMPTY
+        assert r.samples[0].actual_y == -65i32 && r.samples[0].natural_y == -65i32
+        assert r.samples[1].status == xb_api.CELL_OK
+        assert r.samples[1].actual_y == 63i32 && r.samples[1].actual_state == cobble
+        assert r.samples[1].natural_y == 47i32 && r.samples[1].natural_state == stone
+        assert r.samples[2].actual_y == r.samples[1].actual_y
+        assert r.samples[2].natural_y == r.samples[1].natural_y
+        assert r.samples[3].status == xb_api.CELL_OK
+        let ref_flat = scoped_sample(srv, 35i32, 4i32)
+        assert r.samples[3].actual_y == ref_flat.actual_y
+        assert r.samples[3].actual_state == ref_flat.actual_state
+        assert r.samples[3].natural_y == ref_flat.natural_y
+        assert r.samples[3].natural_state == ref_flat.natural_state
+        assert r.samples[4].status == xb_api.CELL_UNLOADED
+        assert r.samples[5].status == xb_api.CELL_DENIED
+
+        let edit_r = scope_receipt("world", 1u64, 3u64, gen, srv.tick)
+        let edits: Vec<xb_api.GuardedEdit> = [
+            xb_api.GuardedEdit { x: 2i32, y: 12i32, z: 2i32, guard: .Air, block: "minecraft:stone" },
+        ]
+        assert scope_run(mut srv, "alpha", .GuardedBatch { edits: move edits }, mut edit_r) == xb_api.CELL_OK
+        assert edit_r.applied == 1u32
+
+        let r2 = scope_receipt("world", 1u64, 4u64, gen, srv.tick)
+        let after_cols: Vec<xb_api.ColumnPoint> = [xb_api.ColumnPoint { x: 2i32, z: 2i32 }]
+        assert scope_run(mut srv, "alpha", .SampleColumns { columns: move after_cols }, mut r2) == xb_api.CELL_OK
+        assert r2.samples[0].status == xb_api.CELL_OK
+        assert r2.samples[0].actual_y == 12i32 && r2.samples[0].actual_state == stone
+        assert r2.samples[0].natural_y == 12i32 && r2.samples[0].natural_state == stone
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

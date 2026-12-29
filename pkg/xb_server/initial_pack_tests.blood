@@ -1,0 +1,79 @@
+/// Focused tests for host installation of staged generated entity rows
+/// (`initial_pack_install`): initial creature packs, structure entity rows,
+/// dimension ownership, dirty marking, and duplicate/empty guards.
+namespace xb_server
+
+test "initial pack install imports mobs in their target dimension and marks dirty" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let rows: Vec<xb_nbt.NbtCompound> = [
+        xb_world_core.pregen_entity("minecraft:sheep", 10.0, 65.0, 12.0, "", 0i64),
+        xb_world_core.pregen_entity("minecraft:cow", 14.0, 65.0, 3.0, "", 0i64),
+    ]
+    let pos = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.generate_void_chunk(pos, -64i32, 24u64, 0u32)
+    col.pregen_entities = move rows
+    s9_install_generated(mut srv, move col)
+    let .Some(resident) = srv.world.get_chunk_view(pos) else { assert false; return }
+    assert resident.pregen_entities.is_empty()
+    assert(srv.stage8.mobs.len() == 2u64)
+    let v = srv.stage8.mobs.hot.view_of()
+    assert(v.alive[0] && v.alive[1])
+    assert(v.x[0] == 10.0 && v.y[0] == 65.0 && v.z[0] == 12.0)
+    assert(xb_mobs.MobKind.from_id(v.kind_id[0]) is .Some(.Sheep))
+    assert(xb_mobs.MobKind.from_id(v.kind_id[1]) is .Some(.Cow))
+    let bits = srv.stage8.dirty_entity_chunks.lookup(pos.pack_long()) ?? 0u8
+    assert((bits & 1u8) != 0u8)
+    assert(srv.stage8.entity_dims.lookup(v.entity_id[0].cast_signed()) is .None)
+}
+
+test "initial pack install assigns nether dimension and preserves structure entities" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let chest = xb_world_core.pregen_entity(
+        "minecraft:chest_minecart",
+        1.5,
+        32.0,
+        1.5,
+        "minecraft:chests/abandoned_mineshaft",
+        7i64,
+    )
+    let strider = xb_world_core.pregen_entity("minecraft:strider", 2.0, 31.0, 9.0, "", 0i64)
+    let rows: Vec<xb_nbt.NbtCompound> = [move chest, move strider]
+    let pos = xb_math.ChunkPos.new(-1, 2)
+    let installed = initial_pack_install(mut srv, 1u8, pos, move rows)
+    assert(installed == 2u64)
+    assert(srv.stage8.mobs.len() == 2u64)
+    let v = srv.stage8.mobs.hot.view_of()
+    let strider_eid = 0u32
+    let cart_eid = 0u32
+    for i in 0..srv.stage8.mobs.hot.len() {
+        assert(srv.stage8.entity_dims.lookup(v.entity_id[i].cast_signed()) is .Some(1u8))
+        if v.kind_id[i] == xb_mobs.MobKind.Strider.to_id() {
+            strider_eid = v.entity_id[i]
+        }
+        if v.kind_id[i] == xb_mobs.MobKind.Minecart.to_id() {
+            cart_eid = v.entity_id[i]
+        }
+    }
+    assert(strider_eid != 0u32 && cart_eid != 0u32)
+    assert(srv.stage8.vehicle_kinds.lookup(cart_eid) is .Some(kind) && kind == "minecraft:chest_minecart")
+    let bits = srv.stage8.dirty_entity_chunks.lookup(pos.pack_long()) ?? 0u8
+    assert((bits & 2u8) != 0u8)
+    assert((bits & 1u8) == 0u8)
+}
+
+test "initial pack install is a no-op for empty rows and skips duplicate uuids" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.ChunkPos.new(4, 5)
+    let empty: Vec<xb_nbt.NbtCompound> = []
+    assert(initial_pack_install(mut srv, 0u8, pos, move empty) == 0u64)
+    assert(srv.stage8.dirty_entity_chunks.lookup(pos.pack_long()) is .None)
+
+    let uuid = xb_proto.Uuid.offline_player("A18InitialPack")
+    let first = xb_world_core.pregen_entity("minecraft:pig", 3.0, 64.0, 8.0, "", 0i64)
+    pb_put_uuid(mut first, uuid)
+    let second = xb_world_core.pregen_entity("minecraft:pig", 5.0, 64.0, 8.0, "", 0i64)
+    pb_put_uuid(mut second, uuid)
+    let rows: Vec<xb_nbt.NbtCompound> = [move first, move second]
+    assert(initial_pack_install(mut srv, 0u8, pos, move rows) == 1u64)
+    assert(srv.stage8.mobs.len() == 1u64)
+}

@@ -1,0 +1,2349 @@
+/// Vanilla MC 26.4.1 Ocean Monument generator (`OceanMonumentStructure` +
+/// `OceanMonumentPieces`): 5x5x3 room graph with seven fitters, `MonumentBuilding`
+/// shell, wing/entrance/roof/wall builders, 7x7 perimeter foundation pillars,
+/// all room interiors, and 3 persistent `minecraft:elder_guardian` occupants.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+priv const OM_BIOME_RANGE_CHECK: i32 = 29
+priv const OM_GRID_SIZE: u64 = 75u64
+priv const OM_DIR_DOWN: u64 = 0u64
+priv const OM_DIR_UP: u64 = 1u64
+priv const OM_DIR_NORTH: u64 = 2u64
+priv const OM_DIR_SOUTH: u64 = 3u64
+priv const OM_DIR_WEST: u64 = 4u64
+priv const OM_DIR_EAST: u64 = 5u64
+priv const OM_NO_ROOM: i32 = -1i32
+
+// ---------------------------------------------------------------------------
+// Palette & geometry helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct OmPalette {
+    air: u32,
+    water: u32,
+    ice: u32,
+    packed_ice: u32,
+    blue_ice: u32,
+    gray: u32,
+    light: u32,
+    black: u32,
+    lamp: u32,
+    wet_sponge: u32,
+    gold_block: u32,
+}
+
+priv fn om_resolve_palette(canvas: ChunkCanvas) -> OmPalette {
+    let r = canvas.resolver
+    OmPalette {
+        air: canvas.blocks.air,
+        water: r.resolve("minecraft:water"),
+        ice: r.resolve("minecraft:ice"),
+        packed_ice: r.resolve("minecraft:packed_ice"),
+        blue_ice: r.resolve("minecraft:blue_ice"),
+        gray: r.resolve("minecraft:prismarine"),
+        light: r.resolve("minecraft:prismarine_bricks"),
+        black: r.resolve("minecraft:dark_prismarine"),
+        lamp: r.resolve("minecraft:sea_lantern"),
+        wet_sponge: r.resolve("minecraft:wet_sponge"),
+        gold_block: r.resolve("minecraft:gold_block"),
+    }
+}
+
+priv fn om_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn om_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn om_wrapping_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn om_fallback_seed(min_x: i32, min_z: i32) -> i64 {
+    (min_x.to_i64() * 341873128712i64) ^ (min_z.to_i64() * 132897987541i64)
+}
+
+priv fn om_dir_from_rot(rot: Rotation) -> Direction {
+    match rot {
+        .Cw90 => Direction.East,
+        .Cw180 => Direction.South,
+        .Cw270 => Direction.West,
+        _ => Direction.North,
+    }
+}
+
+priv fn om_dir_opposite_idx(dir_idx: u64) -> u64 {
+    match dir_idx {
+        0u64 => 1u64,
+        1u64 => 0u64,
+        2u64 => 3u64,
+        3u64 => 2u64,
+        4u64 => 5u64,
+        _ => 4u64,
+    }
+}
+
+priv fn om_dir_step(dir_idx: u64) -> (i32, i32, i32) {
+    match dir_idx {
+        0u64 => (0, -1, 0),
+        1u64 => (0, 1, 0),
+        2u64 => (0, 0, -1),
+        3u64 => (0, 0, 1),
+        4u64 => (-1, 0, 0),
+        _ => (1, 0, 0),
+    }
+}
+
+priv fn om_room_index(rx: i32, ry: i32, rz: i32) -> i32 {
+    ry * 25 + rz * 5 + rx
+}
+
+@derive(Copy, Eq, Show)
+priv struct OmPieceState {
+    bbox: BoundingBox,
+    orientation: Direction,
+}
+
+priv fn om_make_bounding_box(
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: Direction,
+    w: i32,
+    h: i32,
+    d: i32,
+) -> BoundingBox {
+    match dir {
+        .North | .South => BoundingBox.new(x, y, z, x + w - 1, y + h - 1, z + d - 1),
+        _ => BoundingBox.new(x, y, z, x + d - 1, y + h - 1, z + w - 1),
+    }
+}
+
+priv fn om_world_pos(state: OmPieceState, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let bb = state.bbox
+    match state.orientation {
+        .North => (bb.min_x + x, bb.min_y + y, bb.max_z - z),
+        .South => (bb.min_x + x, bb.min_y + y, bb.min_z + z),
+        .West => (bb.max_x - z, bb.min_y + y, bb.min_z + x),
+        .East => (bb.min_x + z, bb.min_y + y, bb.min_z + x),
+        _ => (x, y, z),
+    }
+}
+
+priv fn om_room_bounding_box(dir: Direction, room_index: i32, rw: i32, rh: i32, rd: i32) -> BoundingBox {
+    let rx = room_index % 5
+    let rz = (room_index / 5) % 5
+    let ry = room_index / 25
+    let bb = om_make_bounding_box(0, 0, 0, dir, rw * 8, rh * 4, rd * 8)
+    match dir {
+        .North => bb.moved(rx * 8, ry * 4, -(rz + rd) * 8 + 1),
+        .South => bb.moved(rx * 8, ry * 4, rz * 8),
+        .West => bb.moved(-(rz + rd) * 8 + 1, ry * 4, rx * 8),
+        _ => bb.moved(rz * 8, ry * 4, rx * 8),
+    }
+}
+
+priv fn om_room_state(dir: Direction, room_index: i32, rw: i32, rh: i32, rd: i32) -> OmPieceState {
+    OmPieceState {
+        bbox: om_room_bounding_box(dir, room_index, rw, rh, rd),
+        orientation: dir,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strictly chunk-clipped block & entity helpers
+// ---------------------------------------------------------------------------
+
+priv fn om_is_writable_y(chunk: xb_world_core.ChunkColumn, wy: i32) -> bool {
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    wy > chunk.min_y && wy <= max_cy
+}
+
+priv fn om_bb_intersects_chunk_writable(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+) -> bool {
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return false
+    }
+    let min_wy = chunk.min_y + 1
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    bb.max_y >= min_wy && bb.min_y <= max_cy
+}
+
+priv fn om_chunk_intersects(
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+) -> bool {
+    let (wx0, _, wz0) = om_world_pos(state, x0, 0, z0)
+    let (wx1, _, wz1) = om_world_pos(state, x1, 0, z1)
+    chunk_bb.intersects_xz(
+        om_min_i32(wx0, wx1),
+        om_min_i32(wz0, wz1),
+        om_max_i32(wx0, wx1),
+        om_max_i32(wz0, wz1),
+    )
+}
+
+priv fn om_is_fill_keep(canvas: ChunkCanvas, pal: OmPalette, state: u32) -> bool {
+    if state == pal.water || state == pal.ice || state == pal.packed_ice || state == pal.blue_ice {
+        return true
+    }
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                return br.name == "minecraft:ice"
+                    || br.name == "minecraft:packed_ice"
+                    || br.name == "minecraft:blue_ice"
+                    || br.name == "minecraft:water"
+            }
+        }
+    }
+    false
+}
+
+priv fn om_is_replaceable_for_column(canvas: ChunkCanvas, pal: OmPalette, state: u32) -> bool {
+    if state == pal.air || state == pal.water {
+        return true
+    }
+    if canvas.resolver.is_air(state) || canvas.resolver.is_fluid(state) {
+        return true
+    }
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(sr) {
+            if sr.is_air || sr.liquid || sr.replaceable {
+                return true
+            }
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                return br.name == "minecraft:glow_lichen"
+                    || br.name == "minecraft:seagrass"
+                    || br.name == "minecraft:tall_seagrass"
+            }
+        }
+    }
+    false
+}
+
+priv fn om_put_block(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+) {
+    if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+        || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+        || !om_is_writable_y(chunk, wy)
+    {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let prev = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, state)
+    if prev != state {
+        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, state)
+    }
+}
+
+priv fn om_place_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    state: OmPieceState,
+    block_state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = om_world_pos(state, x, y, z)
+    om_put_block(mut chunk, canvas, wx, wy, wz, block_state)
+}
+
+priv fn om_fill_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    state: OmPieceState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    block_state: u32,
+) {
+    let (wx0, wy0, wz0) = om_world_pos(state, x0, y0, z0)
+    let (wx1, wy1, wz1) = om_world_pos(state, x1, y1, z1)
+    let ax0 = om_max_i32(om_min_i32(wx0, wx1), canvas.chunk_min_x)
+    let ax1 = om_min_i32(om_max_i32(wx0, wx1), canvas.chunk_max_x)
+    let az0 = om_max_i32(om_min_i32(wz0, wz1), canvas.chunk_min_z)
+    let az1 = om_min_i32(om_max_i32(wz0, wz1), canvas.chunk_max_z)
+    if ax0 > ax1 || az0 > az1 {
+        return
+    }
+    let min_wy = chunk.min_y + 1
+    let max_wy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let ay0 = om_max_i32(om_min_i32(wy0, wy1), min_wy)
+    let ay1 = om_min_i32(om_max_i32(wy0, wy1), max_wy)
+    if ay0 > ay1 {
+        return
+    }
+    loop (wy: i32 = ay0) {
+        if wy > ay1 { break }
+        let rel_y = (wy - chunk.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        loop (wz: i32 = az0) {
+            if wz > az1 { break }
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            loop (wx: i32 = ax0) {
+                if wx > ax1 { break }
+                let lx = (wx - canvas.chunk_min_x).to_u64()
+                let prev = chunk.sections[si].set_block(lx, ly, lz, block_state)
+                if prev != block_state {
+                    update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, block_state)
+                }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn om_water_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    sea_level: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) {
+    let (wx0, wy0, wz0) = om_world_pos(state, x0, y0, z0)
+    let (wx1, wy1, wz1) = om_world_pos(state, x1, y1, z1)
+    let ax0 = om_max_i32(om_min_i32(wx0, wx1), canvas.chunk_min_x)
+    let ax1 = om_min_i32(om_max_i32(wx0, wx1), canvas.chunk_max_x)
+    let az0 = om_max_i32(om_min_i32(wz0, wz1), canvas.chunk_min_z)
+    let az1 = om_min_i32(om_max_i32(wz0, wz1), canvas.chunk_max_z)
+    if ax0 > ax1 || az0 > az1 {
+        return
+    }
+    let min_wy = chunk.min_y + 1
+    let max_wy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let ay0 = om_max_i32(om_min_i32(wy0, wy1), min_wy)
+    let ay1 = om_min_i32(om_max_i32(wy0, wy1), max_wy)
+    if ay0 > ay1 {
+        return
+    }
+    loop (wy: i32 = ay0) {
+        if wy > ay1 { break }
+        let rel_y = (wy - chunk.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        loop (wz: i32 = az0) {
+            if wz > az1 { break }
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            loop (wx: i32 = ax0) {
+                if wx > ax1 { break }
+                let lx = (wx - canvas.chunk_min_x).to_u64()
+                let cur = chunk.sections[si].get_block(lx, ly, lz)
+                if !om_is_fill_keep(canvas, pal, cur) {
+                    let target = if wy >= sea_level && cur != pal.water { pal.air } else { pal.water }
+                    let prev = chunk.sections[si].set_block(lx, ly, lz, target)
+                    if prev != target {
+                        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, target)
+                    }
+                }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn om_generate_box_on_fill_only(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    target_block: u32,
+) {
+    let (wx0, wy0, wz0) = om_world_pos(state, x0, y0, z0)
+    let (wx1, wy1, wz1) = om_world_pos(state, x1, y1, z1)
+    let ax0 = om_max_i32(om_min_i32(wx0, wx1), canvas.chunk_min_x)
+    let ax1 = om_min_i32(om_max_i32(wx0, wx1), canvas.chunk_max_x)
+    let az0 = om_max_i32(om_min_i32(wz0, wz1), canvas.chunk_min_z)
+    let az1 = om_min_i32(om_max_i32(wz0, wz1), canvas.chunk_max_z)
+    if ax0 > ax1 || az0 > az1 {
+        return
+    }
+    let min_wy = chunk.min_y + 1
+    let max_wy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let ay0 = om_max_i32(om_min_i32(wy0, wy1), min_wy)
+    let ay1 = om_min_i32(om_max_i32(wy0, wy1), max_wy)
+    if ay0 > ay1 {
+        return
+    }
+    loop (wy: i32 = ay0) {
+        if wy > ay1 { break }
+        let rel_y = (wy - chunk.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        loop (wz: i32 = az0) {
+            if wz > az1 { break }
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            loop (wx: i32 = ax0) {
+                if wx > ax1 { break }
+                let lx = (wx - canvas.chunk_min_x).to_u64()
+                let cur = chunk.sections[si].get_block(lx, ly, lz)
+                if cur == pal.water {
+                    let prev = chunk.sections[si].set_block(lx, ly, lz, target_block)
+                    if prev != target_block {
+                        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, target_block)
+                    }
+                }
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn om_generate_default_floor(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    x_off: i32,
+    z_off: i32,
+    down_opening: bool,
+) {
+    if down_opening {
+        om_fill_box(mut chunk, canvas, state, x_off, 0, z_off, x_off + 2, 0, z_off + 7, pal.gray)
+        om_fill_box(mut chunk, canvas, state, x_off + 5, 0, z_off, x_off + 7, 0, z_off + 7, pal.gray)
+        om_fill_box(mut chunk, canvas, state, x_off + 3, 0, z_off, x_off + 4, 0, z_off + 2, pal.gray)
+        om_fill_box(mut chunk, canvas, state, x_off + 3, 0, z_off + 5, x_off + 4, 0, z_off + 7, pal.gray)
+        om_fill_box(mut chunk, canvas, state, x_off + 3, 0, z_off + 2, x_off + 4, 0, z_off + 2, pal.light)
+        om_fill_box(mut chunk, canvas, state, x_off + 3, 0, z_off + 5, x_off + 4, 0, z_off + 5, pal.light)
+        om_fill_box(mut chunk, canvas, state, x_off + 2, 0, z_off + 3, x_off + 2, 0, z_off + 4, pal.light)
+        om_fill_box(mut chunk, canvas, state, x_off + 5, 0, z_off + 3, x_off + 5, 0, z_off + 4, pal.light)
+    } else {
+        om_fill_box(mut chunk, canvas, state, x_off, 0, z_off, x_off + 7, 0, z_off + 7, pal.gray)
+    }
+}
+
+priv fn om_fill_column_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    block_state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, start_wy, wz) = om_world_pos(state, x, y, z)
+    if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+        || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+    {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let wy = om_min_i32(start_wy, max_cy)
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    while wy >= chunk.min_y + 1 {
+        let cur = chunk.get_block(lx, wy, lz)
+        if !om_is_replaceable_for_column(canvas, pal, cur) {
+            break
+        }
+        om_put_block(mut chunk, canvas, wx, wy, wz, block_state)
+        wy -= 1
+    }
+}
+
+priv fn om_spawn_elder(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    state: OmPieceState,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = om_world_pos(state, x, y, z)
+    if wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+        && om_is_writable_y(chunk, wy)
+    {
+        let ent = xb_world_core.pregen_entity(
+            "minecraft:elder_guardian",
+            wx.to_f64() + 0.5,
+            wy.to_f64(),
+            wz.to_f64() + 0.5,
+            "",
+            0i64,
+        )
+        ent.put_byte("PersistenceRequired", 1i8)
+        chunk.pregen_entities.push(move ent)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5x5x3 Room Graph & seven room fitters
+// ---------------------------------------------------------------------------
+
+priv struct OmRoomDef {
+    index: i32,
+    claimed: bool,
+    is_source: bool,
+    scan_index: i32,
+}
+
+priv struct OmRoomGraph {
+    rooms: Vec<OmRoomDef>,
+    conns: Vec<i32>,
+    opens: Vec<bool>,
+    source: u64,
+    core: u64,
+}
+
+priv fn om_room_is_special(g: OmRoomGraph, room: u64) -> bool {
+    g.rooms[room].index >= 75
+}
+
+priv fn om_conn_u64(g: OmRoomGraph, room: u64, dir_idx: u64) -> u64 {
+    g.conns[room * 6u64 + dir_idx].to_u64()
+}
+
+priv fn om_has_conn(g: OmRoomGraph, room: u64, dir_idx: u64) -> bool {
+    g.conns[room * 6u64 + dir_idx] >= 0i32
+}
+
+priv fn om_opening(g: OmRoomGraph, room: u64, dir_idx: u64) -> bool {
+    g.opens[room * 6u64 + dir_idx]
+}
+
+priv fn om_count_openings(g: OmRoomGraph, room: u64) -> i32 {
+    let base = room * 6u64
+    let count: i32 = 0
+    for i in 0u64..6u64 {
+        if g.opens[base + i] {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn om_set_connection(mut g: OmRoomGraph, from_room: u64, dir_idx: u64, to_room: u64) {
+    g.conns[from_room * 6u64 + dir_idx] = to_room.to_i32()
+    g.conns[to_room * 6u64 + om_dir_opposite_idx(dir_idx)] = from_room.to_i32()
+}
+
+priv fn om_update_openings(mut g: OmRoomGraph, room: u64) {
+    let base = room * 6u64
+    for i in 0u64..6u64 {
+        g.opens[base + i] = g.conns[base + i] >= 0i32
+    }
+}
+
+priv fn om_add_room(mut g: OmRoomGraph, index: i32) -> u64 {
+    let id = g.rooms.len()
+    g.rooms.push(OmRoomDef {
+        index,
+        claimed: false,
+        is_source: false,
+        scan_index: 0,
+    })
+    for _ in 0u64..6u64 {
+        g.conns.push(OM_NO_ROOM)
+        g.opens.push(false)
+    }
+    id
+}
+
+priv fn om_find_source(mut g: OmRoomGraph, room: u64, scan_index: i32) -> bool {
+    if g.rooms[room].is_source {
+        return true
+    }
+    g.rooms[room].scan_index = scan_index
+    let base = room * 6u64
+    for i in 0u64..6u64 {
+        let next_i = g.conns[base + i]
+        if next_i >= 0i32 {
+            let next = next_i.to_u64()
+            if g.opens[base + i]
+                && g.rooms[next].scan_index != scan_index
+                && om_find_source(mut g, next, scan_index)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn om_java_shuffle(mut list: Vec<u64>, mut rng: xb_rng.WorldgenRandom) {
+    let i = list.len()
+    while i > 1u64 {
+        let swap_to = rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = list[i - 1u64]
+        list[i - 1u64] = list[swap_to]
+        list[swap_to] = tmp
+        i -= 1u64
+    }
+}
+
+priv fn om_generate_room_graph(mut rng: xb_rng.WorldgenRandom) -> (OmRoomGraph, Vec<u64>) {
+    let g = OmRoomGraph {
+        rooms: [],
+        conns: [],
+        opens: [],
+        source: 0u64,
+        core: 0u64,
+    }
+    let grid: Vec<i32> = Vec.with_capacity(OM_GRID_SIZE)
+    for _ in 0u64..OM_GRID_SIZE {
+        grid.push(OM_NO_ROOM)
+    }
+
+    for x in 0i32..5i32 {
+        for z in 0i32..4i32 {
+            let pos = om_room_index(x, 0, z)
+            grid[pos.to_u64()] = om_add_room(mut g, pos).to_i32()
+        }
+    }
+    for x in 0i32..5i32 {
+        for z in 0i32..4i32 {
+            let pos = om_room_index(x, 1, z)
+            grid[pos.to_u64()] = om_add_room(mut g, pos).to_i32()
+        }
+    }
+    for x in 1i32..4i32 {
+        for z in 0i32..2i32 {
+            let pos = om_room_index(x, 2, z)
+            grid[pos.to_u64()] = om_add_room(mut g, pos).to_i32()
+        }
+    }
+
+    g.source = grid[om_room_index(2, 0, 0).to_u64()].to_u64()
+
+    for x in 0i32..5i32 {
+        for z in 0i32..5i32 {
+            for y in 0i32..3i32 {
+                let pos = om_room_index(x, y, z)
+                let room_i = grid[pos.to_u64()]
+                if room_i < 0i32 {
+                    continue
+                }
+                let room = room_i.to_u64()
+                for dir_idx in 0u64..6u64 {
+                    let (sx, sy, sz) = om_dir_step(dir_idx)
+                    let nx = x + sx
+                    let ny = y + sy
+                    let nz = z + sz
+                    if nx >= 0 && nx < 5 && nz >= 0 && nz < 5 && ny >= 0 && ny < 3 {
+                        let npos = om_room_index(nx, ny, nz)
+                        let neigh_i = grid[npos.to_u64()]
+                        if neigh_i >= 0i32 {
+                            let neigh = neigh_i.to_u64()
+                            if nz == z {
+                                om_set_connection(mut g, room, dir_idx, neigh)
+                            } else {
+                                om_set_connection(mut g, room, om_dir_opposite_idx(dir_idx), neigh)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let roof_room = om_add_room(mut g, 1003)
+    let left_wing = om_add_room(mut g, 1001)
+    let right_wing = om_add_room(mut g, 1002)
+    let top_conn = grid[om_room_index(2, 2, 0).to_u64()].to_u64()
+    let left_conn = grid[om_room_index(0, 1, 0).to_u64()].to_u64()
+    let right_conn = grid[om_room_index(4, 1, 0).to_u64()].to_u64()
+    om_set_connection(mut g, top_conn, OM_DIR_UP, roof_room)
+    om_set_connection(mut g, left_conn, OM_DIR_SOUTH, left_wing)
+    om_set_connection(mut g, right_conn, OM_DIR_SOUTH, right_wing)
+    g.rooms[roof_room].claimed = true
+    g.rooms[left_wing].claimed = true
+    g.rooms[right_wing].claimed = true
+    g.rooms[g.source].is_source = true
+
+    let core_x = rng.next_int_bounded(4)
+    let core = grid[om_room_index(core_x, 0, 2).to_u64()].to_u64()
+    g.core = core
+    g.rooms[core].claimed = true
+
+    let core_east = om_conn_u64(g, core, OM_DIR_EAST)
+    let core_north = om_conn_u64(g, core, OM_DIR_NORTH)
+    let core_up = om_conn_u64(g, core, OM_DIR_UP)
+    let east_north = om_conn_u64(g, core_east, OM_DIR_NORTH)
+    let east_up = om_conn_u64(g, core_east, OM_DIR_UP)
+    let north_up = om_conn_u64(g, core_north, OM_DIR_UP)
+    let east_north_up = om_conn_u64(g, east_north, OM_DIR_UP)
+    g.rooms[core_east].claimed = true
+    g.rooms[core_north].claimed = true
+    g.rooms[east_north].claimed = true
+    g.rooms[core_up].claimed = true
+    g.rooms[east_up].claimed = true
+    g.rooms[north_up].claimed = true
+    g.rooms[east_north_up].claimed = true
+
+    let room_defs: Vec<u64> = []
+    for pos in 0u64..OM_GRID_SIZE {
+        let rid = grid[pos]
+        if rid >= 0i32 {
+            let ru = rid.to_u64()
+            om_update_openings(mut g, ru)
+            room_defs.push(ru)
+        }
+    }
+    om_update_openings(mut g, roof_room)
+
+    om_java_shuffle(mut room_defs, mut rng)
+
+    let scan_index: i32 = 1
+    for i in 0u64..room_defs.len() {
+        let room = room_defs[i]
+        let close_count: i32 = 0
+        let attempt_count: i32 = 0
+        while close_count < 2 && attempt_count < 5 {
+            attempt_count += 1
+            let f = rng.next_int_bounded(6).to_u64()
+            let base = room * 6u64
+            if g.opens[base + f] {
+                let other = g.conns[base + f].to_u64()
+                let opp = om_dir_opposite_idx(f)
+                g.opens[base + f] = false
+                g.opens[other * 6u64 + opp] = false
+                let first = om_find_source(mut g, room, scan_index)
+                scan_index += 1
+                let second = false
+                if first {
+                    second = om_find_source(mut g, other, scan_index)
+                    scan_index += 1
+                }
+                if second {
+                    close_count += 1
+                } else {
+                    g.opens[base + f] = true
+                    g.opens[other * 6u64 + opp] = true
+                }
+            }
+        }
+    }
+
+    room_defs.push(roof_room)
+    room_defs.push(left_wing)
+    room_defs.push(right_wing)
+    (move g, move room_defs)
+}
+
+// ---------------------------------------------------------------------------
+// Child piece representation & fitter dispatch
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum OmFitter {
+    DoubleXY
+    DoubleYZ
+    DoubleZ
+    DoubleX
+    DoubleY
+    SimpleTop
+    Simple
+}
+
+@derive(Copy, Eq, Show)
+priv enum OmRoomKind {
+    Entry
+    Core
+    DoubleX
+    DoubleXY
+    DoubleY
+    DoubleYZ
+    DoubleZ
+    Simple
+    SimpleTop
+    Wing
+    Penthouse
+}
+
+@derive(Copy, Eq, Show)
+priv struct OmChildPiece {
+    kind: OmRoomKind,
+    state: OmPieceState,
+    room: u64,
+    main_design: i32,
+}
+
+priv fn om_fitter_fits(fitter: OmFitter, g: OmRoomGraph, room: u64) -> bool {
+    match fitter {
+        .DoubleXY => {
+            if om_opening(g, room, OM_DIR_EAST)
+                && !g.rooms[om_conn_u64(g, room, OM_DIR_EAST)].claimed
+                && om_opening(g, room, OM_DIR_UP)
+                && !g.rooms[om_conn_u64(g, room, OM_DIR_UP)].claimed
+            {
+                let east = om_conn_u64(g, room, OM_DIR_EAST)
+                om_opening(g, east, OM_DIR_UP) && !g.rooms[om_conn_u64(g, east, OM_DIR_UP)].claimed
+            } else {
+                false
+            }
+        },
+        .DoubleYZ => {
+            if om_opening(g, room, OM_DIR_NORTH)
+                && !g.rooms[om_conn_u64(g, room, OM_DIR_NORTH)].claimed
+                && om_opening(g, room, OM_DIR_UP)
+                && !g.rooms[om_conn_u64(g, room, OM_DIR_UP)].claimed
+            {
+                let north = om_conn_u64(g, room, OM_DIR_NORTH)
+                om_opening(g, north, OM_DIR_UP) && !g.rooms[om_conn_u64(g, north, OM_DIR_UP)].claimed
+            } else {
+                false
+            }
+        },
+        .DoubleZ => om_opening(g, room, OM_DIR_NORTH) && !g.rooms[om_conn_u64(g, room, OM_DIR_NORTH)].claimed,
+        .DoubleX => om_opening(g, room, OM_DIR_EAST) && !g.rooms[om_conn_u64(g, room, OM_DIR_EAST)].claimed,
+        .DoubleY => om_opening(g, room, OM_DIR_UP) && !g.rooms[om_conn_u64(g, room, OM_DIR_UP)].claimed,
+        .SimpleTop => {
+            !om_opening(g, room, OM_DIR_WEST)
+                && !om_opening(g, room, OM_DIR_EAST)
+                && !om_opening(g, room, OM_DIR_NORTH)
+                && !om_opening(g, room, OM_DIR_SOUTH)
+                && !om_opening(g, room, OM_DIR_UP)
+        },
+        .Simple => true,
+    }
+}
+
+priv fn om_fitter_create(
+    fitter: OmFitter,
+    mut g: OmRoomGraph,
+    dir: Direction,
+    room: u64,
+    mut rng: xb_rng.WorldgenRandom,
+) -> OmChildPiece {
+    match fitter {
+        .DoubleXY => {
+            let east = om_conn_u64(g, room, OM_DIR_EAST)
+            let up = om_conn_u64(g, room, OM_DIR_UP)
+            let east_up = om_conn_u64(g, east, OM_DIR_UP)
+            g.rooms[room].claimed = true
+            g.rooms[east].claimed = true
+            g.rooms[up].claimed = true
+            g.rooms[east_up].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.DoubleXY,
+                state: om_room_state(dir, g.rooms[room].index, 2, 2, 1),
+                room,
+                main_design: 0,
+            }
+        },
+        .DoubleYZ => {
+            let north = om_conn_u64(g, room, OM_DIR_NORTH)
+            let up = om_conn_u64(g, room, OM_DIR_UP)
+            let north_up = om_conn_u64(g, north, OM_DIR_UP)
+            g.rooms[room].claimed = true
+            g.rooms[north].claimed = true
+            g.rooms[up].claimed = true
+            g.rooms[north_up].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.DoubleYZ,
+                state: om_room_state(dir, g.rooms[room].index, 1, 2, 2),
+                room,
+                main_design: 0,
+            }
+        },
+        .DoubleZ => {
+            let source = room
+            if !om_opening(g, room, OM_DIR_NORTH)
+                || g.rooms[om_conn_u64(g, room, OM_DIR_NORTH)].claimed
+            {
+                source = om_conn_u64(g, room, OM_DIR_SOUTH)
+            }
+            let north = om_conn_u64(g, source, OM_DIR_NORTH)
+            g.rooms[source].claimed = true
+            g.rooms[north].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.DoubleZ,
+                state: om_room_state(dir, g.rooms[source].index, 1, 1, 2),
+                room: source,
+                main_design: 0,
+            }
+        },
+        .DoubleX => {
+            let east = om_conn_u64(g, room, OM_DIR_EAST)
+            g.rooms[room].claimed = true
+            g.rooms[east].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.DoubleX,
+                state: om_room_state(dir, g.rooms[room].index, 2, 1, 1),
+                room,
+                main_design: 0,
+            }
+        },
+        .DoubleY => {
+            let up = om_conn_u64(g, room, OM_DIR_UP)
+            g.rooms[room].claimed = true
+            g.rooms[up].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.DoubleY,
+                state: om_room_state(dir, g.rooms[room].index, 1, 2, 1),
+                room,
+                main_design: 0,
+            }
+        },
+        .SimpleTop => {
+            g.rooms[room].claimed = true
+            OmChildPiece {
+                kind: OmRoomKind.SimpleTop,
+                state: om_room_state(dir, g.rooms[room].index, 1, 1, 1),
+                room,
+                main_design: 0,
+            }
+        },
+        .Simple => {
+            g.rooms[room].claimed = true
+            let md = rng.next_int_bounded(3)
+            OmChildPiece {
+                kind: OmRoomKind.Simple,
+                state: om_room_state(dir, g.rooms[room].index, 1, 1, 1),
+                room,
+                main_design: md,
+            }
+        },
+    }
+}
+
+priv fn om_build_building(
+    mut rng: xb_rng.WorldgenRandom,
+    west: i32,
+    north: i32,
+    dir: Direction,
+) -> (OmPieceState, OmRoomGraph, Vec<OmChildPiece>) {
+    let state = OmPieceState {
+        bbox: om_make_bounding_box(west, 39, north, dir, 58, 23, 58),
+        orientation: dir,
+    }
+    let (g, order) = om_generate_room_graph(mut rng)
+    g.rooms[g.source].claimed = true
+    let children: Vec<OmChildPiece> = []
+    children.push(OmChildPiece {
+        kind: OmRoomKind.Entry,
+        state: om_room_state(dir, g.rooms[g.source].index, 1, 1, 1),
+        room: g.source,
+        main_design: 0,
+    })
+    children.push(OmChildPiece {
+        kind: OmRoomKind.Core,
+        state: om_room_state(dir, g.rooms[g.core].index, 2, 2, 2),
+        room: g.core,
+        main_design: 0,
+    })
+
+    let fitters: Vec<OmFitter> = [
+        OmFitter.DoubleXY,
+        OmFitter.DoubleYZ,
+        OmFitter.DoubleZ,
+        OmFitter.DoubleX,
+        OmFitter.DoubleY,
+        OmFitter.SimpleTop,
+        OmFitter.Simple,
+    ]
+    for oi in 0u64..order.len() {
+        let room = order[oi]
+        if !g.rooms[room].claimed && !om_room_is_special(g, room) {
+            for fi in 0u64..fitters.len() {
+                let f = fitters[fi]
+                if om_fitter_fits(f, g, room) {
+                    children.push(om_fitter_create(f, mut g, dir, room, mut rng))
+                    break
+                }
+            }
+        }
+    }
+
+    let (ox, oy, oz) = om_world_pos(state, 9, 0, 22)
+    for ci in 0u64..children.len() {
+        children[ci].state.bbox = children[ci].state.bbox.moved(ox, oy, oz)
+    }
+
+    let (lx0, ly0, lz0) = om_world_pos(state, 1, 1, 1)
+    let (lx1, ly1, lz1) = om_world_pos(state, 23, 8, 21)
+    let left_wing = BoundingBox.from_corners(lx0, ly0, lz0, lx1, ly1, lz1)
+
+    let (rx0, ry0, rz0) = om_world_pos(state, 34, 1, 1)
+    let (rx1, ry1, rz1) = om_world_pos(state, 56, 8, 21)
+    let right_wing = BoundingBox.from_corners(rx0, ry0, rz0, rx1, ry1, rz1)
+
+    let (px0, py0, pz0) = om_world_pos(state, 22, 13, 22)
+    let (px1, py1, pz1) = om_world_pos(state, 35, 17, 35)
+    let penthouse = BoundingBox.from_corners(px0, py0, pz0, px1, py1, pz1)
+
+    let wing_random = rng.next_int()
+    children.push(OmChildPiece {
+        kind: OmRoomKind.Wing,
+        state: OmPieceState { bbox: left_wing, orientation: dir },
+        room: 0u64,
+        main_design: wing_random & 1,
+    })
+    wing_random = om_wrapping_add_i32(wing_random, 1)
+    children.push(OmChildPiece {
+        kind: OmRoomKind.Wing,
+        state: OmPieceState { bbox: right_wing, orientation: dir },
+        room: 0u64,
+        main_design: wing_random & 1,
+    })
+    children.push(OmChildPiece {
+        kind: OmRoomKind.Penthouse,
+        state: OmPieceState { bbox: penthouse, orientation: dir },
+        room: 0u64,
+        main_design: 0,
+    })
+
+    (state, move g, move children)
+}
+
+// ---------------------------------------------------------------------------
+// Room interior generators
+// ---------------------------------------------------------------------------
+
+priv fn om_place_entry_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    let room = child.room
+    om_fill_box(mut chunk, canvas, st, 0, 3, 0, 2, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 3, 0, 7, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 2, 0, 1, 2, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 2, 0, 7, 2, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 1, 0, 0, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 1, 0, 7, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 1, 7, 7, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 0, 2, 3, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 0, 6, 3, 0, pal.light)
+    if om_opening(g, room, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 7, 4, 2, 7)
+    }
+    if om_opening(g, room, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 1, 2, 4)
+    }
+    if om_opening(g, room, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 6, 1, 3, 7, 2, 4)
+    }
+}
+
+priv fn om_place_core_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    child: OmChildPiece,
+) {
+    let st = child.state
+    om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 8, 0, 14, 8, 14, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 0, 7, 0, 0, 7, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 15, 7, 0, 15, 7, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 7, 0, 15, 7, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 7, 15, 14, 7, 15, pal.light)
+
+    for yx in 1i32..=6i32 {
+        let bs = if yx == 2 || yx == 6 { pal.gray } else { pal.light }
+        let x: i32 = 0
+        while x <= 15 {
+            om_fill_box(mut chunk, canvas, st, x, yx, 0, x, yx, 1, bs)
+            om_fill_box(mut chunk, canvas, st, x, yx, 6, x, yx, 9, bs)
+            om_fill_box(mut chunk, canvas, st, x, yx, 14, x, yx, 15, bs)
+            x += 15
+        }
+        om_fill_box(mut chunk, canvas, st, 1, yx, 0, 1, yx, 0, bs)
+        om_fill_box(mut chunk, canvas, st, 6, yx, 0, 9, yx, 0, bs)
+        om_fill_box(mut chunk, canvas, st, 14, yx, 0, 14, yx, 0, bs)
+        om_fill_box(mut chunk, canvas, st, 1, yx, 15, 14, yx, 15, bs)
+    }
+
+    om_fill_box(mut chunk, canvas, st, 6, 3, 6, 9, 6, 9, pal.black)
+    om_fill_box(mut chunk, canvas, st, 7, 4, 7, 8, 5, 8, pal.gold_block)
+
+    let lamp_y: i32 = 3
+    while lamp_y <= 6 {
+        let lamp_x: i32 = 6
+        while lamp_x <= 9 {
+            om_place_local(mut chunk, canvas, st, pal.lamp, lamp_x, lamp_y, 6)
+            om_place_local(mut chunk, canvas, st, pal.lamp, lamp_x, lamp_y, 9)
+            lamp_x += 3
+        }
+        lamp_y += 3
+    }
+
+    om_fill_box(mut chunk, canvas, st, 5, 1, 6, 5, 2, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 9, 5, 2, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 1, 6, 10, 2, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 1, 9, 10, 2, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 1, 5, 6, 2, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 1, 5, 9, 2, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 1, 10, 6, 2, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 1, 10, 9, 2, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 2, 5, 5, 6, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 2, 10, 5, 6, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 2, 5, 10, 6, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 2, 10, 10, 6, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 7, 1, 5, 7, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 7, 1, 10, 7, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 7, 9, 5, 7, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 7, 9, 10, 7, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 7, 5, 6, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 7, 10, 6, 7, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 7, 5, 14, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 7, 10, 14, 7, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 1, 2, 2, 1, 3, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 2, 3, 1, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 13, 1, 2, 13, 1, 3, pal.light)
+    om_fill_box(mut chunk, canvas, st, 12, 1, 2, 12, 1, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 1, 12, 2, 1, 13, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 13, 3, 1, 13, pal.light)
+    om_fill_box(mut chunk, canvas, st, 13, 1, 12, 13, 1, 13, pal.light)
+    om_fill_box(mut chunk, canvas, st, 12, 1, 13, 12, 1, 13, pal.light)
+}
+
+priv fn om_place_double_x_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    let west = child.room
+    let east = om_conn_u64(g, west, OM_DIR_EAST)
+    if g.rooms[west].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 8, 0, om_opening(g, east, OM_DIR_DOWN))
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, west, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, west, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 4, 1, 7, 4, 6, pal.gray)
+    }
+    if !om_has_conn(g, east, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 8, 4, 1, 14, 4, 6, pal.gray)
+    }
+    om_fill_box(mut chunk, canvas, st, 0, 3, 0, 0, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 15, 3, 0, 15, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 0, 15, 3, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 7, 14, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 2, 0, 0, 2, 7, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 15, 2, 0, 15, 2, 7, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 0, 15, 2, 0, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 7, 14, 2, 7, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 0, 1, 0, 0, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 15, 1, 0, 15, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 0, 15, 1, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 7, 14, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 0, 10, 1, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 2, 0, 9, 2, 3, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 5, 3, 0, 10, 3, 4, pal.light)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 6, 2, 3)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 9, 2, 3)
+    if om_opening(g, west, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+    }
+    if om_opening(g, west, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 7, 4, 2, 7)
+    }
+    if om_opening(g, west, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 0, 2, 4)
+    }
+    if om_opening(g, east, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 1, 0, 12, 2, 0)
+    }
+    if om_opening(g, east, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 1, 7, 12, 2, 7)
+    }
+    if om_opening(g, east, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 15, 1, 3, 15, 2, 4)
+    }
+}
+
+priv fn om_place_double_xy_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    let west = child.room
+    let east = om_conn_u64(g, west, OM_DIR_EAST)
+    let west_up = om_conn_u64(g, west, OM_DIR_UP)
+    let east_up = om_conn_u64(g, east, OM_DIR_UP)
+    if g.rooms[west].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 8, 0, om_opening(g, east, OM_DIR_DOWN))
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, west, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, west_up, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 8, 1, 7, 8, 6, pal.gray)
+    }
+    if !om_has_conn(g, east_up, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 8, 8, 1, 14, 8, 6, pal.gray)
+    }
+    for y in 1i32..=7i32 {
+        let bs = if y == 2 || y == 6 { pal.gray } else { pal.light }
+        om_fill_box(mut chunk, canvas, st, 0, y, 0, 0, y, 7, bs)
+        om_fill_box(mut chunk, canvas, st, 15, y, 0, 15, y, 7, bs)
+        om_fill_box(mut chunk, canvas, st, 1, y, 0, 15, y, 0, bs)
+        om_fill_box(mut chunk, canvas, st, 1, y, 7, 14, y, 7, bs)
+    }
+    om_fill_box(mut chunk, canvas, st, 2, 1, 3, 2, 7, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 2, 4, 7, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 5, 4, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 13, 1, 3, 13, 7, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 11, 1, 2, 12, 7, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 11, 1, 5, 12, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 3, 5, 3, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 1, 3, 10, 3, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 7, 2, 10, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 5, 2, 5, 7, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 5, 2, 10, 7, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 5, 5, 5, 7, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 10, 5, 5, 10, 7, 5, pal.light)
+    om_place_local(mut chunk, canvas, st, pal.light, 6, 6, 2)
+    om_place_local(mut chunk, canvas, st, pal.light, 9, 6, 2)
+    om_place_local(mut chunk, canvas, st, pal.light, 6, 6, 5)
+    om_place_local(mut chunk, canvas, st, pal.light, 9, 6, 5)
+    om_fill_box(mut chunk, canvas, st, 5, 4, 3, 6, 4, 4, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 4, 3, 10, 4, 4, pal.light)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 5, 4, 2)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 5, 4, 5)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 10, 4, 2)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 10, 4, 5)
+    if om_opening(g, west, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+    }
+    if om_opening(g, west, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 7, 4, 2, 7)
+    }
+    if om_opening(g, west, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 0, 2, 4)
+    }
+    if om_opening(g, east, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 1, 0, 12, 2, 0)
+    }
+    if om_opening(g, east, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 1, 7, 12, 2, 7)
+    }
+    if om_opening(g, east, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 15, 1, 3, 15, 2, 4)
+    }
+    if om_opening(g, west_up, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 5, 0, 4, 6, 0)
+    }
+    if om_opening(g, west_up, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 5, 7, 4, 6, 7)
+    }
+    if om_opening(g, west_up, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 5, 3, 0, 6, 4)
+    }
+    if om_opening(g, east_up, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 5, 0, 12, 6, 0)
+    }
+    if om_opening(g, east_up, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 11, 5, 7, 12, 6, 7)
+    }
+    if om_opening(g, east_up, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 15, 5, 3, 15, 6, 4)
+    }
+}
+
+priv fn om_place_double_y_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+) {
+    let st = child.state
+    let room = child.room
+    if g.rooms[room].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, room, OM_DIR_DOWN))
+    }
+    let above = om_conn_u64(g, room, OM_DIR_UP)
+    if !om_has_conn(g, above, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 8, 1, 6, 8, 6, pal.gray)
+    }
+    om_fill_box(mut chunk, canvas, st, 0, 4, 0, 0, 4, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 4, 0, 7, 4, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 4, 0, 6, 4, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 4, 7, 6, 4, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 4, 1, 2, 4, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 4, 2, 1, 4, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 4, 1, 5, 4, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 4, 2, 6, 4, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 4, 5, 2, 4, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 4, 5, 1, 4, 5, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 4, 5, 5, 4, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 4, 5, 6, 4, 5, pal.light)
+
+    let definition = room
+    for yi in 0i32..2i32 {
+        let y: i32 = if yi == 0 { 1 } else { 5 }
+        if om_opening(g, definition, OM_DIR_SOUTH) {
+            om_fill_box(mut chunk, canvas, st, 2, y, 0, 2, y + 2, 0, pal.light)
+            om_fill_box(mut chunk, canvas, st, 5, y, 0, 5, y + 2, 0, pal.light)
+            om_fill_box(mut chunk, canvas, st, 3, y + 2, 0, 4, y + 2, 0, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 0, y, 0, 7, y + 2, 0, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, y + 1, 0, 7, y + 1, 0, pal.gray)
+        }
+        if om_opening(g, definition, OM_DIR_NORTH) {
+            om_fill_box(mut chunk, canvas, st, 2, y, 7, 2, y + 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 5, y, 7, 5, y + 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 3, y + 2, 7, 4, y + 2, 7, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 0, y, 7, 7, y + 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, y + 1, 7, 7, y + 1, 7, pal.gray)
+        }
+        if om_opening(g, definition, OM_DIR_WEST) {
+            om_fill_box(mut chunk, canvas, st, 0, y, 2, 0, y + 2, 2, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, y, 5, 0, y + 2, 5, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, y + 2, 3, 0, y + 2, 4, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 0, y, 0, 0, y + 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, y + 1, 0, 0, y + 1, 7, pal.gray)
+        }
+        if om_opening(g, definition, OM_DIR_EAST) {
+            om_fill_box(mut chunk, canvas, st, 7, y, 2, 7, y + 2, 2, pal.light)
+            om_fill_box(mut chunk, canvas, st, 7, y, 5, 7, y + 2, 5, pal.light)
+            om_fill_box(mut chunk, canvas, st, 7, y + 2, 3, 7, y + 2, 4, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 7, y, 0, 7, y + 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 7, y + 1, 0, 7, y + 1, 7, pal.gray)
+        }
+        definition = above
+    }
+}
+
+priv fn om_place_double_yz_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    let south = child.room
+    let north = om_conn_u64(g, south, OM_DIR_NORTH)
+    let north_up = om_conn_u64(g, north, OM_DIR_UP)
+    let south_up = om_conn_u64(g, south, OM_DIR_UP)
+    if g.rooms[south].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 8, om_opening(g, north, OM_DIR_DOWN))
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, south, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, south_up, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 8, 1, 6, 8, 7, pal.gray)
+    }
+    if !om_has_conn(g, north_up, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 8, 8, 6, 8, 14, pal.gray)
+    }
+    for y in 1i32..=7i32 {
+        let bs = if y == 2 || y == 6 { pal.gray } else { pal.light }
+        om_fill_box(mut chunk, canvas, st, 0, y, 0, 0, y, 15, bs)
+        om_fill_box(mut chunk, canvas, st, 7, y, 0, 7, y, 15, bs)
+        om_fill_box(mut chunk, canvas, st, 1, y, 0, 6, y, 0, bs)
+        om_fill_box(mut chunk, canvas, st, 1, y, 15, 6, y, 15, bs)
+    }
+    for y in 1i32..=7i32 {
+        let bs = if y == 2 || y == 6 { pal.lamp } else { pal.black }
+        om_fill_box(mut chunk, canvas, st, 3, y, 7, 4, y, 8, bs)
+    }
+    if om_opening(g, south, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+    }
+    if om_opening(g, south, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 1, 3, 7, 2, 4)
+    }
+    if om_opening(g, south, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 0, 2, 4)
+    }
+    if om_opening(g, north, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 15, 4, 2, 15)
+    }
+    if om_opening(g, north, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 11, 0, 2, 12)
+    }
+    if om_opening(g, north, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 1, 11, 7, 2, 12)
+    }
+    if om_opening(g, south_up, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 5, 0, 4, 6, 0)
+    }
+    if om_opening(g, south_up, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 5, 3, 7, 6, 4)
+        om_fill_box(mut chunk, canvas, st, 5, 4, 2, 6, 4, 5, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 2, 6, 3, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 5, 6, 3, 5, pal.light)
+    }
+    if om_opening(g, south_up, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 5, 3, 0, 6, 4)
+        om_fill_box(mut chunk, canvas, st, 1, 4, 2, 2, 4, 5, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 2, 1, 3, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 5, 1, 3, 5, pal.light)
+    }
+    if om_opening(g, north_up, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 5, 15, 4, 6, 15)
+    }
+    if om_opening(g, north_up, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 5, 11, 0, 6, 12)
+        om_fill_box(mut chunk, canvas, st, 1, 4, 10, 2, 4, 13, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 10, 1, 3, 10, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 13, 1, 3, 13, pal.light)
+    }
+    if om_opening(g, north_up, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 5, 11, 7, 6, 12)
+        om_fill_box(mut chunk, canvas, st, 5, 4, 10, 6, 4, 13, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 10, 6, 3, 10, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 13, 6, 3, 13, pal.light)
+    }
+}
+
+priv fn om_place_double_z_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    let south = child.room
+    let north = om_conn_u64(g, south, OM_DIR_NORTH)
+    if g.rooms[south].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 8, om_opening(g, north, OM_DIR_DOWN))
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, south, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, south, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 4, 1, 6, 4, 7, pal.gray)
+    }
+    if !om_has_conn(g, north, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 4, 8, 6, 4, 14, pal.gray)
+    }
+    om_fill_box(mut chunk, canvas, st, 0, 3, 0, 0, 3, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 3, 0, 7, 3, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 0, 7, 3, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 15, 6, 3, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 2, 0, 0, 2, 15, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 7, 2, 0, 7, 2, 15, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 0, 7, 2, 0, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 15, 6, 2, 15, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 0, 1, 0, 0, 1, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 1, 0, 7, 1, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 0, 7, 1, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 15, 6, 1, 15, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 1, 1, 1, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 1, 1, 6, 1, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 1, 1, 3, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 3, 1, 6, 3, 2, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 13, 1, 1, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 1, 13, 6, 1, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 13, 1, 3, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, 3, 13, 6, 3, 14, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 1, 6, 2, 3, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 6, 5, 3, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 1, 9, 2, 3, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 1, 9, 5, 3, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 2, 6, 4, 2, 6, pal.light)
+    om_fill_box(mut chunk, canvas, st, 3, 2, 9, 4, 2, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 2, 2, 7, 2, 2, 8, pal.light)
+    om_fill_box(mut chunk, canvas, st, 5, 2, 7, 5, 2, 8, pal.light)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 2, 2, 5)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 5, 2, 5)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 2, 2, 10)
+    om_place_local(mut chunk, canvas, st, pal.lamp, 5, 2, 10)
+    om_place_local(mut chunk, canvas, st, pal.light, 2, 3, 5)
+    om_place_local(mut chunk, canvas, st, pal.light, 5, 3, 5)
+    om_place_local(mut chunk, canvas, st, pal.light, 2, 3, 10)
+    om_place_local(mut chunk, canvas, st, pal.light, 5, 3, 10)
+    if om_opening(g, south, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+    }
+    if om_opening(g, south, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 1, 3, 7, 2, 4)
+    }
+    if om_opening(g, south, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 0, 2, 4)
+    }
+    if om_opening(g, north, OM_DIR_NORTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 15, 4, 2, 15)
+    }
+    if om_opening(g, north, OM_DIR_WEST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 11, 0, 2, 12)
+    }
+    if om_opening(g, north, OM_DIR_EAST) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 1, 11, 7, 2, 12)
+    }
+}
+
+priv fn om_place_simple_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let st = child.state
+    let room = child.room
+    if g.rooms[room].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, room, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, room, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 4, 1, 6, 4, 6, pal.gray)
+    }
+    // Preserve Vanilla short-circuit order: next_bool() is drawn only when main_design != 0.
+    let center_pillar = child.main_design != 0
+        && rng.next_bool()
+        && !om_opening(g, room, OM_DIR_DOWN)
+        && !om_opening(g, room, OM_DIR_UP)
+        && om_count_openings(g, room) > 1
+    if child.main_design == 0 {
+        om_fill_box(mut chunk, canvas, st, 0, 1, 0, 2, 1, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 3, 0, 2, 3, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 2, 0, 0, 2, 2, pal.gray)
+        om_fill_box(mut chunk, canvas, st, 1, 2, 0, 2, 2, 0, pal.gray)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 1, 2, 1)
+        om_fill_box(mut chunk, canvas, st, 5, 1, 0, 7, 1, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 5, 3, 0, 7, 3, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 2, 0, 7, 2, 2, pal.gray)
+        om_fill_box(mut chunk, canvas, st, 5, 2, 0, 6, 2, 0, pal.gray)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 6, 2, 1)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 5, 2, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 3, 5, 2, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 2, 5, 0, 2, 7, pal.gray)
+        om_fill_box(mut chunk, canvas, st, 1, 2, 7, 2, 2, 7, pal.gray)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 1, 2, 6)
+        om_fill_box(mut chunk, canvas, st, 5, 1, 5, 7, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 5, 3, 5, 7, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 2, 5, 7, 2, 7, pal.gray)
+        om_fill_box(mut chunk, canvas, st, 5, 2, 7, 6, 2, 7, pal.gray)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 6, 2, 6)
+        if om_opening(g, room, OM_DIR_SOUTH) {
+            om_fill_box(mut chunk, canvas, st, 3, 3, 0, 4, 3, 0, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 3, 3, 0, 4, 3, 1, pal.light)
+            om_fill_box(mut chunk, canvas, st, 3, 2, 0, 4, 2, 0, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 3, 1, 0, 4, 1, 1, pal.light)
+        }
+        if om_opening(g, room, OM_DIR_NORTH) {
+            om_fill_box(mut chunk, canvas, st, 3, 3, 7, 4, 3, 7, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 3, 3, 6, 4, 3, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 3, 2, 7, 4, 2, 7, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 3, 1, 6, 4, 1, 7, pal.light)
+        }
+        if om_opening(g, room, OM_DIR_WEST) {
+            om_fill_box(mut chunk, canvas, st, 0, 3, 3, 0, 3, 4, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 0, 3, 3, 1, 3, 4, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, 2, 3, 0, 2, 4, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 0, 1, 3, 1, 1, 4, pal.light)
+        }
+        if om_opening(g, room, OM_DIR_EAST) {
+            om_fill_box(mut chunk, canvas, st, 7, 3, 3, 7, 3, 4, pal.light)
+        } else {
+            om_fill_box(mut chunk, canvas, st, 6, 3, 3, 7, 3, 4, pal.light)
+            om_fill_box(mut chunk, canvas, st, 7, 2, 3, 7, 2, 4, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 6, 1, 3, 7, 1, 4, pal.light)
+        }
+    } else if child.main_design == 1 {
+        om_fill_box(mut chunk, canvas, st, 2, 1, 2, 2, 3, 2, pal.light)
+        om_fill_box(mut chunk, canvas, st, 2, 1, 5, 2, 3, 5, pal.light)
+        om_fill_box(mut chunk, canvas, st, 5, 1, 5, 5, 3, 5, pal.light)
+        om_fill_box(mut chunk, canvas, st, 5, 1, 2, 5, 3, 2, pal.light)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 2, 2, 2)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 2, 2, 5)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 5, 2, 5)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 5, 2, 2)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 0, 1, 3, 0, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 1, 0, 3, 1, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 7, 1, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 6, 0, 3, 6, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 7, 7, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 6, 7, 3, 6, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 1, 0, 7, 3, 0, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 1, 7, 3, 1, pal.light)
+        om_place_local(mut chunk, canvas, st, pal.gray, 1, 2, 0)
+        om_place_local(mut chunk, canvas, st, pal.gray, 0, 2, 1)
+        om_place_local(mut chunk, canvas, st, pal.gray, 1, 2, 7)
+        om_place_local(mut chunk, canvas, st, pal.gray, 0, 2, 6)
+        om_place_local(mut chunk, canvas, st, pal.gray, 6, 2, 7)
+        om_place_local(mut chunk, canvas, st, pal.gray, 7, 2, 6)
+        om_place_local(mut chunk, canvas, st, pal.gray, 6, 2, 0)
+        om_place_local(mut chunk, canvas, st, pal.gray, 7, 2, 1)
+        if !om_opening(g, room, OM_DIR_SOUTH) {
+            om_fill_box(mut chunk, canvas, st, 1, 3, 0, 6, 3, 0, pal.light)
+            om_fill_box(mut chunk, canvas, st, 1, 2, 0, 6, 2, 0, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 1, 1, 0, 6, 1, 0, pal.light)
+        }
+        if !om_opening(g, room, OM_DIR_NORTH) {
+            om_fill_box(mut chunk, canvas, st, 1, 3, 7, 6, 3, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, 1, 2, 7, 6, 2, 7, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 1, 1, 7, 6, 1, 7, pal.light)
+        }
+        if !om_opening(g, room, OM_DIR_WEST) {
+            om_fill_box(mut chunk, canvas, st, 0, 3, 1, 0, 3, 6, pal.light)
+            om_fill_box(mut chunk, canvas, st, 0, 2, 1, 0, 2, 6, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 0, 1, 1, 0, 1, 6, pal.light)
+        }
+        if !om_opening(g, room, OM_DIR_EAST) {
+            om_fill_box(mut chunk, canvas, st, 7, 3, 1, 7, 3, 6, pal.light)
+            om_fill_box(mut chunk, canvas, st, 7, 2, 1, 7, 2, 6, pal.gray)
+            om_fill_box(mut chunk, canvas, st, 7, 1, 1, 7, 1, 6, pal.light)
+        }
+    } else if child.main_design == 2 {
+        om_fill_box(mut chunk, canvas, st, 0, 1, 0, 0, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 0, 7, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 0, 6, 1, 0, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 1, 7, 6, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 2, 0, 0, 2, 7, pal.black)
+        om_fill_box(mut chunk, canvas, st, 7, 2, 0, 7, 2, 7, pal.black)
+        om_fill_box(mut chunk, canvas, st, 1, 2, 0, 6, 2, 0, pal.black)
+        om_fill_box(mut chunk, canvas, st, 1, 2, 7, 6, 2, 7, pal.black)
+        om_fill_box(mut chunk, canvas, st, 0, 3, 0, 0, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 3, 0, 7, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 3, 0, 6, 3, 0, pal.light)
+        om_fill_box(mut chunk, canvas, st, 1, 3, 7, 6, 3, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 0, 1, 3, 0, 2, 4, pal.black)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 3, 7, 2, 4, pal.black)
+        om_fill_box(mut chunk, canvas, st, 3, 1, 0, 4, 2, 0, pal.black)
+        om_fill_box(mut chunk, canvas, st, 3, 1, 7, 4, 2, 7, pal.black)
+        if om_opening(g, room, OM_DIR_SOUTH) {
+            om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+        }
+        if om_opening(g, room, OM_DIR_NORTH) {
+            om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 7, 4, 2, 7)
+        }
+        if om_opening(g, room, OM_DIR_WEST) {
+            om_water_box(mut chunk, canvas, pal, st, sea_level, 0, 1, 3, 0, 2, 4)
+        }
+        if om_opening(g, room, OM_DIR_EAST) {
+            om_water_box(mut chunk, canvas, pal, st, sea_level, 7, 1, 3, 7, 2, 4)
+        }
+    }
+    if center_pillar {
+        om_fill_box(mut chunk, canvas, st, 3, 1, 3, 4, 1, 4, pal.light)
+        om_fill_box(mut chunk, canvas, st, 3, 2, 3, 4, 2, 4, pal.gray)
+        om_fill_box(mut chunk, canvas, st, 3, 3, 3, 4, 3, 4, pal.light)
+    }
+}
+
+priv fn om_place_simple_top_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    g: OmRoomGraph,
+    child: OmChildPiece,
+    sea_level: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let st = child.state
+    let room = child.room
+    if g.rooms[room].index / 25 > 0 {
+        om_generate_default_floor(mut chunk, canvas, pal, st, 0, 0, om_opening(g, room, OM_DIR_DOWN))
+    }
+    if !om_has_conn(g, room, OM_DIR_UP) {
+        om_generate_box_on_fill_only(mut chunk, canvas, pal, st, 1, 4, 1, 6, 4, 6, pal.gray)
+    }
+    for x in 1i32..=6i32 {
+        for z in 1i32..=6i32 {
+            if rng.next_int_bounded(3) != 0 {
+                let y0: i32 = 2 + if rng.next_int_bounded(4) == 0 { 0 } else { 1 }
+                om_fill_box(mut chunk, canvas, st, x, y0, z, x, 3, z, pal.wet_sponge)
+            }
+        }
+    }
+    om_fill_box(mut chunk, canvas, st, 0, 1, 0, 0, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 1, 0, 7, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 0, 6, 1, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 1, 7, 6, 1, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 2, 0, 0, 2, 7, pal.black)
+    om_fill_box(mut chunk, canvas, st, 7, 2, 0, 7, 2, 7, pal.black)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 0, 6, 2, 0, pal.black)
+    om_fill_box(mut chunk, canvas, st, 1, 2, 7, 6, 2, 7, pal.black)
+    om_fill_box(mut chunk, canvas, st, 0, 3, 0, 0, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 7, 3, 0, 7, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 0, 6, 3, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 3, 7, 6, 3, 7, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, 1, 3, 0, 2, 4, pal.black)
+    om_fill_box(mut chunk, canvas, st, 7, 1, 3, 7, 2, 4, pal.black)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 0, 4, 2, 0, pal.black)
+    om_fill_box(mut chunk, canvas, st, 3, 1, 7, 4, 2, 7, pal.black)
+    if om_opening(g, room, OM_DIR_SOUTH) {
+        om_water_box(mut chunk, canvas, pal, st, sea_level, 3, 1, 0, 4, 2, 0)
+    }
+}
+
+priv fn om_place_wing_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    child: OmChildPiece,
+) {
+    let st = child.state
+    if child.main_design == 0 {
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, st, 10 - i, 3 - i, 20 - i, 12 + i, 3 - i, 20, pal.light)
+        }
+        om_fill_box(mut chunk, canvas, st, 7, 0, 6, 15, 0, 16, pal.light)
+        om_fill_box(mut chunk, canvas, st, 6, 0, 6, 6, 3, 20, pal.light)
+        om_fill_box(mut chunk, canvas, st, 16, 0, 6, 16, 3, 20, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 7, 7, 1, 20, pal.light)
+        om_fill_box(mut chunk, canvas, st, 15, 1, 7, 15, 1, 20, pal.light)
+        om_fill_box(mut chunk, canvas, st, 7, 1, 6, 9, 3, 6, pal.light)
+        om_fill_box(mut chunk, canvas, st, 13, 1, 6, 15, 3, 6, pal.light)
+        om_fill_box(mut chunk, canvas, st, 8, 1, 7, 9, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 13, 1, 7, 14, 1, 7, pal.light)
+        om_fill_box(mut chunk, canvas, st, 9, 0, 5, 13, 0, 5, pal.light)
+        om_fill_box(mut chunk, canvas, st, 10, 0, 7, 12, 0, 7, pal.black)
+        om_fill_box(mut chunk, canvas, st, 8, 0, 10, 8, 0, 12, pal.black)
+        om_fill_box(mut chunk, canvas, st, 14, 0, 10, 14, 0, 12, pal.black)
+
+        let z: i32 = 18
+        while z >= 7 {
+            om_place_local(mut chunk, canvas, st, pal.lamp, 6, 3, z)
+            om_place_local(mut chunk, canvas, st, pal.lamp, 16, 3, z)
+            z -= 3
+        }
+        om_place_local(mut chunk, canvas, st, pal.lamp, 10, 0, 10)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 12, 0, 10)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 10, 0, 12)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 12, 0, 12)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 8, 3, 6)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 14, 3, 6)
+        om_place_local(mut chunk, canvas, st, pal.light, 4, 2, 4)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 4, 1, 4)
+        om_place_local(mut chunk, canvas, st, pal.light, 4, 0, 4)
+        om_place_local(mut chunk, canvas, st, pal.light, 18, 2, 4)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 18, 1, 4)
+        om_place_local(mut chunk, canvas, st, pal.light, 18, 0, 4)
+        om_place_local(mut chunk, canvas, st, pal.light, 4, 2, 18)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 4, 1, 18)
+        om_place_local(mut chunk, canvas, st, pal.light, 4, 0, 18)
+        om_place_local(mut chunk, canvas, st, pal.light, 18, 2, 18)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 18, 1, 18)
+        om_place_local(mut chunk, canvas, st, pal.light, 18, 0, 18)
+        om_place_local(mut chunk, canvas, st, pal.light, 9, 7, 20)
+        om_place_local(mut chunk, canvas, st, pal.light, 13, 7, 20)
+        om_fill_box(mut chunk, canvas, st, 6, 0, 21, 7, 4, 21, pal.light)
+        om_fill_box(mut chunk, canvas, st, 15, 0, 21, 16, 4, 21, pal.light)
+        om_spawn_elder(mut chunk, canvas, st, 11, 2, 16)
+    } else if child.main_design == 1 {
+        om_fill_box(mut chunk, canvas, st, 9, 3, 18, 13, 3, 20, pal.light)
+        om_fill_box(mut chunk, canvas, st, 9, 0, 18, 9, 2, 18, pal.light)
+        om_fill_box(mut chunk, canvas, st, 13, 0, 18, 13, 2, 18, pal.light)
+        let x: i32 = 9
+        for _ in 0i32..2i32 {
+            om_place_local(mut chunk, canvas, st, pal.light, x, 6, 20)
+            om_place_local(mut chunk, canvas, st, pal.lamp, x, 5, 20)
+            om_place_local(mut chunk, canvas, st, pal.light, x, 4, 20)
+            x = 13
+        }
+        om_fill_box(mut chunk, canvas, st, 7, 3, 7, 15, 3, 14, pal.light)
+        let pillar_x: i32 = 10
+        for _ in 0i32..2i32 {
+            om_fill_box(mut chunk, canvas, st, pillar_x, 0, 10, pillar_x, 6, 10, pal.light)
+            om_fill_box(mut chunk, canvas, st, pillar_x, 0, 12, pillar_x, 6, 12, pal.light)
+            om_place_local(mut chunk, canvas, st, pal.lamp, pillar_x, 0, 10)
+            om_place_local(mut chunk, canvas, st, pal.lamp, pillar_x, 0, 12)
+            om_place_local(mut chunk, canvas, st, pal.lamp, pillar_x, 4, 10)
+            om_place_local(mut chunk, canvas, st, pal.lamp, pillar_x, 4, 12)
+            pillar_x = 12
+        }
+        let side_x: i32 = 8
+        for _ in 0i32..2i32 {
+            om_fill_box(mut chunk, canvas, st, side_x, 0, 7, side_x, 2, 7, pal.light)
+            om_fill_box(mut chunk, canvas, st, side_x, 0, 14, side_x, 2, 14, pal.light)
+            side_x = 14
+        }
+        om_fill_box(mut chunk, canvas, st, 8, 3, 8, 8, 3, 13, pal.black)
+        om_fill_box(mut chunk, canvas, st, 14, 3, 8, 14, 3, 13, pal.black)
+        om_spawn_elder(mut chunk, canvas, st, 11, 5, 13)
+    }
+}
+
+priv fn om_place_penthouse(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    child: OmChildPiece,
+    sea_level: i32,
+) {
+    let st = child.state
+    om_fill_box(mut chunk, canvas, st, 2, -1, 2, 11, -1, 11, pal.light)
+    om_fill_box(mut chunk, canvas, st, 0, -1, 0, 1, -1, 11, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 12, -1, 0, 13, -1, 11, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 2, -1, 0, 11, -1, 1, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 2, -1, 12, 11, -1, 13, pal.gray)
+    om_fill_box(mut chunk, canvas, st, 0, 0, 0, 0, 0, 13, pal.light)
+    om_fill_box(mut chunk, canvas, st, 13, 0, 0, 13, 0, 13, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 0, 0, 12, 0, 0, pal.light)
+    om_fill_box(mut chunk, canvas, st, 1, 0, 13, 12, 0, 13, pal.light)
+    let i: i32 = 2
+    while i <= 11 {
+        om_place_local(mut chunk, canvas, st, pal.lamp, 0, 0, i)
+        om_place_local(mut chunk, canvas, st, pal.lamp, 13, 0, i)
+        om_place_local(mut chunk, canvas, st, pal.lamp, i, 0, 0)
+        i += 3
+    }
+    om_fill_box(mut chunk, canvas, st, 2, 0, 3, 4, 0, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 9, 0, 3, 11, 0, 9, pal.light)
+    om_fill_box(mut chunk, canvas, st, 4, 0, 9, 9, 0, 11, pal.light)
+    om_place_local(mut chunk, canvas, st, pal.light, 5, 0, 8)
+    om_place_local(mut chunk, canvas, st, pal.light, 8, 0, 8)
+    om_place_local(mut chunk, canvas, st, pal.light, 10, 0, 10)
+    om_place_local(mut chunk, canvas, st, pal.light, 3, 0, 10)
+    om_fill_box(mut chunk, canvas, st, 3, 0, 3, 3, 0, 7, pal.black)
+    om_fill_box(mut chunk, canvas, st, 10, 0, 3, 10, 0, 7, pal.black)
+    om_fill_box(mut chunk, canvas, st, 6, 0, 10, 7, 0, 10, pal.black)
+    let x: i32 = 3
+    for _ in 0i32..2i32 {
+        let z: i32 = 2
+        while z <= 8 {
+            om_fill_box(mut chunk, canvas, st, x, 0, z, x, 2, z, pal.light)
+            z += 3
+        }
+        x = 10
+    }
+    om_fill_box(mut chunk, canvas, st, 5, 0, 10, 5, 2, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 8, 0, 10, 8, 2, 10, pal.light)
+    om_fill_box(mut chunk, canvas, st, 6, -1, 7, 7, -1, 8, pal.black)
+    om_water_box(mut chunk, canvas, pal, st, sea_level, 6, -1, 3, 7, -1, 4)
+    om_spawn_elder(mut chunk, canvas, st, 6, 1, 6)
+}
+
+// ---------------------------------------------------------------------------
+// Exterior shell builders (`MonumentBuilding`)
+// ---------------------------------------------------------------------------
+
+priv fn om_generate_wing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+    is_flipped: bool,
+    xoff: i32,
+) {
+    // Matches Vanilla chunkIntersects(xoff, 0, xoff + 23, 20) bounds.
+    if !om_chunk_intersects(state, chunk_bb, xoff, 0, xoff + 23, 20) {
+        return
+    }
+    om_fill_box(mut chunk, canvas, state, xoff, 0, 0, xoff + 24, 0, 20, pal.gray)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, xoff, 1, 0, xoff + 24, 10, 20)
+    for i in 0i32..4i32 {
+        om_fill_box(mut chunk, canvas, state, xoff + i, i + 1, i, xoff + i, i + 1, 20, pal.light)
+        om_fill_box(mut chunk, canvas, state, xoff + i + 7, i + 5, i + 7, xoff + i + 7, i + 5, 20, pal.light)
+        om_fill_box(mut chunk, canvas, state, xoff + 17 - i, i + 5, i + 7, xoff + 17 - i, i + 5, 20, pal.light)
+        om_fill_box(mut chunk, canvas, state, xoff + 24 - i, i + 1, i, xoff + 24 - i, i + 1, 20, pal.light)
+        om_fill_box(mut chunk, canvas, state, xoff + i + 1, i + 1, i, xoff + 23 - i, i + 1, i, pal.light)
+        om_fill_box(mut chunk, canvas, state, xoff + i + 8, i + 5, i + 7, xoff + 16 - i, i + 5, i + 7, pal.light)
+    }
+    om_fill_box(mut chunk, canvas, state, xoff + 4, 4, 4, xoff + 6, 4, 20, pal.gray)
+    om_fill_box(mut chunk, canvas, state, xoff + 7, 4, 4, xoff + 17, 4, 6, pal.gray)
+    om_fill_box(mut chunk, canvas, state, xoff + 18, 4, 4, xoff + 20, 4, 20, pal.gray)
+    om_fill_box(mut chunk, canvas, state, xoff + 11, 8, 11, xoff + 13, 8, 20, pal.gray)
+    om_place_local(mut chunk, canvas, state, pal.light, xoff + 12, 9, 12)
+    om_place_local(mut chunk, canvas, state, pal.light, xoff + 12, 9, 15)
+    om_place_local(mut chunk, canvas, state, pal.light, xoff + 12, 9, 18)
+    let left_pos = xoff + if is_flipped { 19 } else { 5 }
+    let right_pos = xoff + if is_flipped { 5 } else { 19 }
+    let z1: i32 = 20
+    while z1 >= 5 {
+        om_place_local(mut chunk, canvas, state, pal.light, left_pos, 5, z1)
+        z1 -= 3
+    }
+    let z2: i32 = 19
+    while z2 >= 7 {
+        om_place_local(mut chunk, canvas, state, pal.light, right_pos, 5, z2)
+        z2 -= 3
+    }
+    for i in 0i32..4i32 {
+        let pos = if is_flipped {
+            xoff + 24 - (17 - i * 3)
+        } else {
+            xoff + 17 - i * 3
+        }
+        om_place_local(mut chunk, canvas, state, pal.light, pos, 5, 5)
+    }
+    om_place_local(mut chunk, canvas, state, pal.light, right_pos, 5, 5)
+    om_fill_box(mut chunk, canvas, state, xoff + 11, 1, 12, xoff + 13, 7, 12, pal.gray)
+    om_fill_box(mut chunk, canvas, state, xoff + 12, 1, 11, xoff + 12, 7, 13, pal.gray)
+}
+
+priv fn om_generate_entrance_archs(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if !om_chunk_intersects(state, chunk_bb, 22, 5, 35, 17) {
+        return
+    }
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 25, 0, 0, 32, 8, 20)
+    for i in 0i32..4i32 {
+        let z = 5 + i * 4
+        om_fill_box(mut chunk, canvas, state, 24, 2, z, 24, 4, z, pal.light)
+        om_fill_box(mut chunk, canvas, state, 22, 4, z, 23, 4, z, pal.light)
+        om_place_local(mut chunk, canvas, state, pal.light, 25, 5, z)
+        om_place_local(mut chunk, canvas, state, pal.light, 26, 6, z)
+        om_place_local(mut chunk, canvas, state, pal.lamp, 26, 5, z)
+        om_fill_box(mut chunk, canvas, state, 33, 2, z, 33, 4, z, pal.light)
+        om_fill_box(mut chunk, canvas, state, 34, 4, z, 35, 4, z, pal.light)
+        om_place_local(mut chunk, canvas, state, pal.light, 32, 5, z)
+        om_place_local(mut chunk, canvas, state, pal.light, 31, 6, z)
+        om_place_local(mut chunk, canvas, state, pal.lamp, 31, 5, z)
+        om_fill_box(mut chunk, canvas, state, 27, 6, z, 30, 6, z, pal.gray)
+    }
+}
+
+priv fn om_generate_entrance_wall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if !om_chunk_intersects(state, chunk_bb, 15, 20, 42, 21) {
+        return
+    }
+    om_fill_box(mut chunk, canvas, state, 15, 0, 21, 42, 0, 21, pal.gray)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 26, 1, 21, 31, 3, 21)
+    om_fill_box(mut chunk, canvas, state, 21, 12, 21, 36, 12, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 17, 11, 21, 40, 11, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 16, 10, 21, 41, 10, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 15, 7, 21, 42, 9, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 16, 6, 21, 41, 6, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 17, 5, 21, 40, 5, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 21, 4, 21, 36, 4, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 22, 3, 21, 26, 3, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 31, 3, 21, 35, 3, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 23, 2, 21, 25, 2, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 32, 2, 21, 34, 2, 21, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 28, 4, 20, 29, 4, 21, pal.light)
+    om_place_local(mut chunk, canvas, state, pal.light, 27, 3, 21)
+    om_place_local(mut chunk, canvas, state, pal.light, 30, 3, 21)
+    om_place_local(mut chunk, canvas, state, pal.light, 26, 2, 21)
+    om_place_local(mut chunk, canvas, state, pal.light, 31, 2, 21)
+    om_place_local(mut chunk, canvas, state, pal.light, 25, 1, 21)
+    om_place_local(mut chunk, canvas, state, pal.light, 32, 1, 21)
+    for i in 0i32..7i32 {
+        om_place_local(mut chunk, canvas, state, pal.black, 28 - i, 6 + i, 21)
+        om_place_local(mut chunk, canvas, state, pal.black, 29 + i, 6 + i, 21)
+    }
+    for i in 0i32..4i32 {
+        om_place_local(mut chunk, canvas, state, pal.black, 28 - i, 9 + i, 21)
+        om_place_local(mut chunk, canvas, state, pal.black, 29 + i, 9 + i, 21)
+    }
+    om_place_local(mut chunk, canvas, state, pal.black, 28, 12, 21)
+    om_place_local(mut chunk, canvas, state, pal.black, 29, 12, 21)
+    for i in 0i32..3i32 {
+        om_place_local(mut chunk, canvas, state, pal.black, 22 - i * 2, 8, 21)
+        om_place_local(mut chunk, canvas, state, pal.black, 22 - i * 2, 9, 21)
+        om_place_local(mut chunk, canvas, state, pal.black, 35 + i * 2, 8, 21)
+        om_place_local(mut chunk, canvas, state, pal.black, 35 + i * 2, 9, 21)
+    }
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 15, 13, 21, 42, 15, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 15, 1, 21, 15, 6, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 16, 1, 21, 16, 5, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 17, 1, 21, 20, 4, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 21, 1, 21, 21, 3, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 22, 1, 21, 22, 2, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 23, 1, 21, 24, 1, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 42, 1, 21, 42, 6, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 41, 1, 21, 41, 5, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 37, 1, 21, 40, 4, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 36, 1, 21, 36, 3, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 33, 1, 21, 34, 1, 21)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 35, 1, 21, 35, 2, 21)
+}
+
+priv fn om_generate_roof_piece(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if !om_chunk_intersects(state, chunk_bb, 21, 21, 36, 36) {
+        return
+    }
+    om_fill_box(mut chunk, canvas, state, 21, 0, 22, 36, 0, 36, pal.gray)
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 21, 1, 22, 36, 23, 36)
+    for i in 0i32..4i32 {
+        om_fill_box(mut chunk, canvas, state, 21 + i, 13 + i, 21 + i, 36 - i, 13 + i, 21 + i, pal.light)
+        om_fill_box(mut chunk, canvas, state, 21 + i, 13 + i, 36 - i, 36 - i, 13 + i, 36 - i, pal.light)
+        om_fill_box(mut chunk, canvas, state, 21 + i, 13 + i, 22 + i, 21 + i, 13 + i, 35 - i, pal.light)
+        om_fill_box(mut chunk, canvas, state, 36 - i, 13 + i, 22 + i, 36 - i, 13 + i, 35 - i, pal.light)
+    }
+    om_fill_box(mut chunk, canvas, state, 25, 16, 25, 32, 16, 32, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 25, 17, 25, 25, 19, 25, pal.light)
+    om_fill_box(mut chunk, canvas, state, 32, 17, 25, 32, 19, 25, pal.light)
+    om_fill_box(mut chunk, canvas, state, 25, 17, 32, 25, 19, 32, pal.light)
+    om_fill_box(mut chunk, canvas, state, 32, 17, 32, 32, 19, 32, pal.light)
+    om_place_local(mut chunk, canvas, state, pal.light, 26, 20, 26)
+    om_place_local(mut chunk, canvas, state, pal.light, 27, 21, 27)
+    om_place_local(mut chunk, canvas, state, pal.lamp, 27, 20, 27)
+    om_place_local(mut chunk, canvas, state, pal.light, 26, 20, 31)
+    om_place_local(mut chunk, canvas, state, pal.light, 27, 21, 30)
+    om_place_local(mut chunk, canvas, state, pal.lamp, 27, 20, 30)
+    om_place_local(mut chunk, canvas, state, pal.light, 31, 20, 31)
+    om_place_local(mut chunk, canvas, state, pal.light, 30, 21, 30)
+    om_place_local(mut chunk, canvas, state, pal.lamp, 30, 20, 30)
+    om_place_local(mut chunk, canvas, state, pal.light, 31, 20, 26)
+    om_place_local(mut chunk, canvas, state, pal.light, 30, 21, 27)
+    om_place_local(mut chunk, canvas, state, pal.lamp, 30, 20, 27)
+    om_fill_box(mut chunk, canvas, state, 28, 21, 27, 29, 21, 27, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 27, 21, 28, 27, 21, 29, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 28, 21, 30, 29, 21, 30, pal.gray)
+    om_fill_box(mut chunk, canvas, state, 30, 21, 28, 30, 21, 29, pal.gray)
+}
+
+priv fn om_generate_lower_wall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if om_chunk_intersects(state, chunk_bb, 0, 21, 6, 58) {
+        om_fill_box(mut chunk, canvas, state, 0, 0, 21, 6, 0, 57, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 0, 1, 21, 6, 7, 57)
+        om_fill_box(mut chunk, canvas, state, 4, 4, 21, 6, 4, 53, pal.gray)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, i, i + 1, 21, i, i + 1, 57 - i, pal.light)
+        }
+        let z1: i32 = 23
+        while z1 < 53 {
+            om_place_local(mut chunk, canvas, state, pal.light, 5, 5, z1)
+            z1 += 3
+        }
+        om_place_local(mut chunk, canvas, state, pal.light, 5, 5, 52)
+        om_fill_box(mut chunk, canvas, state, 4, 1, 52, 6, 3, 52, pal.gray)
+        om_fill_box(mut chunk, canvas, state, 5, 1, 51, 5, 3, 53, pal.gray)
+    }
+    if om_chunk_intersects(state, chunk_bb, 51, 21, 58, 58) {
+        om_fill_box(mut chunk, canvas, state, 51, 0, 21, 57, 0, 57, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 51, 1, 21, 57, 7, 57)
+        om_fill_box(mut chunk, canvas, state, 51, 4, 21, 53, 4, 53, pal.gray)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, 57 - i, i + 1, 21, 57 - i, i + 1, 57 - i, pal.light)
+        }
+        let z2: i32 = 23
+        while z2 < 53 {
+            om_place_local(mut chunk, canvas, state, pal.light, 52, 5, z2)
+            z2 += 3
+        }
+        om_place_local(mut chunk, canvas, state, pal.light, 52, 5, 52)
+        om_fill_box(mut chunk, canvas, state, 51, 1, 52, 53, 3, 52, pal.gray)
+        om_fill_box(mut chunk, canvas, state, 52, 1, 51, 52, 3, 53, pal.gray)
+    }
+    if om_chunk_intersects(state, chunk_bb, 0, 51, 57, 57) {
+        om_fill_box(mut chunk, canvas, state, 7, 0, 51, 50, 0, 57, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 7, 1, 51, 50, 10, 57)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, i + 1, i + 1, 57 - i, 56 - i, i + 1, 57 - i, pal.light)
+        }
+    }
+}
+
+priv fn om_generate_middle_wall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if om_chunk_intersects(state, chunk_bb, 7, 21, 13, 50) {
+        om_fill_box(mut chunk, canvas, state, 7, 0, 21, 13, 0, 50, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 7, 1, 21, 13, 10, 50)
+        om_fill_box(mut chunk, canvas, state, 11, 8, 21, 13, 8, 53, pal.gray)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, i + 7, i + 5, 21, i + 7, i + 5, 54, pal.light)
+        }
+        let z1: i32 = 21
+        while z1 <= 45 {
+            om_place_local(mut chunk, canvas, state, pal.light, 12, 9, z1)
+            z1 += 3
+        }
+    }
+    if om_chunk_intersects(state, chunk_bb, 44, 21, 50, 54) {
+        om_fill_box(mut chunk, canvas, state, 44, 0, 21, 50, 0, 50, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 44, 1, 21, 50, 10, 50)
+        om_fill_box(mut chunk, canvas, state, 44, 8, 21, 46, 8, 53, pal.gray)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, 50 - i, i + 5, 21, 50 - i, i + 5, 54, pal.light)
+        }
+        let z2: i32 = 21
+        while z2 <= 45 {
+            om_place_local(mut chunk, canvas, state, pal.light, 45, 9, z2)
+            z2 += 3
+        }
+    }
+    if om_chunk_intersects(state, chunk_bb, 8, 44, 49, 54) {
+        om_fill_box(mut chunk, canvas, state, 14, 0, 44, 43, 0, 50, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 14, 1, 44, 43, 10, 50)
+        let x: i32 = 12
+        while x <= 45 {
+            om_place_local(mut chunk, canvas, state, pal.light, x, 9, 45)
+            om_place_local(mut chunk, canvas, state, pal.light, x, 9, 52)
+            if x == 12 || x == 18 || x == 24 || x == 33 || x == 39 || x == 45 {
+                om_place_local(mut chunk, canvas, state, pal.light, x, 9, 47)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 9, 50)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 10, 45)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 10, 46)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 10, 51)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 10, 52)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 11, 47)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 11, 50)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 12, 48)
+                om_place_local(mut chunk, canvas, state, pal.light, x, 12, 49)
+            }
+            x += 3
+        }
+        for i in 0i32..3i32 {
+            om_fill_box(mut chunk, canvas, state, 8 + i, 5 + i, 54, 49 - i, 5 + i, 54, pal.gray)
+        }
+        om_fill_box(mut chunk, canvas, state, 11, 8, 54, 46, 8, 54, pal.light)
+        om_fill_box(mut chunk, canvas, state, 14, 8, 44, 43, 8, 53, pal.gray)
+    }
+}
+
+priv fn om_generate_upper_wall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: OmPalette,
+    state: OmPieceState,
+    chunk_bb: BoundingBox,
+    sea_level: i32,
+) {
+    if om_chunk_intersects(state, chunk_bb, 14, 21, 20, 43) {
+        om_fill_box(mut chunk, canvas, state, 14, 0, 21, 20, 0, 43, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 14, 1, 22, 20, 14, 43)
+        om_fill_box(mut chunk, canvas, state, 18, 12, 22, 20, 12, 39, pal.gray)
+        om_fill_box(mut chunk, canvas, state, 18, 12, 21, 20, 12, 21, pal.light)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, i + 14, i + 9, 21, i + 14, i + 9, 43 - i, pal.light)
+        }
+        let z1: i32 = 23
+        while z1 <= 39 {
+            om_place_local(mut chunk, canvas, state, pal.light, 19, 13, z1)
+            z1 += 3
+        }
+    }
+    if om_chunk_intersects(state, chunk_bb, 37, 21, 43, 43) {
+        om_fill_box(mut chunk, canvas, state, 37, 0, 21, 43, 0, 43, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 37, 1, 22, 43, 14, 43)
+        om_fill_box(mut chunk, canvas, state, 37, 12, 22, 39, 12, 39, pal.gray)
+        om_fill_box(mut chunk, canvas, state, 37, 12, 21, 39, 12, 21, pal.light)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, 43 - i, i + 9, 21, 43 - i, i + 9, 43 - i, pal.light)
+        }
+        let z2: i32 = 23
+        while z2 <= 39 {
+            om_place_local(mut chunk, canvas, state, pal.light, 38, 13, z2)
+            z2 += 3
+        }
+    }
+    if om_chunk_intersects(state, chunk_bb, 15, 37, 42, 43) {
+        om_fill_box(mut chunk, canvas, state, 21, 0, 37, 36, 0, 43, pal.gray)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 21, 1, 37, 36, 14, 43)
+        om_fill_box(mut chunk, canvas, state, 21, 12, 37, 36, 12, 39, pal.gray)
+        for i in 0i32..4i32 {
+            om_fill_box(mut chunk, canvas, state, 15 + i, i + 9, 43 - i, 42 - i, i + 9, 43 - i, pal.light)
+        }
+        let x: i32 = 21
+        while x <= 36 {
+            om_place_local(mut chunk, canvas, state, pal.light, x, 13, 38)
+            x += 3
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Ocean Monument entry points
+// ---------------------------------------------------------------------------
+
+/// Builds an exact Vanilla 1-piece 58x23x58 Ocean Monument start anchored at `(cx, cz)`.
+@overflow(wrap)
+pub fn om_build_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let west = (cx << 4) - OM_BIOME_RANGE_CHECK
+    let north = (cz << 4) - OM_BIOME_RANGE_CHECK
+    // Vanilla Direction.Plane.HORIZONTAL = [North, East, South, West] maps 0..3 -> Rotation.None..Cw270.
+    let rot = Rotation.from_index(rng.next_int_bounded(4))
+    let bb = BoundingBox.new(west, 39, north, west + 57, 61, north + 57)
+    let piece = StructurePiece.new_procedural(StructurePieceKind.OceanMonument, bb, rot, 1)
+    piece.seed_salt = seed
+    piece.template_pos_x = cx
+    piece.template_pos_z = cz
+    let pieces: Vec<StructurePiece> = [piece]
+    StructureStart264 {
+        structure_id: "minecraft:monument",
+        set_id,
+        structure_type: StructureType.OceanMonument,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+/// Reconstructs the deterministic room graph for `piece` and rasterizes the
+/// chunk-clipped Ocean Monument shell, pillars, rooms, and Elder Guardians.
+@overflow(wrap)
+pub fn om_place_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    if !om_bb_intersects_chunk_writable(chunk, canvas, piece.bbox) {
+        return
+    }
+    let build_seed: i64 = if piece.variant == 0 && piece.seed_salt == 0i64 {
+        om_fallback_seed(piece.bbox.min_x, piece.bbox.min_z)
+    } else {
+        piece.seed_salt
+    }
+    let build_cx: i32 = if piece.variant == 0 && piece.seed_salt == 0i64 {
+        (piece.bbox.min_x + OM_BIOME_RANGE_CHECK) >> 4
+    } else {
+        piece.template_pos_x
+    }
+    let build_cz: i32 = if piece.variant == 0 && piece.seed_salt == 0i64 {
+        (piece.bbox.min_z + OM_BIOME_RANGE_CHECK) >> 4
+    } else {
+        piece.template_pos_z
+    }
+
+    let build_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    build_rng.set_large_feature_seed(build_seed, build_cx, build_cz)
+    // Consume the orientation draw so room-graph RNG aligns with create_top_piece.
+    let _ = build_rng.next_int_bounded(4)
+    let dir = om_dir_from_rot(piece.rotation)
+    let (state, g, children) = om_build_building(mut build_rng, piece.bbox.min_x, piece.bbox.min_z, dir)
+
+    let pal = om_resolve_palette(canvas)
+    let sea_level = OVERWORLD_SEA_LEVEL
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let chunk_bb = BoundingBox.new(
+        canvas.chunk_min_x,
+        chunk.min_y + 1,
+        canvas.chunk_min_z,
+        canvas.chunk_max_x,
+        max_cy,
+        canvas.chunk_max_z,
+    )
+
+    let water_height = om_max_i32(sea_level, 64) - state.bbox.min_y
+    om_water_box(mut chunk, canvas, pal, state, sea_level, 0, 0, 0, 58, water_height, 58)
+    om_generate_wing(mut chunk, canvas, pal, state, chunk_bb, sea_level, false, 0)
+    om_generate_wing(mut chunk, canvas, pal, state, chunk_bb, sea_level, true, 33)
+    om_generate_entrance_archs(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+    om_generate_entrance_wall(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+    om_generate_roof_piece(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+    om_generate_lower_wall(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+    om_generate_middle_wall(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+    om_generate_upper_wall(mut chunk, canvas, pal, state, chunk_bb, sea_level)
+
+    for pillar_x in 0i32..7i32 {
+        let pillar_z: i32 = 0
+        while pillar_z < 7 {
+            if pillar_z == 0 && pillar_x == 3 {
+                pillar_z = 6
+            }
+            let bx = pillar_x * 9
+            let bz = pillar_z * 9
+            for w in 0i32..4i32 {
+                for d in 0i32..4i32 {
+                    om_place_local(mut chunk, canvas, state, pal.light, bx + w, 0, bz + d)
+                    om_fill_column_down(mut chunk, canvas, pal, state, pal.light, bx + w, -1, bz + d)
+                }
+            }
+            if pillar_x != 0 && pillar_x != 6 {
+                pillar_z += 6
+            } else {
+                pillar_z += 1
+            }
+        }
+    }
+
+    for i in 0i32..5i32 {
+        om_water_box(mut chunk, canvas, pal, state, sea_level, -1 - i, i * 2, -1 - i, -1 - i, 23, 58 + i)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 58 + i, i * 2, -1 - i, 58 + i, 23, 58 + i)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 0 - i, i * 2, -1 - i, 57 + i, 23, -1 - i)
+        om_water_box(mut chunk, canvas, pal, state, sea_level, 0 - i, i * 2, 58 + i, 57 + i, 23, 58 + i)
+    }
+
+    for ci in 0u64..children.len() {
+        let child = children[ci]
+        if child.state.bbox.intersects(chunk_bb) {
+            match child.kind {
+                .Entry => om_place_entry_room(mut chunk, canvas, pal, g, child, sea_level),
+                .Core => om_place_core_room(mut chunk, canvas, pal, child),
+                .DoubleX => om_place_double_x_room(mut chunk, canvas, pal, g, child, sea_level),
+                .DoubleXY => om_place_double_xy_room(mut chunk, canvas, pal, g, child, sea_level),
+                .DoubleY => om_place_double_y_room(mut chunk, canvas, pal, g, child),
+                .DoubleYZ => om_place_double_yz_room(mut chunk, canvas, pal, g, child, sea_level),
+                .DoubleZ => om_place_double_z_room(mut chunk, canvas, pal, g, child, sea_level),
+                .Simple => om_place_simple_room(mut chunk, canvas, pal, g, child, sea_level, mut rng),
+                .SimpleTop => om_place_simple_top_room(mut chunk, canvas, pal, g, child, sea_level, mut rng),
+                .Wing => om_place_wing_room(mut chunk, canvas, pal, child),
+                .Penthouse => om_place_penthouse(mut chunk, canvas, pal, child, sea_level),
+            }
+        }
+    }
+}

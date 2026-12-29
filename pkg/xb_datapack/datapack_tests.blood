@@ -76,6 +76,63 @@ test "zip roundtrip stored and deflate with crc32 verification" {
     assert e1.is_empty()
 }
 
+test "zip entries preserve Unicode, reject duplicate paths and require consistent local metadata" {
+    let limits = ZipLimits.default()
+    let good = build_zip([zip_text_input("mundo/área.txt", "hola", false)])
+    let files = ZipArchive.read_all(good.view_of(), limits)?
+    let .Some(contents) = files.get_view("mundo/área.txt") else { assert false; return }
+    assert std.text.from_utf8_slice(contents.view_of())? == "hola"
+    // A streaming ZIP writer emits the lengths and checksum after the file data.
+    let directory = 30u64 + "mundo/área.txt".len() + 4u64
+    let streamed = good.slice(0, directory)
+    streamed.push_bytes(good[14..26])
+    streamed.push_bytes(good[directory..good.len()])
+    streamed[6] = 8u8
+    streamed[directory + 12 + 8] = 8u8
+    streamed[streamed.len() - 6] = (directory + 12).to_u8()
+    for i in 14..26 { streamed[i] = 0u8 }
+    let stream_files = ZipArchive.read_all(streamed.view_of(), limits)?
+    assert stream_files.contains("mundo/área.txt")
+    streamed[directory + 4] = 3u8
+    let inconsistent = try {
+        let _ = ZipArchive.read_all(streamed.view_of(), limits)?
+        false
+    } catch { DatapackError.ZipFormat(_) => true, other => fail other }
+    assert inconsistent
+    let with_signature = good.slice(0, directory)
+    with_signature.push_bytes([0x50u8, 0x4bu8, 0x07u8, 0x08u8])
+    with_signature.push_bytes(good[14..26])
+    with_signature.push_bytes(good[directory..good.len()])
+    with_signature[6] = 8u8
+    with_signature[directory + 16 + 8] = 8u8
+    with_signature[with_signature.len() - 6] = (directory + 16).to_u8()
+    let signed_files = ZipArchive.read_all(with_signature.view_of(), limits)?
+    assert signed_files.contains("mundo/área.txt")
+    let drive_denied = try {
+        let _ = validate_zip_path("./C:/mundo")?
+        false
+    } catch { DatapackError.ZipSecurity(_) => true, other => fail other }
+    assert drive_denied
+    let duplicates = build_zip([
+        zip_text_input("mundo/a.txt", "one", false),
+        zip_text_input("mundo\\./a.txt", "two", false),
+    ])
+    let refused = try {
+        let _ = ZipArchive.read_all(duplicates.view_of(), limits)?
+        false
+    } catch { DatapackError.ZipSecurity(_) => true, other => fail other }
+    assert refused
+    for index in [6u64, 8u64, 14u64, 18u64, 22u64, 30u64] {
+        let changed = good.clone()
+        changed[index] = changed[index] ^ 1u8
+        let rejected = try {
+            let _ = ZipArchive.read_all(changed.view_of(), limits)?
+            false
+        } catch { DatapackError.ZipFormat(_) => true, other => fail other }
+        assert rejected
+    }
+}
+
 test "zip security rejects traversal absolute drive nul bad crc and bombs" {
     let bad_paths: Vec<str> = [
         "../evil.txt",

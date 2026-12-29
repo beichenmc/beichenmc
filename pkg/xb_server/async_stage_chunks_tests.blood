@@ -1,0 +1,811 @@
+/// Focused consumer tests for async `WorldEdit` `LevelFiles` `stage_chunks`
+/// integration with `GenPool`, `pump_gen`, `s9_commit_ready_ow`, `dim_async_gen`,
+/// `world_edit_flush`, ticket ownership, cancellation, reload/unload safety,
+/// dimension invalidation, bounded expiry, failure paths, sync fallback, and
+/// region-only managed dimensions.
+namespace xb_server
+
+priv struct AscMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn AscMockState.new() -> AscMockState {
+    AscMockState {
+        next_lib: 300u64,
+        next_fn: 800u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.AscMock(
+    st: std.sync.Shared<std.sync.Mutex<AscMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "asc mock error" }
+}
+
+priv fn asc_kv_get(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<AscMockState>>,
+    owner: str,
+    key: str,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+    }
+}
+
+priv fn asc_setup_vanilla_plugin_server(
+    view_distance: u8,
+    seed: i64,
+) -> (bool, ServerState) needs { std.sys.Fs } {
+    let cfg = csa_make_vanilla_cfg(view_distance, seed)
+    cfg.work_dir = "/asc_work"
+    cfg.plugin_dir = .Some("/asc_plugins")
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.spawn_radius = 0
+    srv.stage7.gamerules.do_mob_spawning = false
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/asc_plugins/alpha")?
+        std.sys.Fs.make_dir_all("/asc_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn asc_setup_flat_plugin_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    cfg.work_dir = "/asc_flat_work"
+    cfg.plugin_dir = .Some("/asc_flat_plugins")
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.spawn_radius = 0
+    srv.stage7.gamerules.do_mob_spawning = false
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/asc_flat_plugins/alpha")?
+        std.sys.Fs.make_dir_all("/asc_flat_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn asc_count_stage_events(
+    srv: ServerState,
+    ticket_id: str,
+) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..srv.pending_plugin_events.len() {
+        if srv.pending_plugin_events[i] is .Committed { actor: _, event: ev } {
+            if ev.kind == xb_api.HOT_EVENT_CHUNK_STAGE_RECEIPT && ev.tags == ticket_id {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn asc_find_stage_event(
+    srv: ServerState,
+    ticket_id: str,
+    pos: xb_math.ChunkPos,
+) -> Option<(i64, str)> {
+    let want_x = pos.x.to_f64()
+    let want_z = pos.z.to_f64()
+    for i in 0u64..srv.pending_plugin_events.len() {
+        if srv.pending_plugin_events[i] is .Committed { actor: _, event: ev } {
+            if ev.kind == xb_api.HOT_EVENT_CHUNK_STAGE_RECEIPT
+                && ev.tags == ticket_id
+                && ev.x == want_x
+                && ev.z == want_z
+            {
+                return .Some((ev.count, ev.text.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn asc_drive_gen_and_flush(
+    mut srv: ServerState,
+    gen_pool: GenPool,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let committed_before = srv.dim_async.committed_count
+    pump_gen(mut srv, gen_pool)
+    let total_in_flight = srv.stage9.in_flight_gen_set.len() + srv.dim_async.in_flight_count()
+    if srv.dim_async.committed_count == committed_before
+        && srv.stage9.ready_gen_queue.len() == 0u64
+        && srv.dim_async.ready_count() == 0u64
+        && total_in_flight > 0u64
+    {
+        let res = gen_pool.results.recv() ?? { return }
+        match move res {
+            .Failed { job, reason } => dim_failed_job(mut srv, job, reason),
+            .Overworld { incarnation, prep } => {
+                let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
+            },
+            .Dim(dprep) => {
+                let _ = dim_async_try_accept_result(mut srv, move dprep)
+            },
+        }
+        srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
+        pump_gen(mut srv, gen_pool)
+    }
+    world_edit_flush(mut srv)
+    srv.tick += 1u64
+}
+
+priv fn asc_queue_stage(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    label: str,
+) {
+    world_edit_queue(mut srv, owner, .LevelFiles {
+        request,
+        op: "stage_chunks",
+        world: xb_api.own_str(world),
+        label: xb_api.own_str(label),
+    })
+}
+
+priv fn asc_queue_release(
+    mut srv: ServerState,
+    owner: str,
+    request: u64,
+    world: str,
+    ticket_id: str,
+) {
+    world_edit_queue(mut srv, owner, .LevelFiles {
+        request,
+        op: "release_ticket",
+        world: xb_api.own_str(world),
+        label: xb_api.own_str(ticket_id),
+    })
+}
+
+test "async stage_chunks defers cold Overworld batch under GenPool and releases exact forced tickets" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4100i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+                assert srv.stage9.enabled && srv.stage9.async_gen_active
+
+                let c0 = xb_math.ChunkPos.new(10, 0)
+                let c1 = xb_math.ChunkPos.new(11, 0)
+                let c2 = xb_math.ChunkPos.new(12, 0)
+                let c3 = xb_math.ChunkPos.new(13, 0)
+                assert !srv.world.contains_chunk(c0)
+
+                srv.pending_plugin_events.clear()
+                asc_queue_stage(mut srv, "alpha", 1u64, "world", "cold4|10,0;11,0;12,0;13,0")
+                world_edit_flush(mut srv)
+
+                // Must defer while cold: zero sync generation, zero premature tickets, no pseudo-receipt.
+                assert !srv.world.contains_chunk(c0)
+                assert !srv.world.contains_chunk(c1)
+                assert !srv.world.contains_chunk(c2)
+                assert !srv.world.contains_chunk(c3)
+                assert srv.tickets.total_tickets() == 0u64
+                assert acs_has_pending_work(srv)
+                assert asc_count_stage_events(srv, "cold4") == 0u64
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result").is_none()
+
+                let steps: u64 = 0u64
+                while steps < 64u64 && acs_has_pending_work(srv) {
+                    asc_drive_gen_and_flush(mut srv, gen_pool)
+                    steps += 1u64
+                }
+                assert !acs_has_pending_work(srv)
+                assert srv.world.contains_chunk(c0)
+                assert srv.world.contains_chunk(c1)
+                assert srv.world.contains_chunk(c2)
+                assert srv.world.contains_chunk(c3)
+                assert srv.tickets.total_tickets() == 4u64
+                assert srv.tickets.ticket_count(c0) == 1u64
+                assert srv.tickets.ticket_count(c3) == 1u64
+                assert asc_count_stage_events(srv, "cold4") == 4u64
+                assert asc_find_stage_event(srv, "cold4", c0) == .Some((xb_world_sim.ChunkStageStatus.Loaded.code(), "loaded"))
+                assert asc_find_stage_event(srv, "cold4", c3) == .Some((xb_world_sim.ChunkStageStatus.Loaded.code(), "loaded"))
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("ok:resident=4/4,failed=0")
+
+                // Exact ticket release leaves zero leaks.
+                asc_queue_release(mut srv, "alpha", 2u64, "world", "cold4")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("ok:released=4")
+                assert srv.tickets.total_tickets() == 0u64
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async stage_chunks fast-paths fully resident batches and handles mixed duplicate coords" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4200i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let r0 = xb_math.ChunkPos.new(0, 0)
+        let r1 = xb_math.ChunkPos.new(1, 0)
+        // The memory server preloads the inclusive [-2, 2] spawn square.
+        let cold2 = xb_math.ChunkPos.new(3, 0)
+        ensure_chunk_loaded(mut srv, r0)
+        ensure_chunk_loaded(mut srv, r1)
+
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+                assert srv.stage9.async_gen_active
+
+                // 1. Fully resident batch completes synchronously in one world_edit_flush.
+                srv.pending_plugin_events.clear()
+                asc_queue_stage(mut srv, "alpha", 10u64, "world", "res2|0,0;1,0;0,0")
+                world_edit_flush(mut srv)
+                assert !acs_has_pending_work(srv)
+                assert asc_count_stage_events(srv, "res2") == 2u64
+                assert asc_find_stage_event(srv, "res2", r0) == .Some((xb_world_sim.ChunkStageStatus.Resident.code(), "resident"))
+                assert asc_find_stage_event(srv, "res2", r1) == .Some((xb_world_sim.ChunkStageStatus.Resident.code(), "resident"))
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.10.result") == .Some("ok:resident=2/2,failed=0")
+                assert srv.tickets.total_tickets() == 2u64
+                asc_queue_release(mut srv, "alpha", 11u64, "world", "res2")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.11.result") == .Some("ok:released=2")
+                assert srv.tickets.total_tickets() == 0u64
+
+                // 2. Mixed resident + cold + duplicate coords defers cleanly and emits exact statuses.
+                srv.pending_plugin_events.clear()
+                assert !srv.world.contains_chunk(cold2)
+                asc_queue_stage(mut srv, "alpha", 12u64, "world", "mix3|0,0;3,0;0,0;1,0;3,0")
+                world_edit_flush(mut srv)
+                assert acs_has_pending_work(srv)
+                assert !srv.world.contains_chunk(cold2)
+                assert srv.tickets.total_tickets() == 0u64
+
+                let steps: u64 = 0u64
+                while steps < 64u64 && acs_has_pending_work(srv) {
+                    asc_drive_gen_and_flush(mut srv, gen_pool)
+                    steps += 1u64
+                }
+                assert !acs_has_pending_work(srv)
+                assert asc_count_stage_events(srv, "mix3") == 3u64
+                assert asc_find_stage_event(srv, "mix3", r0) == .Some((xb_world_sim.ChunkStageStatus.Resident.code(), "resident"))
+                assert asc_find_stage_event(srv, "mix3", r1) == .Some((xb_world_sim.ChunkStageStatus.Resident.code(), "resident"))
+                assert asc_find_stage_event(srv, "mix3", cold2) == .Some((xb_world_sim.ChunkStageStatus.Loaded.code(), "loaded"))
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.12.result") == .Some("ok:resident=3/3,failed=0")
+                assert srv.tickets.total_tickets() == 3u64
+                asc_queue_release(mut srv, "alpha", 13u64, "world", "mix3")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.13.result") == .Some("ok:released=3")
+                assert srv.tickets.total_tickets() == 0u64
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async stage_chunks handles multi-batch burst priority, boot_results promotion, and player overlap" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4300i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let flyer = csa_join_and_ack(mut srv, hub, "StagePeer", 16.0f32)
+        // Pre-populate one boot_results-only chunk (not in world, not in ready_gen_queue).
+        let boot_pos = xb_math.ChunkPos.new(25, 0)
+        let boot_prep_opt: Option<S9PreparedChunk> = match srv.stage9.gen {
+            .Some(ow_gen) => .Some(s9_generate_item(ow_gen, srv.light, boot_pos)),
+            .None => .None,
+        }
+        let .Some(boot_prep) = boot_prep_opt else {
+            assert false
+            return
+        }
+        srv.stage9.boot_results.insert(boot_pos.pack_long(), move boot_prep)
+
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+
+                // Move flyer to cold Overworld (100, 100) while async_gen_active is on so
+                // background streaming and transfer prewarm stay cold and overlap stage_chunks.
+                let shared_pos = xb_math.ChunkPos.new(100, 100)
+                assert managed_transfer(mut srv, flyer.raw, .Overworld, 1608.5, 80.0, 1608.5, 0.0f32, 0.0f32)
+                assert !srv.world.contains_chunk(shared_pos)
+                let _ = drain_s2c(hub, flyer)
+
+                // Submit 6 consecutive batches of 4 adjacent Overworld chunks (24 chunks total),
+                // plus one batch overlapping the player's current chunk (100, 100) and boot_pos (25, 0).
+                for bi in 0u64..6u64 {
+                    let base_x = 20i32 + (bi * 4u64).to_i32()
+                    let tid = "burst_$bi"
+                    let spec = "${base_x},0;${base_x + 1i32},0;${base_x + 2i32},0;${base_x + 3i32},0"
+                    asc_queue_stage(mut srv, "alpha", 100u64 + bi, "world", "$tid|$spec")
+                    world_edit_flush(mut srv)
+                    if bi == 0u64 {
+                        // Priority check: staged chunks appear ahead of background streaming jobs.
+                        let prio: Vec<(u8, xb_math.ChunkPos)> = []
+                        acs_collect_priority_gen_jobs(srv, 16u64, mut prio)
+                        assert !prio.is_empty()
+                        assert prio[0].0 == 0u8
+                        assert prio[0].1.x == 20i32
+                        // boot_results-only chunk is promoted rather than re-scheduled.
+                        assert !dim_async_needs_schedule(srv, 0u8, boot_pos)
+                    }
+                    srv.tick += 1u64
+                }
+
+                // Overlap batch sharing player's cold chunk (100, 100) + boot_pos (25, 0).
+                asc_queue_stage(mut srv, "alpha", 200u64, "world", "overlap|100,100;25,0")
+                world_edit_flush(mut srv)
+
+                let steps: u64 = 0u64
+                while steps < 192u64 && acs_has_pending_work(srv) {
+                    asc_drive_gen_and_flush(mut srv, gen_pool)
+                    steps += 1u64
+                }
+                assert !acs_has_pending_work(srv)
+                for bi in 0u64..6u64 {
+                    assert asc_kv_get(mut srv, st, "alpha", "host.level.${100u64 + bi}.result") == .Some("ok:resident=4/4,failed=0")
+                }
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.200.result") == .Some("ok:resident=2/2,failed=0")
+                assert srv.world.contains_chunk(boot_pos)
+                assert srv.world.contains_chunk(shared_pos)
+                flush_pending_chunk_streams(mut srv)
+                assert srv.streamer.has_chunk_loaded(flyer.raw, shared_pos)
+
+                // Release all 7 tickets and verify zero forced-ticket leaks (player keeps PlayerView tickets).
+                for bi in 0u64..6u64 {
+                    asc_queue_release(mut srv, "alpha", 300u64 + bi, "world", "burst_$bi")
+                    world_edit_flush(mut srv)
+                    assert asc_kv_get(mut srv, st, "alpha", "host.level.${300u64 + bi}.result") == .Some("ok:released=4")
+                }
+                asc_queue_release(mut srv, "alpha", 310u64, "world", "overlap")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.310.result") == .Some("ok:released=2")
+                assert !srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "overlap"))
+                assert srv.tickets.ticket_count(boot_pos) == 0u64
+                assert srv.tickets.ticket_count(xb_math.ChunkPos.new(20, 0)) == 0u64
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async stage_chunks enforces same-owner dup rejection and cross-owner isolation across deferred and active states" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4400i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+
+                asc_queue_stage(mut srv, "alpha", 1u64, "world", "shared_id|30,0;31,0")
+                world_edit_flush(mut srv)
+                assert acs_has_pending_work(srv)
+
+                // Same-owner duplicate while deferred is rejected.
+                asc_queue_stage(mut srv, "alpha", 2u64, "world", "shared_id|32,0")
+                // Cross-owner same ticket_id is isolated and accepted.
+                asc_queue_stage(mut srv, "beta", 3u64, "world", "shared_id|33,0;34,0")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("error:stage ticket_id already active")
+
+                let steps: u64 = 0u64
+                while steps < 64u64 && acs_has_pending_work(srv) {
+                    asc_drive_gen_and_flush(mut srv, gen_pool)
+                    steps += 1u64
+                }
+                assert !acs_has_pending_work(srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("ok:resident=2/2,failed=0")
+                assert asc_kv_get(mut srv, st, "beta", "host.level.3.result") == .Some("ok:resident=2/2,failed=0")
+                assert srv.tickets.total_tickets() == 4u64
+
+                // Same-owner duplicate while active is rejected.
+                asc_queue_stage(mut srv, "alpha", 4u64, "world", "shared_id|35,0")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.4.result") == .Some("error:stage ticket_id already active")
+
+                // Releasing beta leaves alpha untouched.
+                asc_queue_release(mut srv, "beta", 5u64, "world", "shared_id")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "beta", "host.level.5.result") == .Some("ok:released=2")
+                assert srv.tickets.total_tickets() == 2u64
+
+                asc_queue_release(mut srv, "alpha", 6u64, "world", "shared_id")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.6.result") == .Some("ok:released=2")
+                assert srv.tickets.total_tickets() == 0u64
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async stage_chunks cancels cleanly on release_ticket, owner reload, and owner unload without leaks" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4500i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let gen_pool = GenPool.new(srv)
+        pump_gen(mut srv, gen_pool)
+        assert srv.stage9.async_gen_active
+
+        // 1. Cancel via release_ticket while deferred; late worker result is discarded as stale.
+        let p_cancel = xb_math.ChunkPos.new(40, 0)
+        srv.pending_plugin_events.clear()
+        asc_queue_stage(mut srv, "alpha", 1u64, "world", "t_cancel|40,0;41,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        asc_queue_release(mut srv, "alpha", 2u64, "world", "t_cancel")
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("ok:released=0")
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("error:cancelled")
+        assert asc_count_stage_events(srv, "t_cancel") == 0u64
+        assert srv.tickets.total_tickets() == 0u64
+
+        // Simulate late worker completion for cancelled chunk: must discard as stale!
+        let cur_inc = srv.dim_async.incarnation_of(0u8)
+        let late_opt: Option<S9PreparedChunk> = match srv.stage9.gen {
+            .Some(ow_gen) => .Some(s9_generate_item(ow_gen, srv.light, p_cancel)),
+            .None => .None,
+        }
+        let .Some(late_prep) = late_opt else {
+            assert false
+            return
+        }
+        assert !s9_accept_ow_result(mut srv, cur_inc, move late_prep)
+        assert !srv.world.contains_chunk(p_cancel)
+
+        // 2. Owner reload cancels deferred requests silently and releases active forced stage tickets.
+        let active_pos = xb_math.ChunkPos.new(50, 0)
+        ensure_chunk_loaded(mut srv, active_pos)
+        asc_queue_stage(mut srv, "alpha", 7u64, "world", "t_active_reload|50,0")
+        asc_queue_stage(mut srv, "alpha", 3u64, "world", "t_reload|52,0;53,0")
+        world_edit_flush(mut srv)
+        assert srv.tickets.total_tickets() == 1u64
+        assert srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
+        assert acs_has_pending_work(srv)
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert !srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.3.result").is_none()
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 3. Owner unload mid-flight cancels silently and drops all pins.
+        asc_queue_stage(mut srv, "alpha", 4u64, "world", "t_unload|54,0;55,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        assert srv.hot_plugins.unload_plugin("alpha", 3u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 4. Pin protects a resident unticketed chunk from unload while deferred.
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 4u64, 0u64).is_ok()
+        let res_pos = xb_math.ChunkPos.new(56, 0)
+        ensure_chunk_loaded(mut srv, res_pos)
+        assert srv.tickets.ticket_count(res_pos) == 0u64
+        step_tick(mut srv, .Some(0u64))
+        asc_queue_stage(mut srv, "alpha", 5u64, "world", "t_keep|56,0;57,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        srv.tick += 200u64
+        step_tick(mut srv, .Some(0u64))
+        assert srv.world.contains_chunk(res_pos)
+        asc_queue_release(mut srv, "alpha", 6u64, "world", "t_keep")
+        world_edit_flush(mut srv)
+        assert srv.tickets.total_tickets() == 0u64
+        srv.tick += UNLOAD_GRACE_TICKS + 5u64
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.world.contains_chunk(res_pos)
+
+        gen_pool.close()
+        GenPool.release(move gen_pool)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async stage_chunks handles dim unload, incarnation bump, workerless expiry, and OW/dim failure" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_vanilla_plugin_server(2u8, 4600i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv, "temp_stage", "normal", "flat", 77i64)
+        let gen_pool = GenPool.new(srv)
+        pump_gen(mut srv, gen_pool)
+
+        // 1. Managed dimension unload mid-flight emits DimUnloaded failure receipts with zero leaks.
+        srv.pending_plugin_events.clear()
+        asc_queue_stage(mut srv, "alpha", 1u64, "temp_stage", "d_unld|0,0;1,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        assert managed_unload(mut srv, "temp_stage")
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("error:staging_failed:resident=0/2,failed=2")
+        assert asc_find_stage_event(srv, "d_unld", xb_math.ChunkPos.new(0, 0)) == .Some((xb_world_sim.ChunkStageStatus.DimUnloaded.code(), "dim_unloaded"))
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 2. Overworld incarnation bump mid-flight invalidates request cleanly with zero leaks.
+        srv.pending_plugin_events.clear()
+        asc_queue_stage(mut srv, "alpha", 2u64, "world", "ow_bump|60,0;61,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        let _ = server_bump_world_incarnation(mut srv, 0u8)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("error:staging_failed:resident=0/2,failed=2")
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 3. Bounded expiry under workerless GenPool fails cleanly without hanging.
+        srv.pending_plugin_events.clear()
+        asc_queue_stage(mut srv, "alpha", 3u64, "world", "ow_exp|62,0;63,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        pump_gen(mut srv, gen_pool)
+        srv.tick += ACS_REQUEST_TTL_TICKS + 1u64
+        pump_gen(mut srv, gen_pool)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.3.result") == .Some("error:staging_failed:resident=0/2,failed=2")
+        assert asc_find_stage_event(srv, "ow_exp", xb_math.ChunkPos.new(62, 0)) == .Some((xb_world_sim.ChunkStageStatus.Error.code(), "stage_timeout"))
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 4. Overworld dim_failed_job clears in-flight state, sets retry backoff, and fails partial batch with zero leaks.
+        let pf0 = xb_math.ChunkPos.new(64, 0)
+        let pf1 = xb_math.ChunkPos.new(65, 0)
+        let ow_inc = srv.dim_async.incarnation_of(0u8)
+        srv.pending_plugin_events.clear()
+        asc_queue_stage(mut srv, "alpha", 4u64, "world", "ow_part|64,0;65,0")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        let _ = srv.stage9.in_flight_gen_set.insert(pf0.pack_long())
+        srv.stage9.in_flight_ow_inc.insert(pf0.pack_long(), ow_inc)
+        dim_failed_job(mut srv, DimGenJob {
+            dim_code: 0u8,
+            incarnation: ow_inc,
+            pos: pf0,
+            seed: 0i64,
+            env: .Normal,
+            mode: .VanillaOrDefault,
+        }, "test_ow_fail")
+        assert !srv.stage9.in_flight_gen_set.contains(pf0.pack_long())
+        assert srv.stage9.in_flight_ow_inc.lookup(pf0.pack_long()).is_none()
+        assert dim_async_in_retry_backoff(srv, 0u8, pf0)
+        ensure_chunk_loaded(mut srv, pf1)
+        acs_on_chunk_committed(mut srv, 0u8, ow_inc, pf1)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.4.result") == .Some("error:staging_failed:resident=1/2,failed=1")
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 5. Subsequent stage request on chunk inside retry backoff fails fast (no TTL hang).
+        asc_queue_stage(mut srv, "alpha", 5u64, "world", "ow_bk|64,0")
+        world_edit_flush(mut srv)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.5.result") == .Some("error:staging_failed:resident=0/1,failed=1")
+        assert srv.tickets.total_tickets() == 0u64
+
+        gen_pool.close()
+        GenPool.release(move gen_pool)
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dim-only GenPool reports Overworld failure instead of silently dropping job" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = asc_setup_flat_plugin_server()
+        assert ok
+        assert !srv.stage9.enabled
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                let pos = xb_math.ChunkPos.new(7, 7)
+                assert gen_pool.jobs.try_send(.Overworld { incarnation: 1u64, pos }).is_ok()
+                let res = gen_pool.results.recv() ?? { assert false; return }
+                match move res {
+                    .Failed { job, reason } => {
+                        assert job.dim_code == 0u8
+                        assert job.incarnation == 1u64
+                        assert job.pos == pos
+                        assert reason == "overworld generator unavailable"
+                    },
+                    _ => { assert false },
+                }
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "sync fallback and region-only Absent semantics preserved without active GenPool" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        // 1. Flat Overworld stays synchronous even when dim_async.active is true.
+        let (ok_f, srv_f) = asc_setup_flat_plugin_server()
+        assert ok_f
+        assert srv_f.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert managed_create(mut srv_f, "reg_only", "normal", "region", 99i64)
+        let .Some(reg_dim) = managed_resolve(srv_f, "reg_only") else {
+            assert false
+            return
+        }
+        let reg_code = ml_dim_code(reg_dim)
+        srv_f.dim_async.active = true
+        assert !srv_f.stage9.async_gen_active
+        assert !dim_async_can_generate(srv_f, reg_code)
+
+        srv_f.pending_plugin_events.clear()
+        asc_queue_stage(mut srv_f, "alpha", 1u64, "world", "flat_sync|2,0;3,0")
+        world_edit_flush(mut srv_f)
+        assert !acs_has_pending_work(srv_f)
+        assert asc_kv_get(mut srv_f, st, "alpha", "host.level.1.result") == .Some("ok:resident=2/2,failed=0")
+        assert srv_f.tickets.total_tickets() == 2u64
+        asc_queue_release(mut srv_f, "alpha", 2u64, "world", "flat_sync")
+        world_edit_flush(mut srv_f)
+        assert srv_f.tickets.total_tickets() == 0u64
+
+        // 2. Region-only managed dimension preserves Absent semantics without synthesizing terrain.
+        srv_f.pending_plugin_events.clear()
+        asc_queue_stage(mut srv_f, "alpha", 3u64, "reg_only", "reg_abs|0,0")
+        world_edit_flush(mut srv_f)
+        assert !acs_has_pending_work(srv_f)
+        assert !dim_has_chunk(srv_f, reg_code, xb_math.ChunkPos.new(0, 0))
+        assert asc_find_stage_event(srv_f, "reg_abs", xb_math.ChunkPos.new(0, 0)) == .Some((xb_world_sim.ChunkStageStatus.Absent.code(), "absent"))
+        assert asc_kv_get(mut srv_f, st, "alpha", "host.level.3.result") == .Some("error:staging_failed:resident=0/1,failed=1")
+        assert srv_f.tickets.total_tickets() == 0u64
+
+        // 3. Vanilla Overworld without pump_gen (!async_gen_active) keeps sync fallback,
+        //    and direct stage_chunks_with_receipts* stays synchronous even with async_gen_active.
+        let (ok_v, srv_v) = asc_setup_vanilla_plugin_server(2u8, 4700i64)
+        assert ok_v
+        assert srv_v.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert !srv_v.stage9.async_gen_active
+        asc_queue_stage(mut srv_v, "alpha", 10u64, "world", "van_sync|4,0")
+        world_edit_flush(mut srv_v)
+        assert !acs_has_pending_work(srv_v)
+        assert asc_kv_get(mut srv_v, st, "alpha", "host.level.10.result") == .Some("ok:resident=1/1,failed=0")
+        assert srv_v.tickets.total_tickets() == 1u64
+
+        srv_v.stage9.async_gen_active = true
+        let direct_coords: Vec<xb_math.ChunkPos> = [xb_math.ChunkPos.new(5, 0)]
+        let direct_res = stage_chunks_with_receipts_owned(mut srv_v, "alpha", .Overworld, "direct_sync", direct_coords.view_of())
+        assert direct_res is .Ok(b) && b.all_resident() && b.receipts[0].status == .Loaded
+        assert srv_v.tickets.total_tickets() == 2u64
+        assert release_owned_stage_ticket(mut srv_v, "alpha", "van_sync") == 1u64
+        assert release_owned_stage_ticket(mut srv_v, "alpha", "direct_sync") == 1u64
+        assert srv_v.tickets.total_tickets() == 0u64
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -96,6 +96,8 @@ pub struct Session {
     /// Whether the client says it is flying (creative and spectator mode).
     pub flying: bool,
     pub fall_distance: f64,
+    /// Horizontal distance accumulated toward the next walking step sound.
+    pub step_distance: f64,
     pub ticks_frozen: u16,
     pub last_sent_ticks_frozen: u16,
     pub op_level: u8,
@@ -242,6 +244,7 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         sneaking: false,
         flying: false,
         fall_distance: 0.0,
+        step_distance: 0.0,
         op_level: 0u8,
         hidden_command_paths: [],
         last_anvil_rename: "",
@@ -397,6 +400,7 @@ pub struct ServerState {
     pub should_stop: bool,
     pub next_entity_id: i32,
     pub next_teleport_id: i32,
+    pub pending_teleports: Map<u64, i32>,
     pub next_query_id: i32,
     pub next_keepalive_id: i64,
     pub velocity_secret_bytes: Vec<u8>,
@@ -481,6 +485,10 @@ pub struct ServerState {
     pub dragon_crystal_links: Map<u32, i32>,
     pub stage9: Stage9State,
     pub stage10: Stage10State,
+    pub stream_sched: ChunkStreamSchedState,
+    pub dim_async: DimAsyncState,
+    pub transfer_prewarm: TransferPrewarmState,
+    pub async_stage: AsyncChunkStageState,
     pub next_container_id: i32,
     pub craft_tables: Map<u64, xb_menu.CraftingTableSession>,
     /// Remembered client menu slots / cursor for ContainerSetSlot diffs.
@@ -792,6 +800,8 @@ priv fn new_server_state(
 
     let velocity_secret_bytes = std.bytes.of_str(config.velocity_secret)
     let world = xb_world_core.WorldMap.new()
+    let initial_tags: Vec<(xb_math.ChunkPos, Vec<xb_nbt.NbtCompound>)> = []
+    let initial_rows: Vec<(xb_math.ChunkPos, Vec<xb_nbt.NbtCompound>)> = []
     let chunk_cache: Map<i64, Vec<u8>> = Map.new()
 
     // Only pre-generate spawn chunks when running purely in-memory (`world_dir == .None`).
@@ -806,13 +816,19 @@ priv fn new_server_state(
                         let gc = xb_worldgen.generate_chunk(gen, cx, cz)
                         let meta = s9_compute_meta_from_generated(gc)
                         s9_populate_chest_markers(
-                            mut stage6,
+                            mut stage6.block_entities,
                             stage7.loot_reg,
                             item_reg_view,
                             stage9.seed,
                             gc.chest_markers.view_of(),
                         )
                         stage9.chunk_meta.insert(cpos.pack_long(), meta)
+                        if !gc.chunk.generated_entities.is_empty() {
+                            initial_tags.push((cpos, s9_take_generated_tags(mut gc.chunk)))
+                        }
+                        if !gc.chunk.pregen_entities.is_empty() {
+                            initial_rows.push((cpos, std.mem.replace(mut gc.chunk.pregen_entities, [])))
+                        }
                         use_registry_biomes(mut gc.chunk, gen_biome_ids.view_of())
                         world.insert_chunk(move gc.chunk)
                     } else {
@@ -870,7 +886,7 @@ priv fn new_server_state(
 
     let hot_plugins = xb_plugins.HotPluginManager.new()
     hot_plugins.server_capacity = config.max_players
-    ServerState {
+    let srv = ServerState {
         config: move config,
         synced_registries: move synced_registries,
         core_pack_version,
@@ -920,7 +936,8 @@ priv fn new_server_state(
         unix_millis: 0i64,
         should_stop: false,
         next_entity_id: 1,
-        next_teleport_id: 1,
+        next_teleport_id: 2,
+        pending_teleports: Map.new(),
         next_query_id: 1,
         next_keepalive_id: 1,
         velocity_secret_bytes: move velocity_secret_bytes,
@@ -1001,6 +1018,10 @@ priv fn new_server_state(
         dragon_crystal_links: Map.new(),
         stage9: move stage9,
         stage10: move stage10,
+        stream_sched: ChunkStreamSchedState.new(),
+        dim_async: DimAsyncState.new(),
+        transfer_prewarm: TransferPrewarmState.new(),
+        async_stage: AsyncChunkStageState.new(),
         next_container_id: 1,
         craft_tables: Map.new(),
         menu_remote: Map.new(),
@@ -1026,6 +1047,15 @@ priv fn new_server_state(
         saved_nw_chunks: Map.new(),
         saved_end_chunks: Map.new(),
     }
+    for pair in move initial_tags {
+        let (pos, tags) = move pair
+        s9_activate_generated_tags(mut srv, pos, move tags)
+    }
+    for pair in move initial_rows {
+        let (pos, rows) = move pair
+        let _ = initial_pack_install(mut srv, 0u8, pos, move rows)
+    }
+    srv
 }
 
 /// A server for tests: built-in registries, and every player starts exactly at the world spawn.
@@ -1579,20 +1609,7 @@ priv fn configured_simulation_distance(srv: ServerState) -> u8 {
 }
 
 priv fn is_trusted_proxy_peer(srv: ServerState, peer: str) -> bool {
-    if srv.config.trusted_proxies.is_empty() {
-        return true
-    }
-    let peer_ip = ac_ip_key(ac_peer_ip(peer))
-    if peer_ip.is_empty() {
-        return false
-    }
-    for i in 0..srv.config.trusted_proxies.len() {
-        let allowed = ac_ip_key(ac_peer_ip(srv.config.trusted_proxies[i]))
-        if !allowed.is_empty() && allowed == peer_ip {
-            return true
-        }
-    }
-    false
+    is_trusted_proxy_peer_addr(srv.config.trusted_proxies.view_of(), peer)
 }
 
 priv fn peer_port_suffix(peer: str) -> str {

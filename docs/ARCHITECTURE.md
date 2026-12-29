@@ -1,6 +1,6 @@
 # BeichenMC Architecture
 
-BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.23`) repository** (`beichenmc/beichenmc`), targeting a **single release download** (`beichenmc-<version>-<arch>.tar.gz`) with no external old source dependency. `xbeichen` targets Minecraft: Java Edition **26.4 / 26.4.1** (`protocol 778` / `779`) and is decoupled from edge networking so each process stays small, predictable, and easy to verify. *(Bundling `xbeichen_proxy` into `tools/stage_release.sh` is still pending.)*
+BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.26`) repository** (`beichenmc/beichenmc`), targeting a **single release download** (`beichenmc-<version>-<arch>.tar.gz`) with no external old source dependency. `xbeichen` targets Minecraft: Java Edition **26.4 / 26.4.1** (`protocol 778` / `779`) and is decoupled from edge networking so each process stays small, predictable, and easy to verify. *(Bundling `xbeichen_proxy` into `tools/stage_release.sh` is still pending.)*
 
 ---
 
@@ -8,7 +8,7 @@ BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) and its companion edge p
 
 ```mermaid
 flowchart LR
-    JC["Java Clients (1.20-26.4.1 / 763-779 via BVIA0002)"] --> P["xbeichen_proxy (Pure Blood 0.0.23 + OpenSSL 3)"]
+    JC["Java Clients (1.20-26.4.1 / 763-779 via BVIA0002)"] --> P["xbeichen_proxy (Pure Blood 0.0.26 + OpenSSL 3)"]
     BC["Bedrock Clients"] --> G["Real Java GeyserMC Add-On (docs/GEYSER.md, not native)"]
     G --> P
     P -- "Velocity Modern Forwarding v1-v4\n(HMAC-SHA256 over IPv4 loopback / private net)" --> XB["xbeichen (MC 26.4/26.4.1 Backend, IPv4 only)"]

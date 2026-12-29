@@ -396,6 +396,7 @@ pub fn managed_create(
     }
     srv.stage10.managed.insert(code, move level)
     srv.stage10.managed_names.insert(path, code)
+    let _ = server_bump_world_incarnation(mut srv, code)
     true
 }
 
@@ -428,6 +429,7 @@ pub fn managed_unload(mut srv: ServerState, name: str) -> bool {
     let _ = srv.stage10.managed_saved_chunks.remove(code)
     let _ = srv.stage7.world_borders.remove(code)
     ml_clear_tickets_for_code(mut srv.stage10, code)
+    let _ = server_bump_world_incarnation(mut srv, code)
     true
 }
 
@@ -596,11 +598,11 @@ priv fn ml_generate_normal_chunk(
         .Some(ir) => .Some(ir),
         .None => .None,
     }
-    s9_populate_chest_markers(mut srv.stage6, srv.stage7.loot_reg, items, seed, gc.chest_markers.view_of())
+    s9_populate_chest_markers(mut srv.stage6.block_entities, srv.stage7.loot_reg, items, seed, gc.chest_markers.view_of())
     let col = gc.chunk
     use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
     col.dirty = false
-    srv.world.insert_chunk(move col)
+    s9_install_generated(mut srv, move col)
     srv.stage10.managed_gens.insert(code, move gen)
 }
 
@@ -786,6 +788,7 @@ priv fn ml_ensure_chunk(
     if loaded != ML_REGION_FAILED && dim_has_chunk(srv, code, pos) && dim_enter(mut srv, dim) {
         game_event_index_chunk(mut srv, pos)
         dim_leave(mut srv)
+        persistence_on_chunk_loaded(mut srv, dim, pos)
     }
     dim_resume(mut srv, resume)
 }
@@ -893,6 +896,9 @@ priv fn stage_chunks_inner(
     ticket_id: str,
     coords: [xb_math.ChunkPos],
 ) -> xb_world_sim.ChunkStageBatchReceipt needs { std.sys.Fs, xb_net.NetTransport } {
+    if !coords.is_empty() && is_safe_stage_ticket_id(ticket_id) {
+        profile_mark(mut srv.ops_state, srv.tick, owner, ticket_id, 0u64, 0u64)
+    }
     let code = ml_dim_code(dim)
     let world_key = xb_api.own_str(managed_key(srv, dim))
     let batch = xb_world_sim.ChunkStageBatchReceipt.new(xb_api.own_str(ticket_id), world_key.clone(), coords.len())
@@ -991,7 +997,7 @@ pub fn stage_chunks_with_receipts_owned(
         return .Err("chunk batch exceeds limit")
     }
     let key = stage_ticket_key(owner, ticket_id)
-    if srv.stage6.staged_tickets.contains(key) {
+    if srv.stage6.staged_tickets.contains(key) || acs_has_active_ticket(srv.async_stage, key) {
         return .Err("stage ticket_id already active")
     }
     let batch = stage_chunks_inner(mut srv, owner, dim, ticket_id, coords)
@@ -1206,9 +1212,12 @@ priv fn ml_unload_chunks(
     let resume_dim = dim_suspend(mut srv)
     // Filter staged tickets while Overworld stage6 (which holds staged_tickets) is active.
     let eligible_keys: Vec<i64> = []
+    let cur_inc = srv.dim_async.incarnation_of(code)
     for i in 0..keys.len() {
         let key = keys[i]
-        if !s10_dim_chunk_ticketed(srv, dim, key) {
+        if !s10_dim_chunk_ticketed(srv, dim, key)
+            && !tpw_is_chunk_pinned(srv.transfer_prewarm, code, key, srv.tick, cur_inc)
+        {
             eligible_keys.push(key)
         }
     }

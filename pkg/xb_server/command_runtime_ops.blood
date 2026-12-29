@@ -437,45 +437,64 @@ priv fn rt_exec_plugin(
                 "Failed: cannot load plugin '$name' (no plugin_dir configured)",
             )
         }
-        let so_path = normalize_plugin_path_seps(std.path.join(dir, "$name.so"))
-        if validate_plugin_path(srv, so_path) is .Err(msg) {
-            return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+        let dir_trimmed = dir.trim()
+        if dir_trimmed.is_empty() || wimp_has_control_or_nul(dir_trimmed) || wimp_has_dot_dot_segment(dir_trimmed) {
+            return RuntimeCmdOutcome.error(
+                "Failed: error loading plugin '$name': configured plugin_dir is unsafe",
+            )
         }
-        let dll_path = normalize_plugin_path_seps(std.path.join(dir, "$name.dll"))
-        if validate_plugin_path(srv, dll_path) is .Err(msg) {
-            return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+        match wimp_lstat_opt(dir_trimmed, "stat plugin_dir") {
+            .Ok(.Some(dir_st)) => {
+                if dir_st.kind is .Symlink || !(dir_st.kind is .Dir) {
+                    return RuntimeCmdOutcome.error(
+                        "Failed: error loading plugin '$name': refusing symlink or non-directory plugin_dir",
+                    )
+                }
+            },
+            .Ok(.None) => {
+                return RuntimeCmdOutcome.error(
+                    "Failed: error loading plugin '$name': plugin directory '$dir' does not exist",
+                )
+            },
+            .Err(msg) => {
+                return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+            },
         }
-        let so_exists = try {
-            std.sys.Fs.exists(so_path)?
-        } catch {
-            std.sys.IoError { .. } => false,
+        let flavor = std.path.host_flavor()
+        let so_path = std.path.join_in(flavor, dir_trimmed, "$name.so")
+        let dll_path = std.path.join_in(flavor, dir_trimmed, "$name.dll")
+        let so_st = match wimp_lstat_opt(so_path, "stat plugin library") {
+            .Ok(st_opt) => st_opt,
+            .Err(msg) => return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg"),
         }
-        let dll_exists = if so_exists {
-            false
+        let dll_st: Option<std.sys.Stat> = if so_st.is_some() {
+            .None
         } else {
-            try {
-                std.sys.Fs.exists(dll_path)?
-            } catch {
-                std.sys.IoError { .. } => false,
+            match wimp_lstat_opt(dll_path, "stat plugin library") {
+                .Ok(st_opt) => st_opt,
+                .Err(msg) => return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg"),
             }
         }
-        let path = if so_exists {
+        let path = if so_st.is_some() {
             so_path
-        } else if dll_exists {
+        } else if dll_st.is_some() {
             dll_path
         } else {
             return RuntimeCmdOutcome.error(
                 "Failed: plugin library not found at '$so_path' or '$dll_path'",
             )
         }
+        if validate_plugin_path_for(srv, name, path) is .Err(msg) {
+            return RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $msg")
+        }
         preload_plugin_data_from_disk(mut srv, name)
-        return match srv.hot_plugins.load_plugin(name, path, srv.tick, srv.play_conns.len()) {
-            .Ok(actions) => {
+        return match plugin_load_verified(mut srv, name, path) {
+            .Ok((loaded_path, actions)) => {
                 finish_plugin_load(mut srv, name, actions.view_of(), true)
                 srv.hot_plugins.refresh_dedicated_flags()
                 perm_sync_after_mutation(mut srv)
-                srv.log_line("Loaded plugin $name from $path")
-                RuntimeCmdOutcome.success("[Plugins] Loaded plugin $name from $path", true)
+                srv.log_line("Loaded plugin $name from $loaded_path")
+                RuntimeCmdOutcome.success("[Plugins] Loaded plugin $name from $loaded_path", true)
             },
             .Err(e) => RuntimeCmdOutcome.error("Failed: error loading plugin '$name': $e"),
         }
@@ -491,9 +510,15 @@ priv fn rt_exec_plugin(
         if !srv.hot_plugins.has_plugin(name) {
             return RuntimeCmdOutcome.error("Failed: plugin '$name' is not loaded")
         }
+        let .Some(stored_path) = srv.hot_plugins.plugin_path(name) else {
+            return RuntimeCmdOutcome.error("Failed: plugin '$name' is not loaded")
+        }
+        if validate_plugin_path_for(srv, name, stored_path) is .Err(msg) {
+            return RuntimeCmdOutcome.error("Failed: error reloading plugin '$name': $msg")
+        }
         plugin_editors_finish_owner(mut srv, name)
-        return match srv.hot_plugins.reload_plugin(name, .None, srv.tick, srv.play_conns.len()) {
-            .Ok(actions) => {
+        return match plugin_reload_verified(mut srv, name, .None) {
+            .Ok((_reloaded_path, actions)) => {
                 voice_forget_owner(mut srv, name)
                 forget_plugin_session_state(mut srv, name)
                 if !actions.is_empty() {
@@ -545,7 +570,7 @@ priv fn rt_exec_plugin(
         return match srv.hot_plugins.unload_plugin(name, srv.tick, srv.play_conns.len()) {
             .Ok(actions) => {
                 if !actions.is_empty() {
-                    apply_plugin_actions(mut srv, actions.view_of())
+                    apply_plugin_actions_owned(mut srv, actions.view_of(), name)
                 }
                 let _ = mod_remove_owner_recipes(mut srv, name)
                 voice_forget_owner(mut srv, name)

@@ -123,16 +123,404 @@ pub fn mod_flush_safety_notices(mut srv: ServerState) {
     }
 }
 
-/// Returns `true` when `path` resides inside `<work_dir>/mods/` or `<work_dir>/.xbmod_cache/`.
-pub fn mod_is_allowed_mod_path(srv: ServerState, path: str) -> bool {
-    let mods_dir = std.path.join(srv.config.work_dir, "mods")
-    let mods_base = if mods_dir.ends_with("/") { mods_dir } else { "$mods_dir/" }
-    if path.starts_with(mods_base) {
+priv const MOD_MAX_MANIFEST_BYTES: u64 = 65_536u64
+priv const MOD_MANIFEST_READ_CHUNK_BYTES: u64 = 16_384u64
+
+priv fn mod_has_bad_path_syntax(flavor: std.path.PathFlavor, p: str) -> bool {
+    if p.is_empty() || wimp_has_control_or_nul(p) || wimp_has_dot_dot_segment(p) {
         return true
     }
-    let cache_dir = std.path.join(srv.config.work_dir, ".xbmod_cache")
-    let cache_base = if cache_dir.ends_with("/") { cache_dir } else { "$cache_dir/" }
-    path.starts_with(cache_base)
+    if std.path.win_is_verbatim_path(p) || p.starts_with("//?/") || p.starts_with("//./") {
+        return true
+    }
+    match flavor {
+        .Posix => p.contains("\\"),
+        .Windows => {
+            let wp = std.path.parse_win_prefix(p)
+            if wp.kind is .DriveRel {
+                return true
+            }
+            for i in wp.root_end..p.len() {
+                if p.byte(i) == 58u8 {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn mod_ends_with_sep(flavor: std.path.PathFlavor, p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    let last = p.byte(p.len() - 1u64)
+    match flavor {
+        .Posix => last == 47u8,
+        .Windows => last == 47u8 || last == 92u8,
+    }
+}
+
+priv fn mod_is_safe_single_seg(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || wimp_has_control_or_nul(seg) {
+        return false
+    }
+    !seg.contains("/") && !seg.contains("\\")
+}
+
+priv fn mod_split_two_segs(flavor: std.path.PathFlavor, rel: str) -> Option<(str, str)> {
+    if rel.is_empty() || mod_ends_with_sep(flavor, rel) {
+        return .None
+    }
+    let sep_idx: Option<u64> = .None
+    for i in 0u64..rel.len() {
+        let b = rel.byte(i)
+        let is_sep = match flavor {
+            .Posix => b == 47u8,
+            .Windows => b == 47u8 || b == 92u8,
+        }
+        if is_sep {
+            if sep_idx.is_some() {
+                return .None
+            }
+            sep_idx = .Some(i)
+        }
+    }
+    let .Some(cut) = sep_idx else {
+        return .None
+    }
+    let seg0 = xb_api.own_str(rel[0u64..cut])
+    let seg1 = xb_api.own_str(rel[(cut + 1u64)..rel.len()])
+    if !mod_is_safe_single_seg(seg0) || !mod_is_safe_single_seg(seg1) {
+        return .None
+    }
+    .Some((move seg0, move seg1))
+}
+
+priv fn mod_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match wimp_lstat_opt(path, "stat mod path") {
+        .Ok(st) => st,
+        .Err(_) => .None,
+    }
+}
+
+priv fn mod_resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn mod_filename_eq(flavor: std.path.PathFlavor, actual: str, expected: str) -> bool {
+    match flavor {
+        .Posix => actual == expected,
+        .Windows => ascii_lower_str(actual) == ascii_lower_str(expected),
+    }
+}
+
+priv fn mod_matches_layout_a_lib(flavor: std.path.PathFlavor, file_name: str, owner: str) -> bool {
+    mod_filename_eq(flavor, file_name, "lib$owner.so")
+        || mod_filename_eq(flavor, file_name, "$owner.so")
+        || mod_filename_eq(flavor, file_name, "lib$owner.dll")
+        || mod_filename_eq(flavor, file_name, "$owner.dll")
+}
+
+priv fn mod_matches_layout_b_lib(flavor: std.path.PathFlavor, file_name: str, owner: str) -> bool {
+    mod_filename_eq(flavor, file_name, "lib$owner.so")
+        || mod_filename_eq(flavor, file_name, "lib$owner.dll")
+}
+
+priv fn mod_is_loaded_mod_id(srv: ServerState, owner: str) -> bool {
+    for i in 0u64..srv.hot_plugins.mod_runtime.loaded_mods.len() {
+        if srv.hot_plugins.mod_runtime.loaded_mods[i].id == owner {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mod_read_manifest_id(
+    seg0_dir: str,
+    res_seg0: str,
+    flavor: std.path.PathFlavor,
+) -> Option<str> needs { std.sys.Fs } {
+    let toml_path = std.path.join_in(flavor, seg0_dir, "mod.toml")
+    let .Some(lst) = mod_lstat_opt(toml_path) else {
+        return .None
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) || lst.len > MOD_MAX_MANIFEST_BYTES {
+        return .None
+    }
+    let .Some(res_toml) = mod_resolve_opt(toml_path) else {
+        return .None
+    }
+    if res_toml == res_seg0 || !std.path.is_under_in(flavor, res_toml, res_seg0) {
+        return .None
+    }
+    let fd_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(toml_path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("open failed"),
+    }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let raw_res: Result<Vec<u8>, str> = try {
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if !(fst.kind is .File) || fst.len > MOD_MAX_MANIFEST_BYTES || !wimp_file_ids_match(lst, fst) {
+            .Err("bad manifest stat")
+        } else {
+            let file_len = fst.len
+            let out = std.bytes.Bytes.with_capacity(file_len)
+            let off: u64 = 0u64
+            let read_err: Option<str> = .None
+            while off < file_len {
+                let rem = file_len - off
+                let want = if rem > MOD_MANIFEST_READ_CHUNK_BYTES { MOD_MANIFEST_READ_CHUNK_BYTES } else { rem }
+                let chunk = std.sys.Fs.read_exact_at(fd, off, want)?
+                if chunk.len() != want {
+                    read_err = .Some("short read")
+                    break
+                }
+                out.push_bytes(chunk.view_of())
+                off += want
+            }
+            if read_err is .Some(msg) {
+                .Err(msg)
+            } else {
+                let probe = std.bytes.Bytes.with_capacity(1u64)
+                let extra = std.sys.Fs.read_at(fd, file_len, 1u64, mut probe)?
+                if extra > 0u64 {
+                    .Err("manifest grew")
+                } else {
+                    .Ok(std.bytes.Bytes.into_vec(move out))
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("read failed"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(bytes) = move raw_res else {
+        return .None
+    }
+    let text_res: Result<str, str> = try {
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid utf8"),
+    }
+    let .Ok(text) = move text_res else {
+        return .None
+    }
+    let manifest_res: Result<xb_mod.ModManifest, str> = try {
+        let m = xb_mod.parse_mod_toml(text)?
+        xb_mod.validate_mod_manifest(m)?
+        .Ok(move m)
+    } catch {
+        _ => .Err("invalid manifest"),
+    }
+    match move manifest_res {
+        .Ok(m) => .Some(xb_api.own_str(m.id)),
+        .Err(_) => .None,
+    }
+}
+
+priv struct ModVerifiedCandidate {
+    root_dir: str,
+    seg0: str,
+    seg1: str,
+    seg0_dir: str,
+    res_seg0: str,
+}
+
+priv fn mod_match_two_seg_under_root(
+    flavor: std.path.PathFlavor,
+    root_dir: str,
+    res_work_opt: Option<str>,
+    norm_path: str,
+) -> Option<ModVerifiedCandidate> needs { std.sys.Fs } {
+    let .Some(root_st) = mod_lstat_opt(root_dir) else {
+        return .None
+    }
+    if root_st.kind is .Symlink || !(root_st.kind is .Dir) {
+        return .None
+    }
+    let .Some(res_root) = mod_resolve_opt(root_dir) else {
+        return .None
+    }
+    if res_work_opt is .Some(res_work) {
+        if res_root == res_work || !std.path.is_under_in(flavor, res_root, res_work) {
+            return .None
+        }
+    }
+    let norm_root = std.path.normalize_in(flavor, root_dir)
+    let rel = if std.path.is_under_in(flavor, norm_path, norm_root) {
+        std.path.relative_in(flavor, norm_root, norm_path)
+    } else if std.path.is_under_in(flavor, norm_path, res_root) {
+        std.path.relative_in(flavor, res_root, norm_path)
+    } else {
+        return .None
+    }
+    let .Some((seg0, seg1)) = mod_split_two_segs(flavor, rel) else {
+        return .None
+    }
+    let seg0_dir = std.path.join_in(flavor, root_dir, seg0)
+    let .Some(s0) = mod_lstat_opt(seg0_dir) else {
+        return .None
+    }
+    if s0.kind is .Symlink || !(s0.kind is .Dir) {
+        return .None
+    }
+    let .Some(res_seg0) = mod_resolve_opt(seg0_dir) else {
+        return .None
+    }
+    if res_seg0 == res_root || !std.path.is_under_in(flavor, res_seg0, res_root) {
+        return .None
+    }
+    let leaf_path = std.path.join_in(flavor, seg0_dir, seg1)
+    let .Some(s1) = mod_lstat_opt(leaf_path) else {
+        return .None
+    }
+    if s1.kind is .Symlink || !(s1.kind is .File) {
+        return .None
+    }
+    let .Some(res_leaf) = mod_resolve_opt(leaf_path) else {
+        return .None
+    }
+    if res_leaf == res_seg0 || !std.path.is_under_in(flavor, res_leaf, res_seg0) {
+        return .None
+    }
+    .Some(ModVerifiedCandidate {
+        root_dir: xb_api.own_str(root_dir),
+        seg0: move seg0,
+        seg1: move seg1,
+        seg0_dir: move seg0_dir,
+        res_seg0: move res_seg0,
+    })
+}
+
+priv fn mod_verify_allowed_mod_path(
+    srv: ServerState,
+    path: str,
+    owner: str,
+    allow_unregistered_cache: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let trimmed = path.trim()
+    if mod_has_bad_path_syntax(flavor, trimmed) || mod_ends_with_sep(flavor, trimmed) {
+        return .None
+    }
+    let raw_work = srv.config.work_dir.trim()
+    let is_dot_work = raw_work == "."
+    let res_work_opt: Option<str> = if is_dot_work {
+        .None
+    } else {
+        if mod_has_bad_path_syntax(flavor, raw_work) {
+            return .None
+        }
+        let .Some(work_st) = mod_lstat_opt(raw_work) else {
+            return .None
+        }
+        if work_st.kind is .Symlink || !(work_st.kind is .Dir) {
+            return .None
+        }
+        let .Some(res_work) = mod_resolve_opt(raw_work) else {
+            return .None
+        }
+        .Some(move res_work)
+    }
+    let norm_path = std.path.normalize_in(flavor, trimmed)
+    if mod_has_bad_path_syntax(flavor, norm_path) || mod_ends_with_sep(flavor, norm_path) {
+        return .None
+    }
+
+    let mods_dir = if is_dot_work {
+        "mods"
+    } else {
+        std.path.join_in(flavor, raw_work, "mods")
+    }
+    if mod_match_two_seg_under_root(flavor, mods_dir, res_work_opt, norm_path) is .Some(cand) {
+        if !mod_matches_layout_a_lib(flavor, cand.seg1, owner) {
+            return .None
+        }
+        let .Some(manifest_id) = mod_read_manifest_id(cand.seg0_dir, cand.res_seg0, flavor) else {
+            return .None
+        }
+        if manifest_id != owner {
+            return .None
+        }
+        return .Some(cand.root_dir)
+    }
+
+    if !allow_unregistered_cache && !mod_is_loaded_mod_id(srv, owner) {
+        return .None
+    }
+    let cache_dir = if is_dot_work {
+        ".xbmod_cache"
+    } else {
+        std.path.join_in(flavor, raw_work, ".xbmod_cache")
+    }
+    if mod_match_two_seg_under_root(flavor, cache_dir, res_work_opt, norm_path) is .Some(cand) {
+        if cand.seg0 != owner || !mod_matches_layout_b_lib(flavor, cand.seg1, owner) {
+            return .None
+        }
+        return .Some(cand.root_dir)
+    }
+    .None
+}
+
+priv fn mod_is_confined_archive_source(
+    flavor: std.path.PathFlavor,
+    mods_dir: str,
+    res_mods: str,
+    bundle_path: str,
+) -> bool needs { std.sys.Fs } {
+    let trimmed = bundle_path.trim()
+    if mod_has_bad_path_syntax(flavor, trimmed) || mod_ends_with_sep(flavor, trimmed) {
+        return false
+    }
+    let norm_bundle = std.path.normalize_in(flavor, trimmed)
+    let norm_mods = std.path.normalize_in(flavor, mods_dir)
+    let rel = if std.path.is_under_in(flavor, norm_bundle, norm_mods) {
+        std.path.relative_in(flavor, norm_mods, norm_bundle)
+    } else if std.path.is_under_in(flavor, norm_bundle, res_mods) {
+        std.path.relative_in(flavor, res_mods, norm_bundle)
+    } else {
+        return false
+    }
+    if !mod_is_safe_single_seg(rel) || !rel.ends_with(".xbmod") {
+        return false
+    }
+    let full = std.path.join_in(flavor, mods_dir, rel)
+    let .Some(st) = mod_lstat_opt(full) else {
+        return false
+    }
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return false
+    }
+    let .Some(res_full) = mod_resolve_opt(full) else {
+        return false
+    }
+    res_full != res_mods && std.path.is_under_in(flavor, res_full, res_mods)
+}
+
+/// Returns the verified mod root directory (`<work_dir>/mods` for Layout A or
+/// `<work_dir>/.xbmod_cache` for Layout B) when `path` is a canonical, non-symlink
+/// regular mod library authorized for `owner`, or `.None` otherwise.
+pub fn mod_authorized_root_for_path(srv: ServerState, path: str, owner: str) -> Option<str> needs { std.sys.Fs } {
+    mod_verify_allowed_mod_path(srv, path, owner, false)
+}
+
+/// Returns `true` only when `path` is a canonical, non-symlink regular mod library
+/// strictly confined to `<work_dir>/mods/<bundle_dir>/` (with a confined `mod.toml`
+/// matching `owner`) or `<work_dir>/.xbmod_cache/<owner>/` (for an already-loaded `owner`).
+pub fn mod_is_allowed_mod_path(srv: ServerState, path: str, owner: str) -> bool needs { std.sys.Fs } {
+    mod_authorized_root_for_path(srv, path, owner).is_some()
 }
 
 /// Returns the `beichen:item_id` custom item ID attached to the player's currently held stack.
@@ -228,8 +616,64 @@ priv fn mod_actor_can_act(srv: ServerState, conn_raw: u64) -> bool {
 pub fn mod_boot_load_bundles(
     mut srv: ServerState,
 ) -> Result<u64, str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
-    let mods_dir = std.path.join(srv.config.work_dir, "mods")
-    let cache_dir = std.path.join(srv.config.work_dir, ".xbmod_cache")
+    let flavor = std.path.host_flavor()
+    let raw_work = srv.config.work_dir.trim()
+    let is_dot_work = raw_work == "."
+    if !is_dot_work && mod_has_bad_path_syntax(flavor, raw_work) {
+        return .Err("unsafe server work_dir for mod discovery")
+    }
+    let mods_dir = if is_dot_work {
+        "mods"
+    } else {
+        std.path.join_in(flavor, raw_work, "mods")
+    }
+    let cache_dir = if is_dot_work {
+        ".xbmod_cache"
+    } else {
+        std.path.join_in(flavor, raw_work, ".xbmod_cache")
+    }
+    let mods_st_opt = wimp_lstat_opt(mods_dir, "stat mods directory")?
+    let .Some(mods_st) = mods_st_opt else {
+        return .Ok(0u64)
+    }
+    if mods_st.kind is .Symlink || !(mods_st.kind is .Dir) {
+        return .Err("refusing symlink or non-directory mods root '$mods_dir'")
+    }
+    let res_work_opt: Option<str> = if is_dot_work {
+        .None
+    } else {
+        let .Some(work_st) = mod_lstat_opt(raw_work) else {
+            return .Err("server work_dir does not exist for mod discovery")
+        }
+        if work_st.kind is .Symlink || !(work_st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory server work_dir")
+        }
+        let .Some(res_work) = mod_resolve_opt(raw_work) else {
+            return .Err("failed to resolve server work_dir")
+        }
+        .Some(move res_work)
+    }
+    let .Some(res_mods) = mod_resolve_opt(mods_dir) else {
+        return .Err("failed to resolve mods directory '$mods_dir'")
+    }
+    if res_work_opt is .Some(res_work) {
+        if res_mods == res_work || !std.path.is_under_in(flavor, res_mods, res_work) {
+            return .Err("mods directory escapes server work_dir")
+        }
+    }
+    if wimp_lstat_opt(cache_dir, "stat mod cache directory")? is .Some(cache_st) {
+        if cache_st.kind is .Symlink || !(cache_st.kind is .Dir) {
+            return .Err("refusing symlink or non-directory mod cache root '$cache_dir'")
+        }
+        let .Some(res_cache) = mod_resolve_opt(cache_dir) else {
+            return .Err("failed to resolve mod cache directory '$cache_dir'")
+        }
+        if res_work_opt is .Some(res_work) {
+            if res_cache == res_work || !std.path.is_under_in(flavor, res_cache, res_work) {
+                return .Err("mod cache directory escapes server work_dir")
+            }
+        }
+    }
     let bundles_res: Result<Vec<xb_mod.LoadedModBundle>, str> = try {
         .Ok(xb_mod.discover_mod_bundles(mods_dir, cache_dir)?)
     } catch {
@@ -249,14 +693,27 @@ pub fn mod_boot_load_bundles(
         let mod_id = xb_api.own_str(bundle.manifest.id)
         let mod_ver = xb_api.own_str(bundle.manifest.version)
         let bundle_path = xb_api.own_str(bundle.bundle_path)
+        let cache_authorized = mod_is_confined_archive_source(flavor, mods_dir, res_mods, bundle_path)
+        let .Some(verified_root) = mod_verify_allowed_mod_path(srv, bundle.dylib_path, mod_id, cache_authorized) else {
+            return .Err("failed to load mod '$mod_id' from '$bundle_path': mod library path rejected by confinement policy")
+        }
+        let vp = match plugin_acquire_verified_under_root(srv, verified_root, bundle.dylib_path) {
+            .Ok(v) => move v,
+            .Err(err) => {
+                return .Err("failed to load mod '$mod_id' from '$bundle_path': $err")
+            },
+        }
         preload_plugin_data_from_disk(mut srv, mod_id)
-        match srv.hot_plugins.load_mod_plugin(
+        let load_res = srv.hot_plugins.load_mod_plugin_verified(
             mod_id,
-            bundle.dylib_path,
+            vp.source_path,
+            vp.open_path,
             xb_api.ABI_SCHEMA_HASH,
             srv.tick,
             srv.play_conns.len(),
-        ) {
+        )
+        plugin_release_verified_open(move vp)
+        match load_res {
             .Ok(actions) => {
                 if !actions.is_empty() {
                     mod_apply_actions_for_owner(mut srv, mod_id, move actions)
@@ -539,7 +996,7 @@ priv fn mod_attach_item_components(
         stack.components.put_int("minecraft:max_damage", def.max_damage.to_i32())
     }
     if !def.display_name.is_empty() {
-        stack.components.put_str("minecraft:custom_name", xb_api.own_str(def.display_name))
+        stack.components.insert("minecraft:custom_name", plugin_text_component_nbt(def.display_name))
     }
     if !def.item_model.is_empty() {
         stack.components.put_str("minecraft:item_model", xb_api.own_str(def.item_model))

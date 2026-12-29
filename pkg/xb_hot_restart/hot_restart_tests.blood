@@ -368,3 +368,54 @@ test "supervisor_crash_budget_and_backoff" {
         .Respawn { binary: _, delay_ms: _, rollback: _ } => assert false,
     }
 }
+
+test "fd_lifecycle_dup_cloexec_and_invalid_fd_rejection" {
+    provide { HotRestartSys, HotRestartProc } {
+        let base = write_snapshot_fd(std.bytes.of_str("ok").view_of())?
+        let d = dup_fd(base)?
+        set_cloexec(d, false)?
+        set_cloexec(d, true)?
+        let got = read_snapshot_fd(d, 2u64)?
+        assert got.len() == 2u64
+        assert got[0] == 111u8 && got[1] == 107u8
+        close_fd(base)
+
+        assert HotRestartSys.dup(-1) < 0
+        assert HotRestartSys.set_cloexec(-1, 1) < 0
+        assert HotRestartSys.seek(-1, 0i64, 0) < 0
+        assert HotRestartSys.close(-1) == 0
+        assert HotRestartProc.wait_readable(-1, 0) < 0
+
+        let pair = create_socketpair()?
+        let one = std.bytes.of_str("x")
+        let bad_fds: Vec<i32> = [-1]
+        assert HotRestartSys.send_fds(pair.a, one.view_of(), bad_fds.view_of()) < 0
+        close_fd(pair.a)
+        close_fd(pair.b)
+    }
+}
+
+test "frame_round_trip_without_fds_and_signal_flag_clear" {
+    provide { HotRestartSys, HotRestartProc } {
+        let pair = create_socketpair()?
+        let msg = HandoffMsg.Hello { protocol_version: 779, generation: 1, freeze_start_unix_ms: 0 }
+        let no_fds: Vec<i32> = []
+        send_msg(pair.a, msg, no_fds.view_of())?
+        let received = recv_msg(pair.b, 0u64)?
+        let .Some(r) = received else {
+            assert false
+            close_fd(pair.a)
+            close_fd(pair.b)
+            return
+        }
+        assert r.msg == msg
+        assert r.fds.len() == 0u64
+        close_fd(pair.a)
+        close_fd(pair.b)
+
+        let _ = take_restart_flag()
+        assert HotRestartProc.request_restart() == 0
+        assert take_restart_flag()
+        assert !take_restart_flag()
+    }
+}

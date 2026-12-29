@@ -24,6 +24,7 @@ priv fn remove_session(
         .None
     }
     let _ = srv.play_conns.remove(conn_raw)
+    let _ = srv.pending_teleports.remove(conn_raw)
     let _ = srv.vanished_players.remove(conn_raw)
     seat_wire_clear_for_conn(mut srv, conn_raw)
     let _ = srv.spectate_targets.remove(conn_raw)
@@ -161,6 +162,10 @@ priv fn make_add_entity(s: Session, entity_type_id: i32) -> xb_proto.AddEntity {
 }
 
 priv fn finish_login(mut srv: ServerState, mut s: Session) -> bool needs { xb_plugins.HotLoader, std.sys.Fs, xb_net.NetTransport } {
+    if xb_proto.is_reserved_player_name(s.name) {
+        send_login_disconnect(mut srv, s.conn_id, "Reserved username")
+        return false
+    }
     if !srv.access.loaded {
         access_ensure_loaded(mut srv)
         if srv.config.white_list is .Some(wl) {
@@ -297,6 +302,7 @@ priv fn enter_play(
     s.yaw = 0.0
     s.pitch = 0.0
     s.on_ground = true
+    s.step_distance = 0.0
     s.last_keepalive_sent_tick = srv.tick
     s.pending_keepalive_id = .None
     persistence_flush_departed(mut srv)
@@ -445,7 +451,7 @@ priv fn enter_play(
         },
         relatives: 0,
     }.encode(mut srv.writer)
-    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION) {
+    if !send_player_position(mut srv, s.conn_id, 1) {
         return false
     }
 
@@ -670,19 +676,17 @@ priv fn enter_play(
         let to_send = std.mem.replace(mut srv.stream_send_buf, [])
         to_send.clear()
         if srv.stage9.enabled {
-            let warm_count: u64 = 0u64
             for i in 0..entered.len() {
-                let cpos = entered[i]
-                let _ = srv.tickets.add_ticket(cpos, .PlayerView, .None)
-                let dx = (cpos.x - center.x).abs()
-                let dz = (cpos.z - center.z).abs()
-                if dx <= 1 && dz <= 1 {
-                    ensure_chunk_loaded(mut srv, cpos)
-                    warm_count += 1u64
-                }
+                let _ = srv.tickets.add_ticket(entered[i], .PlayerView, .None)
             }
-            if warm_count > 0u64 {
-                srv.streamer.pop_send_batch(chunk_conn_id.raw, warm_count, mut to_send)
+            let _ = tpw_collect_first_ring_resident(mut srv, chunk_conn_id.raw, .Overworld, center, chunk_vd, mut to_send)
+            if to_send.is_empty() {
+                if srv.stage9.async_gen_active {
+                    chunk_batch_clear_accrued_if_zero(mut srv, chunk_conn_id.raw)
+                } else {
+                    ensure_chunk_loaded(mut srv, center)
+                    cs_pop_dim_first_ring_ready(mut srv, chunk_conn_id.raw, 0u8, center, 0i32, 1u64, mut to_send)
+                }
             }
         } else {
             for i in 0..entered.len() {
@@ -978,6 +982,21 @@ priv fn execute_command_line(
     is_console: bool,
     silent: bool,
 ) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let conn_raw = if is_console { 0u64 } else { conn_id.raw }
+    let ctx = extra_make_ctx(srv, conn_raw, player_name, px, py, pz, yaw, pitch)
+    execute_command_line_with_context(mut srv, conn_id, raw_cmd, is_console, silent, ctx)
+}
+
+/// Executes one command line in an explicit execution context while keeping the
+/// reply connection separate for permissions and feedback.
+priv fn execute_command_line_with_context(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    raw_cmd: str,
+    is_console: bool,
+    silent: bool,
+    ctx: CmdExecCtx,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let cmd = cpr_normalize_cmd(raw_cmd)
     if cmd.is_empty() {
         return ("", false)
@@ -1019,7 +1038,7 @@ priv fn execute_command_line(
             }
         }
     } else if cmd == "pos" && !is_console {
-        reply = "pos=($px, $py, $pz) yaw=$yaw pitch=$pitch"
+        reply = "pos=(${ctx.ox}, ${ctx.oy}, ${ctx.oz}) yaw=${ctx.yaw} pitch=${ctx.pitch}"
     } else if ch_is_help(cmd) {
         reply = command_help_exec(mut srv, conn_id, op, is_console, cmd)
     } else if cmd == "stop" {
@@ -1050,14 +1069,18 @@ priv fn execute_command_line(
             }
         }
     } else if cpr_is_whisper_root(cmd) {
-        let outcome = cpr_whisper_input(mut srv, caller_conn, player_name, px, py, pz, yaw, pitch, cmd)
+        let outcome = cpr_whisper_input(
+            mut srv, caller_conn, ctx.origin_name, ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch, cmd,
+        )
         if !is_console && !outcome.ok {
             if rt_player_actor(srv, conn_id.raw, silent) is .Some(actor) {
                 return (rt_deliver_feedback(mut srv, actor, cmd, outcome), false)
             }
         }
         reply = outcome.reply
-    } else if admin_tools_command(mut srv, conn_id.raw, op, player_name, px, py, pz, yaw, pitch, cmd) is .Some((admin_reply, _, _)) {
+    } else if admin_tools_command(
+        mut srv, conn_id.raw, op, ctx.origin_name, ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch, cmd,
+    ) is .Some((admin_reply, _, _)) {
         reply = admin_reply
     } else if xb_commands.is_extra_command_root(cmd) {
         // Check the caller before parsing, even when a top-level return has no output.
@@ -1074,10 +1097,10 @@ priv fn execute_command_line(
                 },
             }
             if parsed_opt is .Some(ec) {
-                reply = handle_extra_command(mut srv, conn_id, player_name, px, py, pz, yaw, pitch, move ec)
+                reply = handle_extra_command_ctx(mut srv, conn_id, ctx, move ec)
             }
         }
-    } else if handle_stage7_command(mut srv, cmd.clone(), caller_conn) is .Some((r, s)) {
+    } else if handle_stage7_command_with_ctx(mut srv, cmd.clone(), caller_conn, ctx) is .Some((r, s)) {
         if srv.stage8.difficulty != srv.difficulty {
             let synced_diff = clamp_difficulty(srv.stage8.difficulty)
             srv.difficulty = synced_diff
@@ -1129,7 +1152,7 @@ priv fn execute_command_line(
             || (tc.starts_with("gamerule ") && split_ws_tokens(tc).len() == 2u64)
         let is_error = rt_line_is_error_style(reply)
         if !is_silent_console && !is_error {
-            let source = if srv.access.in_rcon { "rcon" } else { player_name }
+            let source = if srv.access.in_rcon { "rcon" } else { ctx.origin_name }
             rt_broadcast_admin_lines(mut srv, .None, source, reply)
         }
     }
@@ -1137,7 +1160,7 @@ priv fn execute_command_line(
         let is_error = error_cursor.is_some() || rt_line_is_error_style(reply)
         rt_send_player_lines(mut srv, conn_id, cmd, reply, is_error, error_cursor)
         if !is_error && !ch_is_help(cmd) {
-            rt_broadcast_admin_lines(mut srv, .Some(conn_id.raw), player_name, reply)
+            rt_broadcast_admin_lines(mut srv, .Some(conn_id.raw), ctx.origin_name, reply)
         }
     }
     (reply, stop)
@@ -1327,6 +1350,9 @@ priv fn dispatch_frame(
                                     srv.log_line("velocity: rejected untrusted proxy peer \"${s.peer}\"")
                                     send_login_disconnect(mut srv, conn_id, "Untrusted proxy")
                                     keep_session = false
+                                } else if xb_proto.is_reserved_player_name(hello.name) {
+                                    send_login_disconnect(mut srv, conn_id, "Reserved username")
+                                    keep_session = false
                                 } else {
                                     let msg_id = srv.next_query_id
                                     srv.next_query_id += 1
@@ -1345,6 +1371,9 @@ priv fn dispatch_frame(
                             .None => {
                                 if srv.config.online_mode {
                                     send_login_disconnect(mut srv, conn_id, "Online mode authentication is unsupported without proxy forwarding")
+                                    keep_session = false
+                                } else if xb_proto.is_reserved_player_name(hello.name) {
+                                    send_login_disconnect(mut srv, conn_id, "Reserved username")
                                     keep_session = false
                                 } else if !xb_proto.valid_player_name(hello.name) {
                                     send_login_disconnect(mut srv, conn_id, "Invalid username")
@@ -1407,23 +1436,28 @@ priv fn dispatch_frame(
                                     keep_session = false
                                 },
                                 .Some(prof) => {
-                                    let orig_peer = s.peer.clone()
-                                    s.uuid = prof.uuid
-                                    s.name = prof.name
-                                    s.properties = move prof.properties
-                                    s.forwarded_addr = prof.forwarded_addr
-                                    let log_addr = if s.forwarded_addr.is_empty() {
-                                        orig_peer.clone()
-                                    } else if s.forwarded_addr.contains(":") {
-                                        s.forwarded_addr.clone()
+                                    if xb_proto.is_reserved_player_name(prof.name) {
+                                        send_login_disconnect(mut srv, conn_id, "Reserved username")
+                                        keep_session = false
                                     } else {
-                                        "${s.forwarded_addr}${peer_port_suffix(orig_peer)}"
+                                        let orig_peer = s.peer.clone()
+                                        s.uuid = prof.uuid
+                                        s.name = prof.name
+                                        s.properties = move prof.properties
+                                        s.forwarded_addr = prof.forwarded_addr
+                                        let log_addr = if s.forwarded_addr.is_empty() {
+                                            orig_peer.clone()
+                                        } else if s.forwarded_addr.contains(":") {
+                                            s.forwarded_addr.clone()
+                                        } else {
+                                            "${s.forwarded_addr}${peer_port_suffix(orig_peer)}"
+                                        }
+                                        if !ac_peer_ip(s.forwarded_addr).is_empty() {
+                                            s.peer = s.forwarded_addr.clone()
+                                        }
+                                        srv.log_line("velocity: forwarded identity for \"${s.name}\" (uuid ${s.uuid.to_dashed_str()}, addr $log_addr) (proxy $orig_peer)")
+                                        keep_session = finish_login(mut srv, mut s)
                                     }
-                                    if !ac_peer_ip(s.forwarded_addr).is_empty() {
-                                        s.peer = s.forwarded_addr.clone()
-                                    }
-                                    srv.log_line("velocity: forwarded identity for \"${s.name}\" (uuid ${s.uuid.to_dashed_str()}, addr $log_addr) (proxy $orig_peer)")
-                                    keep_session = finish_login(mut srv, mut s)
                                 },
                             }
                         } else {
@@ -1598,6 +1632,10 @@ priv fn dispatch_frame(
                             xb_net.NetTransport.disconnect(conn_id, "invalid teleportation position or rotation")
                             keep_session = false
                         } else {
+                            if srv.pending_teleports.lookup(conn_id.raw) is .Some(expected) && tp.id == expected {
+                                let _ = srv.pending_teleports.remove(conn_id.raw)
+                                s.step_distance = 0.0
+                            }
                             keep_session = true
                         }
                     },
@@ -1671,7 +1709,7 @@ priv fn dispatch_frame(
                     if !is_valid_coord(mv.x) || !is_valid_coord(mv.y) || !is_valid_coord(mv.z) {
                         xb_net.NetTransport.disconnect(conn_id, "invalid move position")
                         keep_session = false
-                    } else if !s.vitals.dead {
+                    } else if !s.vitals.dead && srv.pending_teleports.lookup(conn_id.raw).is_none() {
                         let prev_x = s.x
                         let prev_y = s.y
                         let prev_z = s.z
@@ -1736,7 +1774,7 @@ priv fn dispatch_frame(
                         || !is_valid_angle(mv.y_rot) || !is_valid_angle(mv.x_rot) {
                         xb_net.NetTransport.disconnect(conn_id, "invalid move position or rotation")
                         keep_session = false
-                    } else if !s.vitals.dead {
+                    } else if !s.vitals.dead && srv.pending_teleports.lookup(conn_id.raw).is_none() {
                         let prev_x = s.x
                         let prev_y = s.y
                         let prev_z = s.z
@@ -1804,7 +1842,7 @@ priv fn dispatch_frame(
                     if !is_valid_angle(mv.y_rot) || !is_valid_angle(mv.x_rot) {
                         xb_net.NetTransport.disconnect(conn_id, "invalid move rotation")
                         keep_session = false
-                    } else if !s.vitals.dead {
+                    } else if !s.vitals.dead && srv.pending_teleports.lookup(conn_id.raw).is_none() {
                         let clamped_pitch = clamp_player_pitch(mv.x_rot)
                         let rot_changed = mv.y_rot != s.yaw || clamped_pitch != s.pitch
                         let prev_y = s.y
@@ -1840,7 +1878,7 @@ priv fn dispatch_frame(
                     },
                 }
                 if mv_opt is .Some(mv) {
-                    if !s.vitals.dead {
+                    if !s.vitals.dead && srv.pending_teleports.lookup(conn_id.raw).is_none() {
                         let prev_y = s.y
                         let prev_on_ground = s.on_ground
                         s.on_ground = mv.on_ground
@@ -2226,7 +2264,7 @@ priv fn dispatch_frame(
                     },
                 }
                 srv.sessions.insert(conn_id.raw, move s)
-                if mv_opt is .Some(mv) {
+                if mv_opt is .Some(mv) && srv.pending_teleports.lookup(conn_id.raw).is_none() {
                     handle_move_vehicle_pkt(mut srv, conn_id.raw, mv)
                 }
                 return
@@ -2894,90 +2932,4 @@ priv fn dispatch_frame(
     }
 }
 
-priv fn sp_is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
-}
-
-priv fn sp_ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn is_command_spam_excluded(command: str, exclusions: [str]) -> bool {
-    let start = 0u64
-    let n = command.len()
-    while start < n && sp_is_ascii_ws(command.byte(start)) {
-        start += 1u64
-    }
-    if start < n && command.byte(start) == '/' {
-        start += 1u64
-    }
-    let without_slash = command[start..n]
-    for excl in exclusions {
-        let ex = excl.trim()
-        if ex.is_empty() {
-            continue
-        }
-        let ex_no_slash = if ex.starts_with("/") { ex[1u64..ex.len()] } else { ex[0u64..ex.len()] }
-        let ex_len = ex_no_slash.len()
-        if ex_len == 0u64 || without_slash.len() < ex_len || !without_slash.is_char_boundary(ex_len) {
-            continue
-        }
-        let matched = true
-        for j in 0u64..ex_len {
-            if sp_ascii_lower_byte(without_slash.byte(j)) != sp_ascii_lower_byte(ex_no_slash.byte(j)) {
-                matched = false
-                break
-            }
-        }
-        if matched && (without_slash.len() == ex_len || sp_is_ascii_ws(without_slash.byte(ex_len))) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn command_spam_threshold(seconds: i32) -> i64 {
-    if seconds <= 0 {
-        return 0i64
-    }
-    seconds.to_i64() * 20i64
-}
-
-priv fn decay_command_spam_count(mut s: Session, now_tick: u64) {
-    if s.command_spam_count > 0 && now_tick > s.command_spam_last_tick {
-        let elapsed = now_tick - s.command_spam_last_tick
-        let count_u = s.command_spam_count.to_u64()
-        if elapsed >= count_u {
-            s.command_spam_count = 0
-        } else {
-            s.command_spam_count = (count_u - elapsed).to_i32()
-        }
-    }
-    s.command_spam_last_tick = now_tick
-}
-
-priv fn detect_command_rate_spam(
-    mut srv: ServerState,
-    conn_id: xb_net.ConnId,
-    command: str,
-) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.config.enable_spam_exclusions
-        && is_command_spam_excluded(command, srv.config.spam_exclusions.view_of()) {
-        return
-    }
-    let threshold = command_spam_threshold(srv.config.command_spam_threshold_seconds)
-    let now_tick = srv.tick
-    let over = false
-    if srv.sessions.remove(conn_id.raw) is .Some(s) {
-        decay_command_spam_count(mut s, now_tick)
-        let next_count = s.command_spam_count.to_i64() + 20i64
-        s.command_spam_count = if next_count > 2_147_483_647i64 { 2_147_483_647i32 } else { next_count.to_i32() }
-        over = threshold > 0i64 && s.command_spam_count.to_i64() >= threshold && ac_op_level(srv, s) == 0u8
-        srv.sessions.insert(conn_id.raw, move s)
-    }
-    if over {
-        server_send_play_disconnect_translatable(mut srv, conn_id, "disconnect.spam")
-        remove_session(mut srv, conn_id.raw)
-    }
-}
 

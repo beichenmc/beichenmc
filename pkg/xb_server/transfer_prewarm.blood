@@ -1,0 +1,772 @@
+/// Bounded transfer pre-warm queue, residency pinning, simultaneous-player
+/// deduplication, invalidation, and first-ring (`3x3`) delivery planning across
+/// Overworld, Nether, The End, and managed Custom dimensions.
+namespace xb_server
+
+pub const TPW_FIRST_RING_RADIUS: i32 = 1i32
+pub const TPW_FIRST_RING_CHUNKS: u64 = 9u64
+pub const TPW_MAX_RING_RADIUS: i32 = 2i32
+pub const TPW_MAX_PINNED_CHUNKS: u64 = 256u64
+pub const TPW_MAX_OWNERS_PER_CHUNK: u64 = 32u64
+pub const TPW_DEFAULT_TTL_TICKS: u64 = 40u64
+pub const TPW_MAX_PRIORITY_SUBMIT_PER_TICK: u64 = 18u64
+
+priv const TPW_MIN_I32_I64: i64 = -2147483648i64
+priv const TPW_MAX_I32_I64: i64 = 2147483647i64
+priv const TPW_MAX_QUERY_RADIUS: i32 = 32i32
+
+/// Dimension-scoped chunk key preventing collisions across worlds sharing `(cx, cz)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TransferChunkKey {
+    pub dim_code: u8,
+    pub pos_key: i64,
+}
+
+priv struct TransferPinEntry {
+    priv dim_code: u8,
+    priv incarnation: u64,
+    priv pos: xb_math.ChunkPos,
+    priv expiry_tick: u64,
+    priv dist_sq: i64,
+    priv owners: Vec<u64>,
+}
+
+/// Bounded per-server transfer pre-warm state with deterministic insertion order
+/// and per-player reverse indexing for O(k) cleanup on disconnect or re-transfer.
+pub struct TransferPrewarmState {
+    priv entries: Map<TransferChunkKey, TransferPinEntry>,
+    priv order: Vec<TransferChunkKey>,
+    priv player_keys: Map<u64, Vec<TransferChunkKey>>,
+}
+
+pub fn TransferPrewarmState.new() -> TransferPrewarmState {
+    TransferPrewarmState {
+        entries: Map.new(),
+        order: [],
+        player_keys: Map.new(),
+    }
+}
+
+pub fn TransferPrewarmState.pinned_count(st: TransferPrewarmState) -> u64 {
+    st.entries.len()
+}
+
+pub fn TransferPrewarmState.player_count(st: TransferPrewarmState) -> u64 {
+    st.player_keys.len()
+}
+
+/// Summary of the immediate first-ring delivery on a dimension transfer.
+@derive(Copy, Eq, Show)
+pub struct FirstRingPlan {
+    pub sent_resident: u64,
+    pub missing_count: u64,
+    pub expected_ring: u64,
+}
+
+@derive(Copy)
+priv struct TpwOffset {
+    priv dx: i32,
+    priv dz: i32,
+    priv dist_sq: i64,
+    priv cheb: i32,
+}
+
+@derive(Copy)
+priv struct TpwPriorityCand {
+    priv dim_code: u8,
+    priv pos: xb_math.ChunkPos,
+    priv dist_sq: i64,
+    priv seq: u64,
+}
+
+priv fn tpw_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn tpw_offset_less(a: TpwOffset, b: TpwOffset) -> bool {
+    if a.dist_sq != b.dist_sq {
+        return a.dist_sq < b.dist_sq
+    }
+    if a.cheb != b.cheb {
+        return a.cheb < b.cheb
+    }
+    if a.dz != b.dz {
+        return a.dz < b.dz
+    }
+    a.dx < b.dx
+}
+
+priv fn tpw_cand_less(a: TpwPriorityCand, b: TpwPriorityCand) -> bool {
+    if a.dist_sq != b.dist_sq {
+        a.dist_sq < b.dist_sq
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn tpw_build_offsets(radius: i32) -> Vec<TpwOffset> {
+    let side = (radius.to_u64() * 2u64) + 1u64
+    let out: Vec<TpwOffset> = Vec.with_capacity(side * side)
+    let dz: i32 = -radius
+    while dz <= radius {
+        let dx: i32 = -radius
+        while dx <= radius {
+            let dx_i = dx.to_i64()
+            let dz_i = dz.to_i64()
+            let adx = tpw_abs_i32(dx)
+            let adz = tpw_abs_i32(dz)
+            let cheb = if adx >= adz { adx } else { adz }
+            out.push(TpwOffset {
+                dx,
+                dz,
+                dist_sq: dx_i * dx_i + dz_i * dz_i,
+                cheb,
+            })
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    for i in 1u64..out.len() {
+        let cur = out[i]
+        loop (j: u64 = i) {
+            if j == 0u64 || !tpw_offset_less(cur, out[j - 1u64]) {
+                out[j] = cur
+                break
+            }
+            out[j] = out[j - 1u64]
+            continue(j - 1u64)
+        }
+    }
+    out
+}
+
+priv fn tpw_remove_owner_vec(mut owners: Vec<u64>, conn_raw: u64) {
+    loop (i: u64 = owners.len()) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if owners[idx] == conn_raw {
+            let last = owners.len() - 1u64
+            if idx != last {
+                owners[idx] = owners[last]
+            }
+            let _ = owners.pop() catch { NotFound => 0u64 }
+        }
+        continue(idx)
+    }
+}
+
+priv fn tpw_remove_key_from_player(
+    mut player_keys: Map<u64, Vec<TransferChunkKey>>,
+    pid: u64,
+    key: TransferChunkKey,
+) {
+    if player_keys.remove(pid) is .Some(pkeys) {
+        loop (i: u64 = pkeys.len()) {
+            if i == 0u64 {
+                break
+            }
+            let idx = i - 1u64
+            if pkeys[idx] == key {
+                let last = pkeys.len() - 1u64
+                if idx != last {
+                    pkeys[idx] = pkeys[last]
+                }
+                let _ = pkeys.pop() catch { NotFound => key }
+            }
+            continue(idx)
+        }
+        if !pkeys.is_empty() {
+            player_keys.insert(pid, move pkeys)
+        }
+    }
+}
+
+priv fn tpw_compact_order(
+    mut order: Vec<TransferChunkKey>,
+    entries: Map<TransferChunkKey, TransferPinEntry>,
+) {
+    let write_idx: u64 = 0u64
+    let n = order.len()
+    for read_idx in 0u64..n {
+        let k = order[read_idx]
+        if entries.contains(k) {
+            if write_idx != read_idx {
+                order[write_idx] = k
+            }
+            write_idx += 1u64
+        }
+    }
+    order.truncate(write_idx)
+}
+
+priv fn tpw_prune_player_keys_for_dim(
+    mut pkeys: Vec<TransferChunkKey>,
+    dim_code: u8,
+    entries: Map<TransferChunkKey, TransferPinEntry>,
+) {
+    let write_idx: u64 = 0u64
+    let n = pkeys.len()
+    for read_idx in 0u64..n {
+        let k = pkeys[read_idx]
+        if k.dim_code != dim_code && entries.contains(k) {
+            if write_idx != read_idx {
+                pkeys[write_idx] = k
+            }
+            write_idx += 1u64
+        }
+    }
+    pkeys.truncate(write_idx)
+}
+
+priv fn tpw_resync_player_keys(
+    mut player_keys: Map<u64, Vec<TransferChunkKey>>,
+    entries: Map<TransferChunkKey, TransferPinEntry>,
+) {
+    if entries.is_empty() {
+        player_keys.clear()
+        return
+    }
+    let pids: Vec<u64> = []
+    {
+        let pkv = player_keys.keys_view()
+        for i in 0u64..pkv.len() {
+            pids.push(pkv[i])
+        }
+    }
+    for i in 0u64..pids.len() {
+        let pid = pids[i]
+        if player_keys.remove(pid) is .Some(pkeys) {
+            let write_idx: u64 = 0u64
+            let n = pkeys.len()
+            for read_idx in 0u64..n {
+                let k = pkeys[read_idx]
+                let still_owned = match entries.get_view(k) {
+                    .Some(e) => e.owners.contains(pid),
+                    .None => false,
+                }
+                if still_owned {
+                    if write_idx != read_idx {
+                        pkeys[write_idx] = k
+                    }
+                    write_idx += 1u64
+                }
+            }
+            pkeys.truncate(write_idx)
+            if !pkeys.is_empty() {
+                player_keys.insert(pid, move pkeys)
+            }
+        }
+    }
+}
+
+priv fn tpw_owner_has_chunk_loaded(
+    srv: ServerState,
+    conn_raw: u64,
+    dim_code: u8,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    if dim_code == 0u8 {
+        srv.streamer.has_chunk_loaded(conn_raw, pos)
+    } else {
+        srv.stage10.dim_streamer.has_chunk_loaded(conn_raw, pos)
+    }
+}
+
+/// Protocol-safe send-window check that preserves the 1-batch pre-ACK handshake
+/// and 10-batch pipeline backpressure. Allows the initial cold-transfer batch
+/// right after `chunk_batch_reset_window` when `unacked_batches == 0` in the
+/// player's current dimension.
+pub fn tpw_player_has_window(srv: ServerState, cid: u64) -> bool {
+    if chunk_send_budget(srv, cid) > 0u64 {
+        return true
+    }
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    match srv.chunk_batch_pacing.get_view(cid) {
+        .Some(p) => {
+            if p.unacked_batches >= p.max_unacked_batches {
+                false
+            } else {
+                p.unacked_batches == 0u32 && p.last_dim == cur_dim
+            }
+        },
+        .None => true,
+    }
+}
+
+/// Removes `conn_raw` from every pinned entry it owns and deletes entries whose
+/// owner list becomes empty.
+pub fn tpw_on_player_leave(mut st: TransferPrewarmState, conn_raw: u64) {
+    let .Some(keys) = st.player_keys.remove(conn_raw) else {
+        return
+    }
+    let removed_entry = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if st.entries.remove(key) is .Some(entry) {
+            tpw_remove_owner_vec(mut entry.owners, conn_raw)
+            if entry.owners.is_empty() {
+                removed_entry = true
+            } else {
+                st.entries.insert(key, move entry)
+            }
+        }
+    }
+    if removed_entry {
+        tpw_compact_order(mut st.order, st.entries)
+    }
+}
+
+/// Drops all pinned entries belonging to `dim_code` and prunes their reverse
+/// references from `player_keys`.
+pub fn tpw_invalidate_dim(mut st: TransferPrewarmState, dim_code: u8) {
+    if st.entries.is_empty() {
+        if !st.player_keys.is_empty() {
+            st.player_keys.clear()
+        }
+        if !st.order.is_empty() {
+            st.order.clear()
+        }
+        return
+    }
+    let to_remove: Vec<TransferChunkKey> = []
+    {
+        let keys = st.entries.keys_view()
+        for i in 0u64..keys.len() {
+            if keys[i].dim_code == dim_code {
+                to_remove.push(keys[i])
+            }
+        }
+    }
+    if to_remove.is_empty() {
+        return
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = st.entries.remove(to_remove[i])
+    }
+    tpw_compact_order(mut st.order, st.entries)
+    if st.entries.is_empty() {
+        st.player_keys.clear()
+        return
+    }
+    let pids: Vec<u64> = []
+    {
+        let pkv = st.player_keys.keys_view()
+        for i in 0u64..pkv.len() {
+            pids.push(pkv[i])
+        }
+    }
+    for i in 0u64..pids.len() {
+        let pid = pids[i]
+        if st.player_keys.remove(pid) is .Some(pkeys) {
+            tpw_prune_player_keys_for_dim(mut pkeys, dim_code, st.entries)
+            if !pkeys.is_empty() {
+                st.player_keys.insert(pid, move pkeys)
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `(dim_code, pos_key)` is actively pinned at
+/// `current_incarnation`, has not expired at `now_tick`, and still has owners.
+pub fn tpw_is_chunk_pinned(
+    st: TransferPrewarmState,
+    dim_code: u8,
+    pos_key: i64,
+    now_tick: u64,
+    current_incarnation: u64,
+) -> bool {
+    if st.entries.is_empty() {
+        return false
+    }
+    let key = TransferChunkKey { dim_code, pos_key }
+    match st.entries.get_view(key) {
+        .Some(e) => e.incarnation == current_incarnation && now_tick < e.expiry_tick && !e.owners.is_empty(),
+        .None => false,
+    }
+}
+
+/// Appends packed chunk keys for all active pins in `dim_code` at
+/// `current_incarnation` that have not expired at `now_tick` and still have owners.
+pub fn tpw_collect_pinned_keys(
+    st: TransferPrewarmState,
+    dim_code: u8,
+    now_tick: u64,
+    current_incarnation: u64,
+    mut out: Set<i64>,
+) {
+    if st.entries.is_empty() {
+        return
+    }
+    let n = st.order.len()
+    for i in 0u64..n {
+        let key = st.order[i]
+        if key.dim_code != dim_code {
+            continue
+        }
+        if st.entries.get_view(key) is .Some(e) {
+            if e.dim_code == dim_code
+                && e.incarnation == current_incarnation
+                && now_tick < e.expiry_tick
+                && !e.owners.is_empty()
+            {
+                let _ = out.insert(e.pos.pack_long())
+            }
+        }
+    }
+}
+
+/// Replaces `conn_raw`'s previous transfer pins with a closest-first ring around
+/// `center` in `dim`, deduplicating shared chunks across simultaneous players
+/// and enforcing `TPW_MAX_PINNED_CHUNKS` and `TPW_MAX_OWNERS_PER_CHUNK`.
+pub fn tpw_enqueue_transfer_ring(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: xb_survival.SurvivalDim,
+    center: xb_math.ChunkPos,
+    radius: i32,
+) {
+    let dim_code = ml_dim_code(dim)
+    if !dim_async_is_dim_loaded(srv, dim_code) {
+        return
+    }
+    let r = if radius < 0i32 {
+        0i32
+    } else if radius > TPW_MAX_RING_RADIUS {
+        TPW_MAX_RING_RADIUS
+    } else {
+        radius
+    }
+    let inc = srv.dim_async.incarnation_of(dim_code)
+    let expiry = if srv.tick <= std.u64.MAX - TPW_DEFAULT_TTL_TICKS {
+        srv.tick + TPW_DEFAULT_TTL_TICKS
+    } else {
+        std.u64.MAX
+    }
+    let offsets = tpw_build_offsets(r)
+    let st = std.mem.replace(mut srv.transfer_prewarm, TransferPrewarmState.new())
+    tpw_on_player_leave(mut st, conn_raw)
+    let my_keys: Vec<TransferChunkKey> = Vec.with_capacity(offsets.len())
+    let cx0 = center.x.to_i64()
+    let cz0 = center.z.to_i64()
+    for i in 0u64..offsets.len() {
+        let off = offsets[i]
+        let cx_i64 = cx0 + off.dx.to_i64()
+        let cz_i64 = cz0 + off.dz.to_i64()
+        if cx_i64 < TPW_MIN_I32_I64 || cx_i64 > TPW_MAX_I32_I64 || cz_i64 < TPW_MIN_I32_I64 || cz_i64 > TPW_MAX_I32_I64 {
+            continue
+        }
+        let pos = xb_math.ChunkPos.new(cx_i64.to_i32(), cz_i64.to_i32())
+        let pos_key = pos.pack_long()
+        let key = TransferChunkKey { dim_code, pos_key }
+        if st.entries.remove(key) is .Some(existing) {
+            if existing.incarnation == inc {
+                existing.expiry_tick = std.num.max(existing.expiry_tick, expiry)
+                existing.dist_sq = std.num.min(existing.dist_sq, off.dist_sq)
+                if existing.owners.contains(conn_raw) {
+                    my_keys.push(key)
+                } else if existing.owners.len() < TPW_MAX_OWNERS_PER_CHUNK {
+                    existing.owners.push(conn_raw)
+                    my_keys.push(key)
+                }
+                st.entries.insert(key, move existing)
+            } else {
+                for oi in 0u64..existing.owners.len() {
+                    tpw_remove_key_from_player(mut st.player_keys, existing.owners[oi], key)
+                }
+                let owners: Vec<u64> = Vec.with_capacity(1u64)
+                owners.push(conn_raw)
+                st.entries.insert(key, TransferPinEntry {
+                    dim_code,
+                    incarnation: inc,
+                    pos,
+                    expiry_tick: expiry,
+                    dist_sq: off.dist_sq,
+                    owners: move owners,
+                })
+                my_keys.push(key)
+            }
+        } else if st.entries.len() < TPW_MAX_PINNED_CHUNKS {
+            let owners: Vec<u64> = Vec.with_capacity(1u64)
+            owners.push(conn_raw)
+            st.entries.insert(key, TransferPinEntry {
+                dim_code,
+                incarnation: inc,
+                pos,
+                expiry_tick: expiry,
+                dist_sq: off.dist_sq,
+                owners: move owners,
+            })
+            st.order.push(key)
+            my_keys.push(key)
+        }
+    }
+    if !my_keys.is_empty() {
+        st.player_keys.insert(conn_raw, move my_keys)
+    }
+    srv.transfer_prewarm = move st
+}
+
+/// Prunes expired, wrong-incarnation, unloaded-dimension, disconnected-owner, and
+/// already-delivered resident pin entries. Owners awaiting transfer from another
+/// dimension are retained until TTL, disconnect, or `tpw_on_player_leave`.
+pub fn tpw_tick_prune(mut srv: ServerState) {
+    if srv.transfer_prewarm.entries.is_empty() {
+        if !srv.transfer_prewarm.player_keys.is_empty() {
+            srv.transfer_prewarm.player_keys.clear()
+        }
+        if !srv.transfer_prewarm.order.is_empty() {
+            srv.transfer_prewarm.order.clear()
+        }
+        return
+    }
+    let st = std.mem.replace(mut srv.transfer_prewarm, TransferPrewarmState.new())
+    let now = srv.tick
+    let removed_any = false
+    let owners_changed = false
+    for i in 0u64..st.order.len() {
+        let key = st.order[i]
+        let .Some(entry) = st.entries.remove(key) else {
+            removed_any = true
+            continue
+        }
+        if now >= entry.expiry_tick
+            || entry.incarnation != srv.dim_async.incarnation_of(entry.dim_code)
+            || !dim_async_is_dim_loaded(srv, entry.dim_code)
+        {
+            removed_any = true
+            continue
+        }
+        let is_resident = dim_has_chunk(srv, entry.dim_code, entry.pos)
+        let write_idx: u64 = 0u64
+        let n_owners = entry.owners.len()
+        for oi in 0u64..n_owners {
+            let cid = entry.owners[oi]
+            let keep = if !srv.play_conns.contains(cid) {
+                false
+            } else if is_resident {
+                let owner_dim = ml_dim_code(stage10_player_dim(srv.stage10, cid))
+                if owner_dim == entry.dim_code {
+                    !tpw_owner_has_chunk_loaded(srv, cid, entry.dim_code, entry.pos)
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            if keep {
+                if write_idx != oi {
+                    entry.owners[write_idx] = cid
+                }
+                write_idx += 1u64
+            }
+        }
+        if write_idx != n_owners {
+            entry.owners.truncate(write_idx)
+            owners_changed = true
+        }
+        if entry.owners.is_empty() {
+            removed_any = true
+        } else {
+            st.entries.insert(key, move entry)
+        }
+    }
+    if removed_any {
+        tpw_compact_order(mut st.order, st.entries)
+    }
+    if owners_changed || removed_any {
+        tpw_resync_player_keys(mut st.player_keys, st.entries)
+    }
+    srv.transfer_prewarm = move st
+}
+
+/// Collects up to `min(max_jobs, TPW_MAX_PRIORITY_SUBMIT_PER_TICK)` missing
+/// pinned chunks ordered by `dist_sq` ascending, deduplicated by `(dim_code, pos_key)`,
+/// and gated by owner connectivity and protocol backpressure.
+pub fn tpw_collect_priority_gen_jobs(
+    srv: ServerState,
+    max_jobs: u64,
+    mut out: Vec<(u8, xb_math.ChunkPos)>,
+) {
+    let limit = std.num.min(max_jobs, TPW_MAX_PRIORITY_SUBMIT_PER_TICK)
+    if limit == 0u64 || srv.transfer_prewarm.entries.is_empty() {
+        return
+    }
+    let has_existing_out = !out.is_empty()
+    let existing_seen: Set<TransferChunkKey> = Set.new()
+    if has_existing_out {
+        for i in 0u64..out.len() {
+            let _ = existing_seen.insert(TransferChunkKey {
+                dim_code: out[i].0,
+                pos_key: out[i].1.pack_long(),
+            })
+        }
+    }
+    let cands: Vec<TpwPriorityCand> = []
+    let now = srv.tick
+    let n_order = srv.transfer_prewarm.order.len()
+    for i in 0u64..n_order {
+        let key = srv.transfer_prewarm.order[i]
+        if has_existing_out && existing_seen.contains(key) {
+            continue
+        }
+        let .Some(e) = srv.transfer_prewarm.entries.get_view(key) else {
+            continue
+        }
+        if now >= e.expiry_tick {
+            continue
+        }
+        let dim_code = e.dim_code
+        let pos = e.pos
+        let dist_sq = e.dist_sq
+        if e.incarnation != srv.dim_async.incarnation_of(dim_code) {
+            continue
+        }
+        if !dim_async_is_dim_loaded(srv, dim_code) || !dim_async_can_generate(srv, dim_code) {
+            continue
+        }
+        if dim_has_chunk(srv, dim_code, pos) || dim_async_is_pending_work(srv, dim_code, pos) {
+            continue
+        }
+        let eligible = false
+        let n_owners = e.owners.len()
+        for oi in 0u64..n_owners {
+            let cid = e.owners[oi]
+            if !srv.play_conns.contains(cid) {
+                continue
+            }
+            let pdim_code = ml_dim_code(stage10_player_dim(srv.stage10, cid))
+            if pdim_code != dim_code || tpw_player_has_window(srv, cid) {
+                eligible = true
+                break
+            }
+        }
+        if !eligible {
+            continue
+        }
+        cands.push(TpwPriorityCand {
+            dim_code,
+            pos,
+            dist_sq,
+            seq: i,
+        })
+    }
+    for i in 1u64..cands.len() {
+        let cur = cands[i]
+        loop (j: u64 = i) {
+            if j == 0u64 || !tpw_cand_less(cur, cands[j - 1u64]) {
+                cands[j] = cur
+                break
+            }
+            cands[j] = cands[j - 1u64]
+            continue(j - 1u64)
+        }
+    }
+    let take = std.num.min(limit, cands.len())
+    for i in 0u64..take {
+        out.push((cands[i].dim_code, cands[i].pos))
+    }
+}
+
+/// Restores memory-stashed chunks (in memory-only mode), pops every resident
+/// chunk inside the first ring (`3x3` for `view_distance >= 1`, `1x1` for `0`)
+/// closest-first without synchronous terrain generation, and pins/enqueues the
+/// ring whenever any chunk in it is still missing.
+pub fn tpw_collect_first_ring_resident(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim: xb_survival.SurvivalDim,
+    center: xb_math.ChunkPos,
+    view_distance: u8,
+    mut out_batch: Vec<xb_math.ChunkPos>,
+) -> FirstRingPlan needs { std.sys.Fs } {
+    let ring_r = if view_distance >= 1u8 { TPW_FIRST_RING_RADIUS } else { 0i32 }
+    let side = (ring_r.to_u64() * 2u64) + 1u64
+    let expected_ring = side * side
+    let dim_code = ml_dim_code(dim)
+    if !dim_async_is_dim_loaded(srv, dim_code) {
+        tpw_on_player_leave(mut srv.transfer_prewarm, conn_raw)
+        return FirstRingPlan {
+            sent_resident: 0u64,
+            missing_count: expected_ring,
+            expected_ring,
+        }
+    }
+    if srv.anvil.is_none() {
+        let offsets = tpw_build_offsets(ring_r)
+        let cx0 = center.x.to_i64()
+        let cz0 = center.z.to_i64()
+        for i in 0u64..offsets.len() {
+            let off = offsets[i]
+            let cx_i64 = cx0 + off.dx.to_i64()
+            let cz_i64 = cz0 + off.dz.to_i64()
+            if cx_i64 < TPW_MIN_I32_I64 || cx_i64 > TPW_MAX_I32_I64 || cz_i64 < TPW_MIN_I32_I64 || cz_i64 > TPW_MAX_I32_I64 {
+                continue
+            }
+            let pos = xb_math.ChunkPos.new(cx_i64.to_i32(), cz_i64.to_i32())
+            if !dim_has_chunk(srv, dim_code, pos) {
+                let _ = dim_async_try_restore_memory_stash(mut srv, dim_code, pos)
+            }
+        }
+    }
+    let before_len = out_batch.len()
+    cs_pop_dim_first_ring_ready(mut srv, conn_raw, dim_code, center, ring_r, expected_ring, mut out_batch)
+    let after_len = out_batch.len()
+    let sent_resident = if after_len >= before_len { after_len - before_len } else { after_len }
+    let missing = if expected_ring > sent_resident { expected_ring - sent_resident } else { 0u64 }
+    if missing > 0u64 {
+        tpw_enqueue_transfer_ring(mut srv, conn_raw, dim, center, ring_r)
+    } else {
+        tpw_on_player_leave(mut srv.transfer_prewarm, conn_raw)
+    }
+    FirstRingPlan {
+        sent_resident,
+        missing_count: missing,
+        expected_ring,
+    }
+}
+
+/// Counts chunks in `(2 * radius + 1) x (2 * radius + 1)` around `center` that
+/// have already been delivered to `conn_raw`.
+pub fn tpw_ring_received_count(
+    srv: ServerState,
+    conn_raw: u64,
+    dim: xb_survival.SurvivalDim,
+    center: xb_math.ChunkPos,
+    radius: i32,
+) -> u64 {
+    if radius < 0i32 {
+        return 0u64
+    }
+    let r = if radius > TPW_MAX_QUERY_RADIUS { TPW_MAX_QUERY_RADIUS } else { radius }
+    let is_ow = dim == .Overworld
+    let cx0 = center.x.to_i64()
+    let cz0 = center.z.to_i64()
+    let count: u64 = 0u64
+    let dz: i32 = -r
+    while dz <= r {
+        let cz_i64 = cz0 + dz.to_i64()
+        if cz_i64 >= TPW_MIN_I32_I64 && cz_i64 <= TPW_MAX_I32_I64 {
+            let cz = cz_i64.to_i32()
+            let dx: i32 = -r
+            while dx <= r {
+                let cx_i64 = cx0 + dx.to_i64()
+                if cx_i64 >= TPW_MIN_I32_I64 && cx_i64 <= TPW_MAX_I32_I64 {
+                    let pos = xb_math.ChunkPos.new(cx_i64.to_i32(), cz)
+                    let loaded = if is_ow {
+                        srv.streamer.has_chunk_loaded(conn_raw, pos)
+                    } else {
+                        srv.stage10.dim_streamer.has_chunk_loaded(conn_raw, pos)
+                    }
+                    if loaded {
+                        count += 1u64
+                    }
+                }
+                dx += 1i32
+            }
+        }
+        dz += 1i32
+    }
+    count
+}

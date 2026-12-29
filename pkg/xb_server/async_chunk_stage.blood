@@ -1,0 +1,1029 @@
+/// Asynchronous `stage_chunks` state machine, demand index, priority generation
+/// job collector, unload-pinning hooks, and bounded expiry/cancellation cleanup.
+namespace xb_server
+
+pub const ACS_MAX_PENDING_REQUESTS: u64 = 128u64
+pub const ACS_MAX_PENDING_CHUNKS: u64 = 1024u64
+pub const ACS_MAX_PRIORITY_SUBMIT_PER_TICK: u64 = 32u64
+pub const ACS_REQUEST_TTL_TICKS: u64 = 600u64
+
+/// Dimension-qualified chunk key preventing collisions across worlds sharing `(cx, cz)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct AcsChunkKey {
+    pub dim_code: u8,
+    pub pos_key: i64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum AcsCoordState {
+    Pending
+    ResidentAtAdmit
+    LoadedAsync
+    FailedError
+    FailedAbsent
+    FailedDimUnloaded
+}
+
+priv fn acs_state_to_status(s: AcsCoordState) -> xb_world_sim.ChunkStageStatus {
+    match s {
+        .Pending => xb_world_sim.ChunkStageStatus.Error,
+        .ResidentAtAdmit => xb_world_sim.ChunkStageStatus.Resident,
+        .LoadedAsync => xb_world_sim.ChunkStageStatus.Loaded,
+        .FailedError => xb_world_sim.ChunkStageStatus.Error,
+        .FailedAbsent => xb_world_sim.ChunkStageStatus.Absent,
+        .FailedDimUnloaded => xb_world_sim.ChunkStageStatus.DimUnloaded,
+    }
+}
+
+priv fn acs_state_is_resident(s: AcsCoordState) -> bool {
+    match s {
+        .ResidentAtAdmit | .LoadedAsync => true,
+        .Pending | .FailedError | .FailedAbsent | .FailedDimUnloaded => false,
+    }
+}
+
+priv struct AcsRequest {
+    priv id: u64,
+    priv owner: str,
+    priv owner_epoch: u64,
+    priv request: u64,
+    priv ticket_id: str,
+    priv ticket_key: str,
+    priv dim_code: u8,
+    priv incarnation: u64,
+    priv world_key: str,
+    priv created_tick: u64,
+    priv expiry_tick: u64,
+    priv coords: Vec<xb_math.ChunkPos>,
+    priv pin_keys: Vec<AcsChunkKey>,
+    priv states: Vec<AcsCoordState>,
+    priv fail_reason: str,
+    priv pending_unique: u64,
+    priv invalidated: bool,
+    priv timed_out: bool,
+}
+
+priv struct AcsPinEntry {
+    priv dim_code: u8,
+    priv incarnation: u64,
+    priv pos: xb_math.ChunkPos,
+    priv first_req_id: u64,
+    priv max_expiry_tick: u64,
+    priv resolved: bool,
+    priv waiters: Vec<u64>,
+}
+
+/// Bounded per-server state for deferred asynchronous plugin `stage_chunks` requests.
+/// All queries are O(1) when idle (no active requests or pins).
+pub struct AsyncChunkStageState {
+    priv next_req_id: u64,
+    priv reqs: Map<u64, AcsRequest>,
+    priv req_order: Vec<u64>,
+    priv active_ticket_reqs: Map<str, u64>,
+    priv owner_reqs: Map<str, Vec<u64>>,
+    priv pins: Map<AcsChunkKey, AcsPinEntry>,
+    priv pin_order: Vec<AcsChunkKey>,
+    priv dim_pins: Map<u8, Vec<AcsChunkKey>>,
+    priv ready_reqs: std.VecDeque<u64>,
+    priv ready_req_set: Set<u64>,
+}
+
+pub fn AsyncChunkStageState.new() -> AsyncChunkStageState {
+    AsyncChunkStageState {
+        next_req_id: 1u64,
+        reqs: Map.new(),
+        req_order: [],
+        active_ticket_reqs: Map.new(),
+        owner_reqs: Map.new(),
+        pins: Map.new(),
+        pin_order: [],
+        dim_pins: Map.new(),
+        ready_reqs: std.VecDeque.new(),
+        ready_req_set: Set.new(),
+    }
+}
+
+pub fn AsyncChunkStageState.has_pending_work(st: AsyncChunkStageState) -> bool {
+    !st.reqs.is_empty()
+}
+
+pub fn AsyncChunkStageState.pending_request_count(st: AsyncChunkStageState) -> u64 {
+    st.reqs.len()
+}
+
+pub fn AsyncChunkStageState.pinned_chunk_count(st: AsyncChunkStageState) -> u64 {
+    st.pins.len()
+}
+
+/// O(1) check whether any deferred `stage_chunks` request is active.
+pub fn acs_has_pending_work(srv: ServerState) -> bool {
+    !srv.async_stage.reqs.is_empty()
+}
+
+/// O(1) check whether `ticket_key` is currently owned by an in-flight deferred request.
+pub fn acs_has_active_ticket(st: AsyncChunkStageState, ticket_key: str) -> bool {
+    if st.active_ticket_reqs.is_empty() {
+        return false
+    }
+    st.active_ticket_reqs.contains(ticket_key)
+}
+
+/// O(1)-when-idle check whether any active deferred `stage_chunks` request targets
+/// the managed world matching `(norm, world_key)`.
+pub fn acs_has_pending_for_world(st: AsyncChunkStageState, norm: str, world_key: str) -> bool {
+    if st.reqs.is_empty() {
+        return false
+    }
+    for i in 0u64..st.req_order.len() {
+        if st.reqs.get_view(st.req_order[i]) is .Some(req) {
+            if req.world_key == world_key || lf_world_matches(req.world_key, norm, world_key) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `dim_code` should defer cold `stage_chunks` requests onto `GenPool`.
+/// Flat Overworld, region-only managed dims, and synchronous tests without `pump_gen`
+/// return `false` and preserve exact synchronous fallback behavior.
+pub fn acs_can_defer_dim(srv: ServerState, dim_code: u8) -> bool {
+    if dim_code == 0u8 {
+        srv.stage9.enabled && srv.stage9.async_gen_active
+    } else {
+        srv.dim_async.active && dim_async_can_generate(srv, dim_code)
+    }
+}
+
+/// Returns `true` iff `(dim_code, pos_key)` is pinned by an active deferred request
+/// at `current_incarnation`. Resolved (committed) pins remain alive until `acs_poll`
+/// atomically installs `.Forced` tickets and removes the request's pins (zero gap).
+pub fn acs_is_chunk_pinned(
+    st: AsyncChunkStageState,
+    dim_code: u8,
+    pos_key: i64,
+    now_tick: u64,
+    current_incarnation: u64,
+) -> bool {
+    if st.pins.is_empty() {
+        return false
+    }
+    let key = AcsChunkKey { dim_code, pos_key }
+    match st.pins.get_view(key) {
+        .Some(e) => {
+            e.incarnation == current_incarnation
+                && !e.waiters.is_empty()
+                && (e.resolved || now_tick < e.max_expiry_tick)
+        },
+        .None => false,
+    }
+}
+
+/// Appends packed chunk keys for all active pins in `dim_code` at
+/// `current_incarnation`. O(1) when idle or when `dim_code` has no pins.
+pub fn acs_collect_pinned_keys(
+    st: AsyncChunkStageState,
+    dim_code: u8,
+    now_tick: u64,
+    current_incarnation: u64,
+    mut out: Set<i64>,
+) {
+    if st.pins.is_empty() {
+        return
+    }
+    let .Some(keys) = st.dim_pins.get_view(dim_code) else {
+        return
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if st.pins.get_view(key) is .Some(e) {
+            if e.dim_code == dim_code
+                && e.incarnation == current_incarnation
+                && !e.waiters.is_empty()
+                && (e.resolved || now_tick < e.max_expiry_tick)
+            {
+                let _ = out.insert(e.pos.pack_long())
+            }
+        }
+    }
+}
+
+priv fn acs_remove_u64_swap(mut xs: Vec<u64>, target: u64) {
+    loop (i: u64 = xs.len()) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        if xs[idx] == target {
+            let last = xs.len() - 1u64
+            if idx != last {
+                xs[idx] = xs[last]
+            }
+            let _ = xs.pop() catch { NotFound => 0u64 }
+        }
+        continue(idx)
+    }
+}
+
+priv fn acs_compact_req_order(mut st: AsyncChunkStageState) {
+    let write_idx: u64 = 0u64
+    let n = st.req_order.len()
+    for read_idx in 0u64..n {
+        let id = st.req_order[read_idx]
+        if st.reqs.contains(id) {
+            if write_idx != read_idx {
+                st.req_order[write_idx] = id
+            }
+            write_idx += 1u64
+        }
+    }
+    st.req_order.truncate(write_idx)
+}
+
+priv fn acs_compact_pin_order(mut st: AsyncChunkStageState) {
+    let write_idx: u64 = 0u64
+    let n = st.pin_order.len()
+    for read_idx in 0u64..n {
+        let k = st.pin_order[read_idx]
+        if st.pins.contains(k) {
+            if write_idx != read_idx {
+                st.pin_order[write_idx] = k
+            }
+            write_idx += 1u64
+        }
+    }
+    st.pin_order.truncate(write_idx)
+}
+
+priv fn acs_compact_dim_pins(mut st: AsyncChunkStageState, dim_code: u8) {
+    let .Some(keys) = st.dim_pins.remove(dim_code) else {
+        return
+    }
+    let write_idx: u64 = 0u64
+    let n = keys.len()
+    for read_idx in 0u64..n {
+        let k = keys[read_idx]
+        if st.pins.contains(k) {
+            if write_idx != read_idx {
+                keys[write_idx] = k
+            }
+            write_idx += 1u64
+        }
+    }
+    keys.truncate(write_idx)
+    if !keys.is_empty() {
+        st.dim_pins.insert(dim_code, move keys)
+    }
+}
+
+priv fn acs_maybe_clear_if_empty(mut st: AsyncChunkStageState) {
+    if st.reqs.is_empty() {
+        st.req_order.clear()
+        st.active_ticket_reqs.clear()
+        st.owner_reqs.clear()
+        st.pins.clear()
+        st.pin_order.clear()
+        st.dim_pins.clear()
+        st.ready_reqs = std.VecDeque.new()
+        st.ready_req_set.clear()
+    }
+}
+
+priv fn acs_queue_ready(mut st: AsyncChunkStageState, req_id: u64) {
+    if st.ready_req_set.insert(req_id) {
+        st.ready_reqs.push_back(req_id)
+    }
+}
+
+priv fn acs_detach_req_from_owner(mut st: AsyncChunkStageState, owner: str, req_id: u64) {
+    if st.owner_reqs.remove(owner) is .Some(ids) {
+        acs_remove_u64_swap(mut ids, req_id)
+        if !ids.is_empty() {
+            st.owner_reqs.insert(xb_api.own_str(owner), move ids)
+        }
+    }
+}
+
+priv fn acs_detach_pin_keys_for_req(
+    mut st: AsyncChunkStageState,
+    req_id: u64,
+    dim_code: u8,
+    pin_keys: [AcsChunkKey],
+) {
+    if pin_keys.is_empty() {
+        return
+    }
+    let dropped_any = false
+    for i in 0u64..pin_keys.len() {
+        let key = pin_keys[i]
+        let .Some(entry) = st.pins.remove(key) else {
+            continue
+        }
+        acs_remove_u64_swap(mut entry.waiters, req_id)
+        if entry.waiters.is_empty() {
+            dropped_any = true
+        } else {
+            let new_max_exp: u64 = 0u64
+            let new_first_id: u64 = std.u64.MAX
+            for wi in 0u64..entry.waiters.len() {
+                let wid = entry.waiters[wi]
+                if wid < new_first_id {
+                    new_first_id = wid
+                }
+                if st.reqs.get_view(wid) is .Some(wreq) {
+                    if wreq.expiry_tick > new_max_exp {
+                        new_max_exp = wreq.expiry_tick
+                    }
+                }
+            }
+            entry.first_req_id = new_first_id
+            entry.max_expiry_tick = new_max_exp
+            st.pins.insert(key, move entry)
+        }
+    }
+    if dropped_any {
+        if st.pins.is_empty() {
+            st.pin_order.clear()
+            st.dim_pins.clear()
+        } else {
+            if st.pin_order.len() > st.pins.len() * 2u64 + 16u64 {
+                acs_compact_pin_order(mut st)
+            }
+            acs_compact_dim_pins(mut st, dim_code)
+        }
+    }
+}
+
+priv fn acs_remove_req_records(mut st: AsyncChunkStageState, req_id: u64) -> Option<AcsRequest> {
+    let .Some(req) = st.reqs.remove(req_id) else {
+        return .None
+    }
+    let _ = st.active_ticket_reqs.remove(req.ticket_key)
+    let _ = st.ready_req_set.remove(req_id)
+    acs_detach_req_from_owner(mut st, req.owner, req_id)
+    acs_detach_pin_keys_for_req(mut st, req_id, req.dim_code, req.pin_keys.view_of())
+    if st.reqs.is_empty() {
+        acs_maybe_clear_if_empty(mut st)
+    } else if st.req_order.len() > st.reqs.len() * 2u64 + 16u64 {
+        acs_compact_req_order(mut st)
+    }
+    .Some(move req)
+}
+
+priv fn acs_mark_waiter_coord(
+    mut st: AsyncChunkStageState,
+    req_id: u64,
+    pos_key: i64,
+    next_state: AcsCoordState,
+    reason: str,
+) {
+    let .Some(req) = st.reqs.remove(req_id) else {
+        return
+    }
+    let changed = false
+    for i in 0u64..req.coords.len() {
+        if req.coords[i].pack_long() == pos_key && req.states[i] == AcsCoordState.Pending {
+            req.states[i] = next_state
+            changed = true
+        }
+    }
+    if changed {
+        if !acs_state_is_resident(next_state) && req.fail_reason.is_empty() {
+            req.fail_reason = xb_api.own_str(we_sanitize_reason(reason))
+        }
+        if req.pending_unique > 0u64 {
+            req.pending_unique -= 1u64
+        }
+        if req.pending_unique == 0u64 {
+            acs_queue_ready(mut st, req_id)
+        }
+    }
+    st.reqs.insert(req_id, move req)
+}
+
+/// Enqueues a cold `stage_chunks` request into the bounded async staging state machine.
+/// Caller guarantees owner safety, valid `ticket_id`, non-empty bounded `coords`,
+/// loaded dimension, non-duplicate `ticket_key`, and `acs_can_defer_dim(srv, dim_code)`.
+pub fn acs_enqueue_request(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    request: u64,
+    dim_code: u8,
+    world_key: str,
+    ticket_id: str,
+    ticket_key: str,
+    coords: [xb_math.ChunkPos],
+) -> Result<(), str> {
+    let st = std.mem.replace(mut srv.async_stage, AsyncChunkStageState.new())
+    if st.reqs.len() >= ACS_MAX_PENDING_REQUESTS {
+        srv.async_stage = move st
+        return .Err("stage queue full")
+    }
+    let inc = srv.dim_async.incarnation_of(dim_code)
+    let now = srv.tick
+    let expiry = if now <= std.u64.MAX - ACS_REQUEST_TTL_TICKS {
+        now + ACS_REQUEST_TTL_TICKS
+    } else {
+        std.u64.MAX
+    }
+    let states: Vec<AcsCoordState> = Vec.with_capacity(coords.len())
+    let owned_coords: Vec<xb_math.ChunkPos> = Vec.with_capacity(coords.len())
+    let unique_pin_keys: Vec<AcsChunkKey> = []
+    let unique_pin_pos: Vec<xb_math.ChunkPos> = []
+    let unique_pin_resolved: Vec<bool> = []
+    let seen_coords: Set<i64> = Set.new()
+    let pending_unique: u64 = 0u64
+    let new_pins: u64 = 0u64
+
+    for i in 0u64..coords.len() {
+        let pos = coords[i]
+        owned_coords.push(pos)
+        let is_res = dim_has_chunk(srv, dim_code, pos)
+        if is_res {
+            states.push(AcsCoordState.ResidentAtAdmit)
+        } else {
+            states.push(AcsCoordState.Pending)
+        }
+        let pkey = pos.pack_long()
+        if seen_coords.insert(pkey) {
+            let akey = AcsChunkKey { dim_code, pos_key: pkey }
+            unique_pin_keys.push(akey)
+            unique_pin_pos.push(pos)
+            unique_pin_resolved.push(is_res)
+            if !is_res {
+                pending_unique += 1u64
+            }
+            if !st.pins.contains(akey) {
+                new_pins += 1u64
+            }
+        }
+    }
+    if st.pins.len() + new_pins > ACS_MAX_PENDING_CHUNKS {
+        srv.async_stage = move st
+        return .Err("stage queue full")
+    }
+    let req_id = st.next_req_id
+    st.next_req_id = req_id + 1u64
+
+    for i in 0u64..unique_pin_keys.len() {
+        let akey = unique_pin_keys[i]
+        let pos = unique_pin_pos[i]
+        let is_res = unique_pin_resolved[i]
+        if st.pins.remove(akey) is .Some(existing) {
+            if existing.incarnation == inc {
+                if !existing.waiters.contains(req_id) {
+                    existing.waiters.push(req_id)
+                }
+                if expiry > existing.max_expiry_tick {
+                    existing.max_expiry_tick = expiry
+                }
+                if req_id < existing.first_req_id {
+                    existing.first_req_id = req_id
+                }
+                if !is_res {
+                    existing.resolved = false
+                }
+                st.pins.insert(akey, move existing)
+            } else {
+                for wi in 0u64..existing.waiters.len() {
+                    acs_mark_waiter_coord(mut st, existing.waiters[wi], akey.pos_key, AcsCoordState.FailedError, "dim_invalidated")
+                }
+                let waiters: Vec<u64> = Vec.with_capacity(1u64)
+                waiters.push(req_id)
+                st.pins.insert(akey, AcsPinEntry {
+                    dim_code,
+                    incarnation: inc,
+                    pos,
+                    first_req_id: req_id,
+                    max_expiry_tick: expiry,
+                    resolved: is_res,
+                    waiters: move waiters,
+                })
+            }
+        } else {
+            let waiters: Vec<u64> = Vec.with_capacity(1u64)
+            waiters.push(req_id)
+            st.pins.insert(akey, AcsPinEntry {
+                dim_code,
+                incarnation: inc,
+                pos,
+                first_req_id: req_id,
+                max_expiry_tick: expiry,
+                resolved: is_res,
+                waiters: move waiters,
+            })
+            st.pin_order.push(akey)
+            let dlist = match st.dim_pins.remove(dim_code) {
+                .Some(xs) => move xs,
+                .None => [],
+            }
+            dlist.push(akey)
+            st.dim_pins.insert(dim_code, move dlist)
+        }
+    }
+
+    let owned_owner = xb_api.own_str(owner)
+    let owned_ticket_key = xb_api.own_str(ticket_key)
+    let req = AcsRequest {
+        id: req_id,
+        owner: owned_owner.clone(),
+        owner_epoch,
+        request,
+        ticket_id: xb_api.own_str(ticket_id),
+        ticket_key: owned_ticket_key.clone(),
+        dim_code,
+        incarnation: inc,
+        world_key: xb_api.own_str(world_key),
+        created_tick: now,
+        expiry_tick: expiry,
+        coords: move owned_coords,
+        pin_keys: move unique_pin_keys,
+        states: move states,
+        fail_reason: "",
+        pending_unique,
+        invalidated: false,
+        timed_out: false,
+    }
+    st.reqs.insert(req_id, move req)
+    st.req_order.push(req_id)
+    st.active_ticket_reqs.insert(owned_ticket_key, req_id)
+    let olist = match st.owner_reqs.remove(owned_owner) {
+        .Some(xs) => move xs,
+        .None => [],
+    }
+    olist.push(req_id)
+    st.owner_reqs.insert(move owned_owner, move olist)
+    if pending_unique == 0u64 {
+        acs_queue_ready(mut st, req_id)
+    }
+    srv.async_stage = move st
+    .Ok(())
+}
+
+/// Appends up to `min(max_jobs, ACS_MAX_PRIORITY_SUBMIT_PER_TICK)` unresolved,
+/// matching-incarnation, generatable, cold staged chunk positions in FIFO order.
+/// Deduplicates against any items already present in `out` (safe across repeated calls).
+pub fn acs_collect_priority_gen_jobs(
+    srv: ServerState,
+    max_jobs: u64,
+    mut out: Vec<(u8, xb_math.ChunkPos)>,
+) {
+    let limit = std.num.min(max_jobs, ACS_MAX_PRIORITY_SUBMIT_PER_TICK)
+    if limit == 0u64 || srv.async_stage.pins.is_empty() {
+        return
+    }
+    let has_existing = !out.is_empty()
+    let seen: Set<AcsChunkKey> = Set.new()
+    if has_existing {
+        for i in 0u64..out.len() {
+            let _ = seen.insert(AcsChunkKey {
+                dim_code: out[i].0,
+                pos_key: out[i].1.pack_long(),
+            })
+        }
+    }
+    let now = srv.tick
+    let added: u64 = 0u64
+    let n = srv.async_stage.pin_order.len()
+    for i in 0u64..n {
+        if added >= limit {
+            break
+        }
+        let key = srv.async_stage.pin_order[i]
+        if (has_existing || added > 0u64) && seen.contains(key) {
+            continue
+        }
+        let .Some(e) = srv.async_stage.pins.get_view(key) else {
+            continue
+        }
+        if e.resolved || e.waiters.is_empty() || now >= e.max_expiry_tick {
+            continue
+        }
+        if e.incarnation != srv.dim_async.incarnation_of(e.dim_code) {
+            continue
+        }
+        if !dim_async_is_dim_loaded(srv, e.dim_code) || !dim_async_can_generate(srv, e.dim_code) {
+            continue
+        }
+        if !dim_async_needs_schedule(srv, e.dim_code, e.pos) {
+            continue
+        }
+        out.push((e.dim_code, e.pos))
+        let _ = seen.insert(key)
+        added += 1u64
+    }
+}
+
+/// Records that `(dim_code, pos)` at `incarnation` has committed into its world.
+/// Marks the pin `resolved = true` while keeping it alive until `acs_poll`
+/// atomically installs `.Forced` tickets and removes the request's pins.
+pub fn acs_on_chunk_committed(
+    mut srv: ServerState,
+    dim_code: u8,
+    incarnation: u64,
+    pos: xb_math.ChunkPos,
+) {
+    if srv.async_stage.pins.is_empty() {
+        return
+    }
+    if incarnation != srv.dim_async.incarnation_of(dim_code) {
+        return
+    }
+    let pos_key = pos.pack_long()
+    let key = AcsChunkKey { dim_code, pos_key }
+    let .Some(entry) = srv.async_stage.pins.remove(key) else {
+        return
+    }
+    if entry.incarnation != incarnation || entry.resolved {
+        srv.async_stage.pins.insert(key, move entry)
+        return
+    }
+    entry.resolved = true
+    let waiters: Vec<u64> = Vec.with_capacity(entry.waiters.len())
+    for i in 0u64..entry.waiters.len() {
+        waiters.push(entry.waiters[i])
+    }
+    srv.async_stage.pins.insert(key, move entry)
+    for i in 0u64..waiters.len() {
+        acs_mark_waiter_coord(mut srv.async_stage, waiters[i], pos_key, AcsCoordState.LoadedAsync, "")
+    }
+}
+
+/// Records a generation or load failure for `(dim_code, pos)` at `incarnation`.
+/// Drops the failed chunk's pin immediately (non-failed peers stay pinned until
+/// request finalization) and queues waiters whose remaining pending count reaches 0.
+pub fn acs_on_chunk_failed(
+    mut srv: ServerState,
+    dim_code: u8,
+    incarnation: u64,
+    pos: xb_math.ChunkPos,
+    reason: str,
+) {
+    if srv.async_stage.pins.is_empty() {
+        return
+    }
+    if incarnation != srv.dim_async.incarnation_of(dim_code) {
+        return
+    }
+    let pos_key = pos.pack_long()
+    let key = AcsChunkKey { dim_code, pos_key }
+    let .Some(entry) = srv.async_stage.pins.remove(key) else {
+        return
+    }
+    if entry.incarnation != incarnation || entry.resolved {
+        srv.async_stage.pins.insert(key, move entry)
+        return
+    }
+    let is_region_only = if dim_code >= MANAGED_SLOT_MIN && dim_code <= MANAGED_SLOT_MAX {
+        match srv.stage10.managed.get_view(dim_code) {
+            .Some(ml) => ml.generator == "region",
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let fail_state = if !dim_async_is_dim_loaded(srv, dim_code) {
+        AcsCoordState.FailedDimUnloaded
+    } else if is_region_only {
+        AcsCoordState.FailedAbsent
+    } else {
+        AcsCoordState.FailedError
+    }
+    let clean_reason = we_sanitize_reason(reason)
+    for i in 0u64..entry.waiters.len() {
+        acs_mark_waiter_coord(mut srv.async_stage, entry.waiters[i], pos_key, fail_state, clean_reason)
+    }
+    if srv.async_stage.pins.is_empty() {
+        srv.async_stage.pin_order.clear()
+        srv.async_stage.dim_pins.clear()
+    } else {
+        if srv.async_stage.pin_order.len() > srv.async_stage.pins.len() * 2u64 + 16u64 {
+            acs_compact_pin_order(mut srv.async_stage)
+        }
+        acs_compact_dim_pins(mut srv.async_stage, dim_code)
+    }
+}
+
+/// Invalidates all deferred `stage_chunks` requests on `dim_code` (called from
+/// `server_bump_world_incarnation`). Drops all pins for `dim_code` immediately
+/// and queues affected requests for `acs_poll` to emit failure receipts with zero leaks.
+pub fn acs_on_dim_invalidated(mut srv: ServerState, dim_code: u8, reason: str) {
+    if srv.async_stage.reqs.is_empty() {
+        return
+    }
+    let dim_loaded = dim_async_is_dim_loaded(srv, dim_code)
+    let fallback_reason = if dim_loaded { "dim_invalidated" } else { "dim_unloaded" }
+    let clean_reason = if reason.trim().is_empty() {
+        fallback_reason
+    } else {
+        we_sanitize_reason(reason)
+    }
+    let fail_state = if dim_loaded {
+        AcsCoordState.FailedError
+    } else {
+        AcsCoordState.FailedDimUnloaded
+    }
+    if srv.async_stage.dim_pins.remove(dim_code) is .Some(dkeys) {
+        for i in 0u64..dkeys.len() {
+            let _ = srv.async_stage.pins.remove(dkeys[i])
+        }
+        if srv.async_stage.pins.is_empty() {
+            srv.async_stage.pin_order.clear()
+        } else if srv.async_stage.pin_order.len() > srv.async_stage.pins.len() * 2u64 + 16u64 {
+            acs_compact_pin_order(mut srv.async_stage)
+        }
+    }
+    let ids: Vec<u64> = []
+    for i in 0u64..srv.async_stage.req_order.len() {
+        ids.push(srv.async_stage.req_order[i])
+    }
+    for i in 0u64..ids.len() {
+        let req_id = ids[i]
+        let .Some(req) = srv.async_stage.reqs.remove(req_id) else {
+            continue
+        }
+        if req.dim_code == dim_code {
+            req.invalidated = true
+            if req.fail_reason.is_empty() {
+                req.fail_reason = xb_api.own_str(clean_reason)
+            }
+            for ci in 0u64..req.states.len() {
+                if req.states[ci] == AcsCoordState.Pending {
+                    req.states[ci] = fail_state
+                }
+            }
+            req.pending_unique = 0u64
+            acs_queue_ready(mut srv.async_stage, req_id)
+        }
+        srv.async_stage.reqs.insert(req_id, move req)
+    }
+}
+
+/// Cancels an active deferred `stage_chunks` request for `(owner, ticket_id)`.
+/// Removes all pins and indexes immediately with zero `.Forced` tickets installed.
+/// When `emit_cancelled_receipt` is true and the owner/epoch is still live, publishes
+/// `"error:cancelled"` for the original `host.level.<request>.result`.
+pub fn acs_cancel_ticket(
+    mut srv: ServerState,
+    owner: str,
+    ticket_id: str,
+    emit_cancelled_receipt: bool,
+) -> bool {
+    if srv.async_stage.active_ticket_reqs.is_empty() || owner.is_empty() || !is_safe_stage_ticket_id(ticket_id) {
+        return false
+    }
+    let key = stage_ticket_key(owner, ticket_id)
+    let .Some(req_id) = srv.async_stage.active_ticket_reqs.lookup(key) else {
+        return false
+    }
+    let .Some(req) = acs_remove_req_records(mut srv.async_stage, req_id) else {
+        return false
+    }
+    srv.world_edits.failed_ops += 1u64
+    if emit_cancelled_receipt {
+        let cur_epoch = we_current_epoch(srv, req.owner)
+        let owner_live = req.owner_epoch != 0u64
+            && cur_epoch == req.owner_epoch
+            && srv.hot_plugins.runtime_owner_loaded(req.owner)
+        if owner_live {
+            we_publish_receipt(mut srv, req.owner, "host.level.${req.request}.result", "error:cancelled")
+        }
+    }
+    true
+}
+
+/// Silently cancels every active deferred `stage_chunks` request owned by `owner`
+/// (on plugin unload or reload/epoch bump). Drops all pins, emits NO stale receipts,
+/// and bumps `failed_ops` per cancelled request.
+pub fn acs_cancel_owner(mut srv: ServerState, owner: str) -> u64 {
+    if owner.is_empty() || srv.async_stage.owner_reqs.is_empty() {
+        return 0u64
+    }
+    let .Some(ids) = srv.async_stage.owner_reqs.remove(owner) else {
+        return 0u64
+    }
+    let cancelled: u64 = 0u64
+    for i in 0u64..ids.len() {
+        if acs_remove_req_records(mut srv.async_stage, ids[i]).is_some() {
+            cancelled += 1u64
+        }
+    }
+    if cancelled > 0u64 {
+        srv.world_edits.failed_ops += cancelled
+    }
+    cancelled
+}
+
+priv fn acs_finalize_req(mut srv: ServerState, move req: AcsRequest) {
+    let cur_epoch = we_current_epoch(srv, req.owner)
+    let owner_live = !req.owner.is_empty()
+        && xb_plugins.is_safe_plugin_name(req.owner)
+        && srv.hot_plugins.runtime_owner_loaded(req.owner)
+        && cur_epoch != 0u64
+        && cur_epoch == req.owner_epoch
+    if !owner_live {
+        srv.world_edits.failed_ops += 1u64
+        return
+    }
+
+    let dim_loaded = dim_async_is_dim_loaded(srv, req.dim_code)
+    let inc_ok = dim_loaded && req.incarnation == srv.dim_async.incarnation_of(req.dim_code)
+    let total = req.coords.len()
+    let resident_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    let any_invalid = req.invalidated || req.timed_out || !inc_ok
+
+    if !any_invalid {
+        for i in 0u64..total {
+            if acs_state_is_resident(req.states[i]) {
+                if !dim_has_chunk(srv, req.dim_code, req.coords[i]) {
+                    req.states[i] = AcsCoordState.FailedError
+                    if req.fail_reason.is_empty() {
+                        req.fail_reason = "chunk_missing"
+                    }
+                    failed_count += 1u64
+                } else {
+                    resident_count += 1u64
+                }
+            } else {
+                failed_count += 1u64
+            }
+        }
+    } else {
+        for i in 0u64..total {
+            if req.states[i] == AcsCoordState.Pending {
+                req.states[i] = if !dim_loaded {
+                    AcsCoordState.FailedDimUnloaded
+                } else {
+                    AcsCoordState.FailedError
+                }
+            }
+            if acs_state_is_resident(req.states[i]) {
+                resident_count += 1u64
+            } else {
+                failed_count += 1u64
+            }
+        }
+        if failed_count == 0u64 {
+            let override_state = if !dim_loaded {
+                AcsCoordState.FailedDimUnloaded
+            } else {
+                AcsCoordState.FailedError
+            }
+            for i in 0u64..total {
+                req.states[i] = override_state
+            }
+            resident_count = 0u64
+            failed_count = total
+        }
+    }
+
+    if !any_invalid && failed_count == 0u64 && total > 0u64 {
+        if srv.stage6.staged_tickets.contains(req.ticket_key) {
+            srv.world_edits.failed_ops += 1u64
+            we_publish_receipt(mut srv, req.owner, "host.level.${req.request}.result", "error:stage ticket_id already active")
+            return
+        }
+        let owned_chunks: Vec<i64> = []
+        let added_keys: Set<i64> = Set.new()
+        for i in 0u64..total {
+            let pos = req.coords[i]
+            let pkey = pos.pack_long()
+            if added_keys.insert(pkey) {
+                if req.dim_code == 0u8 {
+                    let _ = srv.tickets.add_ticket(pos, .Forced, .None)
+                }
+                owned_chunks.push(pkey)
+            }
+            let status = acs_state_to_status(req.states[i])
+            queue_plugin_chunk_stage_receipt(mut srv, req.world_key, req.ticket_id, pos, status, status.label())
+        }
+        srv.stage6.staged_tickets.insert(
+            xb_api.own_str(req.ticket_key),
+            (xb_api.own_str(req.ticket_id), req.dim_code, move owned_chunks),
+        )
+        srv.world_edits.completed_ops += 1u64
+        we_publish_receipt(
+            mut srv,
+            req.owner,
+            "host.level.${req.request}.result",
+            "ok:resident=${resident_count}/${total},failed=0",
+        )
+        return
+    }
+
+    // Any failure / partial failure / invalidation / timeout installs ZERO `.Forced` tickets.
+    let err_detail = if !req.fail_reason.is_empty() {
+        req.fail_reason.clone()
+    } else if !dim_loaded {
+        "dim_unloaded"
+    } else if req.timed_out {
+        "stage_timeout"
+    } else if !inc_ok || req.invalidated {
+        "dim_invalidated"
+    } else {
+        "error"
+    }
+    for i in 0u64..total {
+        let status = acs_state_to_status(req.states[i])
+        if status == xb_world_sim.ChunkStageStatus.Error {
+            queue_plugin_chunk_stage_receipt(mut srv, req.world_key, req.ticket_id, req.coords[i], status, err_detail)
+        } else {
+            queue_plugin_chunk_stage_receipt(mut srv, req.world_key, req.ticket_id, req.coords[i], status, status.label())
+        }
+    }
+    srv.world_edits.failed_ops += 1u64
+    we_publish_receipt(
+        mut srv,
+        req.owner,
+        "host.level.${req.request}.result",
+        "error:staging_failed:resident=${resident_count}/${total},failed=${failed_count}",
+    )
+}
+
+/// Polls active deferred `stage_chunks` requests inside `world_edit_flush` (right after
+/// `we_reconcile_all_owners`, even when `world_edits.pending` is empty).
+/// O(1) when idle. Resolves ready chunks, catches any load that bypassed commit hooks,
+/// fails fast on retry backoff, finalizes ready requests, then expires overdue requests.
+pub fn acs_poll(mut srv: ServerState) {
+    if srv.async_stage.reqs.is_empty() {
+        return
+    }
+    // 1. Catch any chunk loaded outside commit hooks or blocked by retry backoff.
+    if !srv.async_stage.pin_order.is_empty() {
+        let pkeys: Vec<AcsChunkKey> = []
+        for i in 0u64..srv.async_stage.pin_order.len() {
+            pkeys.push(srv.async_stage.pin_order[i])
+        }
+        for i in 0u64..pkeys.len() {
+            let key = pkeys[i]
+            let info: Option<(u8, u64, xb_math.ChunkPos)> = match srv.async_stage.pins.get_view(key) {
+                .Some(e) => {
+                    if e.resolved || e.waiters.is_empty() {
+                        .None
+                    } else {
+                        .Some((e.dim_code, e.incarnation, e.pos))
+                    }
+                },
+                .None => .None,
+            }
+            let .Some((dim_code, inc, pos)) = info else {
+                continue
+            }
+            if !dim_async_is_dim_loaded(srv, dim_code) {
+                acs_on_dim_invalidated(mut srv, dim_code, "dim_unloaded")
+            } else if inc != srv.dim_async.incarnation_of(dim_code) {
+                acs_on_dim_invalidated(mut srv, dim_code, "dim_invalidated")
+            } else if dim_has_chunk(srv, dim_code, pos) {
+                acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+            } else if dim_async_in_retry_backoff(srv, dim_code, pos) {
+                acs_on_chunk_failed(mut srv, dim_code, inc, pos, "generation_retry_backoff")
+            }
+        }
+    }
+
+    // 2. Finalize all requests already resolved (deadline tie-break favors success).
+    loop {
+        let .Some(req_id) = srv.async_stage.ready_reqs.pop_front() else {
+            break
+        }
+        let _ = srv.async_stage.ready_req_set.remove(req_id)
+        if acs_remove_req_records(mut srv.async_stage, req_id) is .Some(req) {
+            acs_finalize_req(mut srv, move req)
+        }
+    }
+
+    if srv.async_stage.reqs.is_empty() {
+        return
+    }
+
+    // 3. Expire overdue requests still waiting on unresolved chunks.
+    let now = srv.tick
+    let expired_ids: Vec<u64> = []
+    for i in 0u64..srv.async_stage.req_order.len() {
+        let req_id = srv.async_stage.req_order[i]
+        if srv.async_stage.reqs.get_view(req_id) is .Some(req) {
+            if now >= req.expiry_tick {
+                expired_ids.push(req_id)
+            }
+        }
+    }
+    for i in 0u64..expired_ids.len() {
+        if acs_remove_req_records(mut srv.async_stage, expired_ids[i]) is .Some(req) {
+            if req.pending_unique > 0u64 {
+                req.timed_out = true
+                if req.fail_reason.is_empty() {
+                    req.fail_reason = "stage_timeout"
+                }
+                for ci in 0u64..req.states.len() {
+                    if req.states[ci] == AcsCoordState.Pending {
+                        req.states[ci] = AcsCoordState.FailedError
+                    }
+                }
+                req.pending_unique = 0u64
+            }
+            acs_finalize_req(mut srv, move req)
+        }
+    }
+}

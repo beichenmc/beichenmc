@@ -1,0 +1,694 @@
+/// Deterministic local regression tests for plugin `RunConsoleCommand` authorization,
+/// trusted host origin attribution, owner-epoch invalidation, narrow public built-ins,
+/// absolute blocks, nested command authorization, and player-authority preservation.
+namespace xb_server
+
+priv struct PcaMockState {
+    alpha_cmd: str,
+    beta_cmd: str,
+    alpha_spoof_name: str,
+    beta_spoof_name: str,
+    alpha_unload_cmd: str,
+    alias_hits: u64,
+}
+
+priv fn pca_new_state() -> PcaMockState {
+    PcaMockState {
+        alpha_cmd: "",
+        beta_cmd: "",
+        alpha_spoof_name: "",
+        beta_spoof_name: "",
+        alpha_unload_cmd: "",
+        alias_hits: 0u64,
+    }
+}
+
+priv layer HotLoader.PcaMock(
+    st: std.sync.Shared<std.sync.Mutex<PcaMockState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://alpha.so" {
+            101u64
+        } else if path == "sim://beta.so" {
+            102u64
+        } else if path == "sim://alias.so" {
+            103u64
+        } else if path == "sim://xb_cmdhide.so" {
+            104u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if fn_ptr == 103u64 {
+                if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                    ctx.register_command_schema(
+                        "{\"commands\":{\"say\":{\"op\":0,\"replaces-builtin\":true},\"actionbar\":{\"op\":0}}}",
+                    )
+                    return xb_api.HOT_RET_ALLOW
+                }
+                if ctx.event_kind == xb_api.HOT_EVENT_COMMAND
+                    && (ctx.text_arg.starts_with("say ") || ctx.text_arg.starts_with("actionbar "))
+                {
+                    std.sync.Shared.with_mutex(st) { mut m =>
+                        m.alias_hits += 1u64
+                    }
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("ALIAS_HIT")
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if fn_ptr == 101u64 && ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+                let ucmd = std.sync.Shared.with_mutex(st) { mut m =>
+                    let c = xb_api.own_str(m.alpha_unload_cmd)
+                    m.alpha_unload_cmd = ""
+                    c
+                }
+                if !ucmd.is_empty() {
+                    ctx.emit_run_console_command(ucmd)
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                if fn_ptr == 101u64 && (ctx.text_arg == "pca_alpha" || ctx.text_arg == "pca_both") {
+                    let (cmd, spoof) = std.sync.Shared.with_mutex(st) { mut m =>
+                        let c = xb_api.own_str(m.alpha_cmd)
+                        let s = xb_api.own_str(m.alpha_spoof_name)
+                        m.alpha_cmd = ""
+                        m.alpha_spoof_name = ""
+                        (c, s)
+                    }
+                    if !spoof.is_empty() {
+                        ctx.plugin_name = xb_api.own_str(spoof)
+                    }
+                    if !cmd.is_empty() {
+                        ctx.emit_run_console_command(cmd)
+                    }
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("alpha-ok")
+                } else if fn_ptr == 102u64 && (ctx.text_arg == "pca_beta" || ctx.text_arg == "pca_both") {
+                    let (cmd, spoof) = std.sync.Shared.with_mutex(st) { mut m =>
+                        let c = xb_api.own_str(m.beta_cmd)
+                        let s = xb_api.own_str(m.beta_spoof_name)
+                        m.beta_cmd = ""
+                        m.beta_spoof_name = ""
+                        (c, s)
+                    }
+                    if !spoof.is_empty() {
+                        ctx.plugin_name = xb_api.own_str(spoof)
+                    }
+                    if !cmd.is_empty() {
+                        ctx.emit_run_console_command(cmd)
+                    }
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("beta-ok")
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pca_grant(mut srv: ServerState, plugin: str, cmds: [str]) {
+    let owned: Vec<str> = Vec.with_capacity(cmds.len())
+    for i in 0u64..cmds.len() {
+        owned.push(xb_api.own_str(cmds[i]))
+    }
+    srv.config.plugin_console_allow.push(xb_config.PluginConsoleGrant {
+        plugin: xb_api.own_str(plugin),
+        commands: move owned,
+    })
+}
+
+priv fn pca_is_denied(d: PluginConsoleDecision) -> bool {
+    match d {
+        .Deny { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn pca_is_allow_console(d: PluginConsoleDecision) -> bool {
+    match d {
+        .AllowConsole { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn pca_is_allow_player(d: PluginConsoleDecision, want_conn: u64) -> bool {
+    match d {
+        .AllowAsPlayer { target_conn, .. } => target_conn == want_conn,
+        _ => false,
+    }
+}
+
+priv fn pca_has_chat(pkts: [(i32, Vec<u8>)], needle: str) -> bool {
+    for i in 0u64..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let dec: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SystemChat.decode(mut r)?.content.text)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(txt) && txt.contains(needle) {
+                return true
+            }
+        } else if pid == xb_proto.PLAY_CB_DISGUISED_CHAT {
+            let dec: Option<str> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let msg = r.read_nbt_network_tag()?
+                let (txt, _, _) = cpr_test_tag_text_and_click(msg)
+                .Some(txt)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+            }
+            if dec is .Some(txt) && txt.contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "plugin console auth enforces host origin spoofing isolation and fails closed on missing or malformed owners" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(pca_new_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PcaMock(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.access.loaded = true
+        pca_grant(mut srv, "alpha", ["effect", "deop", "give"])
+
+        assert srv.hot_plugins.load_plugin("alpha", "sim://alpha.so", 0, 0).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "sim://beta.so", 0, 0).is_ok()
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let bob_uuid = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert access_op_add(mut srv, bob_uuid, "Bob", 4u8)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        // Same dispatch batch: alpha succeeds with its grant; beta spoofs ctx.plugin_name = "alpha" and is denied.
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.alpha_cmd = "effect give Alice speed 100 0"
+            m.beta_cmd = "effect give Bob speed 100 0"
+            m.beta_spoof_name = "alpha"
+        }
+        let rep = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE pca_both") ?? ""
+        assert rep.contains("handled=true")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && xb_player.has(a1.vitals.effects, .Speed)
+        assert srv.sessions.get_view(bob.raw) is .Some(b1) && !xb_player.has(b1.vitals.effects, .Speed)
+
+        // Alpha can run granted deop and give; beta cannot clear Alice's effect or deop Bob.
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.beta_cmd = "effect clear Alice"
+            m.beta_spoof_name = "alpha"
+        }
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE pca_beta")
+        assert srv.pending_console_cmds.is_empty()
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a2) && xb_player.has(a2.vitals.effects, .Speed)
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.alpha_cmd = "deop Bob"
+        }
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE pca_alpha")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(bob.raw) is .Some(b2) && ac_op_level(srv, b2) == 0u8
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.alpha_cmd = "give Alice minecraft:diamond 1"
+        }
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE pca_alpha")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        let (inv_a, _) = handle_rcon_command(mut srv, "xinv Alice")
+        assert inv_a.contains("total=1")
+
+        // Ownerless apply_plugin_actions fails closed even for public built-in `say`.
+        apply_plugin_actions(mut srv, [
+            .RunConsoleCommand { command: "say ownerless" },
+            .RunConsoleCommand { command: "effect give Bob speed 100 0" },
+        ])
+        assert srv.pending_console_cmds.is_empty()
+
+        // Empty and malformed owners fail closed at both enqueue and direct-push flush.
+        let bad_owners: Vec<str> = ["", "*", "all", "ALL", "alpha:beta", "bad name", "bad/name", "a\nb"]
+        for i in 0u64..bad_owners.len() {
+            assert pca_is_denied(authorize_plugin_console_cmd(srv, bad_owners[i], "say hi"))
+            apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "say hi" }], bad_owners[i])
+            assert srv.pending_console_cmds.is_empty()
+        }
+        for i in 0u64..bad_owners.len() {
+            srv.pending_console_cmds.push(.Command {
+                owner: xb_api.own_str(bad_owners[i]),
+                owner_epoch: 0u64,
+                command: "say direct_bad_owner",
+            })
+        }
+        let _ = test_drain_packets(hub, alice)
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert !pca_has_chat(test_drain_packets(hub, alice).view_of(), "direct_bad_owner")
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin console auth denies privileged or unknown commands and keeps narrow public built-ins without plugin alias fallback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(pca_new_state())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PcaMock(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert srv.config.plugin_console_allow.is_empty()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // No auto-trust by plugin name or path (including xb_cmdhide).
+        assert srv.hot_plugins.load_plugin("xb_cmdhide", "sim://xb_cmdhide.so", 0, 0).is_ok()
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "xb_cmdhide", "deop Alice"))
+
+        let denied_cmds: Vec<str> = [
+            "op Alice",
+            "deop Alice",
+            "give Alice diamond 1",
+            "summon minecraft:pig 0 64 0",
+            "effect clear @a",
+            "setblock 0 64 0 stone",
+            "execute as @a run say hi",
+            "function test:fn",
+            "gamemode creative Alice",
+            "unknown_custom_cmd arg",
+            "actionbar Alice hello",
+        ]
+        for i in 0u64..denied_cmds.len() {
+            assert is_blocked_plugin_console_cmd(denied_cmds[i])
+            assert !check_plugin_console_cmd_for_owner(srv, "alpha", denied_cmds[i])
+        }
+
+        let public_cmds: Vec<str> = [
+            "say hello",
+            "tell Alice hello",
+            "msg Alice hello",
+            "w Alice hello",
+            "title Alice title \"Hi\"",
+            "title Alice actionbar \"Bar\"",
+            "playsound minecraft:entity.experience_orb.pickup master Alice",
+            "particle minecraft:flame 0 64 0 0 0 0 0 1",
+        ]
+        for i in 0u64..public_cmds.len() {
+            assert !is_blocked_plugin_console_cmd(public_cmds[i])
+            assert check_plugin_console_cmd_for_owner(srv, "alpha", public_cmds[i])
+        }
+
+        // Register a plugin claiming `say` (replaces-builtin) and `actionbar`: built-in path must never fall back to it.
+        assert srv.hot_plugins.load_plugin("alias", "sim://alias.so", 0, 0).is_ok()
+        assert srv.hot_plugins.load_plugin("alpha", "sim://alpha.so", 0, 0).is_ok()
+
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "say real_builtin" }], "alpha")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert pca_has_chat(test_drain_packets(hub, alice).view_of(), "real_builtin")
+
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "actionbar Alice nope" }], "alpha")
+        assert srv.pending_console_cmds.is_empty()
+        flush_pending_console_cmds(mut srv)
+
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.alias_hits == 0u64
+        }
+
+        // `title ... actionbar ...` IS a real built-in and sends PLAY_CB_SET_ACTION_BAR_TEXT.
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "title Alice actionbar \"Bar\"" }], "alpha")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert test_count_pkt(test_drain_packets(hub, alice).view_of(), xb_proto.PLAY_CB_SET_ACTION_BAR_TEXT) == 1u64
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin console auth loads server.toml grants, rechecks policy on flush, and rejects stale epochs and unload commands" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(pca_new_state())
+    let st_lay = st.share()
+    defer {
+        std.sync.Shared.release_mutex(move st_lay)
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PcaMock(st_lay) } {
+        std.sys.Fs.make_dir_all("/srv_pca")?
+        std.sys.write_text(
+            "/srv_pca/server.toml",
+            "[plugins.console_allow]\nalpha = [\"effect\", \"deop\"]\n",
+        )?
+        let loaded_cfg = match load_server_config("/srv_pca", .None, true) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let srv = ServerState.minimal(move loaded_cfg)
+        assert check_plugin_console_cmd_for_owner(srv, "alpha", "effect give Alice speed 100 0")
+        assert check_plugin_console_cmd_for_owner(srv, "alpha", "deop Alice")
+        assert !check_plugin_console_cmd_for_owner(srv, "beta", "effect give Alice speed 100 0")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+
+        // An operator grant alone is not proof that the module is active.
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "effect give Alice speed 100 0" }], "alpha")
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.hot_plugins.load_plugin("alpha", "sim://alpha.so", 0, 0).is_ok()
+
+        // Policy revoked between enqueue and flush blocks execution at flush.
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: "effect give Alice speed 100 0" }], "alpha")
+        assert srv.pending_console_cmds.len() == 1u64
+        srv.config.plugin_console_allow.clear()
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a0) && !xb_player.has(a0.vitals.effects, .Speed)
+
+        // Restore grant and test owner epochs across reload, unload, and re-load.
+        pca_grant(mut srv, "alpha", ["effect"])
+        let .Some(ep1) = srv.hot_plugins.owner_epoch("alpha") else {
+            assert false
+            return
+        }
+
+        // Enqueue under ep1, then reload -> ep2 != ep1, stale ep1 dropped on flush.
+        srv.pending_console_cmds.push(.Command {
+            owner: "alpha",
+            owner_epoch: ep1,
+            command: "effect give Alice speed 100 0",
+        })
+        assert srv.hot_plugins.reload_plugin("alpha", .None, srv.tick, 1).is_ok()
+        let .Some(ep2) = srv.hot_plugins.owner_epoch("alpha") else {
+            assert false
+            return
+        }
+        assert ep2 != ep1
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a1) && !xb_player.has(a1.vitals.effects, .Speed)
+
+        // Command emitted during HOT_EVENT_UNLOAD fails closed, and pre-unload ep2 fails closed on flush.
+        srv.pending_console_cmds.push(.Command {
+            owner: "alpha",
+            owner_epoch: ep2,
+            command: "effect give Alice speed 100 0",
+        })
+        std.sync.Shared.with_mutex(st) { mut m =>
+            m.alpha_unload_cmd = "say during_unload"
+        }
+        let ul1 = handle_plugin_rcon_command(mut srv, "xunload alpha") ?? ""
+        assert ul1 == "Unloaded plugin alpha"
+        assert srv.pending_console_cmds.len() == 1u64
+        let _ = test_drain_packets(hub, alice)
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.sessions.get_view(alice.raw) is .Some(a2) && !xb_player.has(a2.vitals.effects, .Speed)
+        assert !pca_has_chat(test_drain_packets(hub, alice).view_of(), "during_unload")
+
+        // Re-loading alpha allocates ep3; stale ep2 and forged epoch 0 are rejected, live ep3 succeeds.
+        assert srv.hot_plugins.load_plugin("alpha", "sim://alpha.so", srv.tick, 1).is_ok()
+        let .Some(ep3) = srv.hot_plugins.owner_epoch("alpha") else {
+            assert false
+            return
+        }
+        assert ep3 != ep1 && ep3 != ep2
+        srv.pending_console_cmds.push(.Command {
+            owner: "alpha",
+            owner_epoch: ep2,
+            command: "effect give Alice speed 100 0",
+        })
+        srv.pending_console_cmds.push(.Command {
+            owner: "alpha",
+            owner_epoch: 0u64,
+            command: "effect give Alice speed 100 0",
+        })
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a3) && !xb_player.has(a3.vitals.effects, .Speed)
+
+        srv.pending_console_cmds.push(.Command {
+            owner: "alpha",
+            owner_epoch: ep3,
+            command: "effect give Alice speed 100 0",
+        })
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a4) && xb_player.has(a4.vitals.effects, .Speed)
+
+        srv.hot_plugins.close_all()
+    }
+}
+
+test "plugin console auth normalizes valid forms, rejects malformations, and keeps absolute blocks unconditional" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let abs_blocks: Vec<str> = [
+            "stop",
+            "restart",
+            "hotrestart",
+            "plugin",
+            "reload",
+            "xload",
+            "xreload",
+            "xunload",
+            "xrollback",
+            "xunquarantine",
+            "xplugin_cmd",
+            "xplugin_event",
+        ]
+        pca_grant(mut srv, "all_abs", abs_blocks.view_of())
+
+        let normalized_ok: Vec<str> = [
+            "/SAY hi",
+            "  /Tell Alice hi  ",
+            "/Msg Alice hi",
+            "/W Alice hi",
+            "/Title Alice actionbar \"ok\"",
+        ]
+        for i in 0u64..normalized_ok.len() {
+            assert !is_blocked_plugin_console_cmd(normalized_ok[i])
+            assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "plain", normalized_ok[i]))
+        }
+
+        let malformed: Vec<str> = [
+            "",
+            "   ",
+            "/",
+            "//say hi",
+            "/ say hi",
+            "say a\nb",
+            "say a\rb",
+            "say a\0b",
+            "say a\tb",
+            "say a;op Alice",
+            "say a|op Alice",
+            "say a&&op Alice",
+            "say `op Alice`",
+            "* Alice",
+            "minecraft:say hi",
+            "minecraft:op Alice",
+            "plugin:cmd arg",
+            "say\x7f hi",
+        ]
+        for i in 0u64..malformed.len() {
+            assert normalize_plugin_console_cmd(malformed[i]).is_none()
+            assert is_blocked_plugin_console_cmd(malformed[i])
+            assert pca_is_denied(authorize_plugin_console_cmd(srv, "all_abs", malformed[i]))
+        }
+
+        for i in 0u64..abs_blocks.len() {
+            assert is_absolute_blocked_plugin_console_head(abs_blocks[i])
+            assert pca_is_denied(authorize_plugin_console_cmd(srv, "all_abs", abs_blocks[i]))
+            assert pca_is_denied(authorize_plugin_console_cmd(srv, "all_abs", "/${abs_blocks[i]} arg"))
+            apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: abs_blocks[i].clone() }], "all_abs")
+            assert srv.pending_console_cmds.is_empty()
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin console auth enforces recursive nested authority and preserves player authority" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.DylibMock } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.access.loaded = true
+        assert srv.hot_plugins.load_plugin("plain", "plugins/alpha.so", 0, 0).is_ok()
+        assert srv.hot_plugins.load_plugin("fx_only", "plugins/beta.dll", 0, 0).is_ok()
+        defer { srv.hot_plugins.close_all() }
+        pca_grant(mut srv, "exec_only", ["execute", "return"])
+        pca_grant(mut srv, "exec_fx", ["execute", "effect"])
+        pca_grant(mut srv, "exec_sum_fn", ["execute", "summon", "function"])
+        pca_grant(mut srv, "exec_all", ["execute", "op", "stop"])
+        pca_grant(mut srv, "fx_only", ["effect"])
+
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_only", "execute as @a run say hi"))
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_only", "return 1"))
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_only", "return run say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "execute as @a run op Alice"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "execute as @a run effect clear @s"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "execute as @a run stop"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "execute summon minecraft:pig run say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "execute if function test:fn run say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_only", "return run op Alice"))
+
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_fx", "execute as @a run effect clear @s"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_fx", "execute as @a run op Alice"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_fx", "execute as @a run stop"))
+
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_sum_fn", "execute summon minecraft:pig run say hi"))
+        assert pca_is_allow_console(authorize_plugin_console_cmd(srv, "exec_sum_fn", "execute if function test:fn run say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "exec_all", "execute as @a run stop"))
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let admin = join_offline_player(mut srv, hub, "Admin")
+        let admin_uuid = match srv.sessions.get_view(admin.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert access_op_add(mut srv, admin_uuid, "Admin", 4u8)
+        plugin_add_effect(mut srv, alice.raw, "resistance", -1, 255u8, false, false, true)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, admin)
+
+        // Plugin eligibility cannot grant the player access to level-two /say.
+        let as_alice_say = "__xb_as_player__:${alice.raw}:say pmsg"
+        assert pca_is_allow_player(authorize_plugin_console_cmd(srv, "plain", as_alice_say), alice.raw)
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: as_alice_say }], "plain")
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert !pca_has_chat(test_drain_packets(hub, admin).view_of(), "pmsg")
+
+        // A level-zero whisper still works and identifies the actual player.
+        let whisper = "__xb_as_player__:${alice.raw}:msg Admin private-message"
+        apply_plugin_actions_owned(mut srv, [.RunConsoleCommand { command: whisper }], "plain")
+        flush_pending_console_cmds(mut srv)
+        let received = test_drain_packets(hub, admin)
+        assert cpr_test_decode_disguised(received.view_of()) is .Some(msg)
+            && msg.name_text == "Alice" && msg.msg_text == "private-message"
+
+        // Ungranted plugin cannot hijack an online op player via `__xb_as_player__`.
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "plain", "__xb_as_player__:${admin.raw}:give Alice minecraft:diamond 1"))
+
+        // Granted plugin executing `__xb_as_player__` for non-op Alice still runs at Alice's authority (cannot clear effects).
+        apply_plugin_actions_owned(
+            mut srv,
+            [.RunConsoleCommand { command: "__xb_as_player__:${alice.raw}:effect clear @a" }],
+            "fx_only",
+        )
+        assert srv.pending_console_cmds.len() == 1u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.sessions.get_view(alice.raw) is .Some(a1)
+            && ac_op_level(srv, a1) == 0u8
+            && xb_player.has(a1.vitals.effects, .Resistance)
+
+        // Malformed `__xb_as_player__` strings fail closed.
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "plain", "__xb_as_player__:no_colon"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "plain", "__xb_as_player__:0:say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "plain", "__xb_as_player__:01:say hi"))
+        assert pca_is_denied(authorize_plugin_console_cmd(srv, "plain", "__xb_as_player__:abc:say hi"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin console auth preserves TargetTaggedMob and unrelated typed PendingPluginOp variants" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 2u8
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = peq_entity_id(srv, alice.raw).cast_unsigned()
+        let mob = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, 64.0, 1.5)
+        pva_add_tag(mut srv, mob.cast_signed(), "pca_guard")
+
+        apply_plugin_actions(mut srv, [.RunConsoleCommand { command: "op Alice" }])
+        srv.pending_console_cmds.push(.TargetTaggedMob { world: "world", tag: "pca_guard", target: alice.raw })
+        srv.pending_console_cmds.push(.AddEffect {
+            target: alice.raw,
+            effect: "haste",
+            duration_ticks: 100,
+            amplifier: 0u8,
+            ambient: false,
+            particles: true,
+            icon: true,
+        })
+        srv.pending_console_cmds.push(.SetWorldTimeWeather {
+            world: "",
+            day_time: 7000i64,
+            weather: "",
+            duration_ticks: 0,
+        })
+        srv.pending_console_cmds.push(.TeleportDimension {
+            target: alice.raw,
+            dim: .Overworld,
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+        })
+        assert srv.pending_console_cmds.len() == 4u64
+        flush_pending_console_cmds(mut srv)
+        assert srv.pending_console_cmds.is_empty()
+        assert pva_mob_target_is(srv, mob, alice_eid, 0u16)
+        assert srv.sessions.get_view(alice.raw) is .Some(a1)
+            && ac_op_level(srv, a1) == 0u8
+            && xb_player.has(a1.vitals.effects, .Haste)
+        assert srv.stage7.world_time.day_time == 7000i64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

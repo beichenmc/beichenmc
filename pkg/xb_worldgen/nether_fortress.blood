@@ -1,0 +1,1544 @@
+/// Vanilla MC 26.4.1 multi-piece Nether Fortress generator and strictly chunk-clipped
+/// rasterizer matching `NetherFortressStructure` and `NetherFortressPieces`.
+/// Pure package (`caps: []`). Uses `blocks.air` (never `cave_air`).
+namespace xb_worldgen
+
+/// Magic top byte stored in `piece.seed_salt` bits 56..63 for tagged fortress pieces.
+pub const NF_PIECE_MAGIC: u64 = 0x4Eu64
+
+priv const NF_MAX_DEPTH: i32 = 30
+priv const NF_MAGIC_START_Y: i32 = 64
+priv const NF_MAX_DISTANCE: i32 = 112
+priv const NF_LOOT_TABLE: str = "minecraft:chests/nether_bridge"
+
+// Subtype tags stored in `piece.seed_salt` bits 48..55.
+priv const NF_SUB_START: u8 = 0u8
+priv const NF_SUB_BRIDGE_STRAIGHT: u8 = 1u8
+priv const NF_SUB_BRIDGE_CROSSING: u8 = 2u8
+priv const NF_SUB_BRIDGE_END_FILLER: u8 = 3u8
+priv const NF_SUB_ROOM_CROSSING: u8 = 4u8
+priv const NF_SUB_STAIRS_ROOM: u8 = 5u8
+priv const NF_SUB_MONSTER_THRONE: u8 = 6u8
+priv const NF_SUB_CASTLE_ENTRANCE: u8 = 7u8
+priv const NF_SUB_CASTLE_SMALL_CORRIDOR: u8 = 8u8
+priv const NF_SUB_CASTLE_SMALL_CORRIDOR_CROSSING: u8 = 9u8
+priv const NF_SUB_CASTLE_SMALL_CORRIDOR_RIGHT_TURN: u8 = 10u8
+priv const NF_SUB_CASTLE_SMALL_CORRIDOR_LEFT_TURN: u8 = 11u8
+priv const NF_SUB_CASTLE_CORRIDOR_STAIRS: u8 = 12u8
+priv const NF_SUB_CASTLE_CORRIDOR_T_BALCONY: u8 = 13u8
+priv const NF_SUB_CASTLE_STALK_ROOM: u8 = 14u8
+
+// ---------------------------------------------------------------------------
+// Piece metadata encoding (`seed_salt`, `kind`, `rotation`, `ground_level_delta`)
+// ---------------------------------------------------------------------------
+
+priv fn nf_is_fortress_kind(kind: StructurePieceKind) -> bool {
+    match kind {
+        .FortressBridge | .FortressCorridor | .FortressBlazeBalcony | .FortressWartStairs => true,
+        _ => false,
+    }
+}
+
+priv fn nf_kind_for_subtype(subtype: u8) -> StructurePieceKind {
+    match subtype {
+        6u8 => StructurePieceKind.FortressBlazeBalcony,
+        14u8 => StructurePieceKind.FortressWartStairs,
+        0u8 | 1u8 | 2u8 | 3u8 | 4u8 | 5u8 => StructurePieceKind.FortressBridge,
+        _ => StructurePieceKind.FortressCorridor,
+    }
+}
+
+@overflow(wrap)
+priv fn nf_encode_piece_salt(subtype: u8, has_chest: bool, self_seed: i32) -> i64 {
+    let bits = (NF_PIECE_MAGIC << 56)
+        | (subtype.to_u64() << 48)
+        | (if has_chest { 1u64 << 40 } else { 0u64 })
+        | self_seed.cast_unsigned().to_u64()
+    bits.cast_signed()
+}
+
+priv fn nf_decode_subtype(seed_salt: i64) -> u8 {
+    ((seed_salt.cast_unsigned() >> 48) & 0xFFu64).to_u8()
+}
+
+priv fn nf_decode_has_chest(seed_salt: i64) -> bool {
+    (seed_salt.cast_unsigned() & (1u64 << 40)) != 0u64
+}
+
+priv fn nf_decode_self_seed(seed_salt: i64) -> i32 {
+    (seed_salt.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+/// Returns `true` iff `piece` is a Nether Fortress piece tagged by `nf_build_fortress_start`.
+pub fn nf_is_tagged_piece(piece: StructurePiece) -> bool {
+    nf_is_fortress_kind(piece.kind) && (piece.seed_salt.cast_unsigned() >> 56) == NF_PIECE_MAGIC
+}
+
+priv fn nf_make_piece(
+    subtype: u8,
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    has_chest: bool,
+    self_seed: i32,
+) -> StructurePiece {
+    let p = StructurePiece.new_procedural(nf_kind_for_subtype(subtype), bb, ms_rot_from_dir(dir), 0)
+    p.ground_level_delta = depth
+    p.seed_salt = nf_encode_piece_salt(subtype, has_chest, self_seed)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Weight table & generation state (`StartPiece` + `StructurePiecesBuilder`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct NfPieceWeight {
+    subtype: u8,
+    weight: i32,
+    place_count: i32,
+    max_place_count: i32,
+    allow_in_row: bool,
+}
+
+priv fn nf_weight_do_place(w: NfPieceWeight) -> bool {
+    w.max_place_count == 0 || w.place_count < w.max_place_count
+}
+
+priv struct NfGen {
+    pieces: Vec<StructurePiece>,
+    pending: Vec<u64>,
+    weights: Vec<NfPieceWeight>,
+    available_bridge: Vec<u64>,
+    available_castle: Vec<u64>,
+    previous_piece: Option<u64>,
+    start_bb: BoundingBox,
+}
+
+priv fn nf_gen_new(start_bb: BoundingBox) -> NfGen {
+    let weights: Vec<NfPieceWeight> = [
+        // BRIDGE_PIECE_WEIGHTS (indices 0..=5)
+        NfPieceWeight { subtype: NF_SUB_BRIDGE_STRAIGHT, weight: 30, place_count: 0, max_place_count: 0, allow_in_row: true },
+        NfPieceWeight { subtype: NF_SUB_BRIDGE_CROSSING, weight: 10, place_count: 0, max_place_count: 4, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_ROOM_CROSSING, weight: 10, place_count: 0, max_place_count: 4, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_STAIRS_ROOM, weight: 10, place_count: 0, max_place_count: 3, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_MONSTER_THRONE, weight: 5, place_count: 0, max_place_count: 2, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_ENTRANCE, weight: 5, place_count: 0, max_place_count: 1, allow_in_row: false },
+        // CASTLE_PIECE_WEIGHTS (indices 6..=12)
+        NfPieceWeight { subtype: NF_SUB_CASTLE_SMALL_CORRIDOR, weight: 25, place_count: 0, max_place_count: 0, allow_in_row: true },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_SMALL_CORRIDOR_CROSSING, weight: 15, place_count: 0, max_place_count: 5, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_SMALL_CORRIDOR_RIGHT_TURN, weight: 5, place_count: 0, max_place_count: 10, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_SMALL_CORRIDOR_LEFT_TURN, weight: 5, place_count: 0, max_place_count: 10, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_CORRIDOR_STAIRS, weight: 10, place_count: 0, max_place_count: 3, allow_in_row: true },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_CORRIDOR_T_BALCONY, weight: 7, place_count: 0, max_place_count: 2, allow_in_row: false },
+        NfPieceWeight { subtype: NF_SUB_CASTLE_STALK_ROOM, weight: 5, place_count: 0, max_place_count: 2, allow_in_row: false },
+    ]
+    NfGen {
+        pieces: [],
+        pending: [],
+        weights,
+        available_bridge: [0u64, 1u64, 2u64, 3u64, 4u64, 5u64],
+        available_castle: [6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64],
+        previous_piece: .None,
+        start_bb,
+    }
+}
+
+priv fn nf_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn nf_is_ok_box(bb: BoundingBox) -> bool {
+    bb.min_y > 10
+}
+
+priv fn nf_has_collision(gen: NfGen, cand: BoundingBox) -> bool {
+    for i in 0u64..gen.pieces.len() {
+        if gen.pieces[i].bbox.intersects(cand) {
+            return true
+        }
+    }
+    false
+}
+
+/// Vanilla `Direction.Plane.HORIZONTAL`: `[NORTH, EAST, SOUTH, WEST]`.
+priv fn nf_random_horizontal_direction(mut rng: xb_rng.WorldgenRandom) -> Direction {
+    match rng.next_int_bounded(4) {
+        0 => Direction.North,
+        1 => Direction.East,
+        2 => Direction.South,
+        _ => Direction.West,
+    }
+}
+
+/// Vanilla `StructurePiece.makeBoundingBox(x, y, z, direction, xSize, ySize, zSize)`.
+priv fn nf_make_bounding_box(
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: Direction,
+    x_size: i32,
+    y_size: i32,
+    z_size: i32,
+) -> BoundingBox {
+    if dir == Direction.North || dir == Direction.South {
+        BoundingBox.new(x, y, z, x + x_size - 1, y + y_size - 1, z + z_size - 1)
+    } else {
+        BoundingBox.new(x, y, z, x + z_size - 1, y + y_size - 1, z + x_size - 1)
+    }
+}
+
+priv fn nf_update_piece_weight(gen: NfGen, is_castle: bool) -> i32 {
+    let has_any = false
+    let total: i32 = 0
+    let avail = if is_castle { gen.available_castle.view_of() } else { gen.available_bridge.view_of() }
+    for i in 0u64..avail.len() {
+        let w = gen.weights[avail[i]]
+        if w.max_place_count > 0 && w.place_count < w.max_place_count {
+            has_any = true
+        }
+        total += w.weight
+    }
+    if has_any { total } else { -1 }
+}
+
+priv fn nf_remove_weight_index(mut avail: Vec<u64>, target: u64) {
+    let i: u64 = 0u64
+    while i < avail.len() {
+        if avail[i] == target {
+            let _ = try { avail.remove(i)? } catch { std.NotFound { .. } => break }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn nf_create_bridge_end_filler(
+    gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+) -> Option<StructurePiece> {
+    let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -3, 0, 5, 10, 8, dir)
+    if nf_is_ok_box(bb) && !nf_has_collision(gen, bb) {
+        let self_seed = rng.next_int()
+        .Some(nf_make_piece(NF_SUB_BRIDGE_END_FILLER, bb, dir, depth, false, self_seed))
+    } else {
+        .None
+    }
+}
+
+priv fn nf_create_piece_for_subtype(
+    subtype: u8,
+    gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+) -> Option<StructurePiece> {
+    let bb = match subtype {
+        1u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -3, 0, 5, 10, 19, dir),
+        2u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -8, -3, 0, 19, 10, 19, dir),
+        4u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -2, 0, 0, 7, 9, 7, dir),
+        5u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -2, 0, 0, 7, 11, 7, dir),
+        6u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -2, 0, 0, 7, 8, 9, dir),
+        7u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -5, -3, 0, 13, 14, 13, dir),
+        8u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, 0, 0, 5, 7, 5, dir),
+        9u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, 0, 0, 5, 7, 5, dir),
+        10u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, 0, 0, 5, 7, 5, dir),
+        11u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, 0, 0, 5, 7, 5, dir),
+        12u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -7, 0, 5, 14, 10, dir),
+        13u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -3, 0, 0, 9, 7, 9, dir),
+        14u8 => BoundingBox.orient_box(foot_x, foot_y, foot_z, -5, -3, 0, 13, 14, 13, dir),
+        _ => return .None,
+    }
+    if !nf_is_ok_box(bb) || nf_has_collision(gen, bb) {
+        return .None
+    }
+    let has_chest = if subtype == NF_SUB_CASTLE_SMALL_CORRIDOR_RIGHT_TURN
+        || subtype == NF_SUB_CASTLE_SMALL_CORRIDOR_LEFT_TURN
+    {
+        rng.next_int_bounded(3) == 0
+    } else {
+        false
+    }
+    .Some(nf_make_piece(subtype, bb, dir, depth, has_chest, 0))
+}
+
+priv fn nf_generate_piece(
+    mut gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+    is_castle: bool,
+) -> Option<StructurePiece> {
+    let total_weight = nf_update_piece_weight(gen, is_castle)
+    let do_stuff = total_weight > 0 && depth <= NF_MAX_DEPTH
+    let num_attempts: i32 = 0
+    while num_attempts < 5 && do_stuff {
+        num_attempts += 1
+        let weight_selection = rng.next_int_bounded(total_weight)
+        let list_len = if is_castle { gen.available_castle.len() } else { gen.available_bridge.len() }
+        for slot in 0u64..list_len {
+            let piece_index = if is_castle { gen.available_castle[slot] } else { gen.available_bridge[slot] }
+            let weight = gen.weights[piece_index]
+            weight_selection -= weight.weight
+            if weight_selection < 0 {
+                let blocked_prev = match gen.previous_piece {
+                    .Some(prev_idx) => prev_idx == piece_index && !weight.allow_in_row,
+                    .None => false,
+                }
+                if !nf_weight_do_place(weight) || blocked_prev {
+                    break
+                }
+                if nf_create_piece_for_subtype(weight.subtype, gen, mut rng, foot_x, foot_y, foot_z, dir, depth) is .Some(piece) {
+                    gen.weights[piece_index].place_count += 1
+                    gen.previous_piece = .Some(piece_index)
+                    if !nf_weight_do_place(gen.weights[piece_index]) {
+                        if is_castle {
+                            nf_remove_weight_index(mut gen.available_castle, piece_index)
+                        } else {
+                            nf_remove_weight_index(mut gen.available_bridge, piece_index)
+                        }
+                    }
+                    return .Some(piece)
+                }
+            }
+        }
+    }
+    nf_create_bridge_end_filler(gen, mut rng, foot_x, foot_y, foot_z, dir, depth)
+}
+
+priv fn nf_generate_and_add_piece(
+    mut gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+    is_castle: bool,
+) {
+    if nf_abs_i32(foot_x - gen.start_bb.min_x) <= NF_MAX_DISTANCE
+        && nf_abs_i32(foot_z - gen.start_bb.min_z) <= NF_MAX_DISTANCE
+    {
+        if nf_generate_piece(mut gen, mut rng, foot_x, foot_y, foot_z, dir, depth + 1, is_castle) is .Some(piece) {
+            let idx = gen.pieces.len()
+            gen.pieces.push(piece)
+            gen.pending.push(idx)
+        }
+    } else {
+        // Out-of-range fallback preserves the RNG draw from BridgeEndFiller's constructor
+        // without adding the piece to the fortress or pending queue.
+        let _ = nf_create_bridge_end_filler(gen, mut rng, foot_x, foot_y, foot_z, dir, depth)
+    }
+}
+
+priv fn nf_gen_child_forward(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    x_off: i32,
+    y_off: i32,
+    is_castle: bool,
+) {
+    match dir {
+        .North => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x + x_off, bb.min_y + y_off, bb.min_z - 1, dir, depth, is_castle),
+        .South => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x + x_off, bb.min_y + y_off, bb.max_z + 1, dir, depth, is_castle),
+        .West => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x - 1, bb.min_y + y_off, bb.min_z + x_off, dir, depth, is_castle),
+        .East => nf_generate_and_add_piece(mut gen, mut rng, bb.max_x + 1, bb.min_y + y_off, bb.min_z + x_off, dir, depth, is_castle),
+        _ => {},
+    }
+}
+
+priv fn nf_gen_child_left(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    y_off: i32,
+    z_off: i32,
+    is_castle: bool,
+) {
+    match dir {
+        .North | .South => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x - 1, bb.min_y + y_off, bb.min_z + z_off, Direction.West, depth, is_castle),
+        .West | .East => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x + z_off, bb.min_y + y_off, bb.min_z - 1, Direction.North, depth, is_castle),
+        _ => {},
+    }
+}
+
+priv fn nf_gen_child_right(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen: NfGen,
+    mut rng: xb_rng.WorldgenRandom,
+    y_off: i32,
+    z_off: i32,
+    is_castle: bool,
+) {
+    match dir {
+        .North | .South => nf_generate_and_add_piece(mut gen, mut rng, bb.max_x + 1, bb.min_y + y_off, bb.min_z + z_off, Direction.East, depth, is_castle),
+        .West | .East => nf_generate_and_add_piece(mut gen, mut rng, bb.min_x + z_off, bb.min_y + y_off, bb.max_z + 1, Direction.South, depth, is_castle),
+        _ => {},
+    }
+}
+
+priv fn nf_expand_piece(mut gen: NfGen, idx: u64, mut rng: xb_rng.WorldgenRandom) {
+    let bb = gen.pieces[idx].bbox
+    let dir = ms_dir_from_rot(gen.pieces[idx].rotation)
+    let depth = gen.pieces[idx].ground_level_delta
+    let subtype = nf_decode_subtype(gen.pieces[idx].seed_salt)
+    match subtype {
+        0u8 | 2u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 8, 3, false)
+            nf_gen_child_left(bb, dir, depth, mut gen, mut rng, 3, 8, false)
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 3, 8, false)
+        },
+        1u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 1, 3, false)
+        },
+        4u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 2, 0, false)
+            nf_gen_child_left(bb, dir, depth, mut gen, mut rng, 0, 2, false)
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 0, 2, false)
+        },
+        5u8 => {
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 6, 2, false)
+        },
+        7u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 5, 3, true)
+        },
+        8u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 1, 0, true)
+        },
+        9u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 1, 0, true)
+            nf_gen_child_left(bb, dir, depth, mut gen, mut rng, 0, 1, true)
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 0, 1, true)
+        },
+        10u8 => {
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 0, 1, true)
+        },
+        11u8 => {
+            nf_gen_child_left(bb, dir, depth, mut gen, mut rng, 0, 1, true)
+        },
+        12u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 1, 0, true)
+        },
+        13u8 => {
+            let z_off = if dir == Direction.West || dir == Direction.North { 5 } else { 1 }
+            let left_is_castle = rng.next_int_bounded(8) > 0
+            nf_gen_child_left(bb, dir, depth, mut gen, mut rng, 0, z_off, left_is_castle)
+            let right_is_castle = rng.next_int_bounded(8) > 0
+            nf_gen_child_right(bb, dir, depth, mut gen, mut rng, 0, z_off, right_is_castle)
+        },
+        14u8 => {
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 5, 3, true)
+            nf_gen_child_forward(bb, dir, depth, mut gen, mut rng, 5, 11, true)
+        },
+        _ => {},
+    }
+}
+
+/// Builds a complete deterministic multi-piece Vanilla MC 26.4.1 Nether Fortress start
+/// anchored at chunk `(cx, cz)`.
+pub fn nf_build_fortress_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 0, cx, cz)
+    let west = (cx << 4) + 2
+    let north = (cz << 4) + 2
+    let dir = nf_random_horizontal_direction(mut rng)
+    let start_bb = nf_make_bounding_box(west, NF_MAGIC_START_Y, north, dir, 19, 10, 19)
+    let gen = nf_gen_new(start_bb)
+    gen.pieces.push(nf_make_piece(NF_SUB_START, start_bb, dir, 0, false, 0))
+    nf_expand_piece(mut gen, 0u64, mut rng)
+    while !gen.pending.is_empty() {
+        let pos = rng.next_int_bounded(gen.pending.len().to_i32()).to_u64()
+        let idx = try { gen.pending.remove(pos)? } catch { std.NotFound { .. } => break }
+        nf_expand_piece(mut gen, idx, mut rng)
+    }
+    st_move_inside_heights(mut gen.pieces, mut rng, 48, 70)
+    let total = StructureStart264.compute_bbox(gen.pieces)
+    StructureStart264 {
+        structure_id: "minecraft:fortress",
+        set_id,
+        structure_type: StructureType.Fortress,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces: gen.pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block state helpers, fluid/section counter accounting & chunk-clipped writes
+// ---------------------------------------------------------------------------
+
+priv fn nf_direct_bits(resolver: BlockStateResolver) -> u8 {
+    match resolver.registry {
+        .Some(reg) => xb_world_core.block_direct_bits(reg.states.len()),
+        .None => xb_world_core.DEFAULT_BLOCK_DIRECT_BITS,
+    }
+}
+
+priv fn nf_block_flags(resolver: BlockStateResolver, state: u32) -> xb_world_core.BlockFlags {
+    if resolver.is_air(state) {
+        return xb_world_core.BlockFlags { is_air: true, has_fluid: false }
+    }
+    if resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(st) {
+            if st.is_air {
+                return xb_world_core.BlockFlags { is_air: true, has_fluid: false }
+            }
+            let has_fluid = st.liquid
+            if !has_fluid {
+                if reg.block_by_id(st.block_id) is .Some(blk) {
+                    if blk.name == "minecraft:seagrass"
+                        || blk.name == "minecraft:tall_seagrass"
+                        || blk.name == "minecraft:kelp"
+                        || blk.name == "minecraft:kelp_plant"
+                        || blk.name == "minecraft:bubble_column"
+                    {
+                        has_fluid = true
+                    } else {
+                        let has_wl_prop = false
+                        for ki in 0u64..blk.property_keys.len() {
+                            if blk.property_keys[ki] == "waterlogged" {
+                                has_wl_prop = true
+                                break
+                            }
+                        }
+                        if has_wl_prop {
+                            if reg.state_props(state) is .Some(props) {
+                                for pi in 0u64..props.len() {
+                                    if props[pi].0 == "waterlogged" && props[pi].1 == "true" {
+                                        has_fluid = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return xb_world_core.BlockFlags { is_air: false, has_fluid }
+        }
+    }
+    xb_world_core.BlockFlags {
+        is_air: false,
+        has_fluid: resolver.is_fluid(state),
+    }
+}
+
+priv fn nf_is_liquid_state(resolver: BlockStateResolver, state: u32) -> bool {
+    if resolver.is_fluid(state) {
+        return true
+    }
+    if resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(st) {
+            return st.liquid
+        }
+    }
+    false
+}
+
+priv fn nf_fence_state(
+    canvas: ChunkCanvas,
+    dir: Direction,
+    north: bool,
+    south: bool,
+    east: bool,
+    west: bool,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("north", if north { "true" } else { "false" })
+    props.insert("south", if south { "true" } else { "false" })
+    props.insert("east", if east { "true" } else { "false" })
+    props.insert("west", if west { "true" } else { "false" })
+    transform_block_state(canvas.resolver, "minecraft:nether_brick_fence", props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+priv fn nf_stairs_state(canvas: ChunkCanvas, dir: Direction, facing: Direction) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.to_name())
+    transform_block_state(canvas.resolver, "minecraft:nether_brick_stairs", props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+@derive(Copy)
+priv struct NfPalette {
+    air: u32,
+    bricks: u32,
+    soul_sand: u32,
+    nether_wart: u32,
+    lava: u32,
+    direct_bits: u8,
+    flags_air: xb_world_core.BlockFlags,
+    flags_bricks: xb_world_core.BlockFlags,
+    flags_soul_sand: xb_world_core.BlockFlags,
+    flags_wart: xb_world_core.BlockFlags,
+    flags_lava: xb_world_core.BlockFlags,
+    fence_plain: u32,
+    fence_ns: u32,
+    fence_we: u32,
+    fence_nse: u32,
+    fence_nsw: u32,
+    fence_ne: u32,
+    fence_nw: u32,
+    fence_se: u32,
+    fence_sw: u32,
+    fence_east: u32,
+    fence_west: u32,
+    flags_fence: xb_world_core.BlockFlags,
+    stairs_north: u32,
+    stairs_south: u32,
+    stairs_east: u32,
+    stairs_west: u32,
+    flags_stairs: xb_world_core.BlockFlags,
+}
+
+priv fn nf_build_palette(canvas: ChunkCanvas, dir: Direction) -> NfPalette {
+    let r = canvas.resolver
+    let air = canvas.blocks.air
+    let bricks = r.resolve("minecraft:nether_bricks")
+    let soul_sand = r.resolve("minecraft:soul_sand")
+    let nether_wart = r.resolve("minecraft:nether_wart")
+    let lava = r.resolve("minecraft:lava")
+    let fence_plain = nf_fence_state(canvas, dir, false, false, false, false)
+    let fence_ns = nf_fence_state(canvas, dir, true, true, false, false)
+    let fence_we = nf_fence_state(canvas, dir, false, false, true, true)
+    let fence_nse = nf_fence_state(canvas, dir, true, true, true, false)
+    let fence_nsw = nf_fence_state(canvas, dir, true, true, false, true)
+    let fence_ne = nf_fence_state(canvas, dir, true, false, true, false)
+    let fence_nw = nf_fence_state(canvas, dir, true, false, false, true)
+    let fence_se = nf_fence_state(canvas, dir, false, true, true, false)
+    let fence_sw = nf_fence_state(canvas, dir, false, true, false, true)
+    let fence_east = nf_fence_state(canvas, dir, false, false, true, false)
+    let fence_west = nf_fence_state(canvas, dir, false, false, false, true)
+    let stairs_north = nf_stairs_state(canvas, dir, Direction.North)
+    let stairs_south = nf_stairs_state(canvas, dir, Direction.South)
+    let stairs_east = nf_stairs_state(canvas, dir, Direction.East)
+    let stairs_west = nf_stairs_state(canvas, dir, Direction.West)
+    NfPalette {
+        air,
+        bricks,
+        soul_sand,
+        nether_wart,
+        lava,
+        direct_bits: nf_direct_bits(r),
+        flags_air: nf_block_flags(r, air),
+        flags_bricks: nf_block_flags(r, bricks),
+        flags_soul_sand: nf_block_flags(r, soul_sand),
+        flags_wart: nf_block_flags(r, nether_wart),
+        flags_lava: nf_block_flags(r, lava),
+        fence_plain,
+        fence_ns,
+        fence_we,
+        fence_nse,
+        fence_nsw,
+        fence_ne,
+        fence_nw,
+        fence_se,
+        fence_sw,
+        fence_east,
+        fence_west,
+        flags_fence: nf_block_flags(r, fence_plain),
+        stairs_north,
+        stairs_south,
+        stairs_east,
+        stairs_west,
+        flags_stairs: nf_block_flags(r, stairs_north),
+    }
+}
+
+priv fn nf_world_pos(bb: BoundingBox, dir: Direction, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    match dir {
+        .North => (bb.min_x + x, bb.min_y + y, bb.max_z - z),
+        .South => (bb.min_x + x, bb.min_y + y, bb.min_z + z),
+        .West => (bb.max_x - z, bb.min_y + y, bb.min_z + x),
+        .East => (bb.min_x + z, bb.min_y + y, bb.min_z + x),
+        _ => (bb.min_x + x, bb.min_y + y, bb.min_z + z),
+    }
+}
+
+priv fn nf_in_chunk_writable(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+        && st_is_writable_y(chunk, wy)
+}
+
+priv fn nf_put_world_flags(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pal: NfPalette,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+    flags: xb_world_core.BlockFlags,
+    is_fence: bool,
+    is_fluid: bool,
+) {
+    if !nf_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    let prev = chunk.sections[si].get_block(lx, ly, lz)
+    if prev != state {
+        let old_flags = if prev == 0u32 && pal.air == 0u32 {
+            pal.flags_air
+        } else {
+            nf_block_flags(canvas.resolver, prev)
+        }
+        let _ = chunk.sections[si].set_block_with_flags(lx, ly, lz, state, old_flags, flags, pal.direct_bits)
+        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, state)
+    }
+    if is_fluid {
+        st_schedule_fluid_tick_if_fluid(mut chunk, canvas.resolver, wx, wy, wz, state)
+    }
+    if is_fence {
+        chunk.mark_post_processing_local(lx, wy, lz)
+    }
+}
+
+priv fn nf_place(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    state: u32,
+    flags: xb_world_core.BlockFlags,
+    is_fence: bool,
+    is_fluid: bool,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = nf_world_pos(bb, dir, x, y, z)
+    nf_put_world_flags(mut chunk, canvas, pal, wx, wy, wz, state, flags, is_fence, is_fluid)
+}
+
+priv fn nf_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state: u32,
+    flags: xb_world_core.BlockFlags,
+    is_fence: bool,
+    is_fluid: bool,
+) {
+    loop (y: i32 = y0) {
+        if y > y1 { break }
+        loop (x: i32 = x0) {
+            if x > x1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                nf_place(mut chunk, canvas, bb, dir, pal, state, flags, is_fence, is_fluid, x, y, z)
+                continue(z + 1)
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+priv fn nf_bricks(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) {
+    nf_box(mut chunk, canvas, bb, dir, pal, x0, y0, z0, x1, y1, z1, pal.bricks, pal.flags_bricks, false, false)
+}
+
+priv fn nf_air_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) {
+    nf_box(mut chunk, canvas, bb, dir, pal, x0, y0, z0, x1, y1, z1, pal.air, pal.flags_air, false, false)
+}
+
+priv fn nf_fence_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    fence_state: u32,
+) {
+    nf_box(mut chunk, canvas, bb, dir, pal, x0, y0, z0, x1, y1, z1, fence_state, pal.flags_fence, true, false)
+}
+
+/// Vanilla `StructurePiece.fillColumnDown(level, NETHER_BRICKS, x, -1, z, chunkBB)`,
+/// updating `section.fluid_count` when overwriting lava or water and stopping at solid
+/// ground or `chunk.min_y + 1` (never overwriting bedrock at `chunk.min_y`).
+priv fn nf_fill_column_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    x: i32,
+    z: i32,
+) {
+    let (wx, start_y, wz) = nf_world_pos(bb, dir, x, -1, z)
+    if !nf_in_chunk_writable(chunk, canvas, wx, start_y, wz) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let min_wy = chunk.min_y + 1
+    loop (wy: i32 = start_y) {
+        if wy < min_wy {
+            break
+        }
+        let rel_y = (wy - chunk.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        let cur = chunk.sections[si].get_block(lx, ly, lz)
+        if !st_is_replaceable_by_structures(canvas, cur) && !nf_is_liquid_state(canvas.resolver, cur) {
+            break
+        }
+        if cur != pal.bricks {
+            let old_flags = if cur == 0u32 && pal.air == 0u32 {
+                pal.flags_air
+            } else {
+                nf_block_flags(canvas.resolver, cur)
+            }
+            let _ = chunk.sections[si].set_block_with_flags(lx, ly, lz, pal.bricks, old_flags, pal.flags_bricks, pal.direct_bits)
+            update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), cur, pal.bricks)
+        }
+        continue(wy - 1)
+    }
+}
+
+priv fn nf_place_chest(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = nf_world_pos(bb, dir, x, y, z)
+    if !nf_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    let prev = chunk.sections[si].get_block(lx, ly, lz)
+    if st_existing_block_name(canvas, prev) == "minecraft:chest" {
+        return
+    }
+    let facing = st_reorient_chest_facing(chunk, canvas, wx, wy, wz)
+    let cprops: Map<str, str> = Map.new()
+    cprops.insert("facing", facing.to_name())
+    let chest_state = canvas.resolver.resolve_with_props("minecraft:chest", cprops)
+    let prev_had_fluid = if prev != chest_state {
+        nf_block_flags(canvas.resolver, prev).has_fluid
+    } else {
+        false
+    }
+    st_put_world_clipped_force_be(mut chunk, canvas, wx, wy, wz, chest_state)
+    if prev_had_fluid && chunk.sections[si].fluid_count > 0u16 {
+        chunk.sections[si].fluid_count -= 1u16
+    }
+    let loot_seed = rng.next_long()
+    let pos = xb_math.BlockPos.new(wx, wy, wz)
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", NF_LOOT_TABLE.clone())
+        chunk.generated_entities[idx].tag.put_long("LootTableSeed", loot_seed)
+    }
+    markers.push(StructureChestMarker {
+        pos,
+        kind: StructureKind.NetherFortress,
+        loot_table: NF_LOOT_TABLE.clone(),
+    })
+}
+
+priv fn nf_place_blaze_spawner(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+) {
+    let (wx, wy, wz) = nf_world_pos(bb, dir, 3, 5, 5)
+    if !nf_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    let prev = chunk.sections[si].get_block(lx, ly, lz)
+    let prev_had_fluid = if prev != canvas.blocks.spawner {
+        nf_block_flags(canvas.resolver, prev).has_fluid
+    } else {
+        false
+    }
+    st_place_spawner(mut chunk, canvas, wx, wy, wz, "minecraft:blaze")
+    if prev_had_fluid && chunk.sections[si].fluid_count > 0u16 {
+        chunk.sections[si].fluid_count -= 1u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Piece rasterizers (all 15 Vanilla Nether Fortress piece classes)
+// ---------------------------------------------------------------------------
+
+priv fn nf_raster_bridge_crossing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 3, 0, 11, 4, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 3, 7, 18, 4, 11)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 8, 5, 0, 10, 7, 18)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 5, 8, 18, 7, 10)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 5, 0, 7, 5, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 5, 11, 7, 5, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 0, 11, 5, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 11, 11, 5, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 7, 7, 5, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 7, 18, 5, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 11, 7, 5, 11)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 11, 18, 5, 11)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 2, 0, 11, 2, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 2, 13, 11, 2, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 0, 0, 11, 1, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 7, 0, 15, 11, 1, 18)
+    for x in 7i32..=11i32 {
+        for z in 0i32..=2i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, 18 - z)
+        }
+    }
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 7, 5, 2, 11)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 13, 2, 7, 18, 2, 11)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 7, 3, 1, 11)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 15, 0, 7, 18, 1, 11)
+    for x in 0i32..=2i32 {
+        for z in 7i32..=11i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, 18 - x, z)
+        }
+    }
+}
+
+priv fn nf_raster_bridge_straight(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 3, 0, 4, 4, 18)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 1, 5, 0, 3, 7, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 0, 5, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 5, 0, 4, 5, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 4, 2, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 13, 4, 2, 18)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 4, 1, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 15, 4, 1, 18)
+    for x in 0i32..=4i32 {
+        for z in 0i32..=2i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, 18 - z)
+        }
+    }
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 1, 1, 0, 4, 1, pal.fence_nse)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 4, 0, 4, 4, pal.fence_nse)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 14, 0, 4, 14, pal.fence_nse)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 1, 17, 0, 4, 17, pal.fence_nse)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 1, 1, 4, 4, 1, pal.fence_nsw)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 4, 4, 4, 4, pal.fence_nsw)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 14, 4, 4, 14, pal.fence_nsw)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 1, 17, 4, 4, 17, pal.fence_nsw)
+}
+
+priv fn nf_raster_bridge_end_filler(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    self_seed: i32,
+) {
+    let self_rng = xb_rng.LegacyRandom.new(self_seed.to_i64())
+    for x in 0i32..=4i32 {
+        for y in 3i32..=4i32 {
+            let z = self_rng.next_int_bounded(8)
+            nf_bricks(mut chunk, canvas, bb, dir, pal, x, y, 0, x, y, z)
+        }
+    }
+    let z0 = self_rng.next_int_bounded(8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 0, 5, z0)
+    let z1 = self_rng.next_int_bounded(8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 5, 0, 4, 5, z1)
+    for x in 0i32..=4i32 {
+        let zx = self_rng.next_int_bounded(5)
+        nf_bricks(mut chunk, canvas, bb, dir, pal, x, 2, 0, x, 2, zx)
+    }
+    for x in 0i32..=4i32 {
+        for y in 0i32..=1i32 {
+            let zx = self_rng.next_int_bounded(3)
+            nf_bricks(mut chunk, canvas, bb, dir, pal, x, y, 0, x, y, zx)
+        }
+    }
+}
+
+priv fn nf_raster_room_crossing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 6, 1, 6)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 6, 7, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 1, 6, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 6, 1, 6, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 2, 0, 6, 6, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 2, 6, 6, 6, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 0, 6, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 5, 0, 6, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 2, 0, 6, 6, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 2, 5, 6, 6, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 6, 0, 4, 6, 0)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 2, 5, 0, 4, 5, 0, pal.fence_we)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 6, 6, 4, 6, 6)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 2, 5, 6, 4, 5, 6, pal.fence_we)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 2, 0, 6, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 5, 2, 0, 5, 4, pal.fence_ns)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 6, 2, 6, 6, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 6, 5, 2, 6, 5, 4, pal.fence_ns)
+    for x in 0i32..=6i32 {
+        for z in 0i32..=6i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_stairs_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 6, 1, 6)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 6, 10, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 1, 8, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 2, 0, 6, 8, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 1, 0, 8, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 2, 1, 6, 8, 6)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 2, 6, 5, 8, 6)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 2, 0, 5, 4, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 6, 3, 2, 6, 5, 2, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 6, 3, 4, 6, 5, 4, pal.fence_ns)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 5, 2, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 5, 4, 3, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 3, 2, 5, 3, 4, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 2, 5, 2, 5, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 2, 5, 1, 6, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 7, 1, 5, 7, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 6, 8, 2, 6, 8, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 6, 0, 4, 8, 0)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 2, 5, 0, 4, 5, 0, pal.fence_we)
+    for x in 0i32..=6i32 {
+        for z in 0i32..=6i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_monster_throne(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 6, 7, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 0, 0, 5, 1, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 2, 1, 5, 2, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 3, 2, 5, 3, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 4, 3, 5, 4, 7)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 2, 0, 1, 4, 2)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 2, 0, 5, 4, 2)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 5, 2, 1, 5, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 5, 2, 5, 5, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 3, 0, 5, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 5, 3, 6, 5, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 5, 8, 5, 5, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_west, pal.flags_fence, true, false, 1, 6, 3)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_east, pal.flags_fence, true, false, 5, 6, 3)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ne, pal.flags_fence, true, false, 0, 6, 3)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_nw, pal.flags_fence, true, false, 6, 6, 3)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 6, 4, 0, 6, 7, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 6, 6, 4, 6, 6, 7, pal.fence_ns)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_se, pal.flags_fence, true, false, 0, 6, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_sw, pal.flags_fence, true, false, 6, 6, 8)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 6, 8, 5, 6, 8, pal.fence_we)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_east, pal.flags_fence, true, false, 1, 7, 8)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 2, 7, 8, 4, 7, 8, pal.fence_we)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_west, pal.flags_fence, true, false, 5, 7, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_east, pal.flags_fence, true, false, 2, 8, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_we, pal.flags_fence, true, false, 3, 8, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_west, pal.flags_fence, true, false, 4, 8, 8)
+    nf_place_blaze_spawner(mut chunk, canvas, bb, dir)
+    for x in 0i32..=6i32 {
+        for z in 0i32..=6i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_entrance(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 3, 0, 12, 4, 12)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 12, 13, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 1, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 0, 12, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 11, 4, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 8, 5, 11, 10, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 9, 11, 7, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 0, 4, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 8, 5, 0, 10, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 9, 0, 7, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 11, 2, 10, 12, 10)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 5, 8, 0, 7, 8, 0, pal.fence_plain)
+    loop (i: i32 = 1) {
+        if i > 11 { break }
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, i, 10, 0, i, 11, 0, pal.fence_we)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, i, 10, 12, i, 11, 12, pal.fence_we)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 10, i, 0, 11, i, pal.fence_ns)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 12, 10, i, 12, 11, i, pal.fence_ns)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, i, 13, 0)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, i, 13, 12)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 0, 13, i)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 12, 13, i)
+        if i != 11 {
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_we, pal.flags_fence, true, false, i + 1, 13, 0)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_we, pal.flags_fence, true, false, i + 1, 13, 12)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ns, pal.flags_fence, true, false, 0, 13, i + 1)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ns, pal.flags_fence, true, false, 12, 13, i + 1)
+        }
+        continue(i + 2)
+    }
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ne, pal.flags_fence, true, false, 0, 13, 0)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_se, pal.flags_fence, true, false, 0, 13, 12)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_sw, pal.flags_fence, true, false, 12, 13, 12)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_nw, pal.flags_fence, true, false, 12, 13, 0)
+    loop (z: i32 = 3) {
+        if z > 9 { break }
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 7, z, 1, 8, z, pal.fence_nsw)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 11, 7, z, 11, 8, z, pal.fence_nse)
+        continue(z + 2)
+    }
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 8, 2, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 4, 12, 2, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 0, 0, 8, 1, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 0, 9, 8, 1, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 4, 3, 1, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 9, 0, 4, 12, 1, 8)
+    for x in 4i32..=8i32 {
+        for z in 0i32..=2i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, 12 - z)
+        }
+    }
+    for x in 0i32..=2i32 {
+        for z in 4i32..=8i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, 12 - x, z)
+        }
+    }
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 5, 5, 7, 5, 7)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 6, 1, 6, 6, 4, 6)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 6, 0, 6)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.lava, pal.flags_lava, false, true, 6, 5, 6)
+}
+
+priv fn nf_raster_castle_corridor_stairs(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    for step in 0i32..=9i32 {
+        let floor = if 7 - step > 1 { 7 - step } else { 1 }
+        let roof_raw = if floor + 5 > 14 - step { floor + 5 } else { 14 - step }
+        let roof = if roof_raw < 13 { roof_raw } else { 13 }
+        nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, step, 4, floor, step)
+        nf_air_box(mut chunk, canvas, bb, dir, pal, 1, floor + 1, step, 3, roof - 1, step)
+        if step <= 6 {
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_south, pal.flags_stairs, false, false, 1, floor + 1, step)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_south, pal.flags_stairs, false, false, 2, floor + 1, step)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_south, pal.flags_stairs, false, false, 3, floor + 1, step)
+        }
+        nf_bricks(mut chunk, canvas, bb, dir, pal, 0, roof, step, 4, roof, step)
+        nf_bricks(mut chunk, canvas, bb, dir, pal, 0, floor + 1, step, 0, roof - 1, step)
+        nf_bricks(mut chunk, canvas, bb, dir, pal, 4, floor + 1, step, 4, roof - 1, step)
+        if (step & 1) == 0 {
+            nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, floor + 2, step, 0, floor + 3, step, pal.fence_ns)
+            nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, floor + 2, step, 4, floor + 3, step, pal.fence_ns)
+        }
+        for x in 0i32..=4i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, step)
+        }
+    }
+}
+
+priv fn nf_raster_castle_corridor_t_balcony(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 8, 1, 8)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 8, 5, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 0, 8, 6, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 2, 5, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 2, 0, 8, 5, 0)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 3, 0, 1, 4, 0, pal.fence_we)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 7, 3, 0, 7, 4, 0, pal.fence_we)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 4, 8, 2, 8)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 1, 1, 4, 2, 2, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 6, 1, 4, 7, 2, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 3, 8, 7, 3, 8, pal.fence_we)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_se, pal.flags_fence, true, false, 0, 3, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_sw, pal.flags_fence, true, false, 8, 3, 8)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 6, 0, 3, 7, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 8, 3, 6, 8, 3, 7, pal.fence_ns)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 3, 4, 0, 5, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 8, 3, 4, 8, 5, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 3, 5, 2, 5, 5)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 6, 3, 5, 7, 5, 5)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 4, 5, 1, 5, 5, pal.fence_we)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 7, 4, 5, 7, 5, 5, pal.fence_we)
+    for z in 0i32..=5i32 {
+        for x in 0i32..=8i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_small_corridor_crossing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 4, 1, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 4, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 0, 5, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 4, 5, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 4, 0, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 4, 4, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 0, 4, 6, 4)
+    for x in 0i32..=4i32 {
+        for z in 0i32..=4i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_small_corridor_left_turn(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    has_chest: bool,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 4, 1, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 4, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 4, 5, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 1, 4, 4, 1, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 3, 4, 4, 3, pal.fence_ns)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 0, 5, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 4, 3, 5, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 3, 4, 1, 4, 4, pal.fence_we)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 3, 3, 4, 3, 4, 4, pal.fence_we)
+    if has_chest {
+        nf_place_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, 3, 2, 3)
+    }
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 0, 4, 6, 4)
+    for x in 0i32..=4i32 {
+        for z in 0i32..=4i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_small_corridor(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 4, 1, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 4, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 0, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 4, 5, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 1, 0, 4, 1, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 3, 0, 4, 3, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 1, 4, 4, 1, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 4, 3, 3, 4, 4, 3, pal.fence_ns)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 0, 4, 6, 4)
+    for x in 0i32..=4i32 {
+        for z in 0i32..=4i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_small_corridor_right_turn(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+    has_chest: bool,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 0, 4, 1, 4)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 4, 5, 4)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 0, 0, 5, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 1, 0, 4, 1, pal.fence_ns)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 3, 3, 0, 4, 3, pal.fence_ns)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 4, 5, 0)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 1, 2, 4, 4, 5, 4)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 3, 4, 1, 4, 4, pal.fence_we)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 3, 3, 4, 3, 4, 4, pal.fence_we)
+    if has_chest {
+        nf_place_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, 1, 2, 3)
+    }
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 6, 0, 4, 6, 4)
+    for x in 0i32..=4i32 {
+        for z in 0i32..=4i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+        }
+    }
+}
+
+priv fn nf_raster_castle_stalk_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    pal: NfPalette,
+) {
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 3, 0, 12, 4, 12)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 12, 13, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 5, 0, 1, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 11, 5, 0, 12, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 11, 4, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 8, 5, 11, 10, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 9, 11, 7, 12, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 0, 4, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 8, 5, 0, 10, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 9, 0, 7, 12, 1)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 11, 2, 10, 12, 10)
+    loop (i: i32 = 1) {
+        if i > 11 { break }
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, i, 10, 0, i, 11, 0, pal.fence_we)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, i, 10, 12, i, 11, 12, pal.fence_we)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 0, 10, i, 0, 11, i, pal.fence_ns)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 12, 10, i, 12, 11, i, pal.fence_ns)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, i, 13, 0)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, i, 13, 12)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 0, 13, i)
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.bricks, pal.flags_bricks, false, false, 12, 13, i)
+        if i != 11 {
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_we, pal.flags_fence, true, false, i + 1, 13, 0)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_we, pal.flags_fence, true, false, i + 1, 13, 12)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ns, pal.flags_fence, true, false, 0, 13, i + 1)
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ns, pal.flags_fence, true, false, 12, 13, i + 1)
+        }
+        continue(i + 2)
+    }
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_ne, pal.flags_fence, true, false, 0, 13, 0)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_se, pal.flags_fence, true, false, 0, 13, 12)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_sw, pal.flags_fence, true, false, 12, 13, 12)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.fence_nw, pal.flags_fence, true, false, 12, 13, 0)
+    loop (z: i32 = 3) {
+        if z > 9 { break }
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 1, 7, z, 1, 8, z, pal.fence_nsw)
+        nf_fence_box(mut chunk, canvas, bb, dir, pal, 11, 7, z, 11, 8, z, pal.fence_nse)
+        continue(z + 2)
+    }
+    for i in 0i32..=6i32 {
+        let z = i + 4
+        for x in 5i32..=7i32 {
+            nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_north, pal.flags_stairs, false, false, x, 5 + i, z)
+        }
+        if z >= 5 && z <= 8 {
+            nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 5, z, 7, i + 4, z)
+        } else if z >= 9 && z <= 10 {
+            nf_bricks(mut chunk, canvas, bb, dir, pal, 5, 8, z, 7, i + 4, z)
+        }
+        if i >= 1 {
+            nf_air_box(mut chunk, canvas, bb, dir, pal, 5, 6 + i, z, 7, 9 + i, z)
+        }
+    }
+    for x in 5i32..=7i32 {
+        nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_north, pal.flags_stairs, false, false, x, 12, 11)
+    }
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 5, 6, 7, 5, 7, 7, pal.fence_nse)
+    nf_fence_box(mut chunk, canvas, bb, dir, pal, 7, 6, 7, 7, 7, 7, pal.fence_nsw)
+    nf_air_box(mut chunk, canvas, bb, dir, pal, 5, 13, 12, 7, 13, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 2, 3, 5, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 9, 3, 5, 10)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 2, 5, 4, 2, 5, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 9, 5, 2, 10, 5, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 9, 5, 9, 10, 5, 10)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 10, 5, 4, 10, 5, 8)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_west, pal.flags_stairs, false, false, 4, 5, 2)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_west, pal.flags_stairs, false, false, 4, 5, 3)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_west, pal.flags_stairs, false, false, 4, 5, 9)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_west, pal.flags_stairs, false, false, 4, 5, 10)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_east, pal.flags_stairs, false, false, 8, 5, 2)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_east, pal.flags_stairs, false, false, 8, 5, 3)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_east, pal.flags_stairs, false, false, 8, 5, 9)
+    nf_place(mut chunk, canvas, bb, dir, pal, pal.stairs_east, pal.flags_stairs, false, false, 8, 5, 10)
+    nf_box(mut chunk, canvas, bb, dir, pal, 3, 4, 4, 4, 4, 8, pal.soul_sand, pal.flags_soul_sand, false, false)
+    nf_box(mut chunk, canvas, bb, dir, pal, 8, 4, 4, 9, 4, 8, pal.soul_sand, pal.flags_soul_sand, false, false)
+    nf_box(mut chunk, canvas, bb, dir, pal, 3, 5, 4, 4, 5, 8, pal.nether_wart, pal.flags_wart, false, false)
+    nf_box(mut chunk, canvas, bb, dir, pal, 8, 5, 4, 9, 5, 8, pal.nether_wart, pal.flags_wart, false, false)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 2, 0, 8, 2, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 2, 4, 12, 2, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 0, 0, 8, 1, 3)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 4, 0, 9, 8, 1, 12)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 0, 0, 4, 3, 1, 8)
+    nf_bricks(mut chunk, canvas, bb, dir, pal, 9, 0, 4, 12, 1, 8)
+    for x in 4i32..=8i32 {
+        for z in 0i32..=2i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, 12 - z)
+        }
+    }
+    for x in 0i32..=2i32 {
+        for z in 4i32..=8i32 {
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, x, z)
+            nf_fill_column_down(mut chunk, canvas, bb, dir, pal, 12 - x, z)
+        }
+    }
+}
+
+/// Strictly chunk-clipped placement of one tagged Nether Fortress piece.
+pub fn nf_place_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if !nf_is_tagged_piece(piece) {
+        return
+    }
+    let bb = piece.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let min_wy = chunk.min_y + 1
+    let max_cy = chunk.max_y() - 1
+    if bb.max_y + 1 < min_wy || bb.min_y - 1 > max_cy {
+        return
+    }
+    let dir = ms_dir_from_rot(piece.rotation)
+    let pal = nf_build_palette(canvas, dir)
+    let subtype = nf_decode_subtype(piece.seed_salt)
+    match subtype {
+        0u8 | 2u8 => nf_raster_bridge_crossing(mut chunk, canvas, bb, dir, pal),
+        1u8 => nf_raster_bridge_straight(mut chunk, canvas, bb, dir, pal),
+        3u8 => nf_raster_bridge_end_filler(mut chunk, canvas, bb, dir, pal, nf_decode_self_seed(piece.seed_salt)),
+        4u8 => nf_raster_room_crossing(mut chunk, canvas, bb, dir, pal),
+        5u8 => nf_raster_stairs_room(mut chunk, canvas, bb, dir, pal),
+        6u8 => nf_raster_monster_throne(mut chunk, canvas, bb, dir, pal),
+        7u8 => nf_raster_castle_entrance(mut chunk, canvas, bb, dir, pal),
+        8u8 => nf_raster_castle_small_corridor(mut chunk, canvas, bb, dir, pal),
+        9u8 => nf_raster_castle_small_corridor_crossing(mut chunk, canvas, bb, dir, pal),
+        10u8 => nf_raster_castle_small_corridor_right_turn(mut chunk, canvas, bb, dir, pal, nf_decode_has_chest(piece.seed_salt), mut rng, mut markers),
+        11u8 => nf_raster_castle_small_corridor_left_turn(mut chunk, canvas, bb, dir, pal, nf_decode_has_chest(piece.seed_salt), mut rng, mut markers),
+        12u8 => nf_raster_castle_corridor_stairs(mut chunk, canvas, bb, dir, pal),
+        13u8 => nf_raster_castle_corridor_t_balcony(mut chunk, canvas, bb, dir, pal),
+        14u8 => nf_raster_castle_stalk_room(mut chunk, canvas, bb, dir, pal),
+        _ => {},
+    }
+}

@@ -25,6 +25,135 @@ pub fn WorldEditBlock.owned(b: WorldEditBlock) -> WorldEditBlock {
     }
 }
 
+pub const CELL_OK: u8 = 0u8
+pub const CELL_UNCHANGED: u8 = 1u8
+pub const CELL_MISS: u8 = 2u8
+pub const CELL_UNLOADED: u8 = 3u8
+pub const CELL_DENIED: u8 = 4u8
+pub const CELL_INVALID: u8 = 5u8
+pub const CELL_EMPTY: u8 = 6u8
+pub const SCOPE_STALE: u8 = 7u8
+pub const SCOPE_BUDGET: u8 = 8u8
+pub const SCOPE_EXPIRED: u8 = 9u8
+pub const SCOPE_MISSING: u8 = 10u8
+pub const SCOPE_BUSY: u8 = 11u8
+
+@derive(Copy, Show)
+pub struct ColumnPoint {
+    pub x: i32,
+    pub z: i32,
+}
+
+@derive(Copy, Show)
+pub struct CellPoint {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+@derive(Copy, Show)
+pub struct ColumnSample {
+    pub x: i32,
+    pub z: i32,
+    pub status: u8,
+    pub actual_y: i32,
+    pub natural_y: i32,
+    pub actual_state: u32,
+    pub natural_state: u32,
+}
+
+@derive(Show)
+pub struct GuardedEdit {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub guard: CellGuard,
+    pub block: str,
+}
+
+@derive(Show)
+pub struct WorldReceipt {
+    pub world: str,
+    pub epoch: u64,
+    pub request: u64,
+    pub generation: u64,
+    pub tick: u64,
+    pub status: u8,
+    pub requested: u32,
+    pub applied: u32,
+    pub unchanged: u32,
+    pub missed: u32,
+    pub denied: u32,
+    pub unloaded: u32,
+    pub invalid: u32,
+    pub cells: Vec<u8>,
+    pub samples: Vec<ColumnSample>,
+}
+
+@derive(Show)
+pub enum CellGuard {
+    Air
+    WaterSource
+    LavaSource
+    Exact { state: u32 }
+    Blocks { names: Vec<str> }
+    Replaceable
+    Natural
+    Fluid
+}
+
+@derive(Show)
+pub enum ScopedWorldOp {
+    Begin { min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32, ttl_ticks: u32 }
+    SampleColumns { columns: Vec<ColumnPoint> }
+    GuardedBatch { edits: Vec<GuardedEdit> }
+    WakeCells { cells: Vec<CellPoint> }
+    Lightning { x: i32, y: i32, z: i32, visual_only: bool }
+    Ack { through: u64 }
+    End
+}
+
+pub fn ScopedWorldOp.owned(op: ScopedWorldOp) -> ScopedWorldOp {
+    match op {
+        .Begin { min_x, min_y, min_z, max_x, max_y, max_z, ttl_ticks } => .Begin { min_x, min_y, min_z, max_x, max_y, max_z, ttl_ticks },
+        .SampleColumns { columns } => {
+            let out: Vec<ColumnPoint> = Vec.with_capacity(columns.len())
+            for i in 0..columns.len() { out.push(columns[i]) }
+            .SampleColumns { columns: move out }
+        },
+        .GuardedBatch { edits } => {
+            let out: Vec<GuardedEdit> = Vec.with_capacity(edits.len())
+            for i in 0..edits.len() {
+                let e = edits[i]
+                let guard: CellGuard = match e.guard {
+                    .Blocks { names } => {
+                        let allowed: Vec<str> = Vec.with_capacity(names.len())
+                        for j in 0..names.len() { allowed.push(own_str(names[j])) }
+                        .Blocks { names: move allowed }
+                    },
+                    .Exact { state } => .Exact { state },
+                    .Natural => .Natural,
+                    .Air => .Air,
+                    .Fluid => .Fluid,
+                    .LavaSource => .LavaSource,
+                    .WaterSource => .WaterSource,
+                    .Replaceable => .Replaceable,
+                }
+                out.push(GuardedEdit { x: e.x, y: e.y, z: e.z, guard: move guard, block: own_str(e.block) })
+            }
+            .GuardedBatch { edits: move out }
+        },
+        .WakeCells { cells } => {
+            let out: Vec<CellPoint> = Vec.with_capacity(cells.len())
+            for i in 0..cells.len() { out.push(cells[i]) }
+            .WakeCells { cells: move out }
+        },
+        .Lightning { x, y, z, visual_only } => .Lightning { x, y, z, visual_only },
+        .Ack { through } => .Ack { through },
+        .End => .End,
+    }
+}
+
 /// Deferred world-edit operation processed off-tick in submission order by the host.
 @derive(Show)
 pub enum WorldEditOp {
@@ -85,11 +214,16 @@ pub enum WorldEditOp {
     /// on success, the resulting six ordered slot strings separated by `'\n'`;
     /// on failure, `error:<reason>`.
     ShelfWrite { world: str, x: i32, y: i32, z: i32, request: u64, slot: i32, stack: str }
+    /// Begin with generation zero. Use the returned generation until End or expiry.
+    Scoped { world: str, epoch: u64, request: u64, generation: u64, action: ScopedWorldOp }
 }
 
 /// Returns a host-heap-owned deep copy of `op` so no borrowed `.rodata` slice is retained.
 pub fn WorldEditOp.owned(op: WorldEditOp) -> WorldEditOp {
     match op {
+        .Scoped { world, epoch, request, generation, action } => .Scoped {
+            world: own_str(world), epoch, request, generation, action: ScopedWorldOp.owned(action),
+        },
         .Fill { world, x1, y1, z1, x2, y2, z2, block } => .Fill {
             world: own_str(world),
             x1,
@@ -511,4 +645,21 @@ pub fn HotPluginContext.emit_shelf_write(
             stack: own_str(stack),
         },
     })
+}
+
+test "scoped world edits preserve typed guards, order, owner and receipt fields" {
+    let op = WorldEditOp.Scoped {
+        world: "demo", epoch: 5u64, request: 9u64, generation: 19u64,
+        action: .GuardedBatch { edits: [
+            GuardedEdit { x: -1, y: 62, z: 7, guard: .Blocks { names: ["minecraft:magma_block"] }, block: "minecraft:obsidian" },
+            GuardedEdit { x: 0, y: 63, z: 9, guard: .Exact { state: 42u32 }, block: "minecraft:air" },
+        ] },
+    }
+    let owned = WorldEditOp.owned(op)
+    let .Scoped { world, epoch, request, generation, action } = owned else { assert false; return }
+    assert world == "demo" && epoch == 5u64 && request == 9u64 && generation == 19u64
+    let .GuardedBatch { edits } = action else { assert false; return }
+    assert edits.len() == 2u64 && edits[0].x == -1 && edits[1].z == 9
+    assert edits[0].guard is .Blocks { names } && names[0] == "minecraft:magma_block"
+    assert edits[1].guard is .Exact { state } && state == 42u32
 }

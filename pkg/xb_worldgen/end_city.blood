@@ -1,0 +1,747 @@
+/// Vanilla MC 26.4.1 recursive template-backed End City generation and DATA marker
+/// (`Chest`, `Sentry`, `Elytra`) handling for both chunk and 3x3 region placement.
+/// Pure package (`caps: []`) except `ec_build_end_city_start` (`needs { std.sys.Fs }`).
+/// Zero embedded Mojang assets or NBT data.
+namespace xb_worldgen
+
+priv const EC_MAX_GEN_DEPTH: i32 = 8
+priv const EC_END_CITY_TREASURE: str = "minecraft:chests/end_city_treasure"
+priv const EC_MIN_START_Y: i32 = 60
+priv const EC_SPAWN_MAX_XZ: i32 = 30000000
+priv const EC_SPAWN_MAX_Y: i32 = 20000000
+
+@derive(Copy, Eq, Show)
+priv enum EcSection {
+    HouseTower
+    Tower
+    TowerBridge
+    FatTower
+}
+
+priv struct EcGenState {
+    ship_created: bool,
+    missing_template: bool,
+    missing_id: str,
+}
+
+priv fn ec_gen_state_new() -> EcGenState {
+    EcGenState {
+        ship_created: false,
+        missing_template: false,
+        missing_id: "",
+    }
+}
+
+priv fn ec_tower_bridges() -> Vec<(Rotation, i32, i32, i32)> {
+    [
+        (Rotation.None, 1, -1, 0),
+        (Rotation.Cw90, 6, -1, 1),
+        (Rotation.Cw270, 0, -1, 5),
+        (Rotation.Cw180, 5, -1, 6),
+    ]
+}
+
+priv fn ec_fat_tower_bridges() -> Vec<(Rotation, i32, i32, i32)> {
+    [
+        (Rotation.None, 4, -1, 0),
+        (Rotation.Cw90, 12, -1, 4),
+        (Rotation.Cw270, 0, -1, 8),
+        (Rotation.Cw180, 8, -1, 12),
+    ]
+}
+
+/// Vanilla `Direction.get3DDataValue()` (`Down=0, Up=1, North=2, South=3, West=4, East=5`).
+pub fn ec_dir_3d_data_value(d: Direction) -> i8 {
+    match d {
+        .Down => 0i8,
+        .Up => 1i8,
+        .North => 2i8,
+        .South => 3i8,
+        .West => 4i8,
+        .East => 5i8,
+    }
+}
+
+priv fn ec_is_in_spawnable_bounds(x: i32, y: i32, z: i32) -> bool {
+    y >= -EC_SPAWN_MAX_Y && y <= EC_SPAWN_MAX_Y
+        && x >= -EC_SPAWN_MAX_XZ && z >= -EC_SPAWN_MAX_XZ
+        && x < EC_SPAWN_MAX_XZ && z < EC_SPAWN_MAX_XZ
+}
+
+priv fn ec_find_collision_piece(pieces: [StructurePiece], cand: BoundingBox) -> Option<u64> {
+    for i in 0u64..pieces.len() {
+        if pieces[i].bbox.intersects(cand) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ec_add_root_piece(
+    pack: StructureDataPack,
+    mut pieces: Vec<StructurePiece>,
+    pos_x: i32,
+    pos_y: i32,
+    pos_z: i32,
+    template_name: str,
+    rot: Rotation,
+    overwrite: bool,
+    mut gen_state: EcGenState,
+) -> u64 {
+    let tid = "minecraft:end_city/$template_name"
+    let .Some(tpl) = pack.template_cache.get_view(tid) else {
+        gen_state.missing_template = true
+        gen_state.missing_id = move tid
+        return 0u64
+    }
+    let sx = tpl.size_x
+    let sy = tpl.size_y
+    let sz = tpl.size_z
+    let bb = st_template_world_bbox_pivot(
+        sx,
+        sy,
+        sz,
+        pos_x,
+        pos_y,
+        pos_z,
+        Mirror.None,
+        rot,
+        0,
+        0,
+    )
+    let piece = StructurePiece.new_template(
+        move tid,
+        "",
+        bb,
+        pos_x,
+        pos_y,
+        pos_z,
+        rot,
+        Mirror.None,
+        Projection.Rigid,
+        0,
+    )
+    // Match `EndCityPieces.makeSettings`: overwrite=true ignores structure_block only;
+    // overwrite=false (is_legacy=true) ignores air + structure_block.
+    piece.is_legacy = !overwrite
+    piece.variant = 0
+    let idx = pieces.len()
+    pieces.push(piece)
+    idx
+}
+
+priv fn ec_add_piece(
+    pack: StructureDataPack,
+    mut pieces: Vec<StructurePiece>,
+    parent: StructurePiece,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    template_name: str,
+    rot: Rotation,
+    overwrite: bool,
+    mut gen_state: EcGenState,
+) -> u64 {
+    let (rx, ry, rz) = parent.rotation.rotate_pos(ox, oy, oz)
+    ec_add_root_piece(
+        pack,
+        mut pieces,
+        parent.template_pos_x + rx,
+        parent.template_pos_y + ry,
+        parent.template_pos_z + rz,
+        template_name,
+        rot,
+        overwrite,
+        mut gen_state,
+    )
+}
+
+priv fn ec_generate_section(
+    generator: EcSection,
+    mut gen_state: EcGenState,
+    pack: StructureDataPack,
+    gen_depth: i32,
+    parent: StructurePiece,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let rot = parent.rotation
+    match generator {
+        .HouseTower => {
+            if gen_depth > EC_MAX_GEN_DEPTH {
+                return false
+            }
+            let last = ec_add_piece(pack, mut pieces, parent, ox, oy, oz, "base_floor", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            let num_floors = rng.next_int_bounded(3)
+            if num_floors == 0 {
+                let p = pieces[last].clone()
+                let _ = ec_add_piece(pack, mut pieces, p, -1, 4, -1, "base_roof", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+            } else if num_floors == 1 {
+                let p0 = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, p0, -1, 0, -1, "second_floor_2", rot, false, mut gen_state)
+                if gen_state.missing_template { return false }
+                let p1 = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, p1, -1, 8, -1, "second_roof", rot, false, mut gen_state)
+                if gen_state.missing_template { return false }
+                let p2 = pieces[last].clone()
+                let _ = ec_recursive_children(EcSection.Tower, mut gen_state, pack, gen_depth + 1, p2, 0, 0, 0, mut pieces, mut rng)
+                if gen_state.missing_template { return false }
+            } else {
+                let p0 = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, p0, -1, 0, -1, "second_floor_2", rot, false, mut gen_state)
+                if gen_state.missing_template { return false }
+                let p1 = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, p1, -1, 4, -1, "third_floor_2", rot, false, mut gen_state)
+                if gen_state.missing_template { return false }
+                let p2 = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, p2, -1, 8, -1, "third_roof", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+                let p3 = pieces[last].clone()
+                let _ = ec_recursive_children(EcSection.Tower, mut gen_state, pack, gen_depth + 1, p3, 0, 0, 0, mut pieces, mut rng)
+                if gen_state.missing_template { return false }
+            }
+            true
+        },
+        .Tower => {
+            let base_ox = 3 + rng.next_int_bounded(2)
+            let base_oz = 3 + rng.next_int_bounded(2)
+            let last = ec_add_piece(pack, mut pieces, parent, base_ox, -3, base_oz, "tower_base", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            let p0 = pieces[last].clone()
+            last = ec_add_piece(pack, mut pieces, p0, 0, 7, 0, "tower_piece", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            let bridge_piece: Option<u64> = if rng.next_int_bounded(3) == 0 {
+                .Some(last)
+            } else {
+                .None
+            }
+            let tower_height = 1 + rng.next_int_bounded(3)
+            for i in 0..tower_height {
+                let tp = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, tp, 0, 4, 0, "tower_piece", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+                if i < tower_height - 1 && rng.next_bool() {
+                    bridge_piece = .Some(last)
+                }
+            }
+            if bridge_piece is .Some(bridge_idx) {
+                let bridges = ec_tower_bridges()
+                for bi in 0u64..bridges.len() {
+                    let (b_rot, bx, by, bz) = bridges[bi]
+                    if rng.next_bool() {
+                        let bp = pieces[bridge_idx].clone()
+                        let bridge_start = ec_add_piece(
+                            pack,
+                            mut pieces,
+                            bp,
+                            bx,
+                            by,
+                            bz,
+                            "bridge_end",
+                            rot.combine(b_rot),
+                            true,
+                            mut gen_state,
+                        )
+                        if gen_state.missing_template { return false }
+                        let bs = pieces[bridge_start].clone()
+                        let _ = ec_recursive_children(EcSection.TowerBridge, mut gen_state, pack, gen_depth + 1, bs, 0, 0, 0, mut pieces, mut rng)
+                        if gen_state.missing_template { return false }
+                    }
+                }
+                let top_p = pieces[last].clone()
+                let _ = ec_add_piece(pack, mut pieces, top_p, -1, 4, -1, "tower_top", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+            } else if gen_depth != 7 {
+                let fat_p = pieces[last].clone()
+                return ec_recursive_children(EcSection.FatTower, mut gen_state, pack, gen_depth + 1, fat_p, 0, 0, 0, mut pieces, mut rng)
+            } else {
+                let top_p = pieces[last].clone()
+                let _ = ec_add_piece(pack, mut pieces, top_p, -1, 4, -1, "tower_top", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+            }
+            true
+        },
+        .TowerBridge => {
+            let bridge_length = rng.next_int_bounded(4) + 1
+            let last = ec_add_piece(pack, mut pieces, parent, 0, 0, -4, "bridge_piece", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            pieces[last].variant = -1
+            let next_y: i32 = 0
+            for _ in 0..bridge_length {
+                if rng.next_bool() {
+                    let bp = pieces[last].clone()
+                    last = ec_add_piece(pack, mut pieces, bp, 0, next_y, -4, "bridge_piece", rot, true, mut gen_state)
+                    if gen_state.missing_template { return false }
+                    next_y = 0
+                } else {
+                    if rng.next_bool() {
+                        let bp = pieces[last].clone()
+                        last = ec_add_piece(pack, mut pieces, bp, 0, next_y, -4, "bridge_steep_stairs", rot, true, mut gen_state)
+                    } else {
+                        let bp = pieces[last].clone()
+                        last = ec_add_piece(pack, mut pieces, bp, 0, next_y, -8, "bridge_gentle_stairs", rot, true, mut gen_state)
+                    }
+                    if gen_state.missing_template { return false }
+                    next_y = 4
+                }
+            }
+            if !gen_state.ship_created && rng.next_int_bounded(10 - gen_depth) == 0 {
+                let ship_ox = -8 + rng.next_int_bounded(8)
+                let ship_oz = -70 + rng.next_int_bounded(10)
+                let sp = pieces[last].clone()
+                let _ = ec_add_piece(pack, mut pieces, sp, ship_ox, next_y, ship_oz, "ship", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+                gen_state.ship_created = true
+            } else {
+                let hp = pieces[last].clone()
+                if !ec_recursive_children(EcSection.HouseTower, mut gen_state, pack, gen_depth + 1, hp, -3, next_y + 1, -11, mut pieces, mut rng) {
+                    return false
+                }
+            }
+            let end_p = pieces[last].clone()
+            let bridge_end = ec_add_piece(
+                pack,
+                mut pieces,
+                end_p,
+                4,
+                next_y,
+                0,
+                "bridge_end",
+                rot.combine(Rotation.Cw180),
+                true,
+                mut gen_state,
+            )
+            if gen_state.missing_template { return false }
+            pieces[bridge_end].variant = -1
+            true
+        },
+        .FatTower => {
+            let last = ec_add_piece(pack, mut pieces, parent, -3, 4, -3, "fat_tower_base", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            let p0 = pieces[last].clone()
+            last = ec_add_piece(pack, mut pieces, p0, 0, 4, 0, "fat_tower_middle", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            let i: i32 = 0
+            while i < 2 && rng.next_int_bounded(3) != 0 {
+                let mp = pieces[last].clone()
+                last = ec_add_piece(pack, mut pieces, mp, 0, 8, 0, "fat_tower_middle", rot, true, mut gen_state)
+                if gen_state.missing_template { return false }
+                let bridges = ec_fat_tower_bridges()
+                for bi in 0u64..bridges.len() {
+                    let (b_rot, bx, by, bz) = bridges[bi]
+                    if rng.next_bool() {
+                        let bp = pieces[last].clone()
+                        let bridge_start = ec_add_piece(
+                            pack,
+                            mut pieces,
+                            bp,
+                            bx,
+                            by,
+                            bz,
+                            "bridge_end",
+                            rot.combine(b_rot),
+                            true,
+                            mut gen_state,
+                        )
+                        if gen_state.missing_template { return false }
+                        let bs = pieces[bridge_start].clone()
+                        let _ = ec_recursive_children(EcSection.TowerBridge, mut gen_state, pack, gen_depth + 1, bs, 0, 0, 0, mut pieces, mut rng)
+                        if gen_state.missing_template { return false }
+                    }
+                }
+                i += 1
+            }
+            let top_p = pieces[last].clone()
+            let _ = ec_add_piece(pack, mut pieces, top_p, -2, 8, -2, "fat_tower_top", rot, true, mut gen_state)
+            if gen_state.missing_template { return false }
+            true
+        },
+    }
+}
+
+priv fn ec_recursive_children(
+    generator: EcSection,
+    mut gen_state: EcGenState,
+    pack: StructureDataPack,
+    gen_depth: i32,
+    parent: StructurePiece,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if gen_depth > EC_MAX_GEN_DEPTH {
+        return false
+    }
+    let child_pieces: Vec<StructurePiece> = []
+    if ec_generate_section(generator, mut gen_state, pack, gen_depth, parent, ox, oy, oz, mut child_pieces, mut rng) {
+        let child_tag = rng.next_int()
+        for ci in 0u64..child_pieces.len() {
+            child_pieces[ci].variant = child_tag
+        }
+        let collision = false
+        for ci in 0u64..child_pieces.len() {
+            if ec_find_collision_piece(pieces.view_of(), child_pieces[ci].bbox) is .Some(idx) {
+                if pieces[idx].variant != parent.variant {
+                    collision = true
+                    break
+                }
+            }
+        }
+        if !collision {
+            for ci in 0u64..child_pieces.len() {
+                pieces.push(child_pieces[ci].clone())
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ec_start_house_tower(
+    pack: StructureDataPack,
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+    rot: Rotation,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    mut gen_state: EcGenState,
+) {
+    gen_state.ship_created = false
+    gen_state.missing_template = false
+    gen_state.missing_id = ""
+    let last = ec_add_root_piece(pack, mut pieces, start_x, start_y, start_z, "base_floor", rot, true, mut gen_state)
+    if gen_state.missing_template { return }
+    let p0 = pieces[last].clone()
+    last = ec_add_piece(pack, mut pieces, p0, -1, 0, -1, "second_floor_1", rot, false, mut gen_state)
+    if gen_state.missing_template { return }
+    let p1 = pieces[last].clone()
+    last = ec_add_piece(pack, mut pieces, p1, -1, 4, -1, "third_floor_1", rot, false, mut gen_state)
+    if gen_state.missing_template { return }
+    let p2 = pieces[last].clone()
+    last = ec_add_piece(pack, mut pieces, p2, -1, 8, -1, "third_roof", rot, true, mut gen_state)
+    if gen_state.missing_template { return }
+    let p3 = pieces[last].clone()
+    let _ = ec_recursive_children(EcSection.Tower, mut gen_state, pack, 1, p3, 0, 0, 0, mut pieces, mut rng)
+}
+
+priv fn ec_build_end_city_start_tracked(
+    pack: StructureDataPack,
+    sdef: StructureDef,
+    set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    start_y_at: |i32, i32| -> i32,
+) -> (Option<StructureStart264>, str) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let rot = Rotation.random(mut rng)
+    let (start_x, start_y, start_z) = st_lowest_y_5x5_offset7(cx, cz, rot, start_y_at)
+    if start_y < EC_MIN_START_Y {
+        return (.None, "")
+    }
+    let pieces: Vec<StructurePiece> = []
+    let gen_state = ec_gen_state_new()
+    ec_start_house_tower(pack, start_x, start_y, start_z, rot, mut pieces, mut rng, mut gen_state)
+    if gen_state.missing_template {
+        return (.None, gen_state.missing_id.clone())
+    }
+    if pieces.is_empty() {
+        return (.None, "")
+    }
+    let total = StructureStart264.compute_bbox(pieces)
+    let start = StructureStart264 {
+        structure_id: sdef.id.clone(),
+        set_id: set_id.clone(),
+        structure_type: sdef.structure_type,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: sdef.terrain_adaptation,
+        liquid_settings: sdef.liquid_settings,
+    }
+    (.Some(start), "")
+}
+
+/// Pure recursive End City start builder reading templates strictly from `pack.template_cache`.
+/// Returns `.None` if `start_y < 60` or if ANY required template is missing from cache.
+pub fn ec_build_end_city_start_from_cache(
+    pack: StructureDataPack,
+    sdef: StructureDef,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    start_y_at: |i32, i32| -> i32,
+) -> Option<StructureStart264> {
+    let (st_opt, _) = ec_build_end_city_start_tracked(pack, sdef, set_id, seed, cx, cz, start_y_at)
+    st_opt
+}
+
+/// Recursive End City start builder loading required templates on demand via
+/// `pack.ensure_template_cached("minecraft:end_city/<name>", resolver)`.
+/// Returns `.None` if `start_y < 60` or if ANY required template cannot be loaded.
+pub fn ec_build_end_city_start(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    start_y_at: |i32, i32| -> i32,
+) -> Option<StructureStart264> needs { std.sys.Fs } {
+    // At most 19 distinct End City templates exist; each retry caches one newly requested template.
+    let attempts: i32 = 0
+    while attempts < 24 {
+        let (st_opt, missing_id) = ec_build_end_city_start_tracked(
+            pack,
+            sdef,
+            set_id,
+            seed,
+            cx,
+            cz,
+            start_y_at,
+        )
+        if st_opt is .Some(st) {
+            return .Some(st)
+        }
+        if missing_id.is_empty() {
+            return .None
+        }
+        if !pack.ensure_template_cached(missing_id, resolver) {
+            return .None
+        }
+        if !pack.template_cache.contains(missing_id) {
+            return .None
+        }
+        attempts += 1
+    }
+    .None
+}
+
+priv fn ec_next_loot_seed(
+    mut rolls: StructureRolls,
+    pack: StructureDataPack,
+    structure_id: str,
+    pos: xb_math.ChunkPos,
+) -> i64 {
+    if rolls.next(pack, structure_id, pos) is .Some(seed) {
+        return seed
+    }
+    let key = std.u64.MAX
+    let rng = if rolls.streams.lookup(key) is .Some(saved) {
+        saved
+    } else {
+        st_decoration_stream(rolls.seed, pos, 0, 4)
+    }
+    let seed = rng.next_long()
+    rolls.streams.insert(key, rng)
+    seed
+}
+
+priv fn ec_is_chunk_writable_pos(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+        && st_is_writable_y(chunk, wy)
+}
+
+priv fn ec_build_elytra_item_frame(
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    rot: Rotation,
+) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_str("id", "minecraft:item_frame")
+    let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+    pos_list.push(xb_nbt.NbtTag.Double(wx.to_f64()))
+    pos_list.push(xb_nbt.NbtTag.Double(wy.to_f64()))
+    pos_list.push(xb_nbt.NbtTag.Double(wz.to_f64()))
+    tag.put_list("Pos", move pos_list)
+    let facing = rot.rotate_dir(Direction.South)
+    tag.put_byte("Facing", ec_dir_3d_data_value(facing))
+    let item = xb_nbt.NbtCompound.new()
+    item.put_str("id", "minecraft:elytra")
+    item.put_int("count", 1)
+    tag.put_compound("Item", move item)
+    tag
+}
+
+/// Processes End City `DATA` `structure_block` markers (`Chest`, `Sentry`, `Elytra`)
+/// in single-chunk placement mode.
+pub fn ec_handle_data_markers_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pack: StructureDataPack,
+    structure_id: str,
+    piece: StructurePiece,
+    tpl: StructureTemplate,
+    palette_idx: u64,
+    mut rolls: StructureRolls,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    for bi in 0u64..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (raw_name, _, _) = tpl.resolve_block_in_palette(palette_idx, blk)
+        if raw_name != "minecraft:structure_block" {
+            continue
+        }
+        if blk.nbt is .Some(nc) {
+            if nc.get_str("mode") == .Some("DATA") {
+                if nc.get_str("metadata") is .Some(meta) {
+                    let (rx, ry, rz) = transform_local_pos_with_pivot(blk.x, blk.y, blk.z, piece.mirror, piece.rotation, 0, 0)
+                    let wx = piece.template_pos_x + rx
+                    let wy = piece.template_pos_y + ry
+                    let wz = piece.template_pos_z + rz
+                    if !ec_is_chunk_writable_pos(chunk, canvas, wx, wy, wz) {
+                        continue
+                    }
+                    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, canvas.blocks.air)
+                    if meta.starts_with("Chest") {
+                        let chest_y = wy - 1
+                        if ec_is_chunk_writable_pos(chunk, canvas, wx, chest_y, wz) {
+                            let seed = ec_next_loot_seed(mut rolls, pack, structure_id, chunk.pos)
+                            let chest_pos = xb_math.BlockPos.new(wx, chest_y, wz)
+                            let lx = (wx - canvas.chunk_min_x).to_u64()
+                            let lz = (wz - canvas.chunk_min_z).to_u64()
+                            let cstate = chunk.get_block(lx, chest_y, lz)
+                            let cname = st_existing_block_name(canvas, cstate)
+                            if st_is_randomizable_container(cname) {
+                                if chunk.generated_entity_index(chest_pos) is .None {
+                                    update_generated_entity(mut chunk, canvas.resolver, chest_pos, canvas.blocks.air, cstate)
+                                }
+                                if chunk.generated_entity_index(chest_pos) is .Some(be_idx) {
+                                    chunk.generated_entities[be_idx].tag.put_str("LootTable", EC_END_CITY_TREASURE.clone())
+                                    chunk.generated_entities[be_idx].tag.put_long("LootTableSeed", seed)
+                                    markers.push(StructureChestMarker {
+                                        pos: chest_pos,
+                                        kind: StructureKind.EndCity,
+                                        loot_table: EC_END_CITY_TREASURE.clone(),
+                                    })
+                                }
+                            }
+                        }
+                    } else if ec_is_in_spawnable_bounds(wx, wy, wz) {
+                        if meta.starts_with("Sentry") {
+                            chunk.pregen_entities.push(xb_world_core.pregen_entity(
+                                "minecraft:shulker",
+                                wx.to_f64() + 0.5,
+                                wy.to_f64(),
+                                wz.to_f64() + 0.5,
+                                "",
+                                0i64,
+                            ))
+                        } else if meta.starts_with("Elytra") {
+                            chunk.pregen_entities.push(ec_build_elytra_item_frame(wx, wy, wz, piece.rotation))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Processes End City `DATA` `structure_block` markers (`Chest`, `Sentry`, `Elytra`)
+/// in 3x3 region decoration mode.
+pub fn ec_handle_data_markers_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    writable_area: BoundingBox,
+    pack: StructureDataPack,
+    structure_id: str,
+    piece: StructurePiece,
+    tpl: StructureTemplate,
+    palette_idx: u64,
+    mut rolls: StructureRolls,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if r.chunks.len() <= 4u64 {
+        return
+    }
+    let roll_pos = r.chunks[4].pos
+    for bi in 0u64..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (raw_name, _, _) = tpl.resolve_block_in_palette(palette_idx, blk)
+        if raw_name != "minecraft:structure_block" {
+            continue
+        }
+        if blk.nbt is .Some(nc) {
+            if nc.get_str("mode") == .Some("DATA") {
+                if nc.get_str("metadata") is .Some(meta) {
+                    let (rx, ry, rz) = transform_local_pos_with_pivot(blk.x, blk.y, blk.z, piece.mirror, piece.rotation, 0, 0)
+                    let wx = piece.template_pos_x + rx
+                    let wy = piece.template_pos_y + ry
+                    let wz = piece.template_pos_z + rz
+                    if !writable_area.is_inside(wx, wy, wz) || !r.is_in_bounds(wx, wy, wz) {
+                        continue
+                    }
+                    let _ = r.set_block_with_flags(wx, wy, wz, r.resolver.blocks.air, 2)
+                    if meta.starts_with("Chest") {
+                        let chest_y = wy - 1
+                        if writable_area.is_inside(wx, chest_y, wz) && r.is_in_bounds(wx, chest_y, wz) {
+                            let seed = ec_next_loot_seed(mut rolls, pack, structure_id, roll_pos)
+                            let chest_pos = xb_math.BlockPos.new(wx, chest_y, wz)
+                            let cstate = r.get_block(wx, chest_y, wz)
+                            let cname = st_existing_block_name(canvas, cstate)
+                            if st_is_randomizable_container(cname) {
+                                if st_region_chunk_index(r, wx, wz) is .Some(owner_idx) {
+                                    if r.chunks[owner_idx].generated_entity_index(chest_pos) is .None {
+                                        update_generated_entity(mut r.chunks[owner_idx], r.resolver, chest_pos, r.resolver.blocks.air, cstate)
+                                    }
+                                    if r.chunks[owner_idx].generated_entity_index(chest_pos) is .Some(be_idx) {
+                                        r.chunks[owner_idx].generated_entities[be_idx].tag.put_str("LootTable", EC_END_CITY_TREASURE.clone())
+                                        r.chunks[owner_idx].generated_entities[be_idx].tag.put_long("LootTableSeed", seed)
+                                        r.chunks[owner_idx].dirty = true
+                                        r.modified_mask = r.modified_mask | (1u16 << owner_idx.to_u16())
+                                        markers.push(StructureChestMarker {
+                                            pos: chest_pos,
+                                            kind: StructureKind.EndCity,
+                                            loot_table: EC_END_CITY_TREASURE.clone(),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    } else if ec_is_in_spawnable_bounds(wx, wy, wz) {
+                        if meta.starts_with("Sentry") {
+                            if st_region_chunk_index(r, wx, wz) is .Some(owner_idx) {
+                                r.chunks[owner_idx].pregen_entities.push(xb_world_core.pregen_entity(
+                                    "minecraft:shulker",
+                                    wx.to_f64() + 0.5,
+                                    wy.to_f64(),
+                                    wz.to_f64() + 0.5,
+                                    "",
+                                    0i64,
+                                ))
+                                r.chunks[owner_idx].dirty = true
+                                r.modified_mask = r.modified_mask | (1u16 << owner_idx.to_u16())
+                            }
+                        } else if meta.starts_with("Elytra") {
+                            if st_region_chunk_index(r, wx, wz) is .Some(owner_idx) {
+                                r.chunks[owner_idx].pregen_entities.push(ec_build_elytra_item_frame(wx, wy, wz, piece.rotation))
+                                r.chunks[owner_idx].dirty = true
+                                r.modified_mask = r.modified_mask | (1u16 << owner_idx.to_u16())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,843 @@
+/// Vanilla MC 26.4.1 Igloo structure start (template-backed + procedural fallback),
+/// procedural dome/shaft/laboratory rasterizers, and region trapdoor sealing.
+/// Mirrors `reference/igloo.rs` orientation pivots, offsets, basement roll, and piece ordering.
+namespace xb_worldgen
+
+priv const IG_TPL_TOP: str = "minecraft:igloo/top"
+priv const IG_TPL_MIDDLE: str = "minecraft:igloo/middle"
+priv const IG_TPL_BOTTOM: str = "minecraft:igloo/bottom"
+priv const IG_LOOT_TABLE: str = "minecraft:chests/igloo_chest"
+
+priv const IG_TOP_SX: i32 = 7
+priv const IG_TOP_SY: i32 = 5
+priv const IG_TOP_SZ: i32 = 8
+priv const IG_MID_SX: i32 = 3
+priv const IG_MID_SY: i32 = 3
+priv const IG_MID_SZ: i32 = 3
+priv const IG_BOT_SX: i32 = 7
+priv const IG_BOT_SY: i32 = 6
+priv const IG_BOT_SZ: i32 = 9
+
+priv const IG_TOP_PIVOT_X: i32 = 3
+priv const IG_TOP_PIVOT_Z: i32 = 5
+priv const IG_MID_PIVOT_X: i32 = 1
+priv const IG_MID_PIVOT_Z: i32 = 1
+priv const IG_BOT_PIVOT_X: i32 = 3
+priv const IG_BOT_PIVOT_Z: i32 = 7
+
+priv const IG_MID_OFF_X: i32 = 2
+priv const IG_MID_OFF_Y: i32 = -3
+priv const IG_MID_OFF_Z: i32 = 4
+priv const IG_BOT_OFF_X: i32 = 0
+priv const IG_BOT_OFF_Y: i32 = -3
+priv const IG_BOT_OFF_Z: i32 = -2
+
+priv fn ig_in_chunk_xz(canvas: ChunkCanvas, wx: i32, wz: i32) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+}
+
+priv fn ig_is_writable_y(chunk: xb_world_core.ChunkColumn, wy: i32) -> bool {
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    wy > chunk.min_y && wy <= max_cy
+}
+
+priv fn ig_put_block(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+) {
+    if !ig_in_chunk_xz(canvas, wx, wz) || !ig_is_writable_y(chunk, wy) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let prev = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, state)
+    if prev != state {
+        chunk.dirty = true
+        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, state)
+    }
+}
+
+priv fn ig_put_block_force_be(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+) {
+    if !ig_in_chunk_xz(canvas, wx, wz) || !ig_is_writable_y(chunk, wy) {
+        return
+    }
+    let pos = xb_math.BlockPos.new(wx, wy, wz)
+    chunk.remove_generated_entity(pos)
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let _ = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, state)
+    chunk.dirty = true
+    update_generated_entity(mut chunk, canvas.resolver, pos, canvas.blocks.air, state)
+}
+
+priv fn ig_is_replaceable(canvas: ChunkCanvas, state: u32) -> bool {
+    if canvas.resolver.is_air(state) || canvas.resolver.is_fluid(state) {
+        return true
+    }
+    let name = st_existing_block_name(canvas, state)
+    name == "minecraft:glow_lichen"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+}
+
+priv fn ig_world_pos_pivot(
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+) -> (i32, i32, i32) {
+    let (rx, ry, rz) = transform_local_pos_with_pivot(lx, ly, lz, Mirror.None, rot, pivot_x, pivot_z)
+    (origin_x + rx, origin_y + ry, origin_z + rz)
+}
+
+priv fn ig_place_pivot(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+    state: u32,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+) {
+    let (wx, wy, wz) = ig_world_pos_pivot(origin_x, origin_y, origin_z, rot, pivot_x, pivot_z, lx, ly, lz)
+    ig_put_block(mut chunk, canvas, wx, wy, wz, state)
+}
+
+priv fn ig_fill_column_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+    state: u32,
+    lx: i32,
+    start_ly: i32,
+    lz: i32,
+) {
+    let (wx, wy_init, wz) = ig_world_pos_pivot(origin_x, origin_y, origin_z, rot, pivot_x, pivot_z, lx, start_ly, lz)
+    if !ig_in_chunk_xz(canvas, wx, wz) {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let wy = if wy_init > max_cy { max_cy } else { wy_init }
+    let lx_c = (wx - canvas.chunk_min_x).to_u64()
+    let lz_c = (wz - canvas.chunk_min_z).to_u64()
+    loop (cy: i32 = wy) {
+        if cy <= chunk.min_y {
+            break
+        }
+        let existing = chunk.get_block(lx_c, cy, lz_c)
+        if !ig_is_replaceable(canvas, existing) {
+            break
+        }
+        ig_put_block(mut chunk, canvas, wx, cy, wz, state)
+        continue(cy - 1)
+    }
+}
+
+priv fn ig_world_bbox_for_local(
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    pos_x: i32,
+    pos_y: i32,
+    pos_z: i32,
+    rot: Rotation,
+    pivot_x: i32,
+    pivot_z: i32,
+) -> BoundingBox {
+    let lx1 = if sx > 0 { sx - 1 } else { 0 }
+    let ly1 = if sy > 0 { sy - 1 } else { 0 }
+    let lz1 = if sz > 0 { sz - 1 } else { 0 }
+    let (x0, y0, z0) = transform_local_pos_with_pivot(0, 0, 0, Mirror.None, rot, pivot_x, pivot_z)
+    let (x1, y1, z1) = transform_local_pos_with_pivot(lx1, ly1, lz1, Mirror.None, rot, pivot_x, pivot_z)
+    BoundingBox.new(pos_x + x0, pos_y + y0, pos_z + z0, pos_x + x1, pos_y + y1, pos_z + z1)
+}
+
+priv fn ig_cached_dims(
+    pack: StructureDataPack,
+    tid: str,
+    fb_x: i32,
+    fb_y: i32,
+    fb_z: i32,
+) -> (i32, i32, i32) {
+    if pack.template_cache.get_view(tid) is .Some(tpl) {
+        let sx = if tpl.size_x > 0 { tpl.size_x } else { fb_x }
+        let sy = if tpl.size_y > 0 { tpl.size_y } else { fb_y }
+        let sz = if tpl.size_z > 0 { tpl.size_z } else { fb_z }
+        (sx, sy, sz)
+    } else {
+        (fb_x, fb_y, fb_z)
+    }
+}
+
+priv fn ig_make_procedural_pieces(
+    bx: i32,
+    base_y: i32,
+    bz: i32,
+    rot: Rotation,
+    has_basement: bool,
+    depth: i32,
+    seed: i64,
+) -> Vec<StructurePiece> {
+    let pieces: Vec<StructurePiece> = []
+    if has_basement {
+        let bot_y = base_y + IG_BOT_OFF_Y - depth * 3
+        let base_bb = ig_world_bbox_for_local(
+            IG_BOT_SX,
+            IG_BOT_SY,
+            IG_BOT_SZ,
+            bx + IG_BOT_OFF_X,
+            bot_y,
+            bz + IG_BOT_OFF_Z,
+            rot,
+            IG_BOT_PIVOT_X,
+            IG_BOT_PIVOT_Z,
+        )
+        loop (i: i32 = 0) {
+            if i >= depth - 1 { break }
+            let mid_y = base_y + IG_MID_OFF_Y - i * 3
+            let mid_bb = ig_world_bbox_for_local(
+                IG_MID_SX,
+                IG_MID_SY,
+                IG_MID_SZ,
+                bx + IG_MID_OFF_X,
+                mid_y,
+                bz + IG_MID_OFF_Z,
+                rot,
+                IG_MID_PIVOT_X,
+                IG_MID_PIVOT_Z,
+            )
+            base_bb = base_bb.encapsulate(mid_bb)
+            continue(i + 1)
+        }
+        let basement = StructurePiece.new_procedural(StructurePieceKind.IglooBasement, base_bb, rot, depth)
+        basement.template_pos_x = bx
+        basement.template_pos_y = base_y
+        basement.template_pos_z = bz
+        basement.seed_salt = seed
+        pieces.push(basement)
+    }
+    let top_bb = ig_world_bbox_for_local(
+        IG_TOP_SX,
+        IG_TOP_SY,
+        IG_TOP_SZ,
+        bx,
+        base_y,
+        bz,
+        rot,
+        IG_TOP_PIVOT_X,
+        IG_TOP_PIVOT_Z,
+    )
+    let top = StructurePiece.new_procedural(
+        StructurePieceKind.IglooTop,
+        top_bb,
+        rot,
+        if has_basement { depth } else { 0 },
+    )
+    top.template_pos_x = bx
+    top.template_pos_y = base_y
+    top.template_pos_z = bz
+    top.seed_salt = seed
+    pieces.push(top)
+    pieces
+}
+
+/// Builds a Vanilla MC 26.4.1 `StructureStart264` for `minecraft:igloo`.
+/// When `minecraft:igloo/top` is available in `pack`, emits template pieces in exact
+/// Vanilla order (`bottom`, `middle*`, `top`) with `IgnoreWaterlogging` and pivot-rotated
+/// bounding boxes. Otherwise falls back to genuine procedural `IglooBasement` + `IglooTop`.
+pub fn ig_build_start_with_pack(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> StructureStart264 needs { std.sys.Fs } {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let rot = Rotation.random(mut rng)
+    let has_basement = rng.next_double() < 0.5
+    let depth: i32 = if has_basement { rng.next_int_bounded(8) + 4 } else { 0 }
+    let (ent_rx, _, ent_rz) = transform_local_pos_with_pivot(3, 0, 0, Mirror.None, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z)
+    let base_y = surface_y_at(bx + ent_rx, bz + ent_rz) - 1
+
+    let pieces: Vec<StructurePiece> = []
+    if pack.ensure_template_cached(IG_TPL_TOP, resolver) {
+        if has_basement {
+            let _ = pack.ensure_template_cached(IG_TPL_BOTTOM, resolver)
+            let (bsx, bsy, bsz) = ig_cached_dims(pack, IG_TPL_BOTTOM, IG_BOT_SX, IG_BOT_SY, IG_BOT_SZ)
+            let bot_x = bx + IG_BOT_OFF_X
+            let bot_y = base_y + IG_BOT_OFF_Y - depth * 3
+            let bot_z = bz + IG_BOT_OFF_Z
+            let bot_bb = ig_world_bbox_for_local(bsx, bsy, bsz, bot_x, bot_y, bot_z, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z)
+            let bot = StructurePiece.new_template(
+                IG_TPL_BOTTOM.clone(),
+                "",
+                bot_bb,
+                bot_x,
+                bot_y,
+                bot_z,
+                rot,
+                Mirror.None,
+                Projection.Rigid,
+                0,
+            )
+            bot.has_override_liquid = true
+            bot.override_liquid_settings = LiquidSettings.IgnoreWaterlogging
+            bot.variant = depth
+            bot.seed_salt = seed
+            pieces.push(bot)
+
+            let _ = pack.ensure_template_cached(IG_TPL_MIDDLE, resolver)
+            let (msx, msy, msz) = ig_cached_dims(pack, IG_TPL_MIDDLE, IG_MID_SX, IG_MID_SY, IG_MID_SZ)
+            loop (i: i32 = 0) {
+                if i >= depth - 1 { break }
+                let mid_x = bx + IG_MID_OFF_X
+                let mid_y = base_y + IG_MID_OFF_Y - i * 3
+                let mid_z = bz + IG_MID_OFF_Z
+                let mid_bb = ig_world_bbox_for_local(msx, msy, msz, mid_x, mid_y, mid_z, rot, IG_MID_PIVOT_X, IG_MID_PIVOT_Z)
+                let mid = StructurePiece.new_template(
+                    IG_TPL_MIDDLE.clone(),
+                    "",
+                    mid_bb,
+                    mid_x,
+                    mid_y,
+                    mid_z,
+                    rot,
+                    Mirror.None,
+                    Projection.Rigid,
+                    0,
+                )
+                mid.has_override_liquid = true
+                mid.override_liquid_settings = LiquidSettings.IgnoreWaterlogging
+                mid.variant = i
+                mid.seed_salt = seed
+                pieces.push(mid)
+                continue(i + 1)
+            }
+        }
+        let (tsx, tsy, tsz) = ig_cached_dims(pack, IG_TPL_TOP, IG_TOP_SX, IG_TOP_SY, IG_TOP_SZ)
+        let top_bb = ig_world_bbox_for_local(tsx, tsy, tsz, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z)
+        let top = StructurePiece.new_template(
+            IG_TPL_TOP.clone(),
+            "",
+            top_bb,
+            bx,
+            base_y,
+            bz,
+            rot,
+            Mirror.None,
+            Projection.Rigid,
+            0,
+        )
+        top.has_override_liquid = true
+        top.override_liquid_settings = LiquidSettings.IgnoreWaterlogging
+        top.variant = if has_basement { depth } else { 0 }
+        top.seed_salt = seed
+        pieces.push(top)
+    } else {
+        pieces = ig_make_procedural_pieces(bx, base_y, bz, rot, has_basement, depth, seed)
+    }
+
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:igloo",
+        set_id,
+        structure_type: StructureType.Igloo,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.IgnoreWaterlogging,
+    }
+}
+
+/// Pure procedural igloo start builder requiring zero filesystem access.
+pub fn ig_build_procedural_start(
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y: i32,
+) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let rot = Rotation.random(mut rng)
+    let has_basement = rng.next_double() < 0.5
+    let depth: i32 = if has_basement { rng.next_int_bounded(8) + 4 } else { 0 }
+    let base_y = surface_y - 1
+    let pieces = ig_make_procedural_pieces(bx, base_y, bz, rot, has_basement, depth, seed)
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:igloo",
+        set_id,
+        structure_type: StructureType.Igloo,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.IgnoreWaterlogging,
+    }
+}
+
+priv fn ig_brick_state(
+    seed: i64,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    stone_bricks: u32,
+    mossy_bricks: u32,
+    cracked_bricks: u32,
+) -> u32 {
+    let h = hash_pos_u64(seed, wx, wy, wz) % 10u64
+    if h == 0u64 {
+        mossy_bricks
+    } else if h == 1u64 {
+        cracked_bricks
+    } else {
+        stone_bricks
+    }
+}
+
+priv fn ig_place_top_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+) {
+    let bx = piece.template_pos_x
+    let base_y = piece.template_pos_y
+    let bz = piece.template_pos_z
+    let rot = piece.rotation
+    let has_basement = piece.variant > 0
+    let r = canvas.resolver
+    let air = canvas.blocks.air
+    let snow = r.resolve("minecraft:snow_block")
+    let ice = r.resolve("minecraft:ice")
+    let white_carpet = r.resolve("minecraft:white_carpet")
+    let red_carpet = r.resolve("minecraft:red_carpet")
+    let crafting_table = r.resolve("minecraft:crafting_table")
+    let redstone_torch = r.resolve("minecraft:redstone_torch")
+
+    // Rounded snow-block floor (ly = 0) + entrance porch (lz = 0..=1) + foundations down
+    loop (lz: i32 = 0) {
+        if lz > 7 { break }
+        loop (lx: i32 = 0) {
+            if lx > 6 { break }
+            let on_porch = lz <= 1 && lx >= 2 && lx <= 4
+            let on_dome = lz >= 2 && (
+                (lz >= 3 && lz <= 6) || (lx >= 1 && lx <= 5)
+            )
+            if on_porch || on_dome {
+                ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, lx, 0, lz)
+                if !(has_basement && lx == 3 && lz == 5) {
+                    ig_fill_column_down(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, lx, -1, lz)
+                }
+            }
+            continue(lx + 1)
+        }
+        continue(lz + 1)
+    }
+
+    // Clear dome interior (ly = 1..=3) and entrance tunnel air
+    loop (ly: i32 = 1) {
+        if ly > 2 { break }
+        loop (lz: i32 = 3) {
+            if lz > 6 { break }
+            loop (lx: i32 = 1) {
+                if lx > 5 { break }
+                ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, air, lx, ly, lz)
+                continue(lx + 1)
+            }
+            continue(lz + 1)
+        }
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, air, 3, ly, 0)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, air, 3, ly, 1)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, air, 3, ly, 2)
+        continue(ly + 1)
+    }
+    loop (lz: i32 = 3) {
+        if lz > 6 { break }
+        loop (lx: i32 = 2) {
+            if lx > 4 { break }
+            ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, air, lx, 3, lz)
+            continue(lx + 1)
+        }
+        continue(lz + 1)
+    }
+
+    // Entrance arch walls and cap
+    loop (ly: i32 = 1) {
+        if ly > 2 { break }
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, ly, 0)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, ly, 0)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, ly, 1)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, ly, 1)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 1, ly, 2)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, ly, 2)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, ly, 2)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 5, ly, 2)
+        continue(ly + 1)
+    }
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 3, 3, 0)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, 3, 1)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 3, 3, 1)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, 3, 1)
+
+    // Lower & mid dome side/back walls (ly = 1..=2)
+    loop (ly: i32 = 1) {
+        if ly > 2 { break }
+        loop (lz: i32 = 3) {
+            if lz > 6 { break }
+            ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 0, ly, lz)
+            ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 6, ly, lz)
+            continue(lz + 1)
+        }
+        loop (lx: i32 = 1) {
+            if lx > 5 { break }
+            ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, lx, ly, 7)
+            continue(lx + 1)
+        }
+        continue(ly + 1)
+    }
+
+    // Two ice side windows
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, ice, 0, 1, 4)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, ice, 6, 1, 4)
+
+    // Upper dome curve (ly = 3)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, 3, 2)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 3, 3, 2)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, 3, 2)
+    loop (lz: i32 = 3) {
+        if lz > 6 { break }
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 1, 3, lz)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 5, 3, lz)
+        continue(lz + 1)
+    }
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 2, 3, 7)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 3, 3, 7)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 4, 3, 7)
+
+    // Dome roof cap (ly = 4)
+    loop (lz: i32 = 3) {
+        if lz > 6 { break }
+        loop (lx: i32 = 2) {
+            if lx > 4 { break }
+            ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, lx, 4, lz)
+            continue(lx + 1)
+        }
+        continue(lz + 1)
+    }
+
+    // Carpets (flanking central red runner; (3, 1, 5) left clear for trapdoor access)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, red_carpet, 3, 1, 3)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, red_carpet, 3, 1, 4)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 2, 1, 3)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 4, 1, 3)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 2, 1, 4)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 4, 1, 4)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 2, 1, 5)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, white_carpet, 4, 1, 5)
+
+    // Oriented red_bed (foot + head), oriented furnace, crafting_table, redstone_torch
+    let bed_foot_p: Map<str, str> = Map.new()
+    bed_foot_p.insert("facing", "south")
+    bed_foot_p.insert("part", "foot")
+    let bed_foot = transform_block_state(r, "minecraft:red_bed", bed_foot_p, rot, Mirror.None)
+    let bed_head_p: Map<str, str> = Map.new()
+    bed_head_p.insert("facing", "south")
+    bed_head_p.insert("part", "head")
+    let bed_head = transform_block_state(r, "minecraft:red_bed", bed_head_p, rot, Mirror.None)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, bed_foot, 1, 1, 5)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, bed_head, 1, 1, 6)
+
+    let furnace_p: Map<str, str> = Map.new()
+    furnace_p.insert("facing", "west")
+    let furnace = transform_block_state(r, "minecraft:furnace", furnace_p, rot, Mirror.None)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, furnace, 5, 1, 6)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, crafting_table, 5, 1, 5)
+    ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, redstone_torch, 5, 1, 3)
+
+    // Trapdoor cell (3, 0, 5): closed oak_trapdoor if basement exists, else solid snow_block
+    if has_basement {
+        let td_p: Map<str, str> = Map.new()
+        td_p.insert("facing", "north")
+        td_p.insert("open", "false")
+        td_p.insert("half", "top")
+        let trapdoor = transform_block_state(r, "minecraft:oak_trapdoor", td_p, rot, Mirror.None)
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, trapdoor, 3, 0, 5)
+    } else {
+        ig_place_pivot(mut chunk, canvas, bx, base_y, bz, rot, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z, snow, 3, 0, 5)
+    }
+}
+
+priv fn ig_place_basement_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let bx = piece.template_pos_x
+    let base_y = piece.template_pos_y
+    let bz = piece.template_pos_z
+    let rot = piece.rotation
+    let depth = if piece.variant >= 1 { piece.variant } else { 4 }
+    let seed = piece.seed_salt
+    let r = canvas.resolver
+    let air = canvas.blocks.air
+    let stone_bricks = r.resolve("minecraft:stone_bricks")
+    let mossy_bricks = r.resolve("minecraft:mossy_stone_bricks")
+    let cracked_bricks = r.resolve("minecraft:cracked_stone_bricks")
+    let brewing_stand = r.resolve("minecraft:brewing_stand")
+    let cauldron = r.resolve("minecraft:cauldron")
+    let redstone_torch = r.resolve("minecraft:redstone_torch")
+    let iron_bars = r.resolve("minecraft:iron_bars")
+
+    let ladder_p: Map<str, str> = Map.new()
+    ladder_p.insert("facing", "north")
+    let ladder = transform_block_state(r, "minecraft:ladder", ladder_p, rot, Mirror.None)
+
+    // 1. Vertical 3x3 ladder shaft segments (matching igloo/middle pivot (1, 1) at (bx+2, base_y-3-i*3, bz+4))
+    loop (i: i32 = 0) {
+        if i >= depth - 1 { break }
+        let mx = bx + IG_MID_OFF_X
+        let my = base_y + IG_MID_OFF_Y - i * 3
+        let mz = bz + IG_MID_OFF_Z
+        loop (ly: i32 = 0) {
+            if ly > 2 { break }
+            loop (lz: i32 = 0) {
+                if lz > 2 { break }
+                loop (lx: i32 = 0) {
+                    if lx > 2 { break }
+                    let (wx, wy, wz) = ig_world_pos_pivot(mx, my, mz, rot, IG_MID_PIVOT_X, IG_MID_PIVOT_Z, lx, ly, lz)
+                    if lx == 1 && lz == 1 {
+                        ig_put_block(mut chunk, canvas, wx, wy, wz, ladder)
+                    } else {
+                        let br = ig_brick_state(seed, wx, wy, wz, stone_bricks, mossy_bricks, cracked_bricks)
+                        ig_put_block(mut chunk, canvas, wx, wy, wz, br)
+                    }
+                    continue(lx + 1)
+                }
+                continue(lz + 1)
+            }
+            continue(ly + 1)
+        }
+        continue(i + 1)
+    }
+
+    // 2. Underground 7x6x9 stone-brick laboratory (matching igloo/bottom pivot (3, 7) at (bx, base_y-3-depth*3, bz-2))
+    let ox = bx + IG_BOT_OFF_X
+    let oy = base_y + IG_BOT_OFF_Y - depth * 3
+    let oz = bz + IG_BOT_OFF_Z
+    loop (ly: i32 = 0) {
+        if ly > 5 { break }
+        loop (lz: i32 = 0) {
+            if lz > 8 { break }
+            loop (lx: i32 = 0) {
+                if lx > 6 { break }
+                let (wx, wy, wz) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, lx, ly, lz)
+                let is_shell = lx == 0 || lx == 6 || ly == 0 || ly == 5 || lz == 0 || lz == 8
+                if is_shell {
+                    let br = ig_brick_state(seed, wx, wy, wz, stone_bricks, mossy_bricks, cracked_bricks)
+                    ig_put_block(mut chunk, canvas, wx, wy, wz, br)
+                } else {
+                    ig_put_block(mut chunk, canvas, wx, wy, wz, air)
+                }
+                continue(lx + 1)
+            }
+            continue(lz + 1)
+        }
+        continue(ly + 1)
+    }
+
+    // Continuous ladder through the laboratory ceiling (ly = 5) down to the floor (ly = 1)
+    loop (ly: i32 = 1) {
+        if ly > 5 { break }
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, ladder, 3, ly, 7)
+        continue(ly + 1)
+    }
+
+    // Stone-brick shaft alcove flanking the ladder so both prison cells are fully sealed
+    loop (ly: i32 = 1) {
+        if ly > 3 { break }
+        let (wx_l, wy_l, wz_l) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, 2, ly, 7)
+        ig_put_block(mut chunk, canvas, wx_l, wy_l, wz_l, ig_brick_state(seed, wx_l, wy_l, wz_l, stone_bricks, mossy_bricks, cracked_bricks))
+        let (wx_r, wy_r, wz_r) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, 4, ly, 7)
+        ig_put_block(mut chunk, canvas, wx_r, wy_r, wz_r, ig_brick_state(seed, wx_r, wy_r, wz_r, stone_bricks, mossy_bricks, cracked_bricks))
+        continue(ly + 1)
+    }
+
+    // Two iron-bar prison cells (west: villager, east: zombie_villager)
+    loop (ly: i32 = 1) {
+        if ly > 2 { break }
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 1, ly, 4)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 2, ly, 4)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 2, ly, 5)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 2, ly, 6)
+
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 5, ly, 4)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 4, ly, 4)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 4, ly, 5)
+        ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, iron_bars, 4, ly, 6)
+        continue(ly + 1)
+    }
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 1, 3, 4)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 2, 3, 4)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 2, 3, 5)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 2, 3, 6)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 5, 3, 4)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 4, 3, 4)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 4, 3, 5)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stone_bricks, 4, 3, 6)
+
+    // Laboratory bench: cauldron, spruce_stairs, brewing_stand, loot chest, and redstone torches
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, cauldron, 1, 1, 1)
+    let stair_n_p: Map<str, str> = Map.new()
+    stair_n_p.insert("facing", "north")
+    stair_n_p.insert("shape", "straight")
+    let stair_n = transform_block_state(r, "minecraft:spruce_stairs", stair_n_p, rot, Mirror.None)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stair_n, 2, 1, 1)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, brewing_stand, 3, 1, 1)
+    let stair_e_p: Map<str, str> = Map.new()
+    stair_e_p.insert("facing", "east")
+    stair_e_p.insert("shape", "straight")
+    let stair_e = transform_block_state(r, "minecraft:spruce_stairs", stair_e_p, rot, Mirror.None)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, stair_e, 4, 1, 1)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, redstone_torch, 1, 1, 3)
+    ig_place_pivot(mut chunk, canvas, ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, redstone_torch, 5, 1, 3)
+
+    // Oriented loot chest at (5, 1, 1) with igloo_chest LootTable + LootTableSeed + marker
+    let (ch_x, ch_y, ch_z) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, 5, 1, 1)
+    if ig_in_chunk_xz(canvas, ch_x, ch_z) && ig_is_writable_y(chunk, ch_y) {
+        let chest_p: Map<str, str> = Map.new()
+        chest_p.insert("facing", "south")
+        let chest_state = transform_block_state(r, "minecraft:chest", chest_p, rot, Mirror.None)
+        ig_put_block_force_be(mut chunk, canvas, ch_x, ch_y, ch_z, chest_state)
+        let ch_pos = xb_math.BlockPos.new(ch_x, ch_y, ch_z)
+        let loot_seed = rng.next_long()
+        if chunk.generated_entity_index(ch_pos) is .Some(idx) {
+            chunk.generated_entities[idx].tag.put_str("LootTable", IG_LOOT_TABLE.clone())
+            chunk.generated_entities[idx].tag.put_long("LootTableSeed", loot_seed)
+        }
+        markers.push(StructureChestMarker {
+            pos: ch_pos,
+            kind: StructureKind.Village,
+            loot_table: IG_LOOT_TABLE.clone(),
+        })
+    }
+
+    // Natural occupants inside the two cells, spawned strictly in their owning chunk
+    let (vx, vy, vz) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, 1, 1, 6)
+    if ig_in_chunk_xz(canvas, vx, vz) && ig_is_writable_y(chunk, vy) {
+        let villager = xb_world_core.pregen_entity(
+            "minecraft:villager",
+            vx.to_f64() + 0.5,
+            vy.to_f64(),
+            vz.to_f64() + 0.5,
+            "",
+            0i64,
+        )
+        villager.put_byte("PersistenceRequired", 1i8)
+        chunk.pregen_entities.push(move villager)
+    }
+
+    let (zx, zy, zz) = ig_world_pos_pivot(ox, oy, oz, rot, IG_BOT_PIVOT_X, IG_BOT_PIVOT_Z, 5, 1, 6)
+    if ig_in_chunk_xz(canvas, zx, zz) && ig_is_writable_y(chunk, zy) {
+        let zvillager = xb_world_core.pregen_entity(
+            "minecraft:zombie_villager",
+            zx.to_f64() + 0.5,
+            zy.to_f64(),
+            zz.to_f64() + 0.5,
+            "",
+            0i64,
+        )
+        zvillager.put_byte("PersistenceRequired", 1i8)
+        chunk.pregen_entities.push(move zvillager)
+    }
+}
+
+/// Rasterizes a procedural `IglooTop` or `IglooBasement` piece strictly clipped to `chunk`.
+pub fn ig_place_procedural_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let bb = piece.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    if bb.min_y > max_cy || bb.max_y < chunk.min_y + 1 {
+        return
+    }
+    match piece.kind {
+        .IglooTop => ig_place_top_in_chunk(mut chunk, canvas, piece),
+        .IglooBasement => ig_place_basement_in_chunk(mut chunk, canvas, piece, mut rng, mut markers),
+        _ => {},
+    }
+}
+
+/// Vanilla `IglooPiece.postProcess` trapdoor seal for 3x3 decoration regions:
+/// replaces local `(3, 0, 5)` (around pivot `(3, 5)`) with `minecraft:snow_block` when
+/// the block directly below is non-air and not `minecraft:ladder`.
+pub fn ig_seal_top_trapdoor_in_region(
+    mut r: Region3x3,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    writable_area: BoundingBox,
+) {
+    let (rx, ry, rz) = transform_local_pos_with_pivot(3, 0, 5, piece.mirror, piece.rotation, IG_TOP_PIVOT_X, IG_TOP_PIVOT_Z)
+    let tx = piece.template_pos_x + rx
+    let ty = piece.template_pos_y + ry
+    let tz = piece.template_pos_z + rz
+    if ty <= r.min_y || !writable_area.is_inside(tx, ty, tz) {
+        return
+    }
+    if !r.is_in_bounds(tx, ty - 1, tz) {
+        return
+    }
+    let below_state = r.get_block(tx, ty - 1, tz)
+    if !r.resolver.is_air(below_state) && st_existing_block_name(canvas, below_state) != "minecraft:ladder" {
+        let snow_state = r.resolver.resolve("minecraft:snow_block")
+        let _ = r.set_block_with_flags(tx, ty, tz, snow_state, 2)
+    }
+}

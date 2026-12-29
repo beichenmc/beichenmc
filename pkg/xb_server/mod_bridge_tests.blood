@@ -348,3 +348,145 @@ test "zero custom give clears only the registered ID and sends only changed slot
     std.sync.Shared.release_mutex(move lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+priv fn mod_test_manifest_toml(id: str) -> str {
+    let hex = xb_api.format_schema_hash_hex(xb_api.ABI_SCHEMA_HASH)
+    let mc_ver = xb_mod.REQUIRED_MC_VERSION
+    """
+    [mod]
+    id = "$id"
+    version = "1.0.0"
+    sdk_semver = "0.1.0"
+    abi_hash = "$hex"
+    mc_version = "$mc_ver"
+    caps = []
+    dependencies = []
+    """
+}
+
+test "mod_is_allowed_mod_path enforces canonical roots, symlink safety, regular files, and owner identity" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str("/mod_auth/work")
+    let srv = ServerState.minimal(move cfg)
+    let dummy_so: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    let alpha_toml = mod_test_manifest_toml("alpha")
+    let gamma_toml = mod_test_manifest_toml("gamma")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mod_auth/outside_bundle")?
+        std.sys.Fs.make_dir_all("/mod_auth/outside")?
+        std.sys.Fs.write("/mod_auth/outside/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/outside_bundle/mod.toml", std.bytes.of_str(alpha_toml))?
+        std.sys.Fs.write("/mod_auth/outside_bundle/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+
+        // Legitimate Layout A bundle (dir name differs from manifest id).
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods/alpha_bundle/sub")?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/mod.toml", std.bytes.of_str(alpha_toml))?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/alpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/libalpha.dll", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/libbeta.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/work/mods/alpha_bundle/sub/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        // Direct depth-1 file under mods/.
+        std.sys.Fs.write("/mod_auth/work/mods/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+
+        // Bundle missing mod.toml.
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods/no_manifest")?
+        std.sys.Fs.write("/mod_auth/work/mods/no_manifest/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+
+        // Directory masquerading as library leaf.
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods/dir_leaf/libalpha.so")?
+        std.sys.Fs.write("/mod_auth/work/mods/dir_leaf/mod.toml", std.bytes.of_str(alpha_toml))?
+
+        // Leaf symlink, manifest symlink, and parent bundle-dir symlink.
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods/sym_leaf")?
+        std.sys.Fs.write("/mod_auth/work/mods/sym_leaf/mod.toml", std.bytes.of_str(alpha_toml))?
+        std.sys.Fs.symlink("/mod_auth/outside/libalpha.so", "/mod_auth/work/mods/sym_leaf/libalpha.so")?
+
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods/sym_manifest")?
+        std.sys.Fs.write("/mod_auth/work/mods/sym_manifest/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.symlink("/mod_auth/work/mods/alpha_bundle/mod.toml", "/mod_auth/work/mods/sym_manifest/mod.toml")?
+
+        std.sys.Fs.symlink("/mod_auth/outside_bundle", "/mod_auth/work/mods/sym_dir")?
+
+        // Prefix-collision siblings.
+        std.sys.Fs.make_dir_all("/mod_auth/work/mods_evil/alpha_bundle")?
+        std.sys.Fs.write("/mod_auth/work/mods_evil/alpha_bundle/mod.toml", std.bytes.of_str(alpha_toml))?
+        std.sys.Fs.write("/mod_auth/work/mods_evil/alpha_bundle/libalpha.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.make_dir_all("/mod_auth/work/.xbmod_cache_evil/gamma")?
+        std.sys.Fs.write("/mod_auth/work/.xbmod_cache_evil/gamma/libgamma.so", xb_api.own_bytes(dummy_so.view_of()))?
+
+        // Layout B cache files.
+        std.sys.Fs.make_dir_all("/mod_auth/work/.xbmod_cache/gamma")?
+        std.sys.Fs.write("/mod_auth/work/.xbmod_cache/gamma/libgamma.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.write("/mod_auth/work/.xbmod_cache/gamma/libother.so", xb_api.own_bytes(dummy_so.view_of()))?
+        std.sys.Fs.make_dir_all("/mod_auth/work/.xbmod_cache/other")?
+        std.sys.Fs.write("/mod_auth/work/.xbmod_cache/other/libgamma.so", xb_api.own_bytes(dummy_so.view_of()))?
+
+        // Legitimate Layout A paths with matching authoritative owner.
+        assert mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.so", "alpha")
+        assert mod_authorized_root_for_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.so", "alpha") == .Some("/mod_auth/work/mods")
+        assert mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/alpha.so", "alpha")
+        assert mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.dll", "alpha")
+
+        // Reject empty/unsafe owner, cross-owner, mismatched leaf, wrong depth, missing manifest/file.
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.so", "")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.so", "../alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libalpha.so", "beta")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/libbeta.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/sub/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/no_manifest/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/alpha_bundle/missing.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/dir_leaf/libalpha.so", "alpha")
+
+        // Reject symlink leaf, symlink manifest, symlink parent dir, prefix collision, traversal, outside path.
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/sym_leaf/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/sym_manifest/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/sym_dir/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods_evil/alpha_bundle/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/mods/../mods/alpha_bundle/libalpha.so", "alpha")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/outside/libalpha.so", "alpha")
+
+        // Unregistered file under .xbmod_cache/ must NOT be blessed.
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache/gamma/libgamma.so", "gamma")
+
+        // Once gamma is registered in loaded_mods, exact Layout B path is allowed; cross-owner/sibling remain rejected.
+        let gamma_manifest = xb_mod.parse_mod_toml(gamma_toml)?
+        srv.hot_plugins.mod_runtime.loaded_mods.push(move gamma_manifest)
+        assert mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache/gamma/libgamma.so", "gamma")
+        assert mod_authorized_root_for_path(srv, "/mod_auth/work/.xbmod_cache/gamma/libgamma.so", "gamma") == .Some("/mod_auth/work/.xbmod_cache")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache/other/libgamma.so", "gamma")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache/gamma/libother.so", "gamma")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache/gamma/libgamma.so", "other")
+        assert !mod_is_allowed_mod_path(srv, "/mod_auth/work/.xbmod_cache_evil/gamma/libgamma.so", "gamma")
+
+        // Symlinked mods root and symlinked work_dir are rejected.
+        std.sys.Fs.make_dir_all("/mod_sym_mods/work")?
+        std.sys.Fs.symlink("/mod_auth/work/mods", "/mod_sym_mods/work/mods")?
+        let sym_mods_cfg = ServerConfig.default()
+        sym_mods_cfg.work_dir = xb_api.own_str("/mod_sym_mods/work")
+        let sym_mods_srv = ServerState.minimal(move sym_mods_cfg)
+        assert !mod_is_allowed_mod_path(sym_mods_srv, "/mod_sym_mods/work/mods/alpha_bundle/libalpha.so", "alpha")
+
+        std.sys.Fs.make_dir_all("/mod_sym_work")?
+        std.sys.Fs.symlink("/mod_auth/work", "/mod_sym_work/link")?
+        let sym_work_cfg = ServerConfig.default()
+        sym_work_cfg.work_dir = xb_api.own_str("/mod_sym_work/link")
+        let sym_work_srv = ServerState.minimal(move sym_work_cfg)
+        assert !mod_is_allowed_mod_path(sym_work_srv, "/mod_sym_work/link/mods/alpha_bundle/libalpha.so", "alpha")
+
+        // mod_boot_load_bundles returns Ok(0) on missing mods/ and Err on symlinked mods/.
+        let miss_cfg = ServerConfig.default()
+        miss_cfg.work_dir = xb_api.own_str("/mod_missing_work")
+        let miss_srv = ServerState.minimal(move miss_cfg)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+            assert mod_boot_load_bundles(mut miss_srv) is .Ok(0u64)
+            assert mod_boot_load_bundles(mut sym_mods_srv) is .Err(_)
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

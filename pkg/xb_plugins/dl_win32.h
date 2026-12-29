@@ -336,11 +336,18 @@ static __inline int xb_w32_call_abi_guarded(
     return trapped;
 }
 
-#else /* MinGW / non-SEH C front-end: VEH + thread-local setjmp/longjmp */
+#else /* MinGW / non-SEH C front-end: VEH + nested thread-local setjmp/longjmp */
 
-static XB_W32_TLS jmp_buf g_xb_w32_trap_jmp;
-static XB_W32_TLS volatile LONG g_xb_w32_in_plugin_call = 0;
-static XB_W32_TLS volatile DWORD g_xb_w32_caught_code = 0;
+#define XB_W32_MAX_TRAP_DEPTH 16
+
+typedef struct {
+    jmp_buf jmp;
+    volatile LONG active;
+    volatile DWORD caught_code;
+} xb_w32_trap_frame_t;
+
+static XB_W32_TLS xb_w32_trap_frame_t g_xb_w32_trap_frames[XB_W32_MAX_TRAP_DEPTH];
+static XB_W32_TLS volatile LONG g_xb_w32_trap_depth = 0;
 
 static INIT_ONCE g_xb_w32_veh_once = INIT_ONCE_STATIC_INIT;
 static PVOID g_xb_w32_veh_handle = NULL;
@@ -349,12 +356,20 @@ static LONG CALLBACK xb_w32_veh_handler(PEXCEPTION_POINTERS info) {
     if (!info || !info->ExceptionRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (g_xb_w32_in_plugin_call != 0) {
-        DWORD code = info->ExceptionRecord->ExceptionCode;
-        if (xb_w32_trap_code_slot(code) != 0) {
-            g_xb_w32_in_plugin_call = 0;
-            g_xb_w32_caught_code = code;
-            longjmp(g_xb_w32_trap_jmp, 1);
+    LONG d = g_xb_w32_trap_depth;
+    if (d > XB_W32_MAX_TRAP_DEPTH) {
+        d = XB_W32_MAX_TRAP_DEPTH;
+    }
+    if (d > 0) {
+        xb_w32_trap_frame_t *frame = &g_xb_w32_trap_frames[d - 1];
+        if (frame->active != 0) {
+            DWORD code = info->ExceptionRecord->ExceptionCode;
+            if (xb_w32_trap_code_slot(code) != 0) {
+                frame->active = 0;
+                frame->caught_code = code;
+                g_xb_w32_trap_depth = d - 1;
+                longjmp(frame->jmp, 1);
+            }
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -387,15 +402,27 @@ static __inline int32_t xb_w32_call_guarded(
     if (xb_w32_ensure_veh(err_buf, err_cap) != 0) {
         return -101;
     }
-    g_xb_w32_caught_code = 0;
+    LONG depth = g_xb_w32_trap_depth;
+    if (depth < 0 || depth >= XB_W32_MAX_TRAP_DEPTH) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "plugin trap guard nesting depth exceeded");
+        }
+        return -100;
+    }
+    xb_w32_trap_frame_t *frame = &g_xb_w32_trap_frames[depth];
+    frame->active = 0;
+    frame->caught_code = 0;
     int32_t result = 0;
-    if (setjmp(g_xb_w32_trap_jmp) == 0) {
-        g_xb_w32_in_plugin_call = 1;
+    if (setjmp(frame->jmp) == 0) {
+        frame->active = 1;
+        g_xb_w32_trap_depth = depth + 1;
         result = fn(ctx_handle);
-        g_xb_w32_in_plugin_call = 0;
+        g_xb_w32_trap_depth = depth;
+        frame->active = 0;
     } else {
-        g_xb_w32_in_plugin_call = 0;
-        DWORD caught = g_xb_w32_caught_code;
+        g_xb_w32_trap_depth = depth;
+        frame->active = 0;
+        DWORD caught = frame->caught_code;
         int slot = xb_w32_trap_code_slot(caught);
         if (slot <= 0) {
             slot = 1;
@@ -419,15 +446,28 @@ static __inline int xb_w32_call_abi_guarded(
         *out_ver = 0;
         return 1;
     }
-    g_xb_w32_caught_code = 0;
+    LONG depth = g_xb_w32_trap_depth;
+    if (depth < 0 || depth >= XB_W32_MAX_TRAP_DEPTH) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "plugin trap guard nesting depth exceeded");
+        }
+        *out_ver = 0;
+        return 1;
+    }
+    xb_w32_trap_frame_t *frame = &g_xb_w32_trap_frames[depth];
+    frame->active = 0;
+    frame->caught_code = 0;
     int trapped = 0;
-    if (setjmp(g_xb_w32_trap_jmp) == 0) {
-        g_xb_w32_in_plugin_call = 1;
+    if (setjmp(frame->jmp) == 0) {
+        frame->active = 1;
+        g_xb_w32_trap_depth = depth + 1;
         *out_ver = fn();
-        g_xb_w32_in_plugin_call = 0;
+        g_xb_w32_trap_depth = depth;
+        frame->active = 0;
     } else {
-        g_xb_w32_in_plugin_call = 0;
-        DWORD caught = g_xb_w32_caught_code;
+        g_xb_w32_trap_depth = depth;
+        frame->active = 0;
+        DWORD caught = frame->caught_code;
         if (err_buf && err_cap > 0) {
             snprintf(err_buf, err_cap, "plugin trapped with exception %s (code=0x%08lX)",
                      xb_w32_exception_name(caught), (unsigned long)caught);

@@ -1,0 +1,411 @@
+/// Explicit host-side authorization policy for plugin `RunConsoleCommand` actions.
+/// Enforces:
+/// - Trusted host-originating plugin identity + monotonic owner-epoch validation.
+/// - Strict input normalization and malformation / control-char / separator / namespaced-alias rejection.
+/// - Absolute server/process/plugin lifecycle blocks that cannot be overridden by config.
+/// - Narrow default-public vanilla messaging/cosmetic built-ins only (`say`, `tell`, `msg`, `w`,
+///   `title`, `playsound`, `particle`; bare `actionbar` is not a top-level built-in here and never
+///   falls back to plugin aliases).
+/// - Per-plugin operator allowlist (`[plugins.console_allow]`) for privileged vanilla commands.
+/// - Recursive per-owner authorization for nested command execution (`execute ... run ...`,
+///   `execute summon`, `execute if/unless function`, `execute store`, `return run ...`).
+/// - Real player-authority execution for `__xb_as_player__:<conn_id>:<cmd>`.
+namespace xb_server
+
+priv const MAX_PLUGIN_CONSOLE_CMD_BYTES: u64 = 4096u64
+priv const MAX_PLUGIN_NESTED_CMD_DEPTH: u32 = 8u32
+
+pub enum PluginConsoleDecision {
+    AllowConsole { norm_cmd: str }
+    AllowAsPlayer { target_conn: u64, norm_cmd: str }
+    Deny { reason: str }
+}
+
+/// Server/process and plugin lifecycle management commands that are ALWAYS blocked
+/// for plugin `RunConsoleCommand` actions, even if listed in `[plugins.console_allow]`.
+pub fn is_absolute_blocked_plugin_console_head(head: str) -> bool {
+    head == "stop"
+        || head == "restart"
+        || head == "hotrestart"
+        || head == "plugin"
+        || head == "reload"
+        || head == "xload"
+        || head == "xreload"
+        || head == "xunload"
+        || head == "xrollback"
+        || head == "xunquarantine"
+        || head == "xplugin_cmd"
+        || head == "xplugin_event"
+}
+
+/// Narrow default-public vanilla messaging/cosmetic built-ins implemented as top-level
+/// vanilla commands in `xb_server` (no plugin alias fallback).
+/// Note: `actionbar` is a subcommand of `title` (`title <targets> actionbar <text>`),
+/// not a top-level built-in command in `xb_server`, so bare `actionbar` is denied by default.
+pub fn is_public_builtin_plugin_console_head(head: str) -> bool {
+    head == "say"
+        || head == "tell"
+        || head == "msg"
+        || head == "w"
+        || head == "title"
+        || head == "playsound"
+        || head == "particle"
+}
+
+priv fn has_disallowed_control_chars(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 0x80u8 && b2 <= 0x9Fu8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn trim_ascii_spaces(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) == 32u8 {
+        start += 1u64
+    }
+    let end = n
+    while end > start && s.byte(end - 1u64) == 32u8 {
+        end -= 1u64
+    }
+    if start == 0u64 && end == n {
+        s.clone()
+    } else {
+        s[start..end].clone()
+    }
+}
+
+priv fn has_top_level_cmd_separator(s: str) -> bool {
+    let n = s.len()
+    let brace_depth: u32 = 0u32
+    let bracket_depth: u32 = 0u32
+    let in_dq = false
+    let in_sq = false
+    let escaped = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let nested = brace_depth > 0u32 || bracket_depth > 0u32
+        if nested && (in_dq || in_sq) {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if in_dq && b == 34u8 {
+                in_dq = false
+            } else if in_sq && b == 39u8 {
+                in_sq = false
+            }
+            continue
+        }
+        if nested && b == 34u8 {
+            in_dq = true
+            continue
+        }
+        if nested && b == 39u8 {
+            in_sq = true
+            continue
+        }
+        if b == 123u8 {
+            brace_depth += 1u32
+            continue
+        }
+        if b == 125u8 {
+            if brace_depth > 0u32 {
+                brace_depth -= 1u32
+            }
+            continue
+        }
+        if b == 91u8 {
+            bracket_depth += 1u32
+            continue
+        }
+        if b == 93u8 {
+            if bracket_depth > 0u32 {
+                bracket_depth -= 1u32
+            }
+            continue
+        }
+        if brace_depth == 0u32 && bracket_depth == 0u32 {
+            if b == 59u8 || b == 124u8 || b == 38u8 || b == 96u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes a single plugin console command line (stripping surrounding ASCII spaces and at
+/// most one optional leading `/`, and canonicalizing the command head to ASCII lowercase).
+/// Rejects empty/overlong inputs, control characters, double leading slashes, whitespace right
+/// after `/`, top-level separators (`;`, `|`, `&`, `` ` ``), wildcards, and namespaced aliases.
+pub fn normalize_plugin_console_cmd(raw_cmd: str) -> Option<str> {
+    if raw_cmd.len() > MAX_PLUGIN_CONSOLE_CMD_BYTES || has_disallowed_control_chars(raw_cmd) {
+        return .None
+    }
+    let trimmed = trim_ascii_spaces(raw_cmd)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let body = if trimmed.byte(0u64) == 47u8 {
+        if trimmed.len() <= 1u64 {
+            return .None
+        }
+        let next = trimmed.byte(1u64)
+        if next == 47u8 || next == 32u8 {
+            return .None
+        }
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if body.is_empty() || has_top_level_cmd_separator(body) {
+        return .None
+    }
+    let n = body.len()
+    let end: u64 = 0u64
+    while end < n && body.byte(end) != 32u8 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let raw_head = body[0u64..end].clone()
+    let head = ascii_lower_str(raw_head)
+    if !xb_config.is_valid_console_allow_command_head(head) {
+        return .None
+    }
+    if end == n {
+        .Some(move head)
+    } else {
+        let tail = body[end..n].clone()
+        .Some("$head$tail")
+    }
+}
+
+priv fn canonical_head_of_normalized(norm_cmd: str) -> str {
+    let n = norm_cmd.len()
+    let end: u64 = 0u64
+    while end < n && norm_cmd.byte(end) != 32u8 {
+        end += 1u64
+    }
+    norm_cmd[0u64..end].clone()
+}
+
+priv fn owner_allows_command_head(srv: ServerState, owner: str, head: str) -> Result<(), str> {
+    if is_absolute_blocked_plugin_console_head(head) {
+        return .Err("server/process management command '$head' is unconditionally blocked")
+    }
+    if is_public_builtin_plugin_console_head(head) {
+        return .Ok(())
+    }
+    if xb_config.has_console_allow_grant(srv.config.plugin_console_allow.view_of(), owner, head) {
+        return .Ok(())
+    }
+    .Err("plugin '$owner' lacks explicit [plugins.console_allow] grant for '$head'")
+}
+
+priv fn authorize_plugin_console_cmd_depth(
+    srv: ServerState,
+    owner: str,
+    raw_cmd: str,
+    depth: u32,
+) -> Result<str, str> {
+    if depth >= MAX_PLUGIN_NESTED_CMD_DEPTH {
+        return .Err("nested command depth limit exceeded")
+    }
+    let .Some(norm) = normalize_plugin_console_cmd(raw_cmd) else {
+        return .Err("malformed, control-character, separated, or namespaced command rejected")
+    }
+    let head = canonical_head_of_normalized(norm)
+    owner_allows_command_head(srv, owner, head)?
+
+    if head == "execute" {
+        let chain_opt: Option<ExecChainExt> = try {
+            .Some(exec_parse_chain(norm, depth)?)
+        } catch {
+            xb_commands.ParseError { .. } => .None,
+        }
+        let .Some(chain) = move chain_opt else {
+            return .Err("malformed nested execute command rejected")
+        }
+        for i in 0u64..chain.subcommands.len() {
+            match chain.subcommands[i] {
+                .Summon(_) => owner_allows_command_head(srv, owner, "summon")?,
+                .IfFunction(_) | .UnlessFunction(_) => owner_allows_command_head(srv, owner, "function")?,
+                .StoreBlock { .. } | .StoreEntity { .. } | .StoreStorage { .. } => {
+                    owner_allows_command_head(srv, owner, "data")?
+                },
+                .StoreScore { .. } => owner_allows_command_head(srv, owner, "scoreboard")?,
+                .StoreBossbar { .. } => owner_allows_command_head(srv, owner, "bossbar")?,
+                _ => {},
+            }
+        }
+        if chain.run_raw is .Some(tail) {
+            let _ = authorize_plugin_console_cmd_depth(srv, owner, tail, depth + 1u32)?
+        }
+    } else if head == "return" {
+        let parsed_opt: Option<xb_commands.ExtraCommand> = try {
+            .Some(xb_commands.parse_extra_command(norm)?)
+        } catch {
+            xb_commands.ParseError { .. } => .None,
+        }
+        let .Some(ec) = move parsed_opt else {
+            return .Err("malformed return command rejected")
+        }
+        match ec {
+            .Return { mode, value: _, command } => {
+                if mode == 2 {
+                    let _ = authorize_plugin_console_cmd_depth(srv, owner, command, depth + 1u32)?
+                }
+            },
+            _ => return .Err("malformed return command rejected"),
+        }
+    }
+    .Ok(move norm)
+}
+
+priv fn parse_strict_positive_conn_id(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    if n > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Evaluates whether host-originating plugin `owner` is authorized to execute `raw_cmd`.
+/// Fails closed on empty/malformed owners, malformed commands, absolute blocks, ungranted
+/// privileged/unknown commands, namespaced aliases, and unauthorized nested commands.
+pub fn authorize_plugin_console_cmd(
+    srv: ServerState,
+    owner: str,
+    raw_cmd: str,
+) -> PluginConsoleDecision {
+    if !xb_config.is_valid_console_allow_plugin_name(owner) {
+        return .Deny { reason: "missing or malformed plugin owner" }
+    }
+    if raw_cmd.len() > MAX_PLUGIN_CONSOLE_CMD_BYTES || has_disallowed_control_chars(raw_cmd) {
+        return .Deny { reason: "command exceeds size limit or contains control characters" }
+    }
+    let trimmed = trim_ascii_spaces(raw_cmd)
+    if trimmed.is_empty() {
+        return .Deny { reason: "empty plugin console command" }
+    }
+    if trimmed.starts_with("__xb_as_player__:") {
+        let rest = trimmed[17u64..trimmed.len()].clone()
+        let sep = rest.find(":") catch { NotFound { .. } => std.u64.MAX }
+        if sep == std.u64.MAX {
+            return .Deny { reason: "malformed plugin as-player command" }
+        }
+        let cid_str = rest[0u64..sep].clone()
+        let .Some(conn_raw) = parse_strict_positive_conn_id(cid_str) else {
+            return .Deny { reason: "invalid plugin as-player connection id" }
+        }
+        let player_cmd_raw = rest[(sep + 1u64)..rest.len()].clone()
+        return match authorize_plugin_console_cmd_depth(srv, owner, player_cmd_raw, 0u32) {
+            .Ok(norm_cmd) => .AllowAsPlayer { target_conn: conn_raw, norm_cmd },
+            .Err(reason) => .Deny { reason },
+        }
+    }
+    match authorize_plugin_console_cmd_depth(srv, owner, trimmed, 0u32) {
+        .Ok(norm_cmd) => .AllowConsole { norm_cmd },
+        .Err(reason) => .Deny { reason },
+    }
+}
+
+/// Convenience predicate for deterministic tests and callers checking whether `owner`
+/// is currently authorized to enqueue/flush `raw_cmd`.
+pub fn check_plugin_console_cmd_for_owner(srv: ServerState, owner: str, raw_cmd: str) -> bool {
+    match authorize_plugin_console_cmd(srv, owner, raw_cmd) {
+        .AllowConsole { .. } | .AllowAsPlayer { .. } => true,
+        .Deny { .. } => false,
+    }
+}
+
+/// Returns `true` iff `raw_cmd` is valid and allowed under the default public vanilla
+/// built-in subset (with no per-plugin `[plugins.console_allow]` grant).
+priv fn is_default_public_plugin_console_cmd(raw_cmd: str) -> bool {
+    let .Some(norm) = normalize_plugin_console_cmd(raw_cmd) else {
+        return false
+    }
+    let head = canonical_head_of_normalized(norm)
+    !is_absolute_blocked_plugin_console_head(head) && is_public_builtin_plugin_console_head(head)
+}
+
+/// Binds a host-originating plugin `owner` to its current monotonic epoch at enqueue time.
+/// Fails closed if `owner` is invalid, quarantined, unloaded, or mismatched against `dispatch_epoch`.
+priv fn resolve_enqueue_owner_epoch(
+    srv: ServerState,
+    owner: str,
+    dispatch_epoch: u64,
+) -> Option<u64> {
+    if !xb_config.is_valid_console_allow_plugin_name(owner) {
+        return .None
+    }
+    let .Some(current) = srv.hot_plugins.owner_epoch(owner) else { return .None }
+    if current == 0u64 || (dispatch_epoch != 0u64 && dispatch_epoch != current) { return .None }
+    .Some(current)
+}
+
+/// Never execute a deferred command after its plugin was unloaded, replaced or quarantined.
+priv fn verify_flush_owner_epoch(srv: ServerState, owner: str, owner_epoch: u64) -> bool {
+    owner_epoch != 0u64 && srv.hot_plugins.owner_epoch(owner) == .Some(owner_epoch)
+}
+
+/// Executes an authorized plugin console command strictly through the vanilla built-in
+/// command dispatcher (`execute_command_line`), never falling back to hot-plugin commands,
+/// native addon commands, or RCON `x*` administrative diagnostics.
+priv fn run_plugin_console_builtin(
+    mut srv: ServerState,
+    norm_cmd: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let resume = dim_suspend(mut srv)
+    let outer_rcon = srv.access.in_rcon
+    access_set_in_rcon(mut srv, false)
+    let (reply, _stop) = execute_command_line(
+        mut srv,
+        xb_net.ConnId { raw: 0u64 },
+        "Server",
+        0.0,
+        srv.spawn_y,
+        0.0,
+        0.0f32,
+        0.0f32,
+        norm_cmd,
+        true,
+        true,
+    )
+    flush_pending_plugin_events(mut srv)
+    flush_pending_console_cmds(mut srv)
+    access_set_in_rcon(mut srv, outer_rcon)
+    stage6_flush_block_updates(mut srv)
+    dim_resume(mut srv, resume)
+    reply
+}

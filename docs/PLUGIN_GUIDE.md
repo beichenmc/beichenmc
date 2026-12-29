@@ -1,6 +1,6 @@
 # BeichenMC Plugin Guide
 
-BeichenMC (`xbeichen`, `v1.0.0-alpha.1`, Pure Blood **`0.0.23`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
+BeichenMC (`xbeichen`, `v1.0.0-alpha.1`, Pure Blood **`0.0.26`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
 
 > **Looking for custom items, blocks, entities, synced registries, or automatic SHA-1 resource packs?** See the dedicated [Pure-Blood Native Modding Guide (`docs/MODDING_GUIDE.md`)](MODDING_GUIDE.md) for `.xbmod` bundles.
 
@@ -99,7 +99,7 @@ Load an unlocked cell with `ctx.emit_set_menu_stack(target, menu_id, slot, encod
 
 ---
 
-## 4. Building & Hot-Reload Lifecycle (Blood `0.0.23`)
+## 4. Building & Hot-Reload Lifecycle (Blood `0.0.26`)
 
 Build the host with `--export-rt` so loaded `.so` plugins share the host Blood runtime heap:
 

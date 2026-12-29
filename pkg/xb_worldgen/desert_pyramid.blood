@@ -1,0 +1,765 @@
+/// Exact Vanilla MC 26.4.1 `DesertPyramidStructure` / `DesertPyramidPiece`:
+/// 21x21 stepped sandstone pyramid with twin front towers, entrance arch,
+/// side corridors, terracotta floor pattern, subterranean TNT treasure chamber
+/// (4 loot chests), foundation columns, and buried archaeology cellar with
+/// deterministic `after_place` suspicious sand pass.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+pub const DP_WIDTH: i32 = 21
+pub const DP_DEPTH: i32 = 21
+
+priv fn dp_dir_from_rot(rot: Rotation) -> Direction {
+    match rot {
+        .Cw90 => Direction.East,
+        .Cw180 => Direction.South,
+        .Cw270 => Direction.West,
+        _ => Direction.North,
+    }
+}
+
+priv fn dp_orient_mirror(dir: Direction) -> Mirror {
+    match dir {
+        .South | .West => Mirror.LeftRight,
+        _ => Mirror.None,
+    }
+}
+
+priv fn dp_orient_rot(dir: Direction) -> Rotation {
+    match dir {
+        .West | .East => Rotation.Cw90,
+        _ => Rotation.None,
+    }
+}
+
+priv fn dp_world_pos(
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (i32, i32, i32) {
+    match dir {
+        .North => (bb.min_x + x, base_y + y, bb.max_z - z),
+        .South => (bb.min_x + x, base_y + y, bb.min_z + z),
+        .West => (bb.max_x - z, base_y + y, bb.min_z + x),
+        .East => (bb.min_x + z, base_y + y, bb.min_z + x),
+        _ => (bb.min_x + x, base_y + y, bb.min_z + z),
+    }
+}
+
+priv fn dp_in_chunk_writable(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+        && st_is_writable_y(chunk, wy)
+}
+
+priv fn dp_put_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) {
+    let (wx, wy, wz) = dp_world_pos(bb, base_y, dir, x, y, z)
+    if !dp_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, state)
+}
+
+priv fn dp_stairs_state(
+    resolver: BlockStateResolver,
+    facing: str,
+    rot: Rotation,
+    mirror: Mirror,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    transform_block_state(resolver, "minecraft:sandstone_stairs", props, rot, mirror)
+}
+
+priv fn dp_gen_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    edge_state: u32,
+    fill_state: u32,
+    skip_air: bool,
+) {
+    loop (y: i32 = y0) {
+        if y > y1 { break }
+        loop (x: i32 = x0) {
+            if x > x1 { break }
+            loop (z: i32 = z0) {
+                if z > z1 { break }
+                let (wx, wy, wz) = dp_world_pos(bb, base_y, dir, x, y, z)
+                if dp_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+                    if skip_air {
+                        let existing = chunk.get_block(
+                            (wx - canvas.chunk_min_x).to_u64(),
+                            wy,
+                            (wz - canvas.chunk_min_z).to_u64(),
+                        )
+                        if canvas.resolver.is_air(existing) {
+                            continue(z + 1)
+                        }
+                    }
+                    let st = if y != y0 && y != y1 && x != x0 && x != x1 && z != z0 && z != z1 {
+                        fill_state
+                    } else {
+                        edge_state
+                    }
+                    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, st)
+                }
+                continue(z + 1)
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+priv fn dp_fill_column_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = dp_world_pos(bb, base_y, dir, x, y, z)
+    if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+        || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+    {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let start_y = if wy > max_cy { max_cy } else { wy }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    loop (cy: i32 = start_y) {
+        if cy <= chunk.min_y { break }
+        let cur = chunk.get_block(lx, cy, lz)
+        if !st_is_replaceable_by_structures(canvas, cur) { break }
+        st_put_world_clipped(mut chunk, canvas, wx, cy, wz, state)
+        continue(cy - 1)
+    }
+}
+
+priv fn dp_place_chest_clipped(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    rot: Rotation,
+    mirror: Mirror,
+    alcove_dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let lx = 10 + alcove_dir.step_x() * 2
+    let ly = -11
+    let lz = 10 + alcove_dir.step_z() * 2
+    let (wx, wy, wz) = dp_world_pos(bb, base_y, dir, lx, ly, lz)
+    if !dp_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let cprops: Map<str, str> = Map.new()
+    cprops.insert("facing", alcove_dir.opposite().to_name())
+    let chest_state = transform_block_state(canvas.resolver, "minecraft:chest", cprops, rot, mirror)
+    st_put_world_clipped_force_be(mut chunk, canvas, wx, wy, wz, chest_state)
+    let pos = xb_math.BlockPos.new(wx, wy, wz)
+    if chunk.generated_entity_index(pos).is_none() {
+        add_generated_entity(mut chunk, pos, "minecraft:chest")
+    }
+    let loot_seed = rng.next_long()
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", "minecraft:chests/desert_pyramid")
+        chunk.generated_entities[idx].tag.put_long("LootTableSeed", loot_seed)
+    }
+    markers.push(StructureChestMarker {
+        pos,
+        kind: structure_kind_from_id("minecraft:desert_pyramid"),
+        loot_table: "minecraft:chests/desert_pyramid",
+    })
+}
+
+priv fn dp_place_suspicious_sand(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    pos: xb_math.BlockPos,
+    sus_sand: u32,
+) {
+    if !dp_in_chunk_writable(chunk, canvas, pos.x, pos.y, pos.z) {
+        return
+    }
+    st_put_world_clipped_force_be(mut chunk, canvas, pos.x, pos.y, pos.z, sus_sand)
+    if chunk.generated_entity_index(pos).is_none() {
+        add_generated_entity(mut chunk, pos, "minecraft:brushable_block")
+    }
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", "minecraft:archaeology/desert_pyramid")
+        chunk.generated_entities[idx].tag.put_long("LootTableSeed", st_pack_block_pos(pos.x, pos.y, pos.z))
+    }
+}
+
+priv fn dp_place_cellar_stairs(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    rot: Rotation,
+    mirror: Mirror,
+    sand: u32,
+    sandstone: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let x = 16
+    let y = -4
+    let z = 13
+    // Default sandstone_stairs facing is north; CCW90 yields west, then oriented by piece.
+    let cellar_stairs = dp_stairs_state(canvas.resolver, "west", rot, mirror)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 13, -1, 17, cellar_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 14, -2, 17, cellar_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 15, -3, 17, cellar_stairs)
+    let variant = rng.next_bool()
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 4, y + 4, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 3, y + 4, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 2, y + 4, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 1, y + 4, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y + 4, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 2, y + 3, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 1, y + 3, z + 4, if variant { sand } else { sandstone })
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y + 3, z + 4, if !variant { sand } else { sandstone })
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 1, y + 2, z + 4, sand)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y + 2, z + 4, sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y + 1, z + 4, sand)
+}
+
+priv fn dp_place_collapsed_roof(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    sand: u32,
+    sandstone: u32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    loop (x: i32 = x0) {
+        if x > x1 { break }
+        loop (z: i32 = z0) {
+            if z > z1 { break }
+            let st = if rng.next_float() < 0.33f32 { sandstone } else { sand }
+            dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y0, z, st)
+            continue(z + 1)
+        }
+        continue(x + 1)
+    }
+}
+
+priv fn dp_place_cellar_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    cut: u32,
+    chis: u32,
+    sand: u32,
+    sandstone: u32,
+    orange: u32,
+    blue: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let x = 16
+    let y = -4
+    let z = 13
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 1, z - 3, x - 3, y + 1, z + 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x + 3, y + 1, z - 3, x + 3, y + 1, z + 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 1, z - 3, x + 3, y + 1, z - 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 1, z + 3, x + 3, y + 1, z + 3, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 2, z - 3, x - 3, y + 2, z + 2, chis, chis, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x + 3, y + 2, z - 3, x + 3, y + 2, z + 2, chis, chis, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 2, z - 3, x + 3, y + 2, z - 2, chis, chis, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, y + 2, z + 3, x + 3, y + 2, z + 3, chis, chis, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, -1, z - 3, x - 3, -1, z + 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x + 3, -1, z - 3, x + 3, -1, z + 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, -1, z - 3, x + 3, -1, z - 2, cut, cut, true)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, x - 3, -1, z + 3, x + 3, -1, z + 3, cut, cut, true)
+
+    dp_place_collapsed_roof(mut chunk, canvas, bb, base_y, dir, sand, sandstone, x - 2, y + 4, z - 2, x + 2, z + 2, mut rng)
+
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y, z, blue)
+    let floor_offs: Vec<(i32, i32)> = [
+        (1, -1), (1, 1), (-1, -1), (-1, 1),
+        (2, 0), (-2, 0), (0, 2), (0, -2), (3, 0),
+    ]
+    for i in 0u64..floor_offs.len() {
+        let (dx, dz) = floor_offs[i]
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, x + dx, y, z + dz, orange)
+    }
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x + 4, y + 1, z, cut)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x + 4, y + 2, z, chis)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 3, y, z, orange)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 4, y + 1, z, cut)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x - 4, y + 2, z, chis)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y, z + 3, orange)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y, z - 3, orange)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, y + 1, z - 4, cut)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, x, -2, z - 4, chis)
+}
+
+priv fn dp_after_place_suspicious_sand(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    world_seed: i64,
+    sand: u32,
+    sus_sand: u32,
+) {
+    // 1. Collapsed roof suspicious sand position anchored at local (14, 0, 11).
+    let (ax, ay, az) = dp_world_pos(bb, base_y, dir, 14, 0, 11)
+    let roof_base = xb_rng.RandomSource.legacy(world_seed)
+    let roof_rng = roof_base.fork_positional().at(ax, ay, az)
+    let roof_x = 14 + roof_rng.next_int_bounded(5)
+    let roof_z = 11 + roof_rng.next_int_bounded(5)
+    let (rx, ry, rz) = dp_world_pos(bb, base_y, dir, roof_x, 0, roof_z)
+    dp_place_suspicious_sand(mut chunk, canvas, xb_math.BlockPos.new(rx, ry, rz), sus_sand)
+
+    // 2. Collect all cellar candidate sand positions (75 interior + 8 alcove = 83).
+    let unique_sand: Vec<xb_math.BlockPos> = Vec.with_capacity(83u64)
+    loop (dy: i32 = 1) {
+        if dy > 3 { break }
+        loop (dx: i32 = -2) {
+            if dx > 2 { break }
+            loop (dz: i32 = -2) {
+                if dz > 2 { break }
+                let (wx, wy, wz) = dp_world_pos(bb, base_y, dir, 16 + dx, -4 + dy, 13 + dz)
+                unique_sand.push(xb_math.BlockPos.new(wx, wy, wz))
+                continue(dz + 1)
+            }
+            continue(dx + 1)
+        }
+        continue(dy + 1)
+    }
+    let alcove_offs: Vec<(i32, i32)> = [(3, 0), (-3, 0), (0, 3), (0, -3)]
+    for ai in 0u64..alcove_offs.len() {
+        let (dx, dz) = alcove_offs[ai]
+        let (wx1, wy1, wz1) = dp_world_pos(bb, base_y, dir, 16 + dx, -3, 13 + dz)
+        unique_sand.push(xb_math.BlockPos.new(wx1, wy1, wz1))
+        let (wx2, wy2, wz2) = dp_world_pos(bb, base_y, dir, 16 + dx, -2, 13 + dz)
+        unique_sand.push(xb_math.BlockPos.new(wx2, wy2, wz2))
+    }
+
+    // 3. Sort by (y, z, x) matching Vec3i.compareTo (SortedArraySet) and deduplicate.
+    let n = unique_sand.len()
+    if n > 1u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let key = unique_sand[i]
+            let j = i
+            while j > 0u64 {
+                let prev = unique_sand[j - 1u64]
+                let gt = prev.y > key.y
+                    || (prev.y == key.y && (prev.z > key.z || (prev.z == key.z && prev.x > key.x)))
+                if !gt { break }
+                unique_sand[j] = prev
+                j -= 1u64
+            }
+            unique_sand[j] = key
+            i += 1u64
+        }
+    }
+    let shuffled: Vec<xb_math.BlockPos> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = unique_sand[i]
+        if shuffled.is_empty() || shuffled[shuffled.len() - 1u64] != p {
+            shuffled.push(p)
+        }
+    }
+
+    // 4. Shuffle deterministically with positional RNG at live bounding box center.
+    let (cx_b, cy_b, cz_b) = bb.center()
+    let pos_base = xb_rng.RandomSource.legacy(world_seed)
+    let pos_rng = pos_base.fork_positional().at(cx_b, cy_b, cz_b)
+    let si = shuffled.len()
+    while si >= 2u64 {
+        let swap_to = pos_rng.next_int_bounded(si.to_i32()).to_u64()
+        let tmp = shuffled[si - 1u64]
+        shuffled[si - 1u64] = shuffled[swap_to]
+        shuffled[swap_to] = tmp
+        si -= 1u64
+    }
+
+    // 5. Pick 5..=7 suspicious sand blocks; remaining cellar slots become regular sand.
+    let want = pos_rng.next_int_bounded(3) + 5
+    let total_i = shuffled.len().to_i32()
+    let to_place = if total_i < want { total_i } else { want }
+    for k in 0u64..shuffled.len() {
+        let pos = shuffled[k]
+        if k.to_i32() < to_place {
+            dp_place_suspicious_sand(mut chunk, canvas, pos, sus_sand)
+        } else if dp_in_chunk_writable(chunk, canvas, pos.x, pos.y, pos.z) {
+            st_put_world_clipped(mut chunk, canvas, pos.x, pos.y, pos.z, sand)
+        }
+    }
+}
+
+/// Builds a Vanilla-aligned `DesertPyramid` `StructureStart264` using lowest ground
+/// height across the 21x21 footprint minus 1 plus deterministic offset `-nextInt(3)`.
+pub fn dp_build_start_with_heights(
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let rot = Rotation.random(mut rng)
+    let height_offset = -rng.next_int_bounded(3)
+    let west = cx << 4
+    let north = cz << 4
+    let min_h = 0i32
+    let first = true
+    loop (wx: i32 = west) {
+        if wx > west + DP_WIDTH - 1 { break }
+        loop (wz: i32 = north) {
+            if wz > north + DP_DEPTH - 1 { break }
+            let h = surface_y_at(wx, wz)
+            if first || h < min_h {
+                min_h = h
+                first = false
+            }
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+    let base_y = min_h - 1 + height_offset
+    let bbox = BoundingBox.new(west, base_y - 14, north, west + DP_WIDTH - 1, base_y + 10, north + DP_DEPTH - 1)
+    let piece = StructurePiece.new_procedural(StructurePieceKind.DesertPyramid, bbox, rot, 1)
+    piece.template_pos_x = west
+    piece.template_pos_y = base_y
+    piece.template_pos_z = north
+    piece.seed_salt = seed
+    let pieces: Vec<StructurePiece> = [piece]
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:desert_pyramid",
+        set_id,
+        structure_type: StructureType.DesertPyramid,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+/// Convenience wrapper for `dp_build_start_with_heights` with a constant surface Y.
+pub fn dp_build_start(
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y: i32,
+) -> StructureStart264 {
+    dp_build_start_with_heights(
+        move set_id,
+        seed,
+        cx,
+        cz,
+        |_x: i32, _z: i32| -> i32 { surface_y },
+    )
+}
+
+/// Places one `DesertPyramid` piece strictly clipped to `chunk`, including the
+/// buried archaeology cellar and deterministic `suspicious_sand` pass.
+pub fn dp_place_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if !st_intersects_chunk_writable(chunk, canvas, piece.bbox) {
+        return
+    }
+    let base_y = if piece.variant == 1 { piece.template_pos_y } else { piece.bbox.min_y + 14 }
+    let bb = piece.bbox
+    let dir = dp_dir_from_rot(piece.rotation)
+    let rot = dp_orient_rot(dir)
+    let mirror = dp_orient_mirror(dir)
+    let width = DP_WIDTH
+    let depth = DP_DEPTH
+    let r = canvas.resolver
+    let b = canvas.blocks
+    let sandstone = b.sandstone
+    let air = b.air
+    let cut_sandstone = r.resolve("minecraft:cut_sandstone")
+    let chiseled_sandstone = r.resolve("minecraft:chiseled_sandstone")
+    let orange = r.resolve("minecraft:orange_terracotta")
+    let blue = r.resolve("minecraft:blue_terracotta")
+    let slab = r.resolve("minecraft:sandstone_slab")
+    let sand = b.sand
+    let sus_sand = r.resolve("minecraft:suspicious_sand")
+    let pressure_plate = r.resolve("minecraft:stone_pressure_plate")
+    let tnt = r.resolve("minecraft:tnt")
+
+    // Base plate + hollow stepped pyramid.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 0, -4, 0, width - 1, 0, depth - 1, sandstone, sandstone, false)
+    loop (pos: i32 = 1) {
+        if pos > 9 { break }
+        dp_gen_box(mut chunk, canvas, bb, base_y, dir, pos, pos, pos, width - 1 - pos, pos, depth - 1 - pos, sandstone, sandstone, false)
+        dp_gen_box(mut chunk, canvas, bb, base_y, dir, pos + 1, pos, pos + 1, width - 2 - pos, pos, depth - 2 - pos, air, air, false)
+        continue(pos + 1)
+    }
+
+    // Full 21x21 sandstone foundation columns down to solid ground (stopping at chunk.min_y + 1).
+    loop (x: i32 = 0) {
+        if x >= width { break }
+        loop (z: i32 = 0) {
+            if z >= depth { break }
+            dp_fill_column_down(mut chunk, canvas, bb, base_y, dir, sandstone, x, -5, z)
+            continue(z + 1)
+        }
+        continue(x + 1)
+    }
+
+    let north_stairs = dp_stairs_state(r, "north", rot, mirror)
+    let south_stairs = dp_stairs_state(r, "south", rot, mirror)
+    let east_stairs = dp_stairs_state(r, "east", rot, mirror)
+    let west_stairs = dp_stairs_state(r, "west", rot, mirror)
+
+    // Twin front towers and entrance.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 0, 0, 0, 4, 9, 4, sandstone, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 1, 10, 1, 3, 10, 3, sandstone, sandstone, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 2, 10, 0, north_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 2, 10, 4, south_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 0, 10, 2, east_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 4, 10, 2, west_stairs)
+
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 5, 0, 0, width - 1, 9, 4, sandstone, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 4, 10, 1, width - 2, 10, 3, sandstone, sandstone, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 3, 10, 0, north_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 3, 10, 4, south_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 5, 10, 2, east_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 1, 10, 2, west_stairs)
+
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, 0, 0, 12, 4, 4, sandstone, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 9, 1, 0, 11, 3, 4, air, air, false)
+
+    // Entrance arch.
+    let arch_pos: Vec<(i32, i32, i32)> = [
+        (9, 1, 1), (9, 2, 1), (9, 3, 1), (10, 3, 1), (11, 3, 1), (11, 2, 1), (11, 1, 1),
+    ]
+    for i in 0u64..arch_pos.len() {
+        let (ax, ay, az) = arch_pos[i]
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, ax, ay, az, cut_sandstone)
+    }
+
+    // Side corridors.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 4, 1, 1, 8, 3, 3, sandstone, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 4, 1, 2, 8, 2, 2, air, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 12, 1, 1, 16, 3, 3, sandstone, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 12, 1, 2, 16, 2, 2, air, air, false)
+
+    // Inner chamber shell, tower interior stairs, and windows.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 5, 4, 5, width - 6, 4, depth - 6, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 9, 4, 9, 11, 4, 11, air, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, 1, 8, 8, 3, 8, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 12, 1, 8, 12, 3, 8, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, 1, 12, 8, 3, 12, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 12, 1, 12, 12, 3, 12, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 1, 1, 5, 4, 4, 11, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 5, 1, 5, width - 2, 4, 11, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 6, 7, 9, 6, 7, 11, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 7, 7, 9, width - 7, 7, 11, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 5, 5, 9, 5, 7, 11, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 6, 5, 9, width - 6, 7, 11, cut_sandstone, cut_sandstone, false)
+
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 5, 5, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 5, 6, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 6, 6, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 6, 5, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 6, 6, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 7, 6, 10, air)
+
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 2, 4, 4, 2, 6, 4, air, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 3, 4, 4, width - 3, 6, 4, air, air, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 2, 4, 5, north_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 2, 3, 4, north_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 3, 4, 5, north_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 3, 3, 4, north_stairs)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 1, 1, 3, 2, 2, 3, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 3, 1, 3, width - 2, 2, 3, sandstone, sandstone, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 1, 1, 2, sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 2, 1, 2, sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 1, 2, 2, slab)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 2, 2, 2, slab)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 2, 1, 2, west_stairs)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 3, 1, 2, east_stairs)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 4, 3, 5, 4, 3, 17, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 5, 3, 5, width - 5, 3, 17, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 3, 1, 5, 4, 2, 16, air, air, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, width - 6, 1, 5, width - 5, 2, 16, air, air, false)
+
+    // Chiseled pillars.
+    loop (z: i32 = 5) {
+        if z > 17 { break }
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, 4, 1, z, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, 4, 2, z, chiseled_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 5, 1, z, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, width - 5, 2, z, chiseled_sandstone)
+        continue(z + 2)
+    }
+
+    // Orange and blue terracotta floor pattern.
+    let orange_floor: Vec<(i32, i32)> = [
+        (10, 7), (10, 8), (9, 9), (11, 9),
+        (8, 10), (12, 10), (7, 10), (13, 10),
+        (9, 11), (11, 11), (10, 12), (10, 13),
+    ]
+    for i in 0u64..orange_floor.len() {
+        let (fx, fz) = orange_floor[i]
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, fx, 0, fz, orange)
+    }
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, 0, 10, blue)
+
+    // Side wall decorative bands on x = 0 and x = width - 1.
+    let side_xs: Vec<i32> = [0, width - 1]
+    for xi in 0u64..side_xs.len() {
+        let sx = side_xs[xi]
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 2, 1, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 2, 2, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 2, 3, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 3, 1, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 3, 2, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 3, 3, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 4, 1, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 4, 2, chiseled_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 4, 3, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 5, 1, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 5, 2, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 5, 3, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 6, 1, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 6, 2, chiseled_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 6, 3, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 7, 1, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 7, 2, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 7, 3, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 8, 1, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 8, 2, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, sx, 8, 3, cut_sandstone)
+    }
+
+    // Front tower pillar bands at x = 2 and x = width - 3 on z = 0.
+    let band_xs: Vec<i32> = [2, width - 3]
+    for bi in 0u64..band_xs.len() {
+        let bx = band_xs[bi]
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 2, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 2, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 2, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 3, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 3, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 3, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 4, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 4, 0, chiseled_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 4, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 5, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 5, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 5, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 6, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 6, 0, chiseled_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 6, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 7, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 7, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 7, 0, orange)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx - 1, 8, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx, 8, 0, cut_sandstone)
+        dp_put_local(mut chunk, canvas, bb, base_y, dir, bx + 1, 8, 0, cut_sandstone)
+    }
+
+    // Entrance lintel.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, 4, 0, 12, 6, 0, cut_sandstone, cut_sandstone, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 8, 6, 0, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 12, 6, 0, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 9, 5, 0, orange)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, 5, 0, chiseled_sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 11, 5, 0, orange)
+
+    // Subterranean treasure chamber + TNT trap.
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, -14, 8, 12, -11, 12, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, -10, 8, 12, -10, 12, chiseled_sandstone, chiseled_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, -9, 8, 12, -9, 12, cut_sandstone, cut_sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 8, -8, 8, 12, -1, 12, sandstone, sandstone, false)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 9, -11, 9, 11, -1, 11, air, air, false)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -11, 10, pressure_plate)
+    dp_gen_box(mut chunk, canvas, bb, base_y, dir, 9, -13, 9, 11, -13, 11, tnt, air, false)
+
+    // 4 treasure alcoves.
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 8, -11, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 8, -10, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 7, -10, 10, chiseled_sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 7, -11, 10, cut_sandstone)
+
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 12, -11, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 12, -10, 10, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 13, -10, 10, chiseled_sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 13, -11, 10, cut_sandstone)
+
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -11, 8, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -10, 8, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -10, 7, chiseled_sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -11, 7, cut_sandstone)
+
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -11, 12, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -10, 12, air)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -10, 13, chiseled_sandstone)
+    dp_put_local(mut chunk, canvas, bb, base_y, dir, 10, -11, 13, cut_sandstone)
+
+    // 4 loot chests, clipped strictly to the current chunk.
+    let horiz: Vec<Direction> = [Direction.North, Direction.East, Direction.South, Direction.West]
+    for hi in 0u64..horiz.len() {
+        dp_place_chest_clipped(mut chunk, canvas, bb, base_y, dir, rot, mirror, horiz[hi], mut rng, mut markers)
+    }
+
+    // Buried archaeology cellar + deterministic suspicious sand pass.
+    dp_place_cellar_stairs(mut chunk, canvas, bb, base_y, dir, rot, mirror, sand, sandstone, mut rng)
+    dp_place_cellar_room(mut chunk, canvas, bb, base_y, dir, cut_sandstone, chiseled_sandstone, sand, sandstone, orange, blue, mut rng)
+    dp_after_place_suspicious_sand(mut chunk, canvas, bb, base_y, dir, piece.seed_salt, sand, sus_sand)
+}

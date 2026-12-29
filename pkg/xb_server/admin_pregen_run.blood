@@ -381,36 +381,28 @@ priv fn ap_mark_region_present(mut srv: ServerState, mut task: PregenTask, pos: 
     }
 }
 
-/// Populates chest markers into NBT block entities without leaking entries into `srv.stage6`.
-priv fn ap_export_chest_markers(
-    mut srv: ServerState,
-    pos: xb_math.ChunkPos,
+/// Offline columns are not part of the active level. Never export unrelated
+/// containers or overwrite a live chest at the same coordinates.
+priv fn ap_generated_tags(
+    srv: ServerState,
     seed: i64,
+    mut col: xb_world_core.ChunkColumn,
     markers: [xb_worldgen.StructureChestMarker],
 ) -> Vec<xb_nbt.NbtCompound> {
-    if markers.is_empty() {
-        return Vec.new()
-    }
-    let added: Vec<xb_math.BlockPos> = Vec.with_capacity(markers.len())
-    for i in 0..markers.len() {
-        let mp = markers[i].pos
-        if srv.stage6.block_entities.get_view(mp).is_none() {
-            added.push(mp)
-        }
-    }
-    if added.is_empty() {
-        return Vec.new()
-    }
-    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+    if markers.is_empty() { return s9_take_generated_tags(mut col) }
+    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
         .Some(ir) => .Some(ir),
         .None => .None,
     }
-    s9_populate_chest_markers(mut srv.stage6, srv.stage7.loot_reg, item_reg_view, seed, markers)
-    let exported = stage6_export_chunk_block_entities(srv, pos, [])
-    for i in 0..added.len() {
-        let _ = srv.stage6.block_entities.remove(added[i])
+    let store = xb_block_entities.BlockEntityStore.new()
+    s9_populate_chest_markers(mut store, srv.stage7.loot_reg, items, seed, markers)
+    for i in 0..col.generated_entities.len() {
+        let _ = store.remove(col.generated_entities[i].pos)
     }
-    exported
+    let fallback = store.export_chunk_nbt(col.pos, items)
+    let tags = s9_take_generated_tags(mut col)
+    for tag in move fallback { tags.push(move tag) }
+    tags
 }
 
 priv fn ap_generate_nether_or_end(
@@ -418,32 +410,14 @@ priv fn ap_generate_nether_or_end(
     dcode: u8,
     seed: i64,
     pos: xb_math.ChunkPos,
-) -> Result<(xb_world_core.ChunkColumn, Vec<xb_nbt.NbtCompound>), str> {
-    let stored = if dcode == 1u8 {
-        std.mem.replace(mut srv.stage10.nether_gen, .None)
-    } else {
-        std.mem.replace(mut srv.stage10.end_gen, .None)
+) -> Result<(xb_world_core.ChunkColumn, Vec<xb_nbt.NbtCompound>), str> needs { std.sys.Fs } {
+    let gc = match s9_builtin_chunk(mut srv, dcode, pos, seed) {
+        .Ok(g) => move g,
+        .Err(reason) => { return .Err(move reason) },
     }
-    let gen = match move stored {
-        .Some(g) => move g,
-        .None => {
-            let .Some(reg) = srv.block_registry else {
-                return .Err("block registry missing for dimension generator")
-            }
-            let blocks = xb_worldgen.WorldgenBlocks.from_registry(reg)
-            let kind: xb_worldgen.DimensionKind = if dcode == 1u8 { .Nether } else { .TheEnd }
-            xb_worldgen.WorldGenerator.new(seed, kind, move blocks)
-        },
-    }
-    let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
-    let bes = ap_export_chest_markers(mut srv, pos, seed, gc.chest_markers.view_of())
+    let bes = ap_generated_tags(srv, seed, mut gc.chunk, gc.chest_markers.view_of())
     let col = move gc.chunk
     use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
-    if dcode == 1u8 {
-        srv.stage10.nether_gen = .Some(move gen)
-    } else {
-        srv.stage10.end_gen = .Some(move gen)
-    }
     .Ok((move col, move bes))
 }
 
@@ -484,7 +458,7 @@ priv fn ap_generate_single_chunk(
         }
         live_record_origin_spawn_y(mut srv.stage9, pos, gc.surface_y)
         s9_trim_generated_block_palettes(mut gc.chunk)
-        let bes = ap_export_chest_markers(mut srv, pos, srv.stage9.seed, gc.chest_markers.view_of())
+        let bes = ap_generated_tags(srv, srv.stage9.seed, mut gc.chunk, gc.chest_markers.view_of())
         let col = move gc.chunk
         s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
         col.dirty = false
@@ -519,7 +493,7 @@ priv fn ap_generate_single_chunk(
         },
     }
     let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
-    let bes = ap_export_chest_markers(mut srv, pos, target.seed, gc.chest_markers.view_of())
+    let bes = ap_generated_tags(srv, target.seed, mut gc.chunk, gc.chest_markers.view_of())
     let col = move gc.chunk
     use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
     col.dirty = false
@@ -590,6 +564,33 @@ priv fn ap_encode_lit_chunk(
     root
 }
 
+// Save entity rows first. A failed terrain commit can be retried without
+// replacing a pre-existing, or already committed, entity chunk.
+priv fn ap_store_fresh_entities(
+    srv: ServerState, target: PregenTarget,
+    move generated: Vec<(xb_math.ChunkPos, Vec<xb_nbt.NbtCompound>)>, ts: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if generated.is_empty() { return .Ok(0u64) }
+    let .Some(store) = srv.anvil else { return .Err("missing world storage") }
+    let .Some(dd) = ms_dim_dirs(srv, store.root_dir, target.dcode) else { return .Err("unknown world storage") }
+    let pending: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = []
+    for pair in move generated {
+        let (pos, rows) = move pair
+        let prior = xb_anvil.read_region_chunk_nbt(dd.entities_dir, pos) catch {
+            err => { return .Err("read entity region: ${std.text.show(err)}") },
+        }
+        if prior.is_some() { continue }
+        let entities = xb_nbt.NbtList.new()
+        for row in move rows { entities.push(.Compound(move row)) }
+        let root = xb_nbt.NbtCompound.new()
+        root.put_int("DataVersion", PB_DATA_VERSION)
+        root.put_int_array("Position", [pos.x, pos.z])
+        root.put_list("Entities", move entities)
+        pending.push((pos, move root))
+    }
+    pb_write_region_nbt_batch(dd.entities_dir, pending, ts)
+}
+
 priv fn ap_requeue_failed_chunk(mut task: PregenTask, pos: xb_math.ChunkPos) -> bool {
     let key = pos.pack_long()
     let attempts = task.retry_counts.lookup(key) ?? 0u8
@@ -625,6 +626,7 @@ pub fn ap_advance_task(
     }
 
     let pending_writes: Vec<(xb_math.ChunkPos, xb_nbt.NbtCompound)> = Vec.new()
+    let generated_rows: Vec<(xb_math.ChunkPos, Vec<xb_nbt.NbtCompound>)> = []
     let pending_positions: Vec<xb_math.ChunkPos> = Vec.new()
     let batch_world_opt: Option<xb_world_core.WorldMap> = .None
     let batch_light_opt: Option<xb_light.LightEngine> = .None
@@ -681,6 +683,9 @@ pub fn ap_advance_task(
                 task.exhausted = false
             },
             .Ok((col, bes)) => {
+                if !col.pregen_entities.is_empty() {
+                    generated_rows.push((pos, std.mem.replace(mut col.pregen_entities, [])))
+                }
                 let bworld = match std.mem.replace(mut batch_world_opt, .None) {
                     .Some(w) => move w,
                     .None => xb_world_core.WorldMap.new(),
@@ -707,7 +712,11 @@ pub fn ap_advance_task(
 
     if !pending_writes.is_empty() {
         let ts: u32 = if srv.tick > 0u64 { srv.tick.to_u32() } else { 1u32 }
-        match pb_write_region_nbt_batch(target.region_dir, pending_writes, ts) {
+        let persist: Result<u64, str> = match ap_store_fresh_entities(srv, target, move generated_rows, ts) {
+            .Err(e) => .Err(e),
+            .Ok(_) => pb_write_region_nbt_batch(target.region_dir, pending_writes, ts),
+        }
+        match persist {
             .Ok(_) => {
                 for i in 0..pending_positions.len() {
                     let wp = pending_positions[i]

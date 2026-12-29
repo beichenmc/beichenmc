@@ -1,0 +1,912 @@
+/// Focused regression tests for file-backed Jigsaw/template overlays across
+/// primary `GenPool` workers (`s9_run_vanilla_worker`, both shared-cache and `.None`
+/// branches) and `live_vanilla_generate_batch` (contiguous rect and sparse paths),
+/// verifying exact parity with sync `live_generate_vanilla_chunk_fs` /
+/// `live_generate_boot_vanilla_fs` and zero duplicate overlay.
+namespace xb_server
+
+priv fn lwt_make_cfg(seed: i64, dim: xb_worldgen.DimensionKind) -> ServerConfig {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = seed
+    cfg.dimension = dim
+    cfg.view_distance = 1u8
+    cfg.vanilla_data_dir = .Some("vanilla-data")
+    cfg.world_dir = .None
+    cfg
+}
+
+priv fn lwt_setup_server(seed: i64, dim: xb_worldgen.DimensionKind) -> Option<ServerState> needs { std.sys.Fs } {
+    let reg_res: Result<xb_data.BlockRegistry, str> = try {
+        .Ok(xb_data.BlockRegistry.load("vanilla-data")?)
+    } catch {
+        _ => .Err("failed to load BlockRegistry"),
+    }
+    let .Ok(reg) = move reg_res else {
+        return .None
+    }
+    let srv = ServerState.minimal(lwt_make_cfg(seed, dim))
+    srv.block_registry = .Some(move reg)
+    srv.light = s9_seed_light_engine(srv)
+    s9_load_vanilla_generator(mut srv)
+    if srv.stage9.vanilla_gen.is_none() {
+        return .None
+    }
+    .Some(move srv)
+}
+
+priv fn lwt_clone_vgen(srv: ServerState) -> Option<xb_worldgen.VanillaWorldGenerator> {
+    match srv.stage9.vanilla_gen {
+        .Some(vg) => .Some(vg.clone()),
+        .None => .None,
+    }
+}
+
+priv fn lwt_push_unique_pos(mut out: Vec<xb_math.ChunkPos>, mut seen: Set<i64>, pos: xb_math.ChunkPos) {
+    if seen.insert(pos.pack_long()) {
+        out.push(pos)
+    }
+}
+
+priv fn lwt_chunks_blocks_differ(a: xb_world_core.ChunkColumn, b: xb_world_core.ChunkColumn) -> bool {
+    if a.min_y != b.min_y || a.sections.len() != b.sections.len() {
+        return true
+    }
+    let nsec = a.sections.len()
+    for si in 0u64..nsec {
+        let sa = a.sections[si]
+        let sb = b.sections[si]
+        for ly in 0u64..16u64 {
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    if sa.get_block(lx, ly, lz) != sb.get_block(lx, ly, lz) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lwt_assert_blocks_and_biomes_eq(a: xb_world_core.ChunkColumn, b: xb_world_core.ChunkColumn) {
+    assert a.min_y == b.min_y
+    assert a.sections.len() == b.sections.len()
+    let nsec = a.sections.len()
+    for si in 0u64..nsec {
+        let sa = a.sections[si]
+        let sb = b.sections[si]
+        for ly in 0u64..16u64 {
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    assert sa.get_block(lx, ly, lz) == sb.get_block(lx, ly, lz)
+                }
+            }
+        }
+        for qy in 0u64..4u64 {
+            for qz in 0u64..4u64 {
+                for qx in 0u64..4u64 {
+                    assert sa.get_biome(qx, qy, qz) == sb.get_biome(qx, qy, qz)
+                }
+            }
+        }
+    }
+}
+
+priv fn lwt_assert_heightmaps_eq(a: xb_world_core.ChunkColumn, b: xb_world_core.ChunkColumn) {
+    for z in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            assert a.world_surface.get_offset(x, z) == b.world_surface.get_offset(x, z)
+            assert a.ocean_floor.get_offset(x, z) == b.ocean_floor.get_offset(x, z)
+            assert a.motion_blocking.get_offset(x, z) == b.motion_blocking.get_offset(x, z)
+            assert a.motion_blocking_no_leaves.get_offset(x, z) == b.motion_blocking_no_leaves.get_offset(x, z)
+        }
+    }
+}
+
+priv fn lwt_assert_nbt_entities_eq(a: xb_world_core.ChunkColumn, b: xb_world_core.ChunkColumn) {
+    assert a.generated_entities.len() == b.generated_entities.len()
+    for i in 0u64..a.generated_entities.len() {
+        assert a.generated_entities[i].pos == b.generated_entities[i].pos
+        let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.generated_entities[i].tag)))
+        let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.generated_entities[i].tag)))
+        assert sa == sb
+    }
+    assert a.pregen_entities.len() == b.pregen_entities.len()
+    for i in 0u64..a.pregen_entities.len() {
+        let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.pregen_entities[i])))
+        let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.pregen_entities[i])))
+        assert sa == sb
+    }
+    assert a.block_ticks.len() == b.block_ticks.len()
+    for i in 0u64..a.block_ticks.len() {
+        assert a.block_ticks[i] == b.block_ticks[i]
+    }
+    assert a.fluid_ticks.len() == b.fluid_ticks.len()
+    for i in 0u64..a.fluid_ticks.len() {
+        assert a.fluid_ticks[i] == b.fluid_ticks[i]
+    }
+}
+
+priv fn lwt_assert_structures_and_chests_eq(
+    a: xb_worldgen.GeneratedChunk,
+    b: xb_worldgen.GeneratedChunk,
+) {
+    assert a.structures.len() == b.structures.len()
+    for i in 0u64..a.structures.len() {
+        assert a.structures[i] == b.structures[i]
+        for j in (i + 1u64)..a.structures.len() {
+            assert a.structures[i] != a.structures[j]
+        }
+    }
+    assert a.chest_markers.len() == b.chest_markers.len()
+    for i in 0u64..a.chest_markers.len() {
+        assert a.chest_markers[i] == b.chest_markers[i]
+        for j in (i + 1u64)..a.chest_markers.len() {
+            assert a.chest_markers[i].pos != a.chest_markers[j].pos
+        }
+    }
+}
+
+priv fn lwt_assert_prep_fields_eq(got: S9PreparedChunk, want: S9PreparedChunk) {
+    assert got.pos == want.pos
+    assert got.biomes_remapped
+    assert want.biomes_remapped
+    assert got.meta == want.meta
+    assert got.gc.primary_biome == want.gc.primary_biome
+    assert got.gc.fingerprint == want.gc.fingerprint
+    assert xb_worldgen.fingerprint_chunk(got.gc.chunk) == xb_worldgen.fingerprint_chunk(want.gc.chunk)
+    for i in 0u64..256u64 {
+        assert got.gc.surface_y[i] == want.gc.surface_y[i]
+    }
+    lwt_assert_blocks_and_biomes_eq(got.gc.chunk, want.gc.chunk)
+    lwt_assert_heightmaps_eq(got.gc.chunk, want.gc.chunk)
+    lwt_assert_structures_and_chests_eq(got.gc, want.gc)
+    lwt_assert_nbt_entities_eq(got.gc.chunk, want.gc.chunk)
+}
+
+priv fn lwt_assert_prep_eq_with_light(
+    srv: ServerState,
+    move got: S9PreparedChunk,
+    move want: S9PreparedChunk,
+) {
+    lwt_assert_prep_fields_eq(got, want)
+    let pos = got.pos
+    let got_gc = move got.gc
+    let got_seed = move got.light_seed
+    let want_gc = move want.gc
+    let want_seed = move want.light_seed
+    let got_col = move got_gc.chunk
+    let want_col = move want_gc.chunk
+    let min_y = got_col.min_y
+    let nsec = got_col.sections.len()
+    let w_got = xb_world_core.WorldMap.new()
+    let w_want = xb_world_core.WorldMap.new()
+    w_got.insert_chunk(move got_col)
+    w_want.insert_chunk(move want_col)
+    let l_got = s9_seed_light_engine(srv)
+    let l_want = s9_seed_light_engine(srv)
+    l_got.commit_seed(w_got, pos, move got_seed)
+    l_want.commit_seed(w_want, pos, move want_seed)
+    for si in 0u64..nsec {
+        for ly in 0u64..16u64 {
+            let wy = min_y + (si * 16u64 + ly).to_i32()
+            for lz in 0u64..16u64 {
+                let wz = (pos.z << 4) + lz.to_i32()
+                for lx in 0u64..16u64 {
+                    let bp = xb_math.BlockPos.new((pos.x << 4) + lx.to_i32(), wy, wz)
+                    assert l_got.sky_light_at(bp) == l_want.sky_light_at(bp)
+                    assert l_got.block_light_at(bp) == l_want.block_light_at(bp)
+                }
+            }
+        }
+    }
+}
+
+priv fn lwt_make_sync_ref_prep(
+    srv: ServerState,
+    mut vgen_ref: xb_worldgen.VanillaWorldGenerator,
+    mut cache_ref: xb_worldgen.LiveTerrainCache,
+    mut scratch_ref: xb_worldgen.VanillaChunkScratch,
+    pos: xb_math.ChunkPos,
+) -> S9PreparedChunk needs { std.sys.Fs } {
+    let gc = live_generate_vanilla_chunk_fs(mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+    let light_ref = s9_seed_light_engine(srv)
+    s9_prepare_generated_item_ex(move gc, light_ref, pos, srv.gen_biome_ids.view_of(), true)
+}
+
+priv fn lwt_find_diff_pair_in_start(
+    mut vgen_ref: xb_worldgen.VanillaWorldGenerator,
+    mut cache_ref: xb_worldgen.LiveTerrainCache,
+    mut scratch_ref: xb_worldgen.VanillaChunkScratch,
+    vgen_base: xb_worldgen.VanillaWorldGenerator,
+    mut cache_base: xb_worldgen.LiveTerrainCache,
+    mut scratch_base: xb_worldgen.VanillaChunkScratch,
+    st: xb_worldgen.StructureStart264,
+) -> Option<(xb_math.ChunkPos, xb_math.ChunkPos)> needs { std.sys.Fs } {
+    let cands: Vec<xb_math.ChunkPos> = Vec.new()
+    let seen: Set<i64> = Set.new()
+    for pi in 0u64..st.pieces.len() {
+        let p = st.pieces[pi]
+        if !(p.kind is .PoolElement) || (p.template_id.len() == 0u64 && p.extra_templates.len() == 0u64) {
+            continue
+        }
+        let cx0 = p.bbox.min_x >> 4
+        let cx1 = p.bbox.max_x >> 4
+        let cz0 = p.bbox.min_z >> 4
+        let cz1 = p.bbox.max_z >> 4
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                lwt_push_unique_pos(mut cands, mut seen, xb_math.ChunkPos.new(cx, cz))
+                if cands.len() >= 16u64 {
+                    break
+                }
+            }
+            if cands.len() >= 16u64 {
+                break
+            }
+        }
+        if cands.len() >= 16u64 {
+            break
+        }
+    }
+    if cands.len() < 2u64 {
+        return .None
+    }
+    let first: Option<xb_math.ChunkPos> = .None
+    for i in 0u64..cands.len() {
+        let pos = cands[i]
+        let g_ref = live_generate_vanilla_chunk_fs(mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+        let g_base = xb_worldgen.live_generate_chunk_vanilla_cached(
+            vgen_base.data,
+            vgen_base.seed,
+            vgen_base.dim,
+            vgen_base.config,
+            mut scratch_base,
+            mut cache_base,
+            pos.x,
+            pos.z,
+        )
+        if lwt_chunks_blocks_differ(g_ref.chunk, g_base.chunk) {
+            match first {
+                .None => {
+                    first = .Some(pos)
+                },
+                .Some(p0) => {
+                    if pos != p0 {
+                        return .Some((p0, pos))
+                    }
+                },
+            }
+        }
+    }
+    .None
+}
+
+priv fn lwt_find_nether_bastion_pair(
+    mut vgen_ref: xb_worldgen.VanillaWorldGenerator,
+    mut cache_ref: xb_worldgen.LiveTerrainCache,
+    mut scratch_ref: xb_worldgen.VanillaChunkScratch,
+    vgen_base: xb_worldgen.VanillaWorldGenerator,
+    mut cache_base: xb_worldgen.LiveTerrainCache,
+    mut scratch_base: xb_worldgen.VanillaChunkScratch,
+    probes: [xb_math.ChunkPos],
+) -> Option<(xb_math.ChunkPos, xb_math.ChunkPos)> needs { std.sys.Fs } {
+    let eff_seed = vgen_ref.config.effective_seed(vgen_ref.seed)
+    let prelim = xb_worldgen_noise.DfEvalCache264.new(512)
+    let bcache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let checked: Set<i64> = Set.new()
+    // First probe the exact bastion candidate coordinates directly.
+    for i in 0u64..probes.len() {
+        let p = probes[i]
+        if !checked.insert(p.pack_long()) {
+            continue
+        }
+        prelim.reset_graph()
+        bcache.reset_graph()
+        let starts = xb_worldgen.live_generate_full_structure_starts(
+            mut vgen_ref.data.structure_pack,
+            vgen_ref.data.structure_state,
+            vgen_ref.data.resolver,
+            vgen_ref.data.rs,
+            mut vgen_ref.data.biome_source,
+            mut prelim,
+            mut bcache,
+            eff_seed,
+            .Nether,
+            p.x,
+            p.z,
+        )
+        for st in move starts {
+            if st.structure_id.contains("bastion") && lw_start_has_pool_piece(st) {
+                let pair = lwt_find_diff_pair_in_start(
+                    mut vgen_ref,
+                    mut cache_ref,
+                    mut scratch_ref,
+                    vgen_base,
+                    mut cache_base,
+                    mut scratch_base,
+                    st,
+                )
+                if pair.is_some() {
+                    return pair
+                }
+            }
+        }
+    }
+    // Widen to +-8 around the probes in case a probe chunk is a neighbor rather than origin.
+    for i in 0u64..probes.len() {
+        let p = probes[i]
+        let hits = lw_collect_jigsaw_hit_coords(
+            vgen_ref.data.structure_state,
+            .Nether,
+            p.x - 8,
+            p.z - 8,
+            p.x + 8,
+            p.z + 8,
+        )
+        for hi in 0u64..hits.len() {
+            let (hcx, hcz) = hits[hi]
+            let hkey = xb_math.ChunkPos.new(hcx, hcz).pack_long()
+            if !checked.insert(hkey) {
+                continue
+            }
+            prelim.reset_graph()
+            bcache.reset_graph()
+            let starts = xb_worldgen.live_generate_full_structure_starts(
+                mut vgen_ref.data.structure_pack,
+                vgen_ref.data.structure_state,
+                vgen_ref.data.resolver,
+                vgen_ref.data.rs,
+                mut vgen_ref.data.biome_source,
+                mut prelim,
+                mut bcache,
+                eff_seed,
+                .Nether,
+                hcx,
+                hcz,
+            )
+            for st in move starts {
+                if st.structure_id.contains("bastion") && lw_start_has_pool_piece(st) {
+                    let pair = lwt_find_diff_pair_in_start(
+                        mut vgen_ref,
+                        mut cache_ref,
+                        mut scratch_ref,
+                        vgen_base,
+                        mut cache_base,
+                        mut scratch_base,
+                        st,
+                    )
+                    if pair.is_some() {
+                        return pair
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lwt_run_genpool_positions(
+    srv: ServerState,
+    positions: [xb_math.ChunkPos],
+) -> Map<i64, S9PreparedChunk> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Map<i64, S9PreparedChunk> = Map.new()
+    let gen_pool = GenPool.new(srv)
+    scope {
+        let t_gen = fork { gen_pool.run() }
+        for i in 0u64..positions.len() {
+            let sent = match gen_pool.jobs.try_send(.Overworld { incarnation: 1u64, pos: positions[i] }) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            assert sent
+        }
+        for _ in 0u64..positions.len() {
+            let res = gen_pool.results.recv() ?? {
+                assert false
+                break
+            }
+            match move res {
+                .Overworld { incarnation, prep } => {
+                    assert incarnation == 1u64
+                    let pkey = prep.pos.pack_long()
+                    out.insert(pkey, move prep)
+                },
+                _ => {
+                    assert false
+                },
+            }
+        }
+        gen_pool.close()
+        std.tasks.Task.join_ok(move t_gen)
+    }
+    GenPool.release(move gen_pool)
+    out
+}
+
+priv fn lwt_recv_opt(ch: std.sync.Channel<GenPoolResult>) -> Option<GenPoolResult> {
+    try {
+        .Some(ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None,
+    }
+}
+
+priv fn lwt_verify_live_install(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    move prep: S9PreparedChunk,
+) {
+    let expected_meta = prep.meta
+    let expected_chunk_fp = xb_worldgen.fingerprint_chunk(prep.gc.chunk)
+    let chest_positions: Vec<xb_math.BlockPos> = Vec.with_capacity(prep.gc.chest_markers.len())
+    for i in 0u64..prep.gc.chest_markers.len() {
+        chest_positions.push(prep.gc.chest_markers[i].pos)
+    }
+    assert s9_apply_prepared_chunk(mut srv, pos, move prep)
+    s9_init_light(mut srv, pos)
+    assert srv.world.contains_chunk(pos)
+    assert srv.stage9.prepared_light.is_empty()
+    match srv.stage9.chunk_meta.lookup(pos.pack_long()) {
+        .Some(meta) => {
+            assert meta == expected_meta
+        },
+        .None => {
+            assert false
+        },
+    }
+    match srv.world.get_chunk_view(pos) {
+        .Some(live) => {
+            assert xb_worldgen.fingerprint_chunk(live) == expected_chunk_fp
+        },
+        .None => {
+            assert false
+        },
+    }
+    for i in 0u64..chest_positions.len() {
+        assert srv.stage6.block_entities.get_view(chest_positions[i]).is_some()
+    }
+    assert srv.light.get_chunk_light(pos).is_some()
+}
+
+test "lw_cache_insert_starts bounds entries in FIFO order" {
+    let state = LiveJigsawWorkerState.new()
+    state.starts_capacity = 3u64
+    for k in 0i64..5i64 {
+        let empty: Vec<xb_worldgen.StructureStart264> = []
+        lw_cache_insert_starts(mut state, k, move empty)
+    }
+    assert state.starts_cache.len() == 3u64
+    assert state.starts_order.len() == 3u64
+    assert !state.starts_cache.contains(0i64)
+    assert !state.starts_cache.contains(1i64)
+    assert state.starts_cache.contains(2i64)
+    assert state.starts_cache.contains(3i64)
+    assert state.starts_cache.contains(4i64)
+    let dup: Vec<xb_worldgen.StructureStart264> = []
+    lw_cache_insert_starts(mut state, 3i64, move dup)
+    assert state.starts_cache.len() == 3u64
+    assert state.starts_order.len() == 3u64
+    assert state.starts_cache.contains(2i64)
+}
+
+@tag("vanilla")
+test "genpool primary worker matches sync vanilla jigsaw overlay across nether bastion and cross-chunk pieces" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = lwt_setup_server(332303982i64, .Nether) else {
+            assert false
+            return
+        }
+        let .Some(vgen_ref) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let vgen_base = vgen_ref.clone()
+        let cache_ref = xb_worldgen.LiveTerrainCache.default()
+        let scratch_ref = xb_worldgen.VanillaChunkScratch.new(vgen_ref.data)
+        let cache_base = xb_worldgen.LiveTerrainCache.default()
+        let scratch_base = xb_worldgen.VanillaChunkScratch.new(vgen_base.data)
+
+        let probes: [xb_math.ChunkPos; 3] = [
+            xb_math.ChunkPos.new(-13, 15),
+            xb_math.ChunkPos.new(7, 22),
+            xb_math.ChunkPos.new(30, -25),
+        ]
+        let .Some((pos_a, pos_b)) = lwt_find_nether_bastion_pair(
+            mut vgen_ref,
+            mut cache_ref,
+            mut scratch_ref,
+            vgen_base,
+            mut cache_base,
+            mut scratch_base,
+            probes[0..3],
+        ) else {
+            assert false
+            return
+        }
+        assert pos_a != pos_b
+
+        let targets: Vec<xb_math.ChunkPos> = Vec.new()
+        let seen: Set<i64> = Set.new()
+        for i in 0u64..3u64 {
+            lwt_push_unique_pos(mut targets, mut seen, probes[i])
+        }
+        lwt_push_unique_pos(mut targets, mut seen, pos_a)
+        lwt_push_unique_pos(mut targets, mut seen, pos_b)
+
+        // Exercise shared-cache GenPool path for all probe + bastion cross-chunk targets.
+        let gen_pool = GenPool.new(srv)
+        let got_first: Map<i64, S9PreparedChunk> = Map.new()
+        let got_repeat: Option<S9PreparedChunk> = .None
+        scope {
+            let t_gen = fork { gen_pool.run() }
+            for i in 0u64..targets.len() {
+                let sent = match gen_pool.jobs.try_send(.Overworld { incarnation: 1u64, pos: targets[i] }) {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                assert sent
+            }
+            for _ in 0u64..targets.len() {
+                let res = gen_pool.results.recv() ?? {
+                    assert false
+                    break
+                }
+                match move res {
+                    .Overworld { incarnation, prep } => {
+                        assert incarnation == 1u64
+                        got_first.insert(prep.pos.pack_long(), move prep)
+                    },
+                    _ => {
+                        assert false
+                    },
+                }
+            }
+            // Repeat request on an already-overlaid chunk checks warm-cache idempotency.
+            let sent_rep = match gen_pool.jobs.try_send(.Overworld { incarnation: 1u64, pos: pos_a }) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            assert sent_rep
+            match lwt_recv_opt(gen_pool.results) {
+                .Some(rep_res) => match move rep_res {
+                    .Overworld { incarnation, prep } => {
+                        assert incarnation == 1u64
+                        assert prep.pos == pos_a
+                        got_repeat = .Some(move prep)
+                    },
+                    _ => {
+                        assert false
+                    },
+                },
+                .None => {
+                    assert false
+                },
+            }
+            gen_pool.close()
+            std.tasks.Task.join_ok(move t_gen)
+        }
+        GenPool.release(move gen_pool)
+
+        // Compare every target against sync live_generate_vanilla_chunk_fs prepared output
+        // and confirm strict block diff vs un-overlaid baseline on both pos_a and pos_b.
+        for i in 0u64..targets.len() {
+            let pos = targets[i]
+            let .Some(got) = got_first.remove(pos.pack_long()) else {
+                assert false
+                return
+            }
+            let want = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+            if pos == pos_a || pos == pos_b {
+                let base_gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+                    vgen_base.data,
+                    vgen_base.seed,
+                    vgen_base.dim,
+                    vgen_base.config,
+                    mut scratch_base,
+                    mut cache_base,
+                    pos.x,
+                    pos.z,
+                )
+                assert lwt_chunks_blocks_differ(got.gc.chunk, base_gc.chunk)
+                assert lwt_chunks_blocks_differ(want.gc.chunk, base_gc.chunk)
+            }
+            lwt_assert_prep_eq_with_light(srv, move got, move want)
+        }
+
+        // Verify direct s9_run_vanilla_worker with lc_opt = .None and repeat same-fiber warm state.
+        let .Some(vgen_none) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let vg_arc = std.sync.Shared.new(move vgen_none)
+        let none_lc: Option<std.sync.Shared<std.sync.Mutex<xb_worldgen.LiveTerrainCache>>> = .None
+        let jobs_none: std.sync.Channel<GenPoolJob> = std.sync.Channel.new(4u64)
+        let results_none: std.sync.Channel<GenPoolResult> = std.sync.Channel.new(4u64)
+        let light_none = s9_seed_light_engine(srv)
+        let dim_cfg = DimWorkerConfig.from_server(srv)
+        let biome_ids = srv.gen_biome_ids.view_of()
+        let none_res_1: Option<S9PreparedChunk> = .None
+        let none_res_2: Option<S9PreparedChunk> = .None
+        for _ in 0u64..2u64 {
+            let sent_n = match jobs_none.try_send(.Overworld { incarnation: 1u64, pos: pos_a }) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            assert sent_n
+        }
+        std.sync.Channel.close(jobs_none)
+        s9_run_vanilla_worker(jobs_none, results_none, vg_arc, none_lc, light_none, biome_ids, dim_cfg)
+        match lwt_recv_opt(results_none) {
+            .Some(r1) => match move r1 {
+                .Overworld { incarnation, prep } => {
+                    assert incarnation == 1u64
+                    none_res_1 = .Some(move prep)
+                },
+                _ => {
+                    assert false
+                },
+            },
+            .None => {
+                assert false
+            },
+        }
+        match lwt_recv_opt(results_none) {
+            .Some(r2) => match move r2 {
+                .Overworld { incarnation, prep } => {
+                    assert incarnation == 1u64
+                    none_res_2 = .Some(move prep)
+                },
+                _ => {
+                    assert false
+                },
+            },
+            .None => {
+                assert false
+            },
+        }
+        std.sync.Channel.close(results_none)
+        match move none_lc {
+            .Some(m) => std.sync.Shared.release_mutex(move m),
+            .None => (),
+        }
+        std.sync.Shared.release(move vg_arc)
+        std.sync.Channel.release(move jobs_none)
+        std.sync.Channel.release(move results_none)
+
+        let .Some(nr1) = move none_res_1 else { assert false; return }
+        let .Some(nr2) = move none_res_2 else { assert false; return }
+        let want_a1 = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos_a)
+        let want_a2 = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos_a)
+        lwt_assert_prep_eq_with_light(srv, move nr1, move want_a1)
+        lwt_assert_prep_eq_with_light(srv, move nr2, move want_a2)
+
+        // Check GenPool repeat response matches sync reference and installs cleanly into srv.
+        let .Some(rep_prep) = move got_repeat else { assert false; return }
+        let want_rep = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos_a)
+        lwt_assert_prep_fields_eq(rep_prep, want_rep)
+        lwt_verify_live_install(mut srv, pos_a, move rep_prep)
+    }
+}
+
+@tag("vanilla")
+test "genpool primary worker overlays overworld village starts and cross-chunk pieces" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = lwt_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let .Some(vgen_ref) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let vgen_base = vgen_ref.clone()
+        let cache_ref = xb_worldgen.LiveTerrainCache.default()
+        let scratch_ref = xb_worldgen.VanillaChunkScratch.new(vgen_ref.data)
+        let cache_base = xb_worldgen.LiveTerrainCache.default()
+        let scratch_base = xb_worldgen.VanillaChunkScratch.new(vgen_base.data)
+
+        // At seed 424242 the town centre of the (-31,36) plains village
+        // spans x=-505..-496 and z=567..576. Check both sides of that seam
+        // instead of generating pairs across the entire surrounding region.
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+        let prelim = xb_worldgen_noise.DfEvalCache264.new(512)
+        let bcache = xb_worldgen_noise.DfEvalCache264.new(512)
+        let starts = xb_worldgen.live_generate_full_structure_starts(
+            mut vgen_ref.data.structure_pack, vgen_ref.data.structure_state,
+            vgen_ref.data.resolver, vgen_ref.data.rs, mut vgen_ref.data.biome_source,
+            mut prelim, mut bcache, vgen_ref.config.effective_seed(vgen_ref.seed),
+            .Overworld, -31, 36,
+        )
+        let village = false
+        for st in move starts {
+            if st.structure_id.starts_with("minecraft:village")
+                && lw_start_overlaps_chunk_pool_piece(st, -512, 560, -497, 575)
+                && lw_start_overlaps_chunk_pool_piece(st, -512, 576, -497, 591) {
+                village = true
+                break
+            }
+        }
+        assert village
+
+        let targets: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
+        let got_map = lwt_run_genpool_positions(srv, targets[0..2])
+        for i in 0u64..2u64 {
+            let pos = targets[i]
+            let .Some(got) = got_map.remove(pos.pack_long()) else {
+                assert false
+                return
+            }
+            let want = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+            let base_gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+                vgen_base.data,
+                vgen_base.seed,
+                vgen_base.dim,
+                vgen_base.config,
+                mut scratch_base,
+                mut cache_base,
+                pos.x,
+                pos.z,
+            )
+            assert lwt_chunks_blocks_differ(got.gc.chunk, base_gc.chunk)
+            assert lwt_chunks_blocks_differ(want.gc.chunk, base_gc.chunk)
+            lwt_assert_prep_eq_with_light(srv, move got, move want)
+        }
+
+        // Repeat warm-cache fetch and live install (blocks, meta, chests, light).
+        let rep_map = lwt_run_genpool_positions(srv, targets[0..1])
+        let .Some(rep_prep) = rep_map.remove(pos_a.pack_long()) else {
+            assert false
+            return
+        }
+        let want_rep = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos_a)
+        lwt_assert_prep_fields_eq(rep_prep, want_rep)
+        lwt_verify_live_install(mut srv, pos_a, move rep_prep)
+    }
+}
+
+@tag("vanilla")
+test "live_vanilla_generate_batch matches jigsaw overlay on sparse and contiguous batches" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = lwt_setup_server(332303982i64, .Nether) else {
+            assert false
+            return
+        }
+        let .Some(vgen_ref) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let vgen_base = vgen_ref.clone()
+        let cache_ref = xb_worldgen.LiveTerrainCache.default()
+        let scratch_ref = xb_worldgen.VanillaChunkScratch.new(vgen_ref.data)
+        let cache_base = xb_worldgen.LiveTerrainCache.default()
+        let scratch_base = xb_worldgen.VanillaChunkScratch.new(vgen_base.data)
+
+        let probes: [xb_math.ChunkPos; 3] = [
+            xb_math.ChunkPos.new(-13, 15),
+            xb_math.ChunkPos.new(7, 22),
+            xb_math.ChunkPos.new(30, -25),
+        ]
+        let .Some((pos_a, pos_b)) = lwt_find_nether_bastion_pair(
+            mut vgen_ref,
+            mut cache_ref,
+            mut scratch_ref,
+            vgen_base,
+            mut cache_base,
+            mut scratch_base,
+            probes[0..3],
+        ) else {
+            assert false
+            return
+        }
+        let far_pos = xb_math.ChunkPos.new(pos_a.x + 12, pos_a.z + 12)
+        let sparse: [xb_math.ChunkPos; 3] = [pos_a, pos_b, far_pos]
+        assert live_detect_contiguous_rect(sparse[0..3]).is_none()
+        let adj_pos = xb_math.ChunkPos.new(pos_a.x + 1, pos_a.z)
+        let rect_pos: [xb_math.ChunkPos; 2] = [pos_a, adj_pos]
+        let .Some(rect) = live_detect_contiguous_rect(rect_pos[0..2]) else {
+            assert false
+            return
+        }
+
+        let .Some(vgen_batch_src) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let vgen_arc = std.sync.Shared.new(move vgen_batch_src)
+        let light_batch = s9_seed_light_engine(srv)
+        let biome_ids = srv.gen_biome_ids.view_of()
+
+        // 1. Sparse single-worker branch (max_workers = 1).
+        let got_seq = live_vanilla_generate_batch(vgen_arc, light_batch, biome_ids, sparse[0..3], 1u64)
+        assert got_seq.len() == 3u64
+        for item in move got_seq {
+            let pos = item.pos
+            let want = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+            if pos == pos_a || pos == pos_b {
+                let base_gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+                    vgen_base.data,
+                    vgen_base.seed,
+                    vgen_base.dim,
+                    vgen_base.config,
+                    mut scratch_base,
+                    mut cache_base,
+                    pos.x,
+                    pos.z,
+                )
+                assert lwt_chunks_blocks_differ(item.gc.chunk, base_gc.chunk)
+            }
+            lwt_assert_prep_eq_with_light(srv, move item, move want)
+        }
+
+        // 2. Sparse parallel branch (max_workers = 2).
+        let got_par = live_vanilla_generate_batch(vgen_arc, light_batch, biome_ids, sparse[0..3], 2u64)
+        assert got_par.len() == 3u64
+        for item in move got_par {
+            let pos = item.pos
+            let want = lwt_make_sync_ref_prep(srv, mut vgen_ref, mut cache_ref, mut scratch_ref, pos)
+            if pos == pos_a || pos == pos_b {
+                let base_gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+                    vgen_base.data,
+                    vgen_base.seed,
+                    vgen_base.dim,
+                    vgen_base.config,
+                    mut scratch_base,
+                    mut cache_base,
+                    pos.x,
+                    pos.z,
+                )
+                assert lwt_chunks_blocks_differ(item.gc.chunk, base_gc.chunk)
+            }
+            lwt_assert_prep_eq_with_light(srv, move item, move want)
+        }
+
+        // 3. Contiguous 1x2 rect branch (delegates to live_generate_boot_vanilla_fs).
+        let got_rect = live_vanilla_generate_batch(vgen_arc, light_batch, biome_ids, rect_pos[0..2], 2u64)
+        std.sync.Shared.release(move vgen_arc)
+
+        let .Some(vgen_boot) = lwt_clone_vgen(srv) else {
+            assert false
+            return
+        }
+        let want_rect = live_generate_boot_vanilla_fs(
+            mut vgen_boot,
+            rect,
+            rect_pos[0..2],
+            light_batch,
+            biome_ids,
+            2u64,
+        )
+        assert got_rect.len() == 2u64
+        assert want_rect.len() == 2u64
+        let want_slots: Vec<Option<S9PreparedChunk>> = Vec.with_capacity(want_rect.len())
+        for w_item in move want_rect {
+            want_slots.push(.Some(move w_item))
+        }
+        let idx: u64 = 0u64
+        for g_item in move got_rect {
+            let s = want_slots.items.slice_mut(idx, idx + 1u64)
+            let .Some(w_item) = std.mem.replace(mut s[0], .None) else {
+                assert false
+                return
+            }
+            if g_item.pos == pos_a {
+                let base_gc = xb_worldgen.live_generate_chunk_vanilla_cached(
+                    vgen_base.data,
+                    vgen_base.seed,
+                    vgen_base.dim,
+                    vgen_base.config,
+                    mut scratch_base,
+                    mut cache_base,
+                    pos_a.x,
+                    pos_a.z,
+                )
+                assert lwt_chunks_blocks_differ(g_item.gc.chunk, base_gc.chunk)
+            }
+            lwt_assert_prep_eq_with_light(srv, move g_item, move w_item)
+            idx += 1u64
+        }
+    }
+}

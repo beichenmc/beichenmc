@@ -309,6 +309,81 @@ priv fn wet_setup_plugin_server() -> (bool, ServerState) needs { std.sys.Fs } {
     (dirs_ok, move srv)
 }
 
+test "Scoped host FIFO isolates owners and guards leases across replay expiry and world replacement" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wet_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 1u64, 0u64).is_ok()
+        sct_setup_chunk(mut srv, 0, 0)
+        srv.ops_state.profiler_active = true
+        srv.tick = 17u64
+        let coords: Vec<xb_math.ChunkPos> = [xb_math.ChunkPos.new(0, 0)]
+        assert stage_chunks_with_receipts_owned(mut srv, "alpha", .Overworld, "example_77", coords.view_of()).is_ok()
+        world_edit_queue(mut srv, "alpha", .Scoped {
+            world: "world", epoch: 5, request: 1, generation: 0,
+            action: .Begin { min_x: 0, min_y: 1, min_z: 0, max_x: 7, max_y: 90, max_z: 7, ttl_ticks: 2 },
+        })
+        world_edit_flush(mut srv)
+        assert srv.hot_plugins.world_receipt_count("alpha") == 1u64
+        assert srv.hot_plugins.world_receipt_count("beta") == 0u64
+        let token = match srv.world_edits.scopes.get_view("alpha") { .Some(s) => s.generation, .None => 0u64 }
+        assert token > 0u64
+        let edit: xb_api.WorldEditOp = .Scoped {
+            world: "world", epoch: 5, request: 2, generation: token,
+            action: .GuardedBatch { edits: [
+                xb_api.GuardedEdit { x: 1, y: 30, z: 2, guard: .Air, block: "minecraft:stone" },
+                xb_api.GuardedEdit { x: 8, y: 30, z: 2, guard: .Air, block: "minecraft:stone" },
+            ] },
+        }
+        let pos = xb_math.BlockPos.new(1, 30, 2)
+        world_edit_queue(mut srv, "beta", edit)
+        world_edit_flush(mut srv)
+        assert srv.world.get_block(pos) == 0u32
+        assert srv.hot_plugins.world_receipt_count("beta") == 1u64
+        world_edit_queue(mut srv, "alpha", edit)
+        world_edit_flush(mut srv)
+        assert srv.world.get_block(pos) == 1u32
+        assert srv.world.get_block(xb_math.BlockPos.new(8, 30, 2)) == 0u32
+        let _ = srv.world.set_block_checked(pos, 0u32)
+        world_edit_queue(mut srv, "alpha", edit)
+        world_edit_queue(mut srv, "alpha", .Scoped {
+            world: "world", epoch: 5, request: 3, generation: token, action: .Ack { through: 2 },
+        })
+        world_edit_flush(mut srv)
+        assert srv.world.get_block(pos) == 0u32
+        assert srv.hot_plugins.world_receipt_count("alpha") == 0u64
+        assert srv.hot_plugins.world_receipt_count("beta") == 1u64
+        profile_record_window(mut srv.ops_state.window, srv.tick, 18700000u64)
+        assert handle_ops_rcon_command(mut srv, "xprof stage alpha example_ 17") == .Some(("17", false))
+        assert handle_ops_rcon_command(mut srv, "xprof stage beta example_ 17") == .Some(("ERR no marker", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ack alpha 5 2") == .Some(("17", false))
+        assert handle_ops_rcon_command(mut srv, "xprof begin alpha 17") == .Some(("17,5,$token", false))
+        assert handle_ops_rcon_command(mut srv, "xprof receipt alpha 5 2") == .Some(("17,$token,0,2,1,0,0,1,0,0", false))
+        assert handle_ops_rcon_command(mut srv, "xprof begin beta 17") == .Some(("ERR no marker", false))
+        assert handle_ops_rcon_command(mut srv, "xprof ack alpha 5 3") == .Some(("ERR no marker", false))
+        let op: xb_api.ScopedWorldOp = .SampleColumns { columns: [xb_api.ColumnPoint { x: 1, z: 2 }] }
+        let r = scope_receipt("world", 5, 4, token, srv.tick)
+        assert scope_run(mut srv, "alpha", op, mut r) == xb_api.CELL_OK
+        assert r.samples.len() == 1u64
+        srv.tick += 2u64
+        let r2 = scope_receipt("world", 5, 5, token, srv.tick)
+        assert scope_run(mut srv, "alpha", op, mut r2) == xb_api.SCOPE_EXPIRED
+        let _ = server_bump_world_incarnation(mut srv, 0u8)
+        assert scope_run(mut srv, "alpha", op, mut r2) == xb_api.SCOPE_STALE
+        let r3 = scope_receipt("missing", 5, 5, token, srv.tick)
+        assert scope_run(mut srv, "alpha", op, mut r3) == xb_api.SCOPE_MISSING
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
 test "world_edit_queue handles PluginFile FIFO, owner isolation, errors, and receipt caps" {
     let st = std.sync.Shared.new_mutex(WetMockState.new())
     let st_lay = st.share()

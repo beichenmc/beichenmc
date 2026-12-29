@@ -1,0 +1,275 @@
+/// Behavioral tests for `/execute` execution context flowing into extra
+/// commands without being derived from the reply connection.
+namespace xb_server
+
+priv fn exc_test_place(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    dim: xb_survival.SurvivalDim,
+) {
+    if srv.sessions.remove(conn.raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.yaw = 0.0f32
+        s.pitch = 0.0f32
+        s.loaded = true
+        s.vitals.dead = false
+        s.vitals.health = 20.0f32
+        srv.sessions.insert(conn.raw, move s)
+    }
+    srv.stage10.player_dims.insert(conn.raw, dim)
+}
+
+priv fn exc_test_sounds(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.SoundPacket> {
+    let out: Vec<xb_proto.SoundPacket> = []
+    for i in 0..pkts.len() {
+        if pkts[i].0 != xb_proto.PLAY_CB_SOUND {
+            continue
+        }
+        let res: Option<xb_proto.SoundPacket> = try {
+            let r = xb_proto.PacketReader.new(pkts[i].1.view_of())
+            .Some(xb_proto.SoundPacket.decode(mut r)?)
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(snd) {
+            out.push(move snd)
+        }
+    }
+    out
+}
+
+test "console execute as at playsound preserves single-player origin and coordinates" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        exc_test_place(mut srv, alice, 2.5, 64.0, 8.5, .Overworld)
+        let _ = test_drain_packets(hub, alice)
+
+        let (reply, _) = run_server_command(
+            mut srv,
+            "execute as @a at @s run playsound minecraft:test.single master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert !reply.contains("No player was found")
+        let pkts = test_drain_packets(hub, alice)
+        let sounds = exc_test_sounds(pkts.view_of())
+        assert sounds.len() == 1u64
+        assert test_count_pkt(pkts.view_of(), xb_proto.PLAY_CB_SOUND) == 1u64
+        assert sounds[0].sound.name == "minecraft:test.single"
+        assert sounds[0].source == 0i32
+        assert sounds[0].x_fixed == 20i32
+        assert sounds[0].y_fixed == 512i32
+        assert sounds[0].z_fixed == 68i32
+        assert sounds[0].volume == 1.0f32
+        assert sounds[0].pitch == 1.0f32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "console execute as at playsound sends once to each player in different dimensions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        exc_test_place(mut srv, alice, 2.5, 64.0, 8.5, .Overworld)
+        exc_test_place(mut srv, bob, 100.5, 70.0, -40.5, .Nether)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let (reply, _) = run_server_command(
+            mut srv,
+            "execute as @a at @s run playsound minecraft:test.multi master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert !reply.contains("No player was found")
+        let a_pkts = test_drain_packets(hub, alice)
+        let b_pkts = test_drain_packets(hub, bob)
+        let a_sounds = exc_test_sounds(a_pkts.view_of())
+        let b_sounds = exc_test_sounds(b_pkts.view_of())
+        assert a_sounds.len() == 1u64
+        assert b_sounds.len() == 1u64
+        assert test_count_pkt(a_pkts.view_of(), xb_proto.PLAY_CB_SOUND) == 1u64
+        assert test_count_pkt(b_pkts.view_of(), xb_proto.PLAY_CB_SOUND) == 1u64
+        assert a_sounds[0].x_fixed == 20i32 && a_sounds[0].y_fixed == 512i32 && a_sounds[0].z_fixed == 68i32
+        assert b_sounds[0].x_fixed == 804i32 && b_sounds[0].y_fixed == 560i32 && b_sounds[0].z_fixed == -324i32
+        assert test_drain_packets(hub, alice).is_empty()
+        assert test_drain_packets(hub, bob).is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute as and at keep executor and placement context independent" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        exc_test_place(mut srv, alice, 2.5, 64.0, 8.5, .Overworld)
+        exc_test_place(mut srv, bob, 4.5, 64.0, 8.5, .Overworld)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let (mixed, _) = run_server_command(
+            mut srv,
+            "execute at Alice as Bob run playsound minecraft:test.mixed master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert !mixed.contains("No player was found")
+        let a_pkts = test_drain_packets(hub, alice)
+        let b_pkts = test_drain_packets(hub, bob)
+        assert exc_test_sounds(a_pkts.view_of()).is_empty()
+        let b_sounds = exc_test_sounds(b_pkts.view_of())
+        assert b_sounds.len() == 1u64
+        assert b_sounds[0].x_fixed == 20i32 && b_sounds[0].y_fixed == 512i32 && b_sounds[0].z_fixed == 68i32
+
+        // `as` alone inherits the console position/dimension, not each executor's.
+        exc_test_place(mut srv, alice, 100.5, 70.0, -40.5, .Overworld)
+        exc_test_place(mut srv, bob, 0.5, 64.0, 0.5, .Nether)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+        let (no_at, _) = run_server_command(
+            mut srv,
+            "execute as @a run playsound minecraft:test.without_at master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert !no_at.contains("Played sound")
+        assert exc_test_sounds(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert exc_test_sounds(test_drain_packets(hub, bob).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "direct player extra command keeps context and caller permissions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/execute-extra-context"
+        cfg.world_dir = .None
+        let srv = ServerState.minimal(move cfg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        exc_test_place(mut srv, alice, 40.5, 70.0, -10.5, .Nether)
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        assert access_op_add(mut srv, alice_uuid.clone(), "Alice", 4u8)
+        let _ = test_drain_packets(hub, alice)
+
+        let _ = execute_command_line(
+            mut srv, alice, "Alice", 40.5, 70.0, -10.5, 0.0f32, 0.0f32,
+            "playsound minecraft:test.direct master @s ~ ~ ~ 1 1", false, false,
+        )
+        let direct_sounds = exc_test_sounds(test_drain_packets(hub, alice).view_of())
+        assert direct_sounds.len() == 1u64
+        assert direct_sounds[0].x_fixed == 324i32
+        assert direct_sounds[0].y_fixed == 560i32
+        assert direct_sounds[0].z_fixed == -84i32
+
+        let _ = execute_command_line(
+            mut srv, alice, "Alice", 40.5, 70.0, -10.5, 0.0f32, 0.0f32,
+            "execute as @a at @s run playsound minecraft:test.pexec master @s ~ ~ ~ 1 1", false, false,
+        )
+        let pexec_sounds = exc_test_sounds(test_drain_packets(hub, alice).view_of())
+        assert pexec_sounds.len() == 1u64
+        assert pexec_sounds[0].x_fixed == 324i32
+        assert pexec_sounds[0].y_fixed == 560i32
+        assert pexec_sounds[0].z_fixed == -84i32
+
+        assert access_op_remove(mut srv, alice_uuid, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let .Some((deny_reply, _)) = handle_stage7_command(
+            mut srv,
+            "execute as @a at @s run playsound minecraft:test.deny master @s ~ ~ ~ 1 1",
+            .Some(alice.raw),
+        ) else {
+            assert false
+            return
+        }
+        assert deny_reply.contains("permission denied")
+        assert exc_test_sounds(test_drain_packets(hub, alice).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "no target sends nothing and nested execute or function keeps context" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+
+        let (empty_reply, _) = run_server_command(
+            mut srv,
+            "execute as @a at @s run playsound minecraft:test.none master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert empty_reply.is_empty()
+        let (direct_missing, _) = run_server_command(
+            mut srv,
+            "playsound minecraft:test.none master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert direct_missing.contains("No player was found")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        exc_test_place(mut srv, alice, 2.5, 64.0, 8.5, .Overworld)
+        exc_test_place(mut srv, bob, 100.5, 70.0, -40.5, .Nether)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, bob)
+
+        let _ = run_server_command(
+            mut srv,
+            "execute as @a[name=Nobody] at @s run playsound minecraft:test.none master @s ~ ~ ~ 1 1",
+            false,
+        )
+        assert exc_test_sounds(test_drain_packets(hub, alice).view_of()).is_empty()
+        assert exc_test_sounds(test_drain_packets(hub, bob).view_of()).is_empty()
+
+        let _ = run_server_command(
+            mut srv,
+            "execute as @a at @s run execute run playsound minecraft:test.nested master @s ~ ~ ~ 1 1",
+            false,
+        )
+        let a_nested = exc_test_sounds(test_drain_packets(hub, alice).view_of())
+        let b_nested = exc_test_sounds(test_drain_packets(hub, bob).view_of())
+        assert a_nested.len() == 1u64
+        assert b_nested.len() == 1u64
+        assert a_nested[0].x_fixed == 20i32 && a_nested[0].y_fixed == 512i32 && a_nested[0].z_fixed == 68i32
+        assert b_nested[0].x_fixed == 804i32 && b_nested[0].y_fixed == 560i32 && b_nested[0].z_fixed == -324i32
+
+        srv.extra.packs_scanned = true
+        srv.extra.funcs.insert("test:sound", ["playsound minecraft:test.fn master @s ~ ~ ~ 1 1"])
+        let _ = run_server_command(
+            mut srv,
+            "execute as @a at @s run function test:sound",
+            false,
+        )
+        let a_fn = exc_test_sounds(test_drain_packets(hub, alice).view_of())
+        let b_fn = exc_test_sounds(test_drain_packets(hub, bob).view_of())
+        assert a_fn.len() == 1u64
+        assert b_fn.len() == 1u64
+        assert a_fn[0].x_fixed == 20i32 && a_fn[0].y_fixed == 512i32 && a_fn[0].z_fixed == 68i32
+        assert b_fn[0].x_fixed == 804i32 && b_fn[0].y_fixed == 560i32 && b_fn[0].z_fixed == -324i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

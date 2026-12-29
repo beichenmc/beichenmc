@@ -1,0 +1,395 @@
+/// Focused tests for natural mob spawning in the Nether and cross-dimension
+/// world/biome/cap selection.
+namespace xb_server
+
+priv fn nst_parse_table(json: str) -> xb_mobs.BiomeSpawns {
+    let bytes = std.bytes.of_str(json)
+    match ns_parse_biome_json(bytes.view_of()) {
+        .Some(b) => b,
+        .None => {
+            assert false
+            xb_mobs.BiomeSpawns.empty()
+        },
+    }
+}
+
+priv fn nst_entry_info(
+    entries: [xb_mobs.SpawnerEntry],
+    start: u32,
+    end: u32,
+    kind: xb_mobs.MobKind,
+) -> (i32, i32, i32) {
+    for i in start..end {
+        let e = entries[i.to_u64()]
+        if e.kind == kind {
+            return (e.min_count, e.max_count, e.weight)
+        }
+    }
+    (0i32, 0i32, 0i32)
+}
+
+priv fn nst_biome_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("minecraft:plains")
+    out.push("minecraft:nether_wastes")
+    out.push("minecraft:soul_sand_valley")
+    out.push("minecraft:crimson_forest")
+    out.push("minecraft:warped_forest")
+    out.push("minecraft:basalt_deltas")
+    out
+}
+
+priv fn nst_attach_player(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    let s = Session.new(conn, "127.0.0.1:45200")
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.loaded = true
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vitals.gamemode = gm
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+priv fn nst_nether_mob_count(srv: ServerState) -> u64 {
+    let count: u64 = 0u64
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i].cast_signed()
+        if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) == 1u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn nst_make_nether_server(biome_index: u32, floor_y: i32) -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.biome_names = nst_biome_names()
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.ChunkColumn.empty(cp, 0i32, 16u64, biome_index)
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let _ = col.set_block(lx, floor_y, lz, DEFAULT_STONE_STATE_ID)
+        }
+    }
+    srv.stage10.nether_world.insert_chunk(move col)
+    srv
+}
+
+test "Nether biome tables load from MC 26.4.1 attributes JSON without implicit cross-dimension fallback" {
+    provide { std.sys.MemFs } {
+        let vd = "/vd_natural_biomes"
+        std.sys.Fs.make_dir_all("$vd/worldgen/worldgen/biome")?
+        let nw_json = """
+        {"attributes":{"minecraft:gameplay/natural_mob_spawns":{"argument":{"spawns_by_category":{
+          "monster":[
+            {"type":"minecraft:ghast","weight":50,"count":{"type":"minecraft:constant","value":4}},
+            {"type":"minecraft:zombified_piglin","weight":100,"count":{"type":"minecraft:constant","value":4}},
+            {"type":"minecraft:enderman","weight":1,"count":{"type":"minecraft:constant","value":4}},
+            {"type":"minecraft:piglin","weight":15,"count":{"type":"minecraft:constant","value":4}}
+          ],
+          "creature":[{"type":"minecraft:strider","weight":60,"count":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":2}}]
+        },"spawn_costs":{}},"modifier":"override"}}}
+        """
+        let ssv_json = """
+        {"attributes":{"minecraft:gameplay/natural_mob_spawns":{"argument":{"spawns_by_category":{
+          "monster":[
+            {"type":"minecraft:skeleton","weight":100,"count":{"type":"minecraft:constant","value":5}},
+            {"type":"minecraft:ghast","weight":50,"count":{"type":"minecraft:constant","value":4}},
+            {"type":"minecraft:enderman","weight":1,"count":{"type":"minecraft:constant","value":4}}
+          ],
+          "creature":[{"type":"minecraft:strider","weight":60,"count":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":2}}]
+        },"spawn_costs":{"minecraft:skeleton":{"charge":0.7,"energy_budget":0.15}}},"modifier":"override"}}}
+        """
+        let cf_json = """
+        {"attributes":{"minecraft:gameplay/natural_mob_spawns":{"argument":{"spawns_by_category":{
+          "monster":[
+            {"type":"minecraft:enderman","weight":8,"count":1},
+            {"type":"minecraft:piglin","weight":1,"count":1},
+            {"type":"minecraft:hoglin","weight":2,"count":{"type":"minecraft:constant","value":4}},
+            {"type":"minecraft:zombified_piglin","weight":1,"count":{"type":"minecraft:constant","value":2}}
+          ],
+          "creature":[{"type":"minecraft:strider","weight":60,"count":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":2}}]
+        }}},"modifier":"override"}}}
+        """
+        let wf_json = """
+        {"attributes":{"minecraft:gameplay/natural_mob_spawns":{"argument":{"spawns_by_category":{
+          "monster":[{"type":"minecraft:enderman","weight":1,"count":{"type":"minecraft:constant","value":1}}],
+          "creature":[{"type":"minecraft:strider","weight":60,"count":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":2}}]
+        }}},"modifier":"override"}}}
+        """
+        let bd_json = """
+        {"attributes":{"minecraft:gameplay/natural_mob_spawns":{"argument":{"spawns_by_category":{
+          "monster":[
+            {"type":"minecraft:magma_cube","weight":100,"count":{"type":"minecraft:constant","value":2}},
+            {"type":"minecraft:ghast","weight":40,"count":{"type":"minecraft:constant","value":1}},
+            {"type":"minecraft:skeleton","weight":20,"count":{"type":"minecraft:constant","value":2}},
+            {"type":"minecraft:enderman","weight":1,"count":{"type":"minecraft:constant","value":1}}
+          ]
+        }}},"modifier":"override"}}}
+        """
+        std.sys.write_text("$vd/worldgen/worldgen/biome/nether_wastes.json", nw_json)?
+        std.sys.write_text("$vd/worldgen/worldgen/biome/soul_sand_valley.json", ssv_json)?
+        std.sys.write_text("$vd/worldgen/worldgen/biome/crimson_forest.json", cf_json)?
+        std.sys.write_text("$vd/worldgen/worldgen/biome/warped_forest.json", wf_json)?
+        std.sys.write_text("$vd/worldgen/worldgen/biome/basalt_deltas.json", bd_json)?
+
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.config.vanilla_data_dir = .Some(vd)
+        ns_ensure_spawn_data(mut srv)
+        assert srv.stage8.nat_spawn_loaded
+        let mi = xb_mobs.MobCategory.Monster.index()
+        let ci = xb_mobs.MobCategory.Creature.index()
+
+        if ns_biome_spawns(srv, 1u8, "minecraft:nether_wastes") is .Some(nw) {
+            let nw_entries = nw.entries.view_of()
+            assert nst_entry_info(nw_entries, nw.starts[mi], nw.ends[mi], .Ghast) == (4i32, 4i32, 50i32)
+            assert nst_entry_info(nw_entries, nw.starts[mi], nw.ends[mi], .ZombifiedPiglin) == (4i32, 4i32, 100i32)
+            assert nst_entry_info(nw_entries, nw.starts[ci], nw.ends[ci], .Strider) == (1i32, 2i32, 60i32)
+        } else {
+            assert false
+        }
+
+        if ns_biome_spawns(srv, 1u8, "minecraft:soul_sand_valley") is .Some(ssv) {
+            let ssv_entries = ssv.entries.view_of()
+            assert nst_entry_info(ssv_entries, ssv.starts[mi], ssv.ends[mi], .Skeleton) == (5i32, 5i32, 100i32)
+            assert !xb_mobs.spawner_list_has(ssv_entries, ssv.starts[mi], ssv.ends[mi], .Zombie)
+            assert !xb_mobs.spawner_list_has(ssv_entries, ssv.starts[ci], ssv.ends[ci], .Sheep)
+            let ssv_charges = ssv.charges.view_of()
+            assert ssv_charges.len() == 1u64
+            assert ssv_charges[0].kind == .Skeleton
+            assert (ssv_charges[0].charge - 0.7).abs() < 1.0e-9
+            assert (ssv_charges[0].energy_budget - 0.15).abs() < 1.0e-9
+        } else {
+            assert false
+        }
+
+        if ns_biome_spawns(srv, 1u8, "minecraft:crimson_forest") is .Some(cf) {
+            let cf_entries = cf.entries.view_of()
+            assert nst_entry_info(cf_entries, cf.starts[mi], cf.ends[mi], .Hoglin) == (4i32, 4i32, 2i32)
+            assert nst_entry_info(cf_entries, cf.starts[mi], cf.ends[mi], .Enderman) == (1i32, 1i32, 8i32)
+            assert nst_entry_info(cf_entries, cf.starts[ci], cf.ends[ci], .Strider) == (1i32, 2i32, 60i32)
+            assert !xb_mobs.spawner_list_has(cf_entries, cf.starts[mi], cf.ends[mi], .Zombie)
+        } else {
+            assert false
+        }
+
+        if ns_biome_spawns(srv, 1u8, "minecraft:warped_forest") is .Some(wf) {
+            let wf_entries = wf.entries.view_of()
+            assert nst_entry_info(wf_entries, wf.starts[mi], wf.ends[mi], .Enderman) == (1i32, 1i32, 1i32)
+            assert nst_entry_info(wf_entries, wf.starts[ci], wf.ends[ci], .Strider) == (1i32, 2i32, 60i32)
+        } else {
+            assert false
+        }
+
+        if ns_biome_spawns(srv, 1u8, "minecraft:basalt_deltas") is .Some(bd) {
+            let bd_entries = bd.entries.view_of()
+            assert nst_entry_info(bd_entries, bd.starts[mi], bd.ends[mi], .MagmaCube) == (2i32, 2i32, 100i32)
+            assert nst_entry_info(bd_entries, bd.starts[mi], bd.ends[mi], .Skeleton) == (2i32, 2i32, 20i32)
+            assert !xb_mobs.spawner_list_has(bd_entries, bd.starts[mi], bd.ends[mi], .Zombie)
+        } else {
+            assert false
+        }
+
+        // Missing tables stay empty in the Nether; only the Overworld keeps the
+        // implicit plains fallback.
+        assert ns_biome_spawns(srv, 1u8, "minecraft:unknown_nether").is_none()
+        if ns_biome_spawns(srv, 0u8, "minecraft:unknown_overworld") is .Some(ow_fallback) {
+            let ow_entries = ow_fallback.entries.view_of()
+            assert xb_mobs.spawner_list_has(ow_entries, ow_fallback.starts[mi], ow_fallback.ends[mi], .Zombie)
+        } else {
+            assert false
+        }
+
+        // Explicitly supplied tables are honoured for any dimension/biome name,
+        // including plains and modded/custom biomes.
+        let custom_data = xb_mobs.NatSpawnData.empty()
+        custom_data.insert(
+            "minecraft:plains",
+            nst_parse_table(r#"{"spawners":{"monster":[{"type":"minecraft:pig","weight":1,"count":1}]}}"#),
+        )
+        custom_data.insert(
+            "example:crimson_vale",
+            nst_parse_table(r#"{"spawners":{"monster":[{"type":"minecraft:piglin","weight":1,"count":1}]}}"#),
+        )
+        let srv_custom = ServerState.minimal(ServerConfig.default())
+        srv_custom.stage8.nat_spawn_data = move custom_data
+        srv_custom.stage8.nat_spawn_loaded = true
+        assert ns_biome_spawns(srv_custom, 1u8, "minecraft:plains").is_some()
+        assert ns_biome_spawns(srv_custom, 1u8, "example:crimson_vale").is_some()
+        assert ns_biome_spawns(srv_custom, 0u8, "example:crimson_vale").is_some()
+        assert ns_biome_spawns(srv_custom, 1u8, "example:missing").is_none()
+
+        // Without biome JSON, built-in fallback still has Nether Wastes but must not map
+        // Soul Sand Valley (or any other Nether biome) onto Overworld plains spawns.
+        let srv_fb = ServerState.minimal(ServerConfig.default())
+        ns_ensure_spawn_data(mut srv_fb)
+        assert ns_biome_spawns(srv_fb, 1u8, "minecraft:nether_wastes").is_some()
+        assert ns_biome_spawns(srv_fb, 1u8, "minecraft:soul_sand_valley").is_none()
+        assert ns_biome_spawns(srv_fb, 1u8, "minecraft:crimson_forest").is_none()
+        assert ns_biome_spawns(srv_fb, 1u8, "minecraft:basalt_deltas").is_none()
+
+        // Raw Mojang data-generator layout under `data/minecraft/worldgen/biome`.
+        std.sys.Fs.make_dir_all("/vd_raw/data/minecraft/worldgen/biome")?
+        std.sys.write_text(
+            "/vd_raw/data/minecraft/worldgen/biome/warped_forest.json",
+            r#"{"spawners":{"monster":[{"type":"minecraft:enderman","weight":1,"count":1}]}}"#,
+        )?
+        let srv_raw = ServerState.minimal(ServerConfig.default())
+        srv_raw.config.vanilla_data_dir = .Some("/vd_raw")
+        ns_ensure_spawn_data(mut srv_raw)
+        assert ns_biome_spawns(srv_raw, 1u8, "minecraft:warped_forest").is_some()
+    }
+}
+
+test "Nether world, chunk, biome, height and custom active-dimension lookups stay isolated" {
+    // Start without the preloaded Overworld spawn ring: (1, 1) must exist only in the Nether.
+    let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+    srv.biome_names = nst_biome_names()
+    let cp = xb_math.ChunkPos.new(0, 0)
+
+    let n_col = xb_world_core.ChunkColumn.empty(cp, 0i32, 16u64, 2u32)
+    let _ = n_col.sections[1].set_biome(0u64, 0u64, 0u64, 3u32)
+    let _ = n_col.set_block(5, 40, 5, 1234u32)
+    srv.stage10.nether_world.insert_chunk(move n_col)
+
+    let o_col = xb_world_core.ChunkColumn.empty(cp, -64i32, 24u64, 0u32)
+    let _ = o_col.set_block(5, 10, 5, 4321u32)
+    srv.world.insert_chunk(move o_col)
+
+    let p_soul = xb_math.BlockPos.new(0, 2, 0)
+    let p_crimson = xb_math.BlockPos.new(0, 16, 0)
+    assert ns_biome_name(srv, 1u8, p_soul) == "minecraft:soul_sand_valley"
+    assert ns_biome_name(srv, 1u8, p_crimson) == "minecraft:crimson_forest"
+    assert ns_biome_name(srv, 0u8, p_soul) == "minecraft:plains"
+
+    assert ns_min_y(0u8) == -64i32
+    assert ns_min_y(1u8) == 0i32
+    assert ns_min_y(2u8) == 0i32
+    assert ns_block(srv, 1u8, xb_math.BlockPos.new(5, 40, 5)) == 1234u32
+    assert ns_block(srv, 0u8, xb_math.BlockPos.new(5, 10, 5)) == 4321u32
+    assert ns_block(srv, 0u8, xb_math.BlockPos.new(5, 40, 5)) == 0u32
+    assert ns_top_y(srv, 1u8, cp, 5u64, 5u64) == .Some(41i32)
+    assert ns_motion_top_y(srv, 1u8, cp, 5u64, 5u64) == .Some(41i32)
+    assert ns_top_y(srv, 0u8, cp, 5u64, 5u64) == .Some(11i32)
+
+    let nether_only = xb_math.ChunkPos.new(1, 1)
+    srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(nether_only, 0i32, 16u64, 2u32))
+    assert ns_chunk_loaded(srv, 1u8, nether_only)
+    assert !ns_chunk_loaded(srv, 0u8, nether_only)
+
+    // A custom/managed dimension is active: `srv.world` is the custom dimension and
+    // the Overworld lives in `stage10.managed[active_dim].world`.
+    let ow_world = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    let ml = ManagedLevel {
+        code: 3u8,
+        name: "custom_active",
+        key: "custom_active",
+        env: "normal",
+        generator: "flat",
+        seed: 0i64,
+        world: move ow_world,
+        blocks: .None,
+        light: .None,
+    }
+    srv.stage10.managed.insert(3u8, move ml)
+    let c_col = xb_world_core.ChunkColumn.empty(cp, 0i32, 16u64, 4u32)
+    let _ = c_col.set_block(5, 40, 5, 9999u32)
+    srv.world.insert_chunk(move c_col)
+    srv.active_dim = 3u8
+    assert ns_block(srv, 0u8, xb_math.BlockPos.new(5, 10, 5)) == 4321u32
+    assert ns_block(srv, 0u8, xb_math.BlockPos.new(5, 40, 5)) == 0u32
+    assert ns_top_y(srv, 0u8, cp, 5u64, 5u64) == .Some(11i32)
+    assert ns_biome_name(srv, 0u8, p_soul) == "minecraft:plains"
+    assert ns_chunk_loaded(srv, 0u8, cp)
+    assert ns_block(srv, 1u8, xb_math.BlockPos.new(5, 40, 5)) == 1234u32
+    assert ns_top_y(srv, 1u8, cp, 5u64, 5u64) == .Some(41i32)
+}
+
+test "Nether natural spawning obeys heightmap, realm and spectator eligibility" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay) } {
+        let srv = nst_make_nether_server(2u32, 0i32)
+        let d = xb_mobs.NatSpawnData.empty()
+        d.insert(
+            "minecraft:soul_sand_valley",
+            nst_parse_table(
+                r#"{"spawners":{"monster":[{"type":"minecraft:magma_cube","weight":100,"count":{"type":"minecraft:constant","value":4}}]}}"#,
+            ),
+        )
+        srv.stage8.nat_spawn_data = move d
+        srv.stage8.nat_spawn_loaded = true
+        let conn = xb_net.client_connect(hub, "127.0.0.1:45201")
+        nst_attach_player(mut srv, conn, "Alice", 30, 0.5, 64.0, 0.5, .Survival)
+        srv.stage10.player_dims.insert(conn.raw, .Nether)
+
+        for i in 1u64..=80u64 {
+            srv.tick = i
+            s8_natural_spawn_tick(mut srv)
+        }
+        let monsters = srv.stage8.mobs.count_in_category(.Monster)
+        assert monsters >= 1u32
+        assert nst_nether_mob_count(srv) == monsters.to_u64()
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i].cast_signed()
+            if (srv.stage8.entity_dims.lookup(eid) ?? 0u8) == 1u8 {
+                assert v.kind_id[i] == xb_mobs.MobKind.MagmaCube.to_id()
+                assert v.y[i] == 1.0f64
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+
+    let hub2 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay2 = hub2.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay2) } {
+        let srv = nst_make_nether_server(2u32, 0i32)
+        let d = xb_mobs.NatSpawnData.empty()
+        d.insert(
+            "minecraft:soul_sand_valley",
+            nst_parse_table(
+                r#"{"spawners":{"monster":[{"type":"minecraft:magma_cube","weight":100,"count":{"type":"minecraft:constant","value":4}}]}}"#,
+            ),
+        )
+        srv.stage8.nat_spawn_data = move d
+        srv.stage8.nat_spawn_loaded = true
+        let conn2 = xb_net.client_connect(hub2, "127.0.0.1:45202")
+        nst_attach_player(mut srv, conn2, "Spec", 31, 0.5, 64.0, 0.5, .Spectator)
+        srv.stage10.player_dims.insert(conn2.raw, .Nether)
+        assert srv.stage7.gamerules.spectators_generate_chunks
+        for i in 1u64..=20u64 {
+            srv.tick = i
+            s8_natural_spawn_tick(mut srv)
+        }
+        assert nst_nether_mob_count(srv) == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay2)
+    std.sync.Shared.release_mutex(move hub2)
+}

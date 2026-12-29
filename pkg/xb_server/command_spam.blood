@@ -1,0 +1,89 @@
+namespace xb_server
+
+priv fn sp_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn sp_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_command_spam_excluded(command: str, exclusions: [str]) -> bool {
+    let start = 0u64
+    let n = command.len()
+    while start < n && sp_is_ascii_ws(command.byte(start)) {
+        start += 1u64
+    }
+    if start < n && command.byte(start) == '/' {
+        start += 1u64
+    }
+    let without_slash = command[start..n]
+    for excl in exclusions {
+        let ex = excl.trim()
+        if ex.is_empty() {
+            continue
+        }
+        let ex_no_slash = if ex.starts_with("/") { ex[1u64..ex.len()] } else { ex[0u64..ex.len()] }
+        let ex_len = ex_no_slash.len()
+        if ex_len == 0u64 || without_slash.len() < ex_len || !without_slash.is_char_boundary(ex_len) {
+            continue
+        }
+        let matched = true
+        for j in 0u64..ex_len {
+            if sp_ascii_lower_byte(without_slash.byte(j)) != sp_ascii_lower_byte(ex_no_slash.byte(j)) {
+                matched = false
+                break
+            }
+        }
+        if matched && (without_slash.len() == ex_len || sp_is_ascii_ws(without_slash.byte(ex_len))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn command_spam_threshold(seconds: i32) -> i64 {
+    if seconds <= 0 {
+        return 0i64
+    }
+    seconds.to_i64() * 20i64
+}
+
+priv fn decay_command_spam_count(mut s: Session, now_tick: u64) {
+    if s.command_spam_count > 0 && now_tick > s.command_spam_last_tick {
+        let elapsed = now_tick - s.command_spam_last_tick
+        let count_u = s.command_spam_count.to_u64()
+        if elapsed >= count_u {
+            s.command_spam_count = 0
+        } else {
+            s.command_spam_count = (count_u - elapsed).to_i32()
+        }
+    }
+    s.command_spam_last_tick = now_tick
+}
+
+priv fn detect_command_rate_spam(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    command: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.config.enable_spam_exclusions
+        && is_command_spam_excluded(command, srv.config.spam_exclusions.view_of()) {
+        return
+    }
+    let threshold = command_spam_threshold(srv.config.command_spam_threshold_seconds)
+    let now_tick = srv.tick
+    let over = false
+    if srv.sessions.remove(conn_id.raw) is .Some(s) {
+        decay_command_spam_count(mut s, now_tick)
+        let next_count = s.command_spam_count.to_i64() + 20i64
+        s.command_spam_count = if next_count > 2_147_483_647i64 { 2_147_483_647i32 } else { next_count.to_i32() }
+        over = threshold > 0i64 && s.command_spam_count.to_i64() >= threshold && ac_op_level(srv, s) == 0u8
+        srv.sessions.insert(conn_id.raw, move s)
+    }
+    if over {
+        server_send_play_disconnect_translatable(mut srv, conn_id, "disconnect.spam")
+        remove_session(mut srv, conn_id.raw)
+    }
+}
+

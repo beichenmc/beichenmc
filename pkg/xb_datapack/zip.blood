@@ -26,6 +26,10 @@ pub struct ZipEntry {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub local_header_offset: u64,
+    priv flags: u16,
+    priv central_directory: u64,
+    priv name_offset: u64,
+    priv name_length: u64,
 }
 
 /// Entry descriptor passed to `build_zip`.
@@ -49,24 +53,12 @@ pub fn validate_zip_path(raw: str) -> str fails { DatapackError } {
     if raw.is_empty() {
         fail .ZipSecurity("empty zip entry path")
     }
-    let norm = str.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if b == 0 {
-            fail .ZipSecurity("zip entry path contains NUL byte")
-        }
-        if b == 92 {
-            norm.push("/")
-        } else {
-            let one = raw[i..(i + 1)]
-            norm.push(one)
-        }
+    if raw.contains("\0") {
+        fail .ZipSecurity("zip entry path contains NUL byte")
     }
+    let norm = raw.replace("\\", "/")
     if norm.starts_with("/") {
         fail .ZipSecurity("zip entry path must not be absolute: $norm")
-    }
-    if norm.len() >= 2 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == 58 {
-        fail .ZipSecurity("zip entry path must not have drive prefix: $norm")
     }
     let parts = norm.split("/")
     let clean: Vec<str> = []
@@ -87,6 +79,9 @@ pub fn validate_zip_path(raw: str) -> str fails { DatapackError } {
         fail .ZipSecurity("zip entry path resolves empty: $norm")
     }
     let joined = std.text.join(clean, "/")
+    if joined.len() >= 2 && is_ascii_alpha(joined.byte(0)) && joined.byte(1) == 58 {
+        fail .ZipSecurity("zip entry path must not have drive prefix: $norm")
+    }
     if norm.ends_with("/") {
         joined.push("/")
     }
@@ -120,7 +115,6 @@ pub fn ZipArchive.read_entries(
     bytes: [u8],
     limits: ZipLimits,
 ) -> Vec<ZipEntry> fails { DatapackError } {
-    let n = bytes.len()
     let eocd_off = find_eocd(bytes)?
 
     let disk_no = std.bytes.load_u16_le(bytes, eocd_off + 4)
@@ -149,6 +143,8 @@ pub fn ZipArchive.read_entries(
     let cd_end = cd_offset + cd_size
 
     let out: Vec<ZipEntry> = []
+    let seen: Set<str> = Set.new()
+    let remaining = limits.max_total_bytes
     let pos: u64 = cd_offset
     for _ in 0..total_entries {
         if pos > cd_end || cd_end - pos < CDH_FIXED_LEN {
@@ -156,6 +152,10 @@ pub fn ZipArchive.read_entries(
         }
         if std.bytes.load_u32_le(bytes, pos) != SIG_CDH {
             fail .ZipFormat("bad central directory header signature")
+        }
+        let flags = std.bytes.load_u16_le(bytes, pos + 8)
+        if (flags & 0x2041u16) != 0u16 {
+            fail .ZipSecurity("encrypted zip entries are not supported")
         }
         let method = std.bytes.load_u16_le(bytes, pos + 10)
         let crc = std.bytes.load_u32_le(bytes, pos + 16)
@@ -188,11 +188,18 @@ pub fn ZipArchive.read_entries(
         if safe_name.is_empty() || safe_name.ends_with("/") {
             continue
         }
+        if !seen.insert(safe_name.clone()) {
+            fail .ZipSecurity("duplicate zip entry: $safe_name")
+        }
         let uncomp_size = uncomp_u32.to_u64()
         if uncomp_size > limits.max_entry_bytes {
             fail .ZipTooLarge("zip entry $safe_name uncompressed size $uncomp_size exceeds limit")
         }
-        if lfh_off_u32.to_u64() >= n {
+        if uncomp_size > remaining {
+            fail .ZipTooLarge("zip total uncompressed size exceeds limit ${limits.max_total_bytes}")
+        }
+        remaining -= uncomp_size
+        if lfh_off_u32.to_u64() >= cd_offset {
             fail .ZipFormat("zip local header offset out of bounds for $safe_name")
         }
         out.push(ZipEntry {
@@ -202,9 +209,19 @@ pub fn ZipArchive.read_entries(
             compressed_size: comp_u32.to_u64(),
             uncompressed_size: uncomp_size,
             local_header_offset: lfh_off_u32.to_u64(),
+            flags,
+            central_directory: cd_offset,
+            name_offset: meta_end,
+            name_length: name_len,
         })
     }
     out
+}
+
+priv fn descriptor_matches(bytes: [u8], entry: ZipEntry) -> bool {
+    bytes.len() >= 12 && std.bytes.load_u32_le(bytes, 0) == entry.crc32
+        && std.bytes.load_u32_le(bytes, 4).to_u64() == entry.compressed_size
+        && std.bytes.load_u32_le(bytes, 8).to_u64() == entry.uncompressed_size
 }
 
 /// Extracts and CRC32-verifies a single entry from `bytes`.
@@ -213,13 +230,27 @@ pub fn ZipArchive.extract_entry(
     entry: ZipEntry,
     limits: ZipLimits,
 ) -> Vec<u8> fails { DatapackError } {
-    let n = bytes.len()
+    let n = std.num.min(bytes.len(), entry.central_directory)
     let lfh = entry.local_header_offset
     if lfh > n || n - lfh < LFH_FIXED_LEN {
         fail .ZipFormat("truncated local file header for ${entry.name}")
     }
     if std.bytes.load_u32_le(bytes, lfh) != SIG_LFH {
         fail .ZipFormat("bad local file header signature for ${entry.name}")
+    }
+    let flags = std.bytes.load_u16_le(bytes, lfh + 6)
+    if flags != entry.flags || std.bytes.load_u16_le(bytes, lfh + 8) != entry.method {
+        fail .ZipFormat("inconsistent local header for ${entry.name}")
+    }
+    // Streaming writers may leave the CRC and sizes zero until a data descriptor.
+    let descriptor = (flags & 8u16) != 0u16
+    let crc = std.bytes.load_u32_le(bytes, lfh + 14)
+    let compressed = std.bytes.load_u32_le(bytes, lfh + 18).to_u64()
+    let uncompressed = std.bytes.load_u32_le(bytes, lfh + 22).to_u64()
+    if (crc != entry.crc32 && !(descriptor && crc == 0u32))
+        || (compressed != entry.compressed_size && !(descriptor && compressed == 0u64))
+        || (uncompressed != entry.uncompressed_size && !(descriptor && uncompressed == 0u64)) {
+        fail .ZipFormat("inconsistent local sizes or CRC for ${entry.name}")
     }
     let name_len = std.bytes.load_u16_le(bytes, lfh + 26).to_u64()
     let extra_len = std.bytes.load_u16_le(bytes, lfh + 28).to_u64()
@@ -228,6 +259,15 @@ pub fn ZipArchive.extract_entry(
         fail .ZipFormat("truncated local header name for ${entry.name}")
     }
     let after_name = header_end + name_len
+    // Compare the original bytes, not just the normalized lookup keys.
+    if name_len != entry.name_length || entry.name_offset > bytes.len() || name_len > bytes.len() - entry.name_offset {
+        fail .ZipFormat("inconsistent name length for ${entry.name}")
+    }
+    for i in 0..name_len {
+        if bytes[header_end + i] != bytes[entry.name_offset + i] {
+            fail .ZipFormat("local name differs from directory for ${entry.name}")
+        }
+    }
     if extra_len > n - after_name {
         fail .ZipFormat("truncated local header extra for ${entry.name}")
     }
@@ -235,7 +275,17 @@ pub fn ZipArchive.extract_entry(
     if entry.compressed_size > n - data_start {
         fail .ZipFormat("truncated compressed data for ${entry.name}")
     }
-    let comp_slice = bytes[data_start..(data_start + entry.compressed_size)]
+    let data_end = data_start + entry.compressed_size
+    if descriptor {
+        let tail = bytes[data_end..n]
+        // The optional descriptor signature is itself a possible CRC.
+        if !descriptor_matches(tail, entry) && !(tail.len() >= 16
+            && std.bytes.load_u32_le(tail, 0) == 0x08074b50u32
+            && descriptor_matches(tail[4..tail.len()], entry)) {
+            fail .ZipFormat("inconsistent streaming descriptor for ${entry.name}")
+        }
+    }
+    let comp_slice = bytes[data_start..data_end]
 
     let out: Vec<u8> = if entry.method == METHOD_STORED {
         if entry.compressed_size != entry.uncompressed_size {
@@ -245,16 +295,14 @@ pub fn ZipArchive.extract_entry(
             fail .ZipTooLarge("stored entry ${entry.name} exceeds limit")
         }
         let buf = Vec.with_capacity<u8>(comp_slice.len())
-        for i in 0..comp_slice.len() {
-            buf.push(comp_slice[i])
-        }
+        buf.push_bytes(comp_slice)
         buf
     } else if entry.method == METHOD_DEFLATE {
         if entry.uncompressed_size > limits.max_entry_bytes {
             fail .ZipTooLarge("deflate entry ${entry.name} exceeds limit")
         }
         try {
-            std.compress.deflate.inflate_raw(comp_slice, limits.max_entry_bytes)?
+            std.compress.deflate.inflate_raw(comp_slice, entry.uncompressed_size)?
         } catch {
             err => {
                 let _ = err
@@ -286,30 +334,9 @@ pub fn ZipArchive.read_all(
 ) -> Map<str, Vec<u8>> fails { DatapackError } {
     let entries = ZipArchive.read_entries(bytes, limits)?
     let out: Map<str, Vec<u8>> = Map.new()
-    let total: u64 = 0
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        let remaining = if total <= limits.max_total_bytes {
-            limits.max_total_bytes - total
-        } else {
-            0
-        }
-        let per_entry = if limits.max_entry_bytes < remaining {
-            limits.max_entry_bytes
-        } else {
-            remaining
-        }
-        let eff = ZipLimits {
-            max_entry_bytes: per_entry,
-            max_total_bytes: limits.max_total_bytes,
-            max_entries: limits.max_entries,
-        }
-        let data = ZipArchive.extract_entry(bytes, entry, eff)?
-        if data.len() > remaining {
-            fail .ZipTooLarge("zip total uncompressed size exceeds limit ${limits.max_total_bytes}")
-        }
-        total += data.len()
-        out.insert(entry.name.clone(), move data)
+    for entry in move entries {
+        let data = ZipArchive.extract_entry(bytes, entry, limits)?
+        out.insert(move entry.name, move data)
     }
     out
 }

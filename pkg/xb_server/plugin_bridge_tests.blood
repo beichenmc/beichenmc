@@ -585,9 +585,9 @@ priv fn gm_test_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
 
 layer HotLoader.GuestMsgMock: xb_plugins.HotLoader {
     fn open(path: str) -> u64 {
-        if path == "sim://gm_alpha.so" { 401u64 }
-        else if path == "sim://gm_beta.so" { 402u64 }
-        else if path == "sim://gm_gamma.so" { 403u64 }
+        if path == "plugins/gm_alpha.so" { 401u64 }
+        else if path == "plugins/gm_beta.so" { 402u64 }
+        else if path == "plugins/gm_gamma.so" { 403u64 }
         else { 0u64 }
     }
     fn abi_version(lib: u64) -> u32 {
@@ -701,10 +701,18 @@ test "plugin_bridge ShowDialog explicit owner and GuestMessage non-recursive in-
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
     let hub_lay = hub.share()
     provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.GuestMsgMock } {
+        try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/gm_alpha.so", [])?
+            std.sys.Fs.write("plugins/gm_beta.so", [])?
+            std.sys.Fs.write("plugins/gm_gamma.so", [])?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
         let srv = ServerState.minimal(ServerConfig.default())
-        assert (handle_plugin_rcon_command(mut srv, "xload alpha sim://gm_alpha.so") ?? "") == "Loaded plugin alpha from sim://gm_alpha.so"
-        assert (handle_plugin_rcon_command(mut srv, "xload beta sim://gm_beta.so") ?? "") == "Loaded plugin beta from sim://gm_beta.so"
-        assert (handle_plugin_rcon_command(mut srv, "xload gamma sim://gm_gamma.so") ?? "") == "Loaded plugin gamma from sim://gm_gamma.so"
+        assert (handle_plugin_rcon_command(mut srv, "xload alpha plugins/gm_alpha.so") ?? "") == "Loaded plugin alpha from plugins/gm_alpha.so"
+        assert (handle_plugin_rcon_command(mut srv, "xload beta plugins/gm_beta.so") ?? "") == "Loaded plugin beta from plugins/gm_beta.so"
+        assert (handle_plugin_rcon_command(mut srv, "xload gamma plugins/gm_gamma.so") ?? "") == "Loaded plugin gamma from plugins/gm_gamma.so"
         let alice = join_offline_player(mut srv, hub, "Alice")
         let bob = join_offline_player(mut srv, hub, "Bob")
         let alice_uuid = match srv.sessions.get_view(alice.raw) {
@@ -909,62 +917,80 @@ layer HotLoader.DylibMock: xb_plugins.HotLoader {
 }
 
 test "plugin_bridge accepts .so and .dll with separator normalization and rejects traversal" {
+    // Pure Windows-flavor lexical checks (run deterministically on POSIX hosts too).
+    assert plugin_path_syntax_valid_in(.Windows, "C:\\srv\\plugins\\beta.dll") is .Ok(_)
+    assert plugin_path_syntax_valid_in(.Windows, "C:/srv/plugins/alpha.so") is .Ok(_)
+    assert plugin_path_syntax_valid_in(.Windows, "C:\\plugins\\..\\escape.dll") is .Err(_)
+    assert plugin_path_syntax_valid_in(.Windows, "\\\\?\\C:\\srv\\plugins\\alpha.dll") is .Err(_)
+    assert plugin_path_syntax_valid_in(.Windows, "\\\\.\\pipe\\alpha.dll") is .Err(_)
+    assert plugin_path_syntax_valid_in(.Windows, "C:rel.dll") is .Err(_)
+    assert plugin_path_syntax_valid_in(.Windows, "C:\\srv\\plugins\\alpha.dll:stream") is .Err(_)
+    assert plugin_root_syntax_valid(.Windows, "C:\\", "configured plugin_dir") is .Err(_)
+    assert plugin_root_syntax_valid(.Windows, "C:\\srv\\plugins\\", "configured plugin_dir") is .Ok(wroot)
+        && plugin_lexical_under_root_in(.Windows, "C:\\srv\\plugins\\beta.dll", wroot)
+        && plugin_lexical_under_root_in(.Windows, "C:/srv/plugins/alpha.so", wroot)
+        && !plugin_lexical_under_root_in(.Windows, "C:\\srv\\plugins_evil\\beta.dll", wroot)
+        && !plugin_lexical_under_root_in(.Windows, "c:\\srv\\plugins_evil\\beta.dll", wroot)
+
     let cfg = ServerConfig.default()
     cfg.plugin_dir = .None
     let srv = ServerState.minimal(move cfg)
-
-    // Valid without configured plugin_dir
-    assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
-    assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
-    assert validate_plugin_path(srv, "C:\\srv\\plugins\\beta.dll") is .Ok(())
-    assert validate_plugin_path(srv, "plugins\\sub/beta.dll") is .Ok(())
-
-    // Invalid without configured plugin_dir
-    assert validate_plugin_path(srv, "") is .Err(_)
-    assert validate_plugin_path(srv, "   ") is .Err(_)
-    assert validate_plugin_path(srv, "plugins/bad\0.dll") is .Err(_)
-    assert validate_plugin_path(srv, "plugins/../escape.so") is .Err(_)
-    assert validate_plugin_path(srv, "plugins\\..\\escape.dll") is .Err(_)
-    assert validate_plugin_path(srv, "C:\\plugins\\..\\escape.dll") is .Err(_)
-    assert validate_plugin_path(srv, "plugins/bad.dylib") is .Err(_)
-    assert validate_plugin_path(srv, "plugins/bad.exe") is .Err(_)
-    assert validate_plugin_path(srv, ".so") is .Err(_)
-    assert validate_plugin_path(srv, ".dll") is .Err(_)
-    assert validate_plugin_path(srv, "plugins/.so") is .Err(_)
-    assert validate_plugin_path(srv, "plugins\\.dll") is .Err(_)
-
-    // Confinement with normalized Windows separators
-    srv.config.plugin_dir = .Some("plugins")
-    assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
-    assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
-    assert validate_plugin_path(srv, "plugins\\sub\\beta.dll") is .Ok(())
-    assert validate_plugin_path(srv, "plugins_evil/alpha.so") is .Err(_)
-    assert validate_plugin_path(srv, "plugins_evil\\beta.dll") is .Err(_)
-    assert validate_plugin_path(srv, "other/beta.dll") is .Err(_)
-    assert validate_plugin_path(srv, "plugins\\..\\other\\beta.dll") is .Err(_)
-
-    srv.config.plugin_dir = .Some("C:\\srv\\plugins\\")
-    assert validate_plugin_path(srv, "C:\\srv\\plugins\\beta.dll") is .Ok(())
-    assert validate_plugin_path(srv, "C:/srv/plugins/alpha.so") is .Ok(())
-    assert validate_plugin_path(srv, "C:\\srv\\plugins_evil\\beta.dll") is .Err(_)
-
-    // Directory enumeration, xload/xreload normalization, and /plugin load resolution
-    srv.config.plugin_dir = .Some("plugins")
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
     let hub_lay = hub.share()
     provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.DylibMock } {
         try {
-            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.make_dir_all("plugins/sub")?
+            std.sys.Fs.make_dir_all("plugins_evil")?
+            std.sys.Fs.make_dir_all("other")?
             std.sys.Fs.write("plugins/alpha.so", [])?
             std.sys.Fs.write("plugins/beta.dll", [])?
+            std.sys.Fs.write("plugins/sub/beta.dll", [])?
             std.sys.Fs.write("plugins/.so", [])?
             std.sys.Fs.write("plugins/.dll", [])?
             std.sys.Fs.write("plugins/notes.txt", [])?
             std.sys.Fs.write("plugins/gamma.so", [])?
             std.sys.Fs.write("plugins/gamma.dll", [])?
+            std.sys.Fs.write("plugins_evil/alpha.so", [])?
+            std.sys.Fs.write("plugins_evil/beta.dll", [])?
+            std.sys.Fs.write("other/beta.dll", [])?
         } catch {
             std.sys.IoError { .. } => assert false,
         }
+
+        // Default confinement when plugin_dir is .None still confines to <work_dir>/plugins.
+        assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
+        assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
+        assert validate_plugin_path(srv, "plugins\\sub/beta.dll") is .Ok(())
+        assert validate_plugin_path(srv, "other/beta.dll") is .Err(_)
+        assert validate_plugin_path(srv, "plugins_evil/alpha.so") is .Err(_)
+        assert validate_plugin_path(srv, "C:\\srv\\plugins\\beta.dll") is .Err(_)
+        assert validate_plugin_path(srv, "sim://alpha.so") is .Err(_)
+
+        // Invalid syntax / traversal / NUL / stem / extension checks.
+        assert validate_plugin_path(srv, "") is .Err(_)
+        assert validate_plugin_path(srv, "   ") is .Err(_)
+        assert validate_plugin_path(srv, "plugins/bad\0.dll") is .Err(_)
+        assert validate_plugin_path(srv, "plugins/../escape.so") is .Err(_)
+        assert validate_plugin_path(srv, "plugins\\..\\escape.dll") is .Err(_)
+        assert validate_plugin_path(srv, "C:\\plugins\\..\\escape.dll") is .Err(_)
+        assert validate_plugin_path(srv, "plugins/bad.dylib") is .Err(_)
+        assert validate_plugin_path(srv, "plugins/bad.exe") is .Err(_)
+        assert validate_plugin_path(srv, ".so") is .Err(_)
+        assert validate_plugin_path(srv, ".dll") is .Err(_)
+        assert validate_plugin_path(srv, "plugins/.so") is .Err(_)
+        assert validate_plugin_path(srv, "plugins\\.dll") is .Err(_)
+
+        // Explicit configured plugin_dir confinement with normalized separators.
+        srv.config.plugin_dir = .Some("plugins")
+        assert validate_plugin_path(srv, "plugins/alpha.so") is .Ok(())
+        assert validate_plugin_path(srv, "plugins\\beta.dll") is .Ok(())
+        assert validate_plugin_path(srv, "plugins\\sub\\beta.dll") is .Ok(())
+        assert validate_plugin_path(srv, "plugins_evil/alpha.so") is .Err(_)
+        assert validate_plugin_path(srv, "plugins_evil\\beta.dll") is .Err(_)
+        assert validate_plugin_path(srv, "other/beta.dll") is .Err(_)
+        assert validate_plugin_path(srv, "plugins\\..\\other\\beta.dll") is .Err(_)
+
+        // Directory enumeration, xload/xreload normalization, and /plugin load resolution.
         assert load_plugin_dir(mut srv, "plugins") is .Ok(n) && n == 3u64
         assert srv.hot_plugins.has_plugin("alpha")
         assert srv.hot_plugins.has_plugin("beta")
@@ -975,7 +1001,7 @@ test "plugin_bridge accepts .so and .dll with separator normalization and reject
         assert (handle_plugin_rcon_command(mut srv, "xreload beta plugins\\sub\\beta.dll") ?? "") == "Reloaded plugin beta (reloads=1)"
         assert (handle_plugin_rcon_command(mut srv, "xreload beta plugins\\..\\beta.dll") ?? "").contains("traversal")
 
-        // /plugin load resolves .dll when .so is absent, and prefers .so when both exist
+        // /plugin load resolves .dll when .so is absent, and prefers .so when both exist.
         let srv2 = ServerState.minimal(ServerConfig.default())
         srv2.config.plugin_dir = .Some("plugins")
         let res_dll = rt_exec_plugin(mut srv2, "/plugin load beta", "load beta")
@@ -1016,6 +1042,14 @@ test "plugin_bridge strict startup load rejects missing/empty/mixed and skips al
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
     let hub_lay = hub.share()
     provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.StrictLoadMock } {
+        try {
+            std.sys.Fs.make_dir_all("plugins/dedup")?
+            std.sys.Fs.write("plugins/alpha.so", [])?
+            std.sys.Fs.write("plugins/dedup/alpha.so", [])?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+
         // Missing plugin_dir fails cleanly
         let srv_missing_dir = ServerState.minimal(ServerConfig.default())
         assert load_plugin_dir(mut srv_missing_dir, "missing_plugins_dir") is .Err(_)
@@ -1037,20 +1071,373 @@ test "plugin_bridge strict startup load rejects missing/empty/mixed and skips al
         shutdown_plugins(mut srv_mixed)
         assert srv_mixed.hot_plugins.is_empty()
 
-        // Directory scan skips stems already loaded by startup_plugins (no double load)
-        try {
-            std.sys.Fs.make_dir_all("plugins_dedup")?
-            std.sys.Fs.write("plugins_dedup/alpha.so", [])?
-        } catch {
-            std.sys.IoError { .. } => assert false,
-        }
+        // Directory scan under default root skips stems already loaded by startup_plugins (no double load)
         let cfg_dedup = ServerConfig.default()
         cfg_dedup.startup_plugins.push(("alpha", "plugins/alpha.so"))
         let srv_dedup = ServerState.minimal(move cfg_dedup)
         assert load_startup_plugins(mut srv_dedup) is .Ok(())
-        assert load_plugin_dir(mut srv_dedup, "plugins_dedup") is .Ok(n) && n == 0u64
+        assert load_plugin_dir(mut srv_dedup, "plugins/dedup") is .Ok(n) && n == 0u64
         shutdown_plugins(mut srv_dedup)
     }
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
+}
+
+layer HotLoader.PolicyMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "/pb_r7/plugins/ok.so" { 701u64 }
+        else if path == "/pb_r7/plugins/rel.so" { 702u64 }
+        else if path == "/pb_r7/mods/my_mod/libmy_mod.so" { 703u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib >= 701u64 && lib <= 703u64 { xb_api.HOT_ABI_VERSION_SCHEMA } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "policy mock open failed" }
+}
+
+test "plugin_bridge confines default and explicit roots, rejects symlinks and non-files, and re-validates reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PolicyMock } {
+        let abi_hex = xb_api.format_schema_hash_hex(xb_api.ABI_SCHEMA_HASH)
+        let mod_toml = """
+            [mod]
+            id = "my_mod"
+            version = "1.0.0"
+            sdk_semver = "0.1.0"
+            abi_hash = "$abi_hex"
+            mc_version = "26.4.1"
+            caps = []
+            dependencies = []
+            """
+        try {
+            std.sys.Fs.make_dir_all("/pb_r7/plugins/sub")?
+            std.sys.Fs.make_dir_all("/pb_r7/plugins/dir.so")?
+            std.sys.Fs.make_dir_all("/pb_r7/plugins_evil")?
+            std.sys.Fs.make_dir_all("/pb_r7/other")?
+            std.sys.Fs.make_dir_all("/pb_r7/explicit/nested")?
+            std.sys.Fs.make_dir_all("/pb_r7/explicit_evil")?
+            std.sys.Fs.make_dir_all("/pb_r7/mods/my_mod")?
+            std.sys.Fs.make_dir_all("/pb_r7/outside/nested")?
+            std.sys.Fs.make_dir_all("/pb_r7_sym_work_target/plugins")?
+            std.sys.Fs.write("/pb_r7/plugins/ok.so", [])?
+            std.sys.Fs.write("/pb_r7/plugins/rel.so", [])?
+            std.sys.Fs.write("/pb_r7/plugins/sub/nested.dll", [])?
+            std.sys.Fs.write("/pb_r7/plugins_evil/evil.so", [])?
+            std.sys.Fs.write("/pb_r7/other/out.so", [])?
+            std.sys.Fs.write("/pb_r7/explicit/nested/ok.so", [])?
+            std.sys.Fs.write("/pb_r7/explicit_evil/evil.so", [])?
+            std.sys.Fs.write("/pb_r7/mods/my_mod/mod.toml", std.bytes.of_str(mod_toml))?
+            std.sys.Fs.write("/pb_r7/mods/my_mod/libmy_mod.so", [])?
+            std.sys.Fs.write("/pb_r7/outside/secret.so", [])?
+            std.sys.Fs.write("/pb_r7/outside/nested/ok.so", [])?
+            std.sys.Fs.write("/pb_r7_sym_work_target/plugins/ok.so", [])?
+            // Symlink escapes: leaf, intermediate parent, root, parent-under-work_dir, work_dir.
+            std.sys.Fs.symlink("/pb_r7/outside/secret.so", "/pb_r7/plugins/leaf_link.so")?
+            std.sys.Fs.symlink("/pb_r7/outside", "/pb_r7/plugins/link_parent")?
+            std.sys.Fs.symlink("/pb_r7/outside", "/pb_r7/link_plugins_root")?
+            std.sys.Fs.symlink("/pb_r7/outside", "/pb_r7/link_mid")?
+            std.sys.Fs.symlink("/pb_r7_sym_work_target", "/pb_r7_sym_work")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+
+        // Default confinement (plugin_dir = .None) strictly confines to <work_dir>/plugins.
+        let cfg_def = ServerConfig.default()
+        cfg_def.work_dir = "/pb_r7"
+        cfg_def.plugin_dir = .None
+        let srv_def = ServerState.minimal(move cfg_def)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/ok.so") is .Ok(())
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/sub/nested.dll") is .Ok(())
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins_evil/evil.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/other/out.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/outside/secret.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/missing.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/dir.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/dir.so/") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/leaf_link.so") is .Err(_)
+        assert validate_plugin_path(srv_def, "/pb_r7/plugins/link_parent/secret.so") is .Err(_)
+
+        // Authoritative owner allows legitimate mod source via mod_is_allowed_mod_path;
+        // ownerless or mismatched owner is rejected.
+        assert validate_plugin_path(srv_def, "/pb_r7/mods/my_mod/libmy_mod.so") is .Err(_)
+        assert validate_plugin_path_for(srv_def, "other_mod", "/pb_r7/mods/my_mod/libmy_mod.so") is .Err(_)
+        assert validate_plugin_path_for(srv_def, "my_mod", "/pb_r7/mods/my_mod/libmy_mod.so") is .Ok(_)
+        assert (handle_plugin_rcon_command(mut srv_def, "xload my_mod /pb_r7/mods/my_mod/libmy_mod.so") ?? "")
+            == "Loaded plugin my_mod from /pb_r7/mods/my_mod/libmy_mod.so"
+
+        // Explicit configured plugin_dir root checks valid nested paths and rejects siblings/unsafe roots.
+        let cfg_exp = ServerConfig.default()
+        cfg_exp.work_dir = "/pb_r7"
+        cfg_exp.plugin_dir = .Some("/pb_r7/explicit")
+        let srv_exp = ServerState.minimal(move cfg_exp)
+        assert validate_plugin_path(srv_exp, "/pb_r7/explicit/nested/ok.so") is .Ok(())
+        assert validate_plugin_path(srv_exp, "/pb_r7/explicit_evil/evil.so") is .Err(_)
+        assert validate_plugin_path(srv_exp, "/pb_r7/plugins/ok.so") is .Err(_)
+        srv_exp.config.plugin_dir = .Some("")
+        assert validate_plugin_path(srv_exp, "/pb_r7/explicit/nested/ok.so") is .Err(_)
+        srv_exp.config.plugin_dir = .Some("/")
+        assert validate_plugin_path(srv_exp, "/pb_r7/explicit/nested/ok.so") is .Err(_)
+        srv_exp.config.plugin_dir = .Some("/pb_r7/link_plugins_root")
+        assert validate_plugin_path(srv_exp, "/pb_r7/link_plugins_root/secret.so") is .Err(_)
+        srv_exp.config.plugin_dir = .Some("/pb_r7/link_mid/nested")
+        assert validate_plugin_path(srv_exp, "/pb_r7/link_mid/nested/ok.so") is .Err(_)
+        srv_exp.config.plugin_dir = .Some("/pb_r7/plugins")
+        assert load_plugin_dir(mut srv_exp, "/pb_r7/plugins/link_parent") is .Err(_)
+        assert load_plugin_dir(mut srv_exp, "/pb_r7/plugins") is .Err(_)
+
+        // Symlinked work_dir root rejected under default confinement.
+        let cfg_sw = ServerConfig.default()
+        cfg_sw.work_dir = "/pb_r7_sym_work"
+        cfg_sw.plugin_dir = .None
+        let srv_sw = ServerState.minimal(move cfg_sw)
+        assert validate_plugin_path(srv_sw, "/pb_r7_sym_work/plugins/ok.so") is .Err(_)
+
+        // Verified acquisition on MemFs keeps is_temp_copy == false and rejects symlinks/dirs.
+        assert plugin_acquire_verified_under_root(srv_def, "/pb_r7/plugins", "/pb_r7/plugins/ok.so") is .Ok(vp)
+            && !vp.is_temp_copy
+            && vp.source_path == "/pb_r7/plugins/ok.so"
+            && vp.open_path == "/pb_r7/plugins/ok.so"
+        assert plugin_acquire_verified_under_root(srv_def, "/pb_r7/plugins", "/pb_r7/plugins/leaf_link.so") is .Err(_)
+        assert plugin_acquire_verified_under_root(srv_def, "/pb_r7/plugins", "/pb_r7/plugins/dir.so") is .Err(_)
+        assert plugin_acquire_verified_under_root(srv_def, "/pb_r7/plugins", "/pb_r7/outside/secret.so") is .Err(_)
+
+        // Reload path re-validation: swap loaded file to symlink, verify both xreload and /plugin reload refuse.
+        assert (handle_plugin_rcon_command(mut srv_def, "xload rel /pb_r7/plugins/rel.so") ?? "")
+            == "Loaded plugin rel from /pb_r7/plugins/rel.so"
+        try {
+            std.sys.Fs.remove("/pb_r7/plugins/rel.so")?
+            std.sys.Fs.symlink("/pb_r7/outside/secret.so", "/pb_r7/plugins/rel.so")?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        assert (handle_plugin_rcon_command(mut srv_def, "xreload rel") ?? "").contains("symlink")
+        let pr_sym = rt_exec_plugin(mut srv_def, "/plugin reload rel", "reload rel")
+        assert !pr_sym.ok && pr_sym.reply.contains("symlink")
+        assert (handle_plugin_rcon_command(mut srv_def, "xreload rel /pb_r7/outside/secret.so") ?? "").contains("default plugins directory")
+        assert srv_def.hot_plugins.has_plugin("rel")
+
+        // Restore regular file -> reload succeeds.
+        try {
+            std.sys.Fs.remove("/pb_r7/plugins/rel.so")?
+            std.sys.Fs.write("/pb_r7/plugins/rel.so", [])?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        assert (handle_plugin_rcon_command(mut srv_def, "xreload rel") ?? "") == "Reloaded plugin rel (reloads=1)"
+        shutdown_plugins(mut srv_def)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv struct SysCopyMockState {
+    last_open_path: str,
+    last_open_bytes: Vec<u8>,
+    open_count: u64,
+}
+
+priv fn pb_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv layer HotLoader.SysCopyMock(
+    st: std.sync.Shared<std.sync.Mutex<SysCopyMockState>>,
+): xb_plugins.HotLoader needs { std.sys.Fs } {
+    fn open(path: str) -> u64 {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u64 }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_open_path = xb_api.own_str(path)
+            s.last_open_bytes = xb_api.own_bytes(bytes.view_of())
+            s.open_count += 1u64
+            if s.open_count == 1u64 { 801u64 } else { 802u64 }
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 801u64 || lib == 802u64 { xb_api.HOT_ABI_VERSION_SCHEMA } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        if xb_api.handle_abi_probes(ctx_handle) is .Some(v) {
+            return v
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "syscopy mock open failed" }
+}
+
+test "plugin_bridge native SystemFs stages private hot copies, cleans up, rejects symlinks, and loads mod" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(SysCopyMockState {
+        last_open_path: "",
+        last_open_bytes: [],
+        open_count: 0u64,
+    })
+    let st_lay = st.share()
+    defer {
+        std.sync.Shared.release_mutex(move st_lay)
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(hub_lay), HotLoader.SysCopyMock(st_lay) } {
+        let td = std.r#test.TempDir.with_prefix("xb_plugin_policy_")?
+        let res = try {
+            let flavor = std.path.host_flavor()
+            let work_dir = td.path()
+            let plugins_dir = td.join("plugins")?
+            let dir_so = std.path.join_in(flavor, plugins_dir, "dir.so")
+            let outside_dir = td.join("outside")?
+            let mod_dir = std.path.join_in(flavor, td.join("mods")?, "my_mod")
+            let src_path = std.path.join_in(flavor, plugins_dir, "ok.so")
+            let missing_path = std.path.join_in(flavor, plugins_dir, "missing.so")
+            let secret_path = std.path.join_in(flavor, outside_dir, "secret.so")
+            let leaf_sym = std.path.join_in(flavor, plugins_dir, "leaf_link.so")
+            let mod_toml_path = std.path.join_in(flavor, mod_dir, "mod.toml")
+            let mod_lib_path = std.path.join_in(flavor, mod_dir, "libmy_mod.so")
+            let tmp_dir = std.path.join_in(flavor, work_dir, ".xb_hot_tmp")
+
+            let sample_bytes = std.bytes.of_str("xb-plugin-copy-v1")
+            let mod_bytes = std.bytes.of_str("xb-mod-copy-v1")
+            let abi_hex = xb_api.format_schema_hash_hex(xb_api.ABI_SCHEMA_HASH)
+            let mod_toml = """
+                [mod]
+                id = "my_mod"
+                version = "1.0.0"
+                sdk_semver = "0.1.0"
+                abi_hash = "$abi_hex"
+                mc_version = "26.4.1"
+                caps = []
+                dependencies = []
+                """
+
+            std.sys.Fs.make_dir_all(dir_so)?
+            std.sys.Fs.make_dir_all(outside_dir)?
+            std.sys.Fs.make_dir_all(mod_dir)?
+            std.sys.Fs.write(src_path, xb_api.own_bytes(sample_bytes.view_of()))?
+            std.sys.Fs.write(secret_path, std.bytes.of_str("outside-secret"))?
+            std.sys.Fs.write(mod_toml_path, std.bytes.of_str(mod_toml))?
+            std.sys.Fs.write(mod_lib_path, xb_api.own_bytes(mod_bytes.view_of()))?
+
+            let cfg = ServerConfig.default()
+            cfg.work_dir = xb_api.own_str(work_dir)
+            cfg.plugin_dir = .None
+            let srv = ServerState.minimal(move cfg)
+
+            let ok = true
+            let res_src = std.sys.Fs.resolve(src_path)?
+            let res_mod_lib = std.sys.Fs.resolve(mod_lib_path)?
+
+            // 1. Direct acquisition uses private hot copy under <work_dir>/.xb_hot_tmp and unlinks on POSIX.
+            match plugin_acquire_verified_under_root(srv, plugins_dir, src_path) {
+                .Ok(vp) => {
+                    let res_tmp = std.sys.Fs.resolve(tmp_dir)?
+                    let tmp_st = std.sys.Fs.lstat(tmp_dir)?
+                    let copied = std.sys.Fs.read(vp.open_path)?
+                    let copy_path = xb_api.own_str(vp.open_path)
+                    if !vp.is_temp_copy
+                        || vp.source_path != res_src
+                        || vp.open_path == src_path
+                        || !std.path.is_under_in(flavor, vp.open_path, res_tmp)
+                        || !pb_bytes_equal(copied.view_of(), sample_bytes.view_of())
+                        || (flavor is .Posix && tmp_st.mode != 0u16 && (tmp_st.mode & 63u16) != 0u16)
+                    {
+                        ok = false
+                    }
+                    plugin_release_verified_open(move vp)
+                    if flavor is .Posix && std.sys.Fs.exists(copy_path)? {
+                        ok = false
+                    }
+                },
+                .Err(_) => { ok = false },
+            }
+
+            // 2. Reject missing file, out-of-root path, and directory with .so suffix.
+            if validate_plugin_path(srv, missing_path) is .Ok(()) { ok = false }
+            if validate_plugin_path(srv, secret_path) is .Ok(()) { ok = false }
+            if validate_plugin_path(srv, dir_so) is .Ok(()) { ok = false }
+
+            // 3. Reject real OS symlink (skip only if symlink creation is denied/not permitted).
+            let sym_state = try {
+                std.sys.Fs.symlink(secret_path, leaf_sym)?
+                1i32
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .Denied || kind is .NotPermitted { 0i32 } else { -1i32 }
+                },
+            }
+            if sym_state < 0i32 {
+                ok = false
+            } else if sym_state == 1i32 {
+                if validate_plugin_path(srv, leaf_sym) is .Ok(()) { ok = false }
+            }
+
+            // 4. xload opens the private hot copy (matching bytes), stores logical source path, and cleans up on POSIX.
+            let res_tmp = std.sys.Fs.resolve(tmp_dir)?
+            let ld_ok = handle_plugin_rcon_command(mut srv, "xload ok $src_path") ?? ""
+            let (cnt1, path1, bytes1) = std.sync.Shared.with_mutex(st) { mut s =>
+                (s.open_count, xb_api.own_str(s.last_open_path), xb_api.own_bytes(s.last_open_bytes.view_of()))
+            }
+            if ld_ok != "Loaded plugin ok from $res_src"
+                || cnt1 != 1u64
+                || path1 == src_path
+                || !std.path.is_under_in(flavor, path1, res_tmp)
+                || !pb_bytes_equal(bytes1.view_of(), sample_bytes.view_of())
+                || (flavor is .Posix && std.sys.Fs.exists(path1)?)
+            {
+                ok = false
+            }
+
+            // 5. Legitimate mod source under <work_dir>/mods/my_mod/ loads through private hot copy.
+            let ld_mod = handle_plugin_rcon_command(mut srv, "xload my_mod $mod_lib_path") ?? ""
+            let (cnt2, path2, bytes2) = std.sync.Shared.with_mutex(st) { mut s =>
+                (s.open_count, xb_api.own_str(s.last_open_path), xb_api.own_bytes(s.last_open_bytes.view_of()))
+            }
+            if ld_mod != "Loaded plugin my_mod from $res_mod_lib"
+                || cnt2 != 2u64
+                || path2 == mod_lib_path
+                || !std.path.is_under_in(flavor, path2, res_tmp)
+                || !pb_bytes_equal(bytes2.view_of(), mod_bytes.view_of())
+                || (flavor is .Posix && std.sys.Fs.exists(path2)?)
+            {
+                ok = false
+            }
+
+            shutdown_plugins(mut srv)
+            ok
+        }
+        std.r#test.TempDir.close(move td)?
+        assert res?
+    }
 }

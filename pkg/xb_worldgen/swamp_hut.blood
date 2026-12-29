@@ -1,0 +1,365 @@
+/// Vanilla MC 26.4.1 Swamp Hut structure start and procedural piece rasterizer.
+/// Implements `SwampHutStructure` and `SwampHutPiece` behavior (`reference/swamp_hut.rs`):
+/// 7x9 / 9x7 rotated footprint, terrain-aligned `update_average_ground_height`,
+/// spruce planks/walls/porch, oak log corner posts + `fill_column_down` stilts,
+/// oak fences, windows, interior furnishings, overhanging spruce_stairs roof with
+/// exact corner shapes across all 4 orientations, and persistent witch + all-black cat.
+namespace xb_worldgen
+
+priv const SH_FOOTPRINT_W: i32 = 7
+priv const SH_FOOTPRINT_H: i32 = 7
+priv const SH_FOOTPRINT_D: i32 = 9
+
+priv fn hut_dir_from_rot(rot: Rotation) -> Direction {
+    match rot {
+        .Cw90 => Direction.East,
+        .Cw180 => Direction.South,
+        .Cw270 => Direction.West,
+        _ => Direction.North,
+    }
+}
+
+priv fn sh_orient_rot(dir: Direction) -> Rotation {
+    match dir {
+        .West | .East => Rotation.Cw90,
+        _ => Rotation.None,
+    }
+}
+
+priv fn sh_orient_mirror(dir: Direction) -> Mirror {
+    match dir {
+        .South | .West => Mirror.LeftRight,
+        _ => Mirror.None,
+    }
+}
+
+priv fn sh_world_pos(bb: BoundingBox, base_y: i32, dir: Direction, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    match dir {
+        .North => (bb.min_x + x, base_y + y, bb.max_z - z),
+        .South => (bb.min_x + x, base_y + y, bb.min_z + z),
+        .West => (bb.max_x - z, base_y + y, bb.min_z + x),
+        .East => (bb.min_x + z, base_y + y, bb.min_z + x),
+        _ => (bb.min_x + x, base_y + y, bb.max_z - z),
+    }
+}
+
+priv fn sh_in_chunk_xz(canvas: ChunkCanvas, wx: i32, wz: i32) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+}
+
+priv fn sh_is_writable_y(chunk: xb_world_core.ChunkColumn, wy: i32) -> bool {
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    wy > chunk.min_y && wy <= max_cy
+}
+
+priv fn sh_put_block(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+) {
+    if !sh_in_chunk_xz(canvas, wx, wz) || !sh_is_writable_y(chunk, wy) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let prev = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, state)
+    if prev != state {
+        chunk.dirty = true
+        update_generated_entity(mut chunk, canvas.resolver, xb_math.BlockPos.new(wx, wy, wz), prev, state)
+    }
+}
+
+priv fn hut_place_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = sh_world_pos(bb, base_y, dir, x, y, z)
+    sh_put_block(mut chunk, canvas, wx, wy, wz, state)
+}
+
+priv fn sh_fill_local_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state: u32,
+) {
+    loop (y: i32 = y0) {
+        if y > y1 { break }
+        loop (z: i32 = z0) {
+            if z > z1 { break }
+            loop (x: i32 = x0) {
+                if x > x1 { break }
+                hut_place_local(mut chunk, canvas, bb, base_y, dir, state, x, y, z)
+                continue(x + 1)
+            }
+            continue(z + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+priv fn sh_is_replaceable(canvas: ChunkCanvas, state: u32) -> bool {
+    if canvas.resolver.is_air(state) || canvas.resolver.is_fluid(state) {
+        return true
+    }
+    let name = st_existing_block_name(canvas, state)
+    name == "minecraft:glow_lichen"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+}
+
+priv fn sh_fill_column_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    base_y: i32,
+    dir: Direction,
+    state: u32,
+    x: i32,
+    start_y: i32,
+    z: i32,
+) {
+    let (wx, wy_init, wz) = sh_world_pos(bb, base_y, dir, x, start_y, z)
+    if !sh_in_chunk_xz(canvas, wx, wz) {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let wy = if wy_init > max_cy { max_cy } else { wy_init }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    loop (cy: i32 = wy) {
+        if cy <= chunk.min_y {
+            break
+        }
+        let existing = chunk.get_block(lx, cy, lz)
+        if !sh_is_replaceable(canvas, existing) {
+            break
+        }
+        sh_put_block(mut chunk, canvas, wx, cy, wz, state)
+        continue(cy - 1)
+    }
+}
+
+priv fn sh_stair_state(
+    resolver: BlockStateResolver,
+    dir: Direction,
+    facing: str,
+    shape: str,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    props.insert("shape", shape.clone())
+    transform_block_state(resolver, "minecraft:spruce_stairs", props, sh_orient_rot(dir), sh_orient_mirror(dir))
+}
+
+priv fn sh_average_ground_base_y(
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> i32 {
+    let sea_floor = OVERWORLD_SEA_LEVEL - 1
+    let sum: i64 = 0i64
+    let count: i64 = 0i64
+    loop (wz: i32 = min_z) {
+        if wz > max_z { break }
+        loop (wx: i32 = min_x) {
+            if wx > max_x { break }
+            let h = surface_y_at(wx, wz)
+            let clamped = if h > sea_floor { h } else { sea_floor }
+            sum += clamped.to_i64()
+            count += 1i64
+            continue(wx + 1)
+        }
+        continue(wz + 1)
+    }
+    if count == 0i64 {
+        return sea_floor - 1
+    }
+    (sum / count).to_i32() - 1
+}
+
+/// Builds a Vanilla MC 26.4.1 `StructureStart264` for `minecraft:swamp_hut` with
+/// rotated 7x9 / 9x7 footprint and terrain-aligned `base_y` (`update_average_ground_height`).
+pub fn sh_build_start_with_heights(
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let rot = Rotation.random(mut rng)
+    let dir = hut_dir_from_rot(rot)
+    let west = cx << 4
+    let north = cz << 4
+    let (span_x, span_z): (i32, i32) = match dir {
+        .West | .East => (SH_FOOTPRINT_D, SH_FOOTPRINT_W),
+        _ => (SH_FOOTPRINT_W, SH_FOOTPRINT_D),
+    }
+    let max_x = west + span_x - 1
+    let max_z = north + span_z - 1
+    let base_y = sh_average_ground_base_y(west, north, max_x, max_z, surface_y_at)
+    let bb = BoundingBox.new(west, base_y, north, max_x, base_y + SH_FOOTPRINT_H - 1, max_z)
+    let piece = StructurePiece.new_procedural(StructurePieceKind.SwampHut, bb, rot, 1)
+    piece.template_pos_x = west
+    piece.template_pos_y = base_y
+    piece.template_pos_z = north
+    piece.seed_salt = seed
+    let pieces: Vec<StructurePiece> = [piece]
+    StructureStart264 {
+        structure_id: "minecraft:swamp_hut",
+        set_id,
+        structure_type: StructureType.SwampHut,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+/// Convenience wrapper for `sh_build_start_with_heights` with a constant surface height.
+pub fn sh_build_start(
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y: i32,
+) -> StructureStart264 {
+    sh_build_start_with_heights(move set_id, seed, cx, cz, { _x, _z => surface_y })
+}
+
+/// Rasterizes one `SwampHutPiece` strictly clipped to `chunk`'s writable bounds.
+/// All 4 horizontal orientations map local `SwampHutPiece` (`NORTH`-authored) block states
+/// and overhanging `spruce_stairs` corners via `transform_block_state`.
+pub fn hut_place_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let _ = rng
+    let bb = piece.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    if bb.min_y > max_cy || bb.max_y < chunk.min_y + 1 {
+        return
+    }
+    let base_y = if piece.variant == 1 { piece.template_pos_y } else { bb.min_y }
+    let dir = hut_dir_from_rot(piece.rotation)
+    let r = canvas.resolver
+    let planks = r.resolve("minecraft:spruce_planks")
+    let air = canvas.blocks.air
+    let log = r.resolve("minecraft:oak_log")
+    let fence = r.resolve("minecraft:oak_fence")
+    let potted = r.resolve("minecraft:potted_red_mushroom")
+    let crafting_table = r.resolve("minecraft:crafting_table")
+    let cauldron = r.resolve("minecraft:cauldron")
+
+    // Floor, roof deck, porch, and walls
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 1, 1, 1, 5, 1, 7, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 1, 4, 2, 5, 4, 7, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 2, 1, 0, 4, 1, 0, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 2, 2, 2, 3, 3, 2, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 1, 2, 3, 1, 3, 6, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 5, 2, 3, 5, 3, 6, planks)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 2, 2, 7, 4, 3, 7, planks)
+
+    // 4 corner oak log posts (y = 0..=3)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 1, 0, 2, 1, 3, 2, log)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 5, 0, 2, 5, 3, 2, log)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 1, 0, 7, 1, 3, 7, log)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 5, 0, 7, 5, 3, 7, log)
+
+    // Window fences, air openings, interior furnishings, and porch fences
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, fence, 2, 3, 2)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, fence, 3, 3, 7)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, air, 1, 3, 4)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, air, 5, 3, 4)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, air, 5, 3, 5)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, potted, 1, 3, 5)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, crafting_table, 3, 2, 6)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, cauldron, 4, 2, 6)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, fence, 1, 2, 1)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, fence, 5, 2, 1)
+
+    // Overhanging spruce_stairs roof at y = 4 with exact corner outer_left / outer_right shapes
+    let north_s = sh_stair_state(r, dir, "north", "straight")
+    let east_s = sh_stair_state(r, dir, "east", "straight")
+    let west_s = sh_stair_state(r, dir, "west", "straight")
+    let south_s = sh_stair_state(r, dir, "south", "straight")
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 0, 4, 1, 6, 4, 1, north_s)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 0, 4, 2, 0, 4, 7, east_s)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 6, 4, 2, 6, 4, 7, west_s)
+    sh_fill_local_box(mut chunk, canvas, bb, base_y, dir, 0, 4, 8, 6, 4, 8, south_s)
+
+    let corner_nw = sh_stair_state(r, dir, "north", "outer_right")
+    let corner_ne = sh_stair_state(r, dir, "north", "outer_left")
+    let corner_sw = sh_stair_state(r, dir, "south", "outer_left")
+    let corner_se = sh_stair_state(r, dir, "south", "outer_right")
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, corner_nw, 0, 4, 1)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, corner_ne, 6, 4, 1)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, corner_sw, 0, 4, 8)
+    hut_place_local(mut chunk, canvas, bb, base_y, dir, corner_se, 6, 4, 8)
+
+    // Support stilts from y = -1 downward to solid ground (stopping above chunk.min_y)
+    sh_fill_column_down(mut chunk, canvas, bb, base_y, dir, log, 1, -1, 2)
+    sh_fill_column_down(mut chunk, canvas, bb, base_y, dir, log, 5, -1, 2)
+    sh_fill_column_down(mut chunk, canvas, bb, base_y, dir, log, 1, -1, 7)
+    sh_fill_column_down(mut chunk, canvas, bb, base_y, dir, log, 5, -1, 7)
+
+    // Natural occupants at local (2, 2, 5): spawned exactly once in the owning chunk
+    let (ex, ey, ez) = sh_world_pos(bb, base_y, dir, 2, 2, 5)
+    if sh_in_chunk_xz(canvas, ex, ez) && sh_is_writable_y(chunk, ey) {
+        let witch = xb_world_core.pregen_entity(
+            "minecraft:witch",
+            ex.to_f64() + 0.5,
+            ey.to_f64(),
+            ez.to_f64() + 0.5,
+            "",
+            0i64,
+        )
+        witch.put_byte("PersistenceRequired", 1i8)
+        witch.put_byte("CanJoinRaid", 1i8)
+        chunk.pregen_entities.push(move witch)
+
+        let cat = xb_world_core.pregen_entity(
+            "minecraft:cat",
+            ex.to_f64() + 0.5,
+            ey.to_f64(),
+            ez.to_f64() + 0.5,
+            "",
+            0i64,
+        )
+        cat.put_byte("PersistenceRequired", 1i8)
+        cat.put_str("variant", "minecraft:all_black")
+        cat.put_str("sound_variant", "minecraft:classic")
+        chunk.pregen_entities.push(move cat)
+    }
+}

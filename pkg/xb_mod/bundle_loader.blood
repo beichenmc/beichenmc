@@ -3,6 +3,12 @@
 /// All `std.sys.Fs` capability usage is strictly isolated to this module.
 namespace xb_mod
 
+priv const MAX_MOD_MANIFEST_BYTES: u64 = 65_536u64
+priv const MAX_BUNDLE_FILE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_BUNDLE_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const BUNDLE_COPY_CHUNK_BYTES: u64 = 65_536u64
+priv const MAX_CACHE_TEMP_ATTEMPTS: u64 = 64u64
+
 pub struct LoadedModBundle {
     pub manifest: ModManifest,
     pub bundle_path: str,
@@ -11,48 +17,372 @@ pub struct LoadedModBundle {
     pub data_files: Vec<PackAssetFile>,
 }
 
-priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false,
+priv fn bl_file_ids_match(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match a.file_id() {
+        .Some(ida) => match b.file_id() {
+            .Some(idb) => ida.dev == idb.dev && ida.low == idb.low && ida.high == idb.high,
+            .None => true,
+        },
+        .None => true,
     }
 }
 
-priv fn ensure_dir_all(dir: str) needs { std.sys.Fs } fails { ModError } {
-    if dir.is_empty() || dir == "/" || fs_exists(dir) {
-        return
+priv fn bl_has_control_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
     }
-    let abs = dir.starts_with("/")
-    let parts = dir.split("/")
-    let cur = if abs { "/" } else { "" }
-    for i in 0..parts.len() {
-        let seg = parts[i]
-        if seg.is_empty() || seg == "." {
-            continue
+    false
+}
+
+priv fn bl_has_dot_dot_segment(p: str) -> bool {
+    let n = p.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let is_sep = i == n || p.byte(i) == 47u8 || p.byte(i) == 92u8
+        if is_sep {
+            if i - start == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
         }
-        cur = if cur.is_empty() || cur == "/" {
-            "$cur$seg"
+    }
+    false
+}
+
+priv fn bl_is_safe_single_seg(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || bl_has_control_or_nul(name) {
+        return false
+    }
+    !name.contains("/") && !name.contains("\\")
+}
+
+priv fn bl_has_bad_path_syntax(flavor: std.path.PathFlavor, p: str) -> bool {
+    if p.is_empty() || bl_has_control_or_nul(p) || bl_has_dot_dot_segment(p) {
+        return true
+    }
+    if std.path.win_is_verbatim_path(p) || p.starts_with("//?/") || p.starts_with("//./") {
+        return true
+    }
+    match flavor {
+        .Posix => p.contains("\\"),
+        .Windows => {
+            let wp = std.path.parse_win_prefix(p)
+            if wp.kind is .DriveRel {
+                return true
+            }
+            for i in wp.root_end..p.len() {
+                if p.byte(i) == 58u8 {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn bl_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ModError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                .None
+            } else {
+                fail .BundleIo { path: path.clone(), message: "failed to stat path" }
+            }
+        },
+    }
+}
+
+priv fn bl_resolve(path: str, label: str) -> str needs { std.sys.Fs } fails { ModError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: path.clone(), message: "failed to resolve $label" },
+    }
+}
+
+priv fn bl_ensure_confined(
+    flavor: std.path.PathFlavor,
+    path: str,
+    res_root: str,
+    label: str,
+) -> str needs { std.sys.Fs } fails { ModError } {
+    let res_path = bl_resolve(path, label)?
+    if res_path == res_root || !std.path.is_under_in(flavor, res_path, res_root) {
+        fail .BundleIo { path: path.clone(), message: "$label escapes bundle root" }
+    }
+    res_path
+}
+
+priv fn bl_read_regular_nofollow(
+    path: str,
+    res_root: str,
+    max_bytes: u64,
+    flavor: std.path.PathFlavor,
+    label: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { ModError } {
+    let .Some(lst) = bl_lstat_opt(path)? else {
+        fail .BundleIo { path: path.clone(), message: "$label does not exist" }
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        fail .BundleIo { path: path.clone(), message: "refusing symlink or non-regular file for $label" }
+    }
+    if lst.len > max_bytes {
+        fail .BundleIo { path: path.clone(), message: "$label exceeds maximum allowed size" }
+    }
+    if !res_root.is_empty() {
+        let _ = bl_ensure_confined(flavor, path, res_root, label)?
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: path.clone(), message: "failed to open $label" },
+    }
+    let out_res: Result<Vec<u8>, str> = try {
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if !(fst.kind is .File) || fst.len > max_bytes || !bl_file_ids_match(lst, fst) {
+            .Err("$label changed or is not a bounded regular file")
         } else {
-            "$cur/$seg"
-        }
-        if !fs_exists(cur) {
-            try {
-                std.sys.Fs.create_dir(cur)?
-            } catch {
-                std.sys.IoError { .. } => {
-                    if !fs_exists(cur) {
-                        fail .BundleIo { path: cur.clone(), message: "failed to create directory" }
-                    }
-                },
+            let file_len = fst.len
+            let out = std.bytes.Bytes.with_capacity(file_len)
+            let off: u64 = 0u64
+            let read_err: Option<str> = .None
+            while off < file_len {
+                let rem = file_len - off
+                let want = if rem > BUNDLE_COPY_CHUNK_BYTES { BUNDLE_COPY_CHUNK_BYTES } else { rem }
+                let chunk = std.sys.Fs.read_exact_at(fd, off, want)?
+                if chunk.len() != want {
+                    read_err = .Some("short read while reading $label")
+                    break
+                }
+                out.push_bytes(chunk.view_of())
+                off += want
+            }
+            if read_err is .Some(msg) {
+                .Err(msg)
+            } else {
+                let probe = std.bytes.Bytes.with_capacity(1u64)
+                let extra = std.sys.Fs.read_at(fd, file_len, 1u64, mut probe)?
+                if extra > 0u64 {
+                    .Err("$label grew while being read")
+                } else {
+                    .Ok(std.bytes.Bytes.into_vec(move out))
+                }
             }
         }
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to read $label"),
     }
+    std.sys.Fs.close_quiet(move fd)
+    match move out_res {
+        .Ok(bytes) => bytes,
+        .Err(msg) => fail .BundleIo { path: path.clone(), message: msg },
+    }
+}
+
+priv fn bl_ensure_dir_step_nofollow(cur: str) needs { std.sys.Fs } fails { ModError } {
+    if bl_lstat_opt(cur)? is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            fail .BundleIo { path: cur.clone(), message: "refusing symlink or non-directory in cache path" }
+        }
+        return
+    }
+    try {
+        std.sys.Fs.create_dir(cur)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let .Some(created) = bl_lstat_opt(cur)? else {
+        fail .BundleIo { path: cur.clone(), message: "failed to create directory" }
+    }
+    if created.kind is .Symlink || !(created.kind is .Dir) {
+        fail .BundleIo { path: cur.clone(), message: "refusing symlink or non-directory in cache path" }
+    }
+}
+
+priv fn ensure_dir_all_nofollow(dir: str) needs { std.sys.Fs } fails { ModError } {
+    let flavor = std.path.host_flavor()
+    if bl_has_bad_path_syntax(flavor, dir) {
+        fail .BundleIo { path: dir.clone(), message: "unsafe cache directory path" }
+    }
+    match flavor {
+        .Posix => {
+            if dir == "/" {
+                let .Some(rst) = bl_lstat_opt("/")? else {
+                    fail .BundleIo { path: dir.clone(), message: "root directory missing" }
+                }
+                if rst.kind is .Symlink || !(rst.kind is .Dir) {
+                    fail .BundleIo { path: dir.clone(), message: "root path is not a directory" }
+                }
+                return
+            }
+            let abs = dir.starts_with("/")
+            let parts = dir.split("/")
+            let cur = if abs { "/" } else { "" }
+            for i in 0..parts.len() {
+                let seg = parts[i]
+                if seg.is_empty() || seg == "." {
+                    continue
+                }
+                if seg == ".." {
+                    fail .BundleIo { path: dir.clone(), message: "cache directory traversal rejected" }
+                }
+                cur = if cur.is_empty() {
+                    seg.clone()
+                } else if cur == "/" {
+                    "/$seg"
+                } else {
+                    "$cur/$seg"
+                }
+                bl_ensure_dir_step_nofollow(cur)?
+            }
+            if cur.is_empty() {
+                fail .BundleIo { path: dir.clone(), message: "empty cache directory path" }
+            }
+        },
+        .Windows => {
+            let .Some(ends) = std.path.win_mkdir_ends(dir) else {
+                fail .BundleIo { path: dir.clone(), message: "invalid cache directory path" }
+            }
+            if ends.is_empty() {
+                let .Some(rst) = bl_lstat_opt(dir)? else {
+                    fail .BundleIo { path: dir.clone(), message: "cache root directory missing" }
+                }
+                if rst.kind is .Symlink || !(rst.kind is .Dir) {
+                    fail .BundleIo { path: dir.clone(), message: "cache root path is not a directory" }
+                }
+                return
+            }
+            for i in 0..ends.len() {
+                let cur = xb_api.own_str(dir[0u64..ends[i]])
+                bl_ensure_dir_step_nofollow(cur)?
+            }
+        },
+    }
+}
+
+priv fn bl_open_temp_create_new(
+    dir: str,
+    file_name: str,
+    flavor: std.path.PathFlavor,
+) -> (str, std.os.Fd) needs { std.sys.Fs } fails { ModError } {
+    for attempt in 0u64..MAX_CACHE_TEMP_ATTEMPTS {
+        let cand_path = std.path.join_in(flavor, dir, ".$file_name.tmp.$attempt")
+        let opened: Result<Option<std.os.Fd>, str> = try {
+            .Ok(.Some(std.sys.Fs.open(cand_path, .CreateNew)?))
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    .Ok(.None)
+                } else {
+                    .Err("failed to create temp file for extracted mod library")
+                }
+            },
+        }
+        match move opened {
+            .Ok(.Some(fd)) => return (move cand_path, move fd),
+            .Ok(.None) => continue,
+            .Err(msg) => fail .BundleIo { path: cand_path, message: msg },
+        }
+    }
+    fail .BundleIo {
+        path: std.path.join_in(flavor, dir, file_name),
+        message: "exhausted temp file attempts for extracted mod library",
+    }
+}
+
+priv fn bl_remove_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn bl_write_file_atomic_nofollow(
+    dir: str,
+    res_dir: str,
+    file_name: str,
+    bytes: [u8],
+    flavor: std.path.PathFlavor,
+) -> str needs { std.sys.Fs } fails { ModError } {
+    if !bl_is_safe_single_seg(file_name) {
+        fail .BundleIo { path: file_name.clone(), message: "unsafe extracted mod library name" }
+    }
+    let dst_path = std.path.join_in(flavor, dir, file_name)
+    if bl_lstat_opt(dst_path)? is .Some(existing) {
+        if existing.kind is .Symlink || !(existing.kind is .File) {
+            fail .BundleIo { path: dst_path, message: "refusing symlink or non-regular cache target" }
+        }
+        let _ = bl_ensure_confined(flavor, dst_path, res_dir, "cache target")?
+    }
+    let (tmp_path, fd) = bl_open_temp_create_new(dir, file_name, flavor)?
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if !(fst.kind is .File) || fst.len != bytes.len() {
+            .Err("extracted mod library write verification failed")
+        } else {
+            .Ok(())
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write extracted mod library"),
+    }
+    let close_res: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to close extracted mod library"),
+    }
+    if write_res is .Err(msg) {
+        bl_remove_quiet(tmp_path)
+        fail .BundleIo { path: dst_path, message: msg }
+    }
+    if close_res is .Err(msg) {
+        bl_remove_quiet(tmp_path)
+        fail .BundleIo { path: dst_path, message: msg }
+    }
+    let tmp_res: Result<(), ModError> = try {
+        let _ = bl_ensure_confined(flavor, tmp_path, res_dir, "staged mod library")?
+        if bl_lstat_opt(dst_path)? is .Some(dst_now) {
+            if dst_now.kind is .Symlink || !(dst_now.kind is .File) {
+                fail .BundleIo { path: dst_path.clone(), message: "refusing symlink or non-regular cache target" }
+            }
+            let _ = bl_ensure_confined(flavor, dst_path, res_dir, "cache target")?
+        }
+        try {
+            std.sys.Fs.rename(tmp_path, dst_path)?
+        } catch {
+            std.sys.IoError { .. } => fail .BundleIo { path: dst_path.clone(), message: "failed to commit extracted mod library" },
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if tmp_res is .Err(err) {
+        bl_remove_quiet(tmp_path)
+        fail err
+    }
+    let .Some(final_st) = bl_lstat_opt(dst_path)? else {
+        fail .BundleIo { path: dst_path, message: "extracted mod library vanished after commit" }
+    }
+    if final_st.kind is .Symlink || !(final_st.kind is .File) {
+        fail .BundleIo { path: dst_path, message: "extracted mod library is not a regular file" }
+    }
+    let _ = bl_ensure_confined(flavor, dst_path, res_dir, "extracted mod library")?
+    dst_path
 }
 
 priv fn collect_subdir_files(
     abs_dir: str,
+    res_bundle: str,
     rel_prefix: str,
+    flavor: std.path.PathFlavor,
     mut out: Vec<PackAssetFile>,
 ) needs { std.sys.Fs } fails { ModError } {
     let entries = try {
@@ -69,22 +399,28 @@ priv fn collect_subdir_files(
     }
     for i in 0..order.len() {
         let entry = entries[order[i]]
-        let full = std.path.join(abs_dir, entry.name)
+        if !bl_is_safe_single_seg(entry.name) {
+            fail .BundleIo { path: abs_dir.clone(), message: "unsafe entry name inside mod bundle" }
+        }
+        let full = std.path.join_in(flavor, abs_dir, entry.name)
+        let .Some(st) = bl_lstat_opt(full)? else {
+            fail .BundleIo { path: full, message: "bundle entry vanished during scan" }
+        }
+        if st.kind is .Symlink {
+            fail .BundleIo { path: full, message: "refusing symlink inside mod bundle" }
+        }
+        let _ = bl_ensure_confined(flavor, full, res_bundle, "bundle entry")?
         let rel = if rel_prefix.is_empty() {
             entry.name.clone()
         } else {
             "$rel_prefix/${entry.name}"
         }
-        match entry.kind {
+        match st.kind {
             .Dir => {
-                collect_subdir_files(full, rel, mut out)?
+                collect_subdir_files(full, res_bundle, rel, flavor, mut out)?
             },
             .File => {
-                let bytes = try {
-                    std.sys.Fs.read(full)?
-                } catch {
-                    std.sys.IoError { .. } => fail .BundleIo { path: full, message: "failed to read bundle file" },
-                }
+                let bytes = bl_read_regular_nofollow(full, res_bundle, MAX_BUNDLE_FILE_BYTES, flavor, "bundle file")?
                 out.push(PackAssetFile {
                     path: validate_pack_path(rel)?,
                     data: bytes,
@@ -98,21 +434,47 @@ priv fn collect_subdir_files(
 /// Loads and validates an unpacked mod bundle directory containing `mod.toml`,
 /// `lib<id>.so` (or `<id>.so`), and optional `assets/` and `data/` trees.
 pub fn load_mod_bundle_dir(bundle_dir: str) -> LoadedModBundle needs { std.sys.Fs } fails { ModError } {
-    let manifest_path = std.path.join(bundle_dir, "mod.toml")
+    let flavor = std.path.host_flavor()
+    if bl_has_bad_path_syntax(flavor, bundle_dir) {
+        fail .BundleIo { path: bundle_dir.clone(), message: "unsafe mod bundle directory path" }
+    }
+    let .Some(dir_st) = bl_lstat_opt(bundle_dir)? else {
+        fail .BundleIo { path: bundle_dir.clone(), message: "mod bundle directory does not exist" }
+    }
+    if dir_st.kind is .Symlink || !(dir_st.kind is .Dir) {
+        fail .BundleIo { path: bundle_dir.clone(), message: "refusing symlink or non-directory mod bundle" }
+    }
+    let res_bundle = bl_resolve(bundle_dir, "mod bundle directory")?
+
+    let manifest_path = std.path.join_in(flavor, bundle_dir, "mod.toml")
+    let manifest_bytes = bl_read_regular_nofollow(
+        manifest_path,
+        res_bundle,
+        MAX_MOD_MANIFEST_BYTES,
+        flavor,
+        "mod.toml",
+    )?
     let raw_manifest = try {
-        std.sys.Fs.read_text(manifest_path)?
+        std.text.from_utf8_slice(manifest_bytes.view_of())?
     } catch {
-        std.sys.IoError { .. } => fail .BundleIo { path: manifest_path, message: "failed to read mod.toml" },
         std.Malformed { .. } => fail .BundleIo { path: manifest_path, message: "mod.toml is not valid UTF-8" },
     }
     let manifest = parse_mod_toml(raw_manifest)?
     validate_mod_manifest(manifest)?
 
-    let primary_so = std.path.join(bundle_dir, "lib${manifest.id}.so")
-    let fallback_so = std.path.join(bundle_dir, "${manifest.id}.so")
-    let dylib_path = if fs_exists(primary_so) {
+    let primary_so = std.path.join_in(flavor, bundle_dir, "lib${manifest.id}.so")
+    let fallback_so = std.path.join_in(flavor, bundle_dir, "${manifest.id}.so")
+    let dylib_path = if bl_lstat_opt(primary_so)? is .Some(pst) {
+        if pst.kind is .Symlink || !(pst.kind is .File) {
+            fail .BundleIo { path: primary_so, message: "refusing symlink or non-regular mod library" }
+        }
+        let _ = bl_ensure_confined(flavor, primary_so, res_bundle, "mod library")?
         primary_so
-    } else if fs_exists(fallback_so) {
+    } else if bl_lstat_opt(fallback_so)? is .Some(fst) {
+        if fst.kind is .Symlink || !(fst.kind is .File) {
+            fail .BundleIo { path: fallback_so, message: "refusing symlink or non-regular mod library" }
+        }
+        let _ = bl_ensure_confined(flavor, fallback_so, res_bundle, "mod library")?
         fallback_so
     } else {
         fail .BundleIo {
@@ -122,15 +484,23 @@ pub fn load_mod_bundle_dir(bundle_dir: str) -> LoadedModBundle needs { std.sys.F
     }
 
     let assets: Vec<PackAssetFile> = []
-    let assets_dir = std.path.join(bundle_dir, "assets")
-    if fs_exists(assets_dir) {
-        collect_subdir_files(assets_dir, "assets", mut assets)?
+    let assets_dir = std.path.join_in(flavor, bundle_dir, "assets")
+    if bl_lstat_opt(assets_dir)? is .Some(ast) {
+        if ast.kind is .Symlink || !(ast.kind is .Dir) {
+            fail .BundleIo { path: assets_dir, message: "refusing symlink or non-directory assets path" }
+        }
+        let _ = bl_ensure_confined(flavor, assets_dir, res_bundle, "assets directory")?
+        collect_subdir_files(assets_dir, res_bundle, "assets", flavor, mut assets)?
     }
 
     let data_files: Vec<PackAssetFile> = []
-    let data_dir = std.path.join(bundle_dir, "data")
-    if fs_exists(data_dir) {
-        collect_subdir_files(data_dir, "data", mut data_files)?
+    let data_dir = std.path.join_in(flavor, bundle_dir, "data")
+    if bl_lstat_opt(data_dir)? is .Some(dst) {
+        if dst.kind is .Symlink || !(dst.kind is .Dir) {
+            fail .BundleIo { path: data_dir, message: "refusing symlink or non-directory data path" }
+        }
+        let _ = bl_ensure_confined(flavor, data_dir, res_bundle, "data directory")?
+        collect_subdir_files(data_dir, res_bundle, "data", flavor, mut data_files)?
     }
 
     LoadedModBundle {
@@ -148,11 +518,20 @@ pub fn load_mod_bundle_archive(
     archive_path: str,
     cache_dir: str,
 ) -> LoadedModBundle needs { std.sys.Fs } fails { ModError } {
-    let raw_zip = try {
-        std.sys.Fs.read(archive_path)?
-    } catch {
-        std.sys.IoError { .. } => fail .BundleIo { path: archive_path.clone(), message: "failed to read .xbmod archive" },
+    let flavor = std.path.host_flavor()
+    if bl_has_bad_path_syntax(flavor, archive_path) {
+        fail .BundleIo { path: archive_path.clone(), message: "unsafe .xbmod archive path" }
     }
+    if bl_has_bad_path_syntax(flavor, cache_dir) {
+        fail .BundleIo { path: cache_dir.clone(), message: "unsafe mod cache directory path" }
+    }
+    let raw_zip = bl_read_regular_nofollow(
+        archive_path,
+        "",
+        MAX_BUNDLE_ARCHIVE_BYTES,
+        flavor,
+        ".xbmod archive",
+    )?
     let entries = read_zip_entries(raw_zip.view_of())?
 
     let manifest_bytes: Option<Vec<u8>> = .None
@@ -205,14 +584,18 @@ pub fn load_mod_bundle_archive(
         }
     }
 
-    let mod_cache_dir = std.path.join(cache_dir, manifest.id)
-    ensure_dir_all(mod_cache_dir)?
-    let dylib_path = std.path.join(mod_cache_dir, primary_name)
-    try {
-        std.sys.Fs.write(dylib_path, dylib_data)?
-    } catch {
-        std.sys.IoError { .. } => fail .BundleIo { path: dylib_path, message: "failed to write extracted mod library" },
-    }
+    ensure_dir_all_nofollow(cache_dir)?
+    let res_cache = bl_resolve(cache_dir, "mod cache directory")?
+    let mod_cache_dir = std.path.join_in(flavor, cache_dir, manifest.id)
+    bl_ensure_dir_step_nofollow(mod_cache_dir)?
+    let res_mod_cache = bl_ensure_confined(flavor, mod_cache_dir, res_cache, "mod owner cache directory")?
+    let dylib_path = bl_write_file_atomic_nofollow(
+        mod_cache_dir,
+        res_mod_cache,
+        primary_name,
+        dylib_data.view_of(),
+        flavor,
+    )?
 
     LoadedModBundle {
         manifest,
@@ -230,8 +613,29 @@ pub fn discover_mod_bundles(
     mods_dir: str,
     cache_dir: str,
 ) -> Vec<LoadedModBundle> needs { std.sys.Fs } fails { ModError } {
-    if mods_dir.is_empty() || !fs_exists(mods_dir) {
+    if mods_dir.is_empty() {
         return []
+    }
+    let flavor = std.path.host_flavor()
+    if bl_has_bad_path_syntax(flavor, mods_dir) {
+        fail .BundleIo { path: mods_dir.clone(), message: "unsafe mods directory path" }
+    }
+    let .Some(mods_st) = bl_lstat_opt(mods_dir)? else {
+        return []
+    }
+    if mods_st.kind is .Symlink || !(mods_st.kind is .Dir) {
+        fail .BundleIo { path: mods_dir.clone(), message: "refusing symlink or non-directory mods root" }
+    }
+    let res_mods = bl_resolve(mods_dir, "mods directory")?
+    if !cache_dir.is_empty() {
+        if bl_has_bad_path_syntax(flavor, cache_dir) {
+            fail .BundleIo { path: cache_dir.clone(), message: "unsafe mod cache directory path" }
+        }
+        if bl_lstat_opt(cache_dir)? is .Some(cache_st) {
+            if cache_st.kind is .Symlink || !(cache_st.kind is .Dir) {
+                fail .BundleIo { path: cache_dir.clone(), message: "refusing symlink or non-directory mod cache root" }
+            }
+        }
     }
     let entries = try {
         std.sys.Fs.list(mods_dir)?
@@ -249,15 +653,37 @@ pub fn discover_mod_bundles(
     let loaded: Vec<LoadedModBundle> = []
     for i in 0..order.len() {
         let entry = entries[order[i]]
-        let full = std.path.join(mods_dir, entry.name)
-        match entry.kind {
+        if !bl_is_safe_single_seg(entry.name) {
+            fail .BundleIo { path: mods_dir.clone(), message: "unsafe entry name inside mods directory" }
+        }
+        let full = std.path.join_in(flavor, mods_dir, entry.name)
+        let .Some(est) = bl_lstat_opt(full)? else {
+            continue
+        }
+        if est.kind is .Symlink {
+            fail .BundleIo { path: full, message: "refusing symlink inside mods directory" }
+        }
+        let _ = bl_ensure_confined(flavor, full, res_mods, "mod bundle entry")?
+        match est.kind {
             .Dir => {
-                let has_manifest = fs_exists(std.path.join(full, "mod.toml"))
+                let manifest_path = std.path.join_in(flavor, full, "mod.toml")
+                let has_manifest = match bl_lstat_opt(manifest_path)? {
+                    .Some(mst) => {
+                        if mst.kind is .Symlink || !(mst.kind is .File) {
+                            fail .BundleIo { path: manifest_path, message: "refusing symlink or non-regular mod.toml" }
+                        }
+                        true
+                    },
+                    .None => false,
+                }
                 if entry.name.ends_with(".xbmod") || has_manifest {
                     loaded.push(load_mod_bundle_dir(full)?)
                 }
             },
             .File if entry.name.ends_with(".xbmod") => {
+                if cache_dir.is_empty() {
+                    fail .BundleIo { path: cache_dir.clone(), message: "empty mod cache directory" }
+                }
                 loaded.push(load_mod_bundle_archive(full, cache_dir)?)
             },
             _ => (),

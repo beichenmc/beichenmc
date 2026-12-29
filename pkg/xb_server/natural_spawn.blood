@@ -40,25 +40,34 @@ priv fn ns_min_y(dim: u8) -> i32 {
 }
 
 priv fn ns_block(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> u32 {
-    let slot = ns_world_slot(srv, dim)
-    if slot == 0u8 {
-        return srv.world.get_block(pos)
-    }
-    if slot == 1u8 {
-        return srv.stage10.nether_world.get_block(pos)
-    }
-    srv.stage10.end_world.get_block(pos)
+    dim_get_block(srv, dim, pos)
 }
 
 priv fn ns_chunk_loaded(srv: ServerState, dim: u8, cp: xb_math.ChunkPos) -> bool {
+    dim_has_chunk(srv, dim, cp)
+}
+
+/// Chunk column of dimension `dim` in the current active-dimension layout,
+/// including stored non-active dimensions and active managed custom levels.
+priv fn ns_chunk_view(
+    srv: ServerState,
+    dim: u8,
+    cp: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkColumn> {
     let slot = ns_world_slot(srv, dim)
     if slot == 0u8 {
-        return srv.world.contains_chunk(cp)
+        return srv.world.get_chunk_view(cp)
     }
     if slot == 1u8 {
-        return srv.stage10.nether_world.contains_chunk(cp)
+        return srv.stage10.nether_world.get_chunk_view(cp)
     }
-    srv.stage10.end_world.contains_chunk(cp)
+    if slot == 2u8 {
+        return srv.stage10.end_world.get_chunk_view(cp)
+    }
+    match srv.stage10.managed.get_view(slot) {
+        .Some(ml) => ml.world.get_chunk_view(cp),
+        .None => .None,
+    }
 }
 
 priv fn ns_top_y(
@@ -68,20 +77,7 @@ priv fn ns_top_y(
     lx: u64,
     lz: u64,
 ) -> Option<i32> {
-    let slot = ns_world_slot(srv, dim)
-    if slot == 0u8 {
-        if srv.world.get_chunk_view(cp) is .Some(col) {
-            return .Some(col.world_surface.first_available(lx, lz))
-        }
-        return .None
-    }
-    if slot == 1u8 {
-        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
-            return .Some(col.world_surface.first_available(lx, lz))
-        }
-        return .None
-    }
-    if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
+    if ns_chunk_view(srv, dim, cp) is .Some(col) {
         return .Some(col.world_surface.first_available(lx, lz))
     }
     .None
@@ -94,20 +90,7 @@ priv fn ns_motion_top_y(
     lx: u64,
     lz: u64,
 ) -> Option<i32> {
-    let slot = ns_world_slot(srv, dim)
-    if slot == 0u8 {
-        if srv.world.get_chunk_view(cp) is .Some(col) {
-            return .Some(col.motion_blocking.first_available(lx, lz))
-        }
-        return .None
-    }
-    if slot == 1u8 {
-        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
-            return .Some(col.motion_blocking.first_available(lx, lz))
-        }
-        return .None
-    }
-    if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
+    if ns_chunk_view(srv, dim, cp) is .Some(col) {
         return .Some(col.motion_blocking.first_available(lx, lz))
     }
     .None
@@ -115,34 +98,13 @@ priv fn ns_motion_top_y(
 
 priv fn ns_biome_name(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> str {
     let cp = pos.chunk_pos()
-    let slot = ns_world_slot(srv, dim)
     let bid: u32 = 0u32
-    if slot == 0u8 {
-        if srv.world.get_chunk_view(cp) is .Some(col) {
-            if col.section_index(pos.y) is .Some(si) {
-                let qx = ((pos.x & 15) >> 2).to_u64()
-                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
-                let qz = ((pos.z & 15) >> 2).to_u64()
-                bid = col.sections[si].get_biome(qx, qy, qz)
-            }
-        }
-    } else if slot == 1u8 {
-        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
-            if col.section_index(pos.y) is .Some(si) {
-                let qx = ((pos.x & 15) >> 2).to_u64()
-                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
-                let qz = ((pos.z & 15) >> 2).to_u64()
-                bid = col.sections[si].get_biome(qx, qy, qz)
-            }
-        }
-    } else {
-        if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
-            if col.section_index(pos.y) is .Some(si) {
-                let qx = ((pos.x & 15) >> 2).to_u64()
-                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
-                let qz = ((pos.z & 15) >> 2).to_u64()
-                bid = col.sections[si].get_biome(qx, qy, qz)
-            }
+    if ns_chunk_view(srv, dim, cp) is .Some(col) {
+        if col.section_index(pos.y) is .Some(si) {
+            let qx = ((pos.x & 15) >> 2).to_u64()
+            let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
+            let qz = ((pos.z & 15) >> 2).to_u64()
+            bid = col.sections[si].get_biome(qx, qy, qz)
         }
     }
     let idx = bid.to_u64()
@@ -364,7 +326,7 @@ priv fn ns_category_from_name(name: str) -> Option<xb_mobs.MobCategory> {
 priv fn ns_parse_spawn_entry(mut p: std.json.Pull) -> Option<xb_mobs.SpawnerEntry> fails { std.json.Bad } {
     p.enter_object()?
     let type_name: str = ""
-    let weight: i32 = 0
+    let weight: i32 = 1
     let min_count: i32 = 1
     let max_count: i32 = 1
     loop {
@@ -381,11 +343,17 @@ priv fn ns_parse_spawn_entry(mut p: std.json.Pull) -> Option<xb_mobs.SpawnerEntr
                 min_count = n
                 max_count = n
             } else if k is .Object {
+                // MC 26.4.1 `IntProvider`: constant uses `value`, uniform uses
+                // `min_inclusive`/`max_inclusive`.
                 p.enter_object()?
                 loop {
                     let ck_opt = p.next_field_key()?
                     let .Some(ck) = ck_opt else { break }
-                    if xb_data.key_eq(ck, "min_inclusive") {
+                    if xb_data.key_eq(ck, "value") {
+                        let n = p.read_f64()?.to_i32()
+                        min_count = n
+                        max_count = n
+                    } else if xb_data.key_eq(ck, "min_inclusive") {
                         min_count = p.read_f64()?.to_i32()
                     } else if xb_data.key_eq(ck, "max_inclusive") {
                         max_count = p.read_f64()?.to_i32()
@@ -528,6 +496,12 @@ priv fn ns_parse_biome_json(bytes: [u8]) -> Option<xb_mobs.BiomeSpawns> {
                             let .Some(nk) = nk_opt else { break }
                             if xb_data.key_eq(nk, "argument") {
                                 ns_parse_spawn_argument(mut p, mut lists, mut charges)?
+                            } else if xb_data.key_eq(nk, "spawns_by_category")
+                                || xb_data.key_eq(nk, "spawners")
+                            {
+                                ns_parse_spawns_object(mut p, mut lists)?
+                            } else if xb_data.key_eq(nk, "spawn_costs") {
+                                ns_parse_spawn_costs(mut p, mut charges)?
                             } else {
                                 p.skip_value()?
                             }
@@ -589,12 +563,13 @@ priv fn ns_ensure_spawn_data(mut srv: ServerState) needs { std.sys.Fs } {
     let d = xb_mobs.NatSpawnData.fallback()
     let loaded: u64 = 0u64
     if srv.config.vanilla_data_dir is .Some(root) {
-        let candidates: [str; 3] = [
+        let candidates: [str; 4] = [
             xb_data.join_path(root, "worldgen/worldgen/biome"),
+            xb_data.join_path(root, "data/minecraft/worldgen/biome"),
             xb_data.join_path(root, "data/worldgen/biome"),
             xb_data.join_path(root, "worldgen/biome"),
         ]
-        for i in 0..3u64 {
+        for i in 0..4u64 {
             let has = ns_dir_has_files(candidates[i])
             if has {
                 loaded = ns_load_biome_dir(candidates[i], mut d)
@@ -752,15 +727,25 @@ priv fn ns_in_outpost(srv: ServerState, pos: xb_math.BlockPos) -> bool {
 // Spawn list selection
 // ---------------------------------------------------------------------------
 
-priv fn ns_biome_spawns(srv: ServerState, name: str) -> Option<view xb_mobs.BiomeSpawns> {
+priv fn ns_biome_spawns(
+    srv: ServerState,
+    dim: u8,
+    name: str,
+) -> Option<view xb_mobs.BiomeSpawns> {
     if srv.stage8.nat_spawn_data.lookup(name) is .Some(b) {
         return .Some(b)
+    }
+    // The Overworld historically uses the plains table when a biome has no
+    // source JSON. The Nether and End must not inherit Overworld mobs this way:
+    // missing dimension data means no spawns until that biome table is loaded.
+    if dim != 0u8 {
+        return .None
     }
     srv.stage8.nat_spawn_data.lookup("minecraft:plains")
 }
 
-priv fn ns_biome_charge(srv: ServerState, name: str, kind: xb_mobs.MobKind) -> f64 {
-    let .Some(b) = ns_biome_spawns(srv, name) else {
+priv fn ns_biome_charge(srv: ServerState, dim: u8, name: str, kind: xb_mobs.MobKind) -> f64 {
+    let .Some(b) = ns_biome_spawns(srv, dim, name) else {
         return 0.0
     }
     let charges = b.charges.view_of()
@@ -828,7 +813,7 @@ priv fn ns_pick_spawn_entry(
         }
     }
     let name = ns_biome_name(srv, dim, pos)
-    let .Some(b) = ns_biome_spawns(srv, name) else {
+    let .Some(b) = ns_biome_spawns(srv, dim, name) else {
         return .None
     }
     let entries = b.entries.view_of()
@@ -870,7 +855,7 @@ priv fn ns_list_contains(
         }
     }
     let name = ns_biome_name(srv, dim, pos)
-    let .Some(b) = ns_biome_spawns(srv, name) else {
+    let .Some(b) = ns_biome_spawns(srv, dim, name) else {
         return false
     }
     let entries = b.entries.view_of()
@@ -890,34 +875,56 @@ priv fn ns_sample_count(data: xb_mobs.SpawnerEntry, mut rng: xb_rng.LegacyRandom
 // ---------------------------------------------------------------------------
 
 priv fn ns_sky_light(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> i32 {
-    if dim == srv.active_dim {
-        return srv.light.sky_light_at(pos).to_i32()
-    }
-    // The Nether has no sky light; the End keeps sky light 15 (`has_skylight`).
+    // The Nether has no sky light; the End keeps sky light (`has_skylight`).
     if dim == 1u8 {
         return 0i32
     }
-    if dim == 2u8 {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
+        return srv.light.sky_light_at(pos).to_i32()
+    }
+    if slot == 1u8 {
+        if srv.stage10.nether_light is .Some(le) {
+            return le.sky_light_at(pos).to_i32()
+        }
+        return 0i32
+    }
+    if slot == 2u8 {
         if srv.stage10.end_light is .Some(le) {
             return le.sky_light_at(pos).to_i32()
+        }
+        return 0i32
+    }
+    if srv.stage10.managed.get_view(slot) is .Some(ml) {
+        match ml.light {
+            .Some(le) => return le.sky_light_at(pos).to_i32(),
+            .None => {},
         }
     }
     0i32
 }
 
 priv fn ns_block_light(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> i32 {
-    if dim == srv.active_dim {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
         return srv.light.block_light_at(pos).to_i32()
     }
-    if dim == 1u8 {
+    if slot == 1u8 {
         if srv.stage10.nether_light is .Some(le) {
             return le.block_light_at(pos).to_i32()
         }
         return 0i32
     }
-    if dim == 2u8 {
+    if slot == 2u8 {
         if srv.stage10.end_light is .Some(le) {
             return le.block_light_at(pos).to_i32()
+        }
+        return 0i32
+    }
+    if srv.stage10.managed.get_view(slot) is .Some(ml) {
+        match ml.light {
+            .Some(le) => return le.block_light_at(pos).to_i32(),
+            .None => {},
         }
     }
     0i32
@@ -1505,7 +1512,7 @@ priv fn ns_census(mut srv: ServerState, dim: u8, ps: [xb_mobs.PlayerSnapshot]) {
         if dim == 1u8 {
             let bpos = xb_math.BlockPos.new(mx.floor().to_i32(), my.floor().to_i32(), mz.floor().to_i32())
             let bname = ns_biome_name(srv, dim, bpos)
-            let charge = ns_biome_charge(srv, bname, kind)
+            let charge = ns_biome_charge(srv, dim, bname, kind)
             if charge != 0.0 {
                 srv.stage8.nat_charges.push((bpos.x, bpos.y, bpos.z, charge))
             }
@@ -1699,7 +1706,7 @@ priv fn ns_charge_ok(srv: ServerState, dim: u8, kind: xb_mobs.MobKind, pos: xb_m
         return true
     }
     let bname = ns_biome_name(srv, dim, pos)
-    let .Some(b) = ns_biome_spawns(srv, bname) else {
+    let .Some(b) = ns_biome_spawns(srv, dim, bname) else {
         return true
     }
     let charges = b.charges.view_of()
@@ -1769,7 +1776,7 @@ priv fn ns_state_after_spawn(
     srv.stage8.nat_counts[idx] += 1u32
     if dim == 1u8 {
         let bname = ns_biome_name(srv, dim, pos)
-        let charge = ns_biome_charge(srv, bname, kind)
+        let charge = ns_biome_charge(srv, dim, bname, kind)
         if charge != 0.0 {
             srv.stage8.nat_charges.push((pos.x, pos.y, pos.z, charge))
         }
@@ -1882,14 +1889,12 @@ priv fn ns_spawn_category_for_chunk(
     ps: [xb_mobs.PlayerSnapshot],
     peaceful: bool,
 ) needs { xb_net.NetTransport } {
-    if !ns_chunk_loaded(srv, dim, cp) {
+    let .Some(col) = ns_chunk_view(srv, dim, cp) else {
         return
     }
     let lx = rng.next_int_bounded(16)
     let lz = rng.next_int_bounded(16)
-    let .Some(top) = ns_top_y(srv, dim, cp, lx.to_u64(), lz.to_u64()) else {
-        return
-    }
+    let top = col.world_surface.first_available(lx.to_u64(), lz.to_u64())
     let min_y = ns_min_y(dim)
     let span = top - min_y + 1
     if span <= 0 {

@@ -13,7 +13,14 @@ test "same-dim custom-world TeleportWorld flushes edits, moves dim_streamer cent
     let err_seen = false
     provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
       try {
-        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
         assert managed_create(mut srv, "pvp_bots", "normal", "void", 0i64)
         let .Some(bots_dim) = managed_resolve(srv, "pvp_bots") else { assert false; return }
         let code = ml_dim_code(bots_dim)
@@ -90,7 +97,14 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
     let err_seen = false
     provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
       try {
-        assert handle_plugin_rcon_command(mut srv, "xload vp1 sim://vp1.so") == .Some("Loaded plugin vp1 from sim://vp1.so")
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
         assert managed_create(mut srv, "pvp_bots", "normal", "void", 0i64)
         let owner = join_offline_player(mut srv, hub, "Owner")
         let bystander = join_offline_player(mut srv, hub, "Bystander")
@@ -103,7 +117,16 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
         apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
         apply_plugin_teleport_world(mut srv, lobby_watcher.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
         flush_pending_console_cmds(mut srv)
-        let _ = test_drain_packets(hub, owner)
+        // Unlike the warm floor case, this arena needs several cold sends.
+        // Acknowledge the lobby batch on the wire for the owner only. The
+        // other clients stay stalled and must never receive the arena bot.
+        let lobby_packets = drain_s2c(hub, owner)
+        assert chunk_send_budget(srv, owner.raw) == 0u64
+        chunk_pacing_confirm_position(srv, hub, owner)
+        assert csa_ack_batches_in_frames(hub, owner, lobby_packets.view_of(), 16.0f32) >= 1u64
+        drain_net_events(mut srv, .Some(0u64))
+        assert chunk_send_budget(srv, owner.raw) > 0u64
+        assert chunk_send_budget(srv, lobby_watcher.raw) == 0u64
         let _ = test_drain_packets(hub, bystander)
         let _ = test_drain_packets(hub, lobby_watcher)
 
@@ -133,9 +156,13 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
         assert vpt_index_of_profile_add(by_pre.view_of(), listed_uuid)?.is_some()
         assert !tv_has_add_entity(by_pre.view_of(), listed_eid)?
 
-        // Deliver arena chunks to owner only.
+        // Confirm the cold arrival batch just like the lobby batch. Keep
+        // the owner as the only client consuming this stream.
         flush_pending_console_cmds(mut srv)
-        let _ = test_drain_packets(hub, owner)
+        let arena_packets = drain_s2c(hub, owner)
+        chunk_pacing_confirm_position(srv, hub, owner)
+        assert csa_ack_batches_in_frames(hub, owner, arena_packets.view_of(), 16.0f32) == 1u64
+        drain_net_events(mut srv, .Some(0u64))
         for _ in 0..4 {
             dim_flush_streams(mut srv)
             srv.tick += 1u64
@@ -146,6 +173,8 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
         assert !vp_is_watched_by(srv, lobby_watcher.raw, bot_eid)
         let owner_frames = drain_s2c(hub, owner)
         assert tv_bundles_balanced(owner_frames.view_of())?
+        let _ = csa_ack_batches_in_frames(hub, owner, owner_frames.view_of(), 16.0f32)
+        drain_net_events(mut srv, .Some(0u64))
         let .Some(owner_pi) = vpt_index_of_profile_add(owner_frames.view_of(), bot_uuid)? else { assert false; return }
         let .Some(owner_add) = tv_add_index_for(owner_frames.view_of(), bot_eid)? else { assert false; return }
         assert owner_pi < owner_add
@@ -174,7 +203,10 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
         // listed actor removes entity only.
         apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 0.5, 0.0f32, 0.0f32)
         flush_pending_console_cmds(mut srv)
-        let _ = test_drain_packets(hub, owner)
+        let back_packets = drain_s2c(hub, owner)
+        chunk_pacing_confirm_position(srv, hub, owner)
+        let _ = csa_ack_batches_in_frames(hub, owner, back_packets.view_of(), 16.0f32)
+        drain_net_events(mut srv, .Some(0u64))
         srv.tick += 1u64
         virtual_tick(mut srv)
         let leave_frames = drain_s2c(hub, owner)
@@ -195,12 +227,16 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
         // Re-entering arena replays PlayerInfo before AddEntity for the non-listed bot.
         apply_plugin_teleport_world(mut srv, owner.raw, "pvp_bots", 0.5, 65.0, 502.5, 0.0f32, 0.0f32)
         flush_pending_console_cmds(mut srv)
-        let _ = test_drain_packets(hub, owner)
+        let return_packets = drain_s2c(hub, owner)
+        chunk_pacing_confirm_position(srv, hub, owner)
+        let _ = csa_ack_batches_in_frames(hub, owner, return_packets.view_of(), 16.0f32)
+        drain_net_events(mut srv, .Some(0u64))
         for _ in 0..4 {
             dim_flush_streams(mut srv)
             srv.tick += 1u64
             virtual_tick(mut srv)
         }
+        assert vp_is_watched_by(srv, owner.raw, bot_eid)
         let replay_frames = drain_s2c(hub, owner)
         let .Some(rep_pi) = vpt_index_of_profile_add(replay_frames.view_of(), bot_uuid)? else { assert false; return }
         let .Some(rep_add) = tv_add_index_for(replay_frames.view_of(), bot_eid)? else { assert false; return }

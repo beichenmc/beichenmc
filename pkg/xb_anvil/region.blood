@@ -17,6 +17,9 @@ pub const CODEC_EXTERNAL_FLAG: u8 = 128u8
 pub const DEFAULT_ZLIB_LEVEL: u8 = 2u8
 /// 16 MiB per-chunk uncompressed limit (hardened against decompression bombs).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024
+/// Whole-region compaction is bounded separately from single-chunk reads.
+priv const MAX_REGION_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_EXTERNAL_BYTES: u64 = 16 * 1024 * 1024
 
 // LZ4Block Java framing constants (net.jpountz.lz4.LZ4Block*).
 const LZ4_MAGIC_0: u8 = 76u8   // 'L'
@@ -185,6 +188,35 @@ pub fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AnvilE
     std.sys.Fs.read(path) catch {
         err => { fail .Io(std.text.show(err)) }
     }
+}
+
+priv fn open_region_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AnvilError } {
+    std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => fail .Io(std.text.show(err)),
+    }
+}
+
+priv fn region_file_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { err => fail .Io(std.text.show(err)) }
+    if !(st.kind is .File) { fail .Io("expected a regular region file") }
+    st.len
+}
+
+priv fn region_read_at(fd: std.os.Fd, offset: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    if count > 0 {
+        let n = std.sys.Fs.read_at(fd, offset, count, mut buf) catch { err => fail .Io(std.text.show(err)) }
+        if n != count { fail .CorruptChunk("short region read") }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_region_file_capped(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
+    let fd = open_region_file(path)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = region_file_size(fd)?
+    if size > cap { fail .ChunkTooLarge(size) }
+    region_read_at(fd, 0, size)?
 }
 
 pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { AnvilError } {
@@ -432,7 +464,7 @@ pub fn lz4_compress_block(input: [u8]) -> Vec<u8> {
 
 /// Decompresses a single raw LZ4 block into `expected_len` bytes.
 pub fn lz4_decompress_block(input: [u8], expected_len: u64) -> Vec<u8> fails { AnvilError } {
-    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(expected_len, LZ4_BLOCK_SIZE))
     let ip: u64 = 0
     let ilen = input.len()
 
@@ -454,10 +486,10 @@ pub fn lz4_decompress_block(input: [u8], expected_len: u64) -> Vec<u8> fails { A
                 }
             }
         }
-        if ip + lit_len > ilen {
+        if lit_len > ilen - ip {
             fail .DecompressError("lz4 truncated literals")
         }
-        if out.len() + lit_len > expected_len {
+        if lit_len > expected_len - out.len() {
             fail .DecompressError("lz4 literal overflow")
         }
         if lit_len > 0 {
@@ -468,7 +500,7 @@ pub fn lz4_decompress_block(input: [u8], expected_len: u64) -> Vec<u8> fails { A
         if ip >= ilen {
             break
         }
-        if ip + 2 > ilen {
+        if ilen - ip < 2 {
             fail .DecompressError("lz4 truncated match offset")
         }
         let offset = read_u16_le(input, ip).to_u64()
@@ -491,7 +523,7 @@ pub fn lz4_decompress_block(input: [u8], expected_len: u64) -> Vec<u8> fails { A
                 }
             }
         }
-        if out.len() + match_len > expected_len {
+        if match_len > expected_len - out.len() {
             fail .DecompressError("lz4 match overflow")
         }
         let start = out.len() - offset
@@ -576,7 +608,7 @@ pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilErro
     let out: Vec<u8> = Vec.new()
     let pos: u64 = 0
     while pos < input.len() {
-        if pos + LZ4_HEADER_BYTES > input.len() {
+        if input.len() - pos < LZ4_HEADER_BYTES {
             fail .DecompressError("lz4 truncated block header")
         }
         if !has_lz4_magic(input, pos) {
@@ -595,10 +627,12 @@ pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilErro
             }
             break
         }
-        if pos + comp_len > input.len() {
+        if comp_len > input.len() - pos {
             fail .DecompressError("lz4 truncated block payload")
         }
-        if orig_len > max_out || out.len() + orig_len > max_out {
+        // LZ4Block's low nibble encodes log2(maximum decoded block) minus 10.
+        let block_limit = std.num.min(1u64 << (10u64 + (token & 15u8).to_u64()), 1048576u64)
+        if orig_len == 0 || comp_len == 0 || orig_len > block_limit || orig_len > max_out - out.len() {
             fail .DecompressError("lz4 decompressed size limit exceeded")
         }
         let block_bytes = input[pos..pos + comp_len]
@@ -749,7 +783,7 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
     if !exists {
         return slots
     }
-    let file = read_file_bytes(region_path)?
+    let file = read_region_file_capped(region_path, MAX_REGION_BYTES)?
     if file.len() == 0 {
         return slots
     }
@@ -757,6 +791,7 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
         fail .InvalidHeader("region file shorter than 8192 bytes")
     }
     let view_bytes = file.view_of()
+    let remaining = MAX_REGION_BYTES - HEADER_BYTES
     for i in 0..ENTRIES_PER_REGION {
         let loc = read_u32_be(view_bytes, i * 4)
         let ts = read_u32_be(view_bytes, SECTOR_BYTES + i * 4)
@@ -777,6 +812,10 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
             fail .CorruptChunk("region slot $i has non-positive payload length $raw_len")
         }
         let len_u64 = raw_len.to_u64()
+        if len_u64 > sector_count * SECTOR_BYTES - 4 || len_u64 > remaining {
+            fail .CorruptChunk("region slot $i exceeds its sector allocation or compaction budget")
+        }
+        remaining -= len_u64
         let codec_byte = view_bytes[byte_offset + 4]
         let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
         let base_codec = codec_byte & 0x7Fu8
@@ -819,13 +858,14 @@ pub fn list_present_slots(dir: str, rx: i32, rz: i32) -> Vec<(u64, u64)> needs {
     if !file_exists(path)? {
         return out
     }
-    let file = read_file_bytes(path)?
-    if file.len() == 0 {
-        return out
-    }
-    if file.len() < HEADER_BYTES {
+    let fd = open_region_file(path)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = region_file_size(fd)?
+    if size == 0 { return out }
+    if size < HEADER_BYTES {
         fail .InvalidHeader("region file shorter than 8192 bytes")
     }
+    let file = region_read_at(fd, 0, SECTOR_BYTES)?
     let bytes = file.view_of()
     for lz in 0..32 {
         for lx in 0..32 {
@@ -847,14 +887,16 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
     if !file_exists(path)? {
         return .None
     }
-    let file = read_file_bytes(path)?
-    if file.len() == 0 {
-        return .None
-    }
-    if file.len() < HEADER_BYTES {
+    // Read header and chunk through the same descriptor even across a region swap.
+    let fd = open_region_file(path)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = region_file_size(fd)?
+    if size == 0 { return .None }
+    if size < HEADER_BYTES {
         fail .InvalidHeader("region file shorter than 8192 bytes")
     }
-    let bytes = file.view_of()
+    let header = region_read_at(fd, 0, HEADER_BYTES)?
+    let bytes = header.view_of()
     let idx = local_slot_index(pos)
     let loc = read_u32_be(bytes, idx * 4)
     if loc == 0u32 {
@@ -867,14 +909,16 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
         fail .CorruptChunk("invalid sector header for chunk (${pos.x}, ${pos.z})")
     }
     let byte_offset = sector_offset * SECTOR_BYTES
-    if byte_offset + 5 > bytes.len() {
+    if byte_offset + 5 > size {
         fail .CorruptChunk("sector offset past EOF for chunk (${pos.x}, ${pos.z})")
     }
-    let raw_len = read_u32_be(bytes, byte_offset).cast_signed()
-    if raw_len <= 0 {
-        fail .CorruptChunk("non-positive chunk payload length")
+    let available = std.num.min(sector_count * SECTOR_BYTES, size - byte_offset)
+    let sector = region_read_at(fd, byte_offset, available)?
+    let raw_len = read_u32_be(sector.view_of(), 0).to_u64()
+    if raw_len == 0 || raw_len > available - 4 {
+        fail .CorruptChunk("invalid chunk payload length for allocated sectors")
     }
-    let codec_byte = bytes[byte_offset + 4]
+    let codec_byte = sector[4]
     let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
     let base_codec = codec_byte & 0x7Fu8
 
@@ -883,7 +927,7 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
         if !file_exists(ext_path)? {
             fail .CorruptChunk("missing external chunk file $ext_path")
         }
-        let ext_data = read_file_bytes(ext_path)?
+        let ext_data = read_region_file_capped(ext_path, MAX_EXTERNAL_BYTES)?
         let raw = decompress_payload(ext_data.view_of(), base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
         .Some(RegionChunkBytes {
             raw_nbt: move raw,
@@ -892,12 +936,7 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
             external: true,
         })
     } else {
-        let payload_len = raw_len.to_u64() - 1
-        let start = byte_offset + 5
-        if start + payload_len > bytes.len() {
-            fail .CorruptChunk("chunk payload truncated past EOF")
-        }
-        let raw = decompress_payload(bytes[start..start + payload_len], base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+        let raw = decompress_payload(sector[5..4 + raw_len], base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
         .Some(RegionChunkBytes {
             raw_nbt: move raw,
             codec: base_codec,
@@ -960,6 +999,7 @@ pub fn write_region_batch_precompressed(
     let region_path = region_file_path(dir, rx, rz)
     let slots = load_existing_slots(region_path)?
     let stale_ext_paths: Vec<(u64, str)> = Vec.new()
+    let external_writes: Vec<(str, Vec<u8>)> = []
 
     let max_inline = if options.external_threshold_bytes < MAX_INLINE_PAYLOAD_BYTES {
         options.external_threshold_bytes
@@ -980,7 +1020,8 @@ pub fn write_region_batch_precompressed(
 
         if entry.payload.len() > max_inline {
             let ext_path = external_chunk_path(dir, pos)
-            atomic_write_file(ext_path, move entry.payload)?
+            if entry.payload.len() > MAX_EXTERNAL_BYTES { fail .ChunkTooLarge(entry.payload.len()) }
+            external_writes.push((move ext_path, move entry.payload))
             slots[idx] = RawSlotData {
                 present: true,
                 timestamp: ts,
@@ -1026,6 +1067,10 @@ pub fn write_region_batch_precompressed(
     }
 
     let total_bytes = cur_sector * SECTOR_BYTES
+    if total_bytes > MAX_REGION_BYTES { fail .ChunkTooLarge(total_bytes) }
+    for (ext_path, payload) in move external_writes {
+        atomic_write_file(ext_path, move payload)?
+    }
     let out: Vec<u8> = Vec.with_capacity(total_bytes)
     for i in 0..ENTRIES_PER_REGION {
         push_u32_be_vec(mut out, loc_table[i])

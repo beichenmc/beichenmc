@@ -1,0 +1,633 @@
+/// Consumer-level integration tests exercising the actual public generation and
+/// placement routes for Nether Fortress, Stronghold, and End City across
+/// `structure_pieces.blood`, `structure_piece_placement.blood`, `template_starts.blood`,
+/// `structure_region.blood`, and `live_region.blood`. Pure (`caps: []` / `MemFs`).
+namespace xb_worldgen
+
+priv fn li_test_pack_single(move sdef: StructureDef) -> StructureDataPack {
+    let idx_map: Map<str, u64> = Map.new()
+    idx_map.insert(sdef.id.clone(), 0u64)
+    StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [move sdef],
+        structure_index_by_id: idx_map,
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+}
+
+priv fn li_test_fill_chunk_layer(
+    mut chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+    wy: i32,
+    state: u32,
+) {
+    if !chunk.contains_y(wy) {
+        return
+    }
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    let db = nf_direct_bits(resolver)
+    let new_flags = lr_block_flags(resolver, state)
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let prev = chunk.sections[si].get_block(lx, ly, lz)
+            let old_flags = lr_block_flags(resolver, prev)
+            let _ = chunk.sections[si].set_block_with_flags(lx, ly, lz, state, old_flags, new_flags, db)
+        }
+    }
+}
+
+test "landmarks_nether_fortress_integrated_pipeline_no_double_seed" {
+    let resolver = nf_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let bedrock = resolver.resolve("minecraft:bedrock")
+    let netherrack = resolver.resolve("minecraft:netherrack")
+    let soul_sand = resolver.resolve("minecraft:soul_sand")
+    let wart = resolver.resolve("minecraft:nether_wart")
+    let spawner = resolver.resolve("minecraft:spawner")
+
+    // Discover a deterministic fortress start containing Blaze balcony, Wart room, and chest turn.
+    let found = false
+    let chosen_seed: i64 = 0
+    let blaze_idx: u64 = 0u64
+    let wart_idx: u64 = 0u64
+    let chest_idx: u64 = 0u64
+    let seed_scan: i64 = 1
+    while seed_scan <= 200 {
+        let cand = build_nether_fortress_start(seed_scan, 0, 0, "minecraft:nether_complexes")
+        let has_blaze = false
+        let has_wart = false
+        let has_chest = false
+        let b_i: u64 = 0u64
+        let w_i: u64 = 0u64
+        let c_i: u64 = 0u64
+        for pi in 0u64..cand.pieces.len() {
+            let p = cand.pieces[pi]
+            assert nf_is_tagged_piece(p)
+            if !has_blaze && p.kind == StructurePieceKind.FortressBlazeBalcony {
+                has_blaze = true
+                b_i = pi
+            }
+            if !has_wart && p.kind == StructurePieceKind.FortressWartStairs {
+                has_wart = true
+                w_i = pi
+            }
+            if !has_chest && nf_decode_has_chest(p.seed_salt) {
+                has_chest = true
+                c_i = pi
+            }
+        }
+        if has_blaze && has_wart && has_chest && cand.bbox.intersecting_chunks().len() > 2u64 {
+            found = true
+            chosen_seed = seed_scan
+            blaze_idx = b_i
+            wart_idx = w_i
+            chest_idx = c_i
+            break
+        }
+        seed_scan += 1
+    }
+    assert found
+
+    let nf_a = build_nether_fortress_start(chosen_seed, 0, 0, "minecraft:nether_complexes")
+    let nf_b = build_nether_fortress_start(chosen_seed, 0, 0, "minecraft:nether_complexes")
+    assert nf_a.is_valid()
+    assert nf_a.bbox == nf_b.bbox
+    assert nf_a.pieces.len() == nf_b.pieces.len()
+    assert nf_a.pieces.len() > 8u64
+
+    // 8-chunk reference propagation covers intersecting chunks and rejects distant chunks.
+    let refs_origin = propagate_structure_references(0, 0, [nf_a.clone()])
+    assert refs_origin.refs.contains("minecraft:fortress")
+    let refs_far = propagate_structure_references(20, 20, [nf_a.clone()])
+    assert !refs_far.refs.contains("minecraft:fortress")
+
+    let spack = li_test_pack_single(ms_test_sdef("minecraft:fortress", StructureType.Fortress, "underground_decoration", false))
+    let fpack = FeatureDataPack.empty(resolver)
+
+    // 1. Isolated chest-bearing corridor turn through `decorate_with_structures`:
+    //    `seed_structure_chests` MUST NOT double-draw or overwrite `LootTableSeed`.
+    let chest_piece = nf_a.pieces[chest_idx].clone()
+    let ch_bb = chest_piece.bbox
+    let chest_dir = ms_dir_from_rot(chest_piece.rotation)
+    let chest_lx: i32 = if nf_decode_subtype(chest_piece.seed_salt) == NF_SUB_CASTLE_SMALL_CORRIDOR_RIGHT_TURN { 1 } else { 3 }
+    let (ch_wx, ch_wy, ch_wz) = nf_world_pos(ch_bb, chest_dir, chest_lx, 2, 3)
+    let ch_cx = ch_wx >> 4
+    let ch_cz = ch_wz >> 4
+    let ch_start = StructureStart264 {
+        structure_id: "minecraft:fortress",
+        set_id: "minecraft:nether_complexes",
+        structure_type: StructureType.Fortress,
+        origin_cx: ch_cx,
+        origin_cz: ch_cz,
+        bbox: ch_bb,
+        pieces: [move chest_piece],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let ch_region = Region3x3.empty(ch_cx, ch_cz, .Nether, BIOME_NETHER_WASTES, resolver.clone())
+    li_test_fill_chunk_layer(mut ch_region.chunks[4], resolver, 0, bedrock)
+    for wy in 1i32..=10i32 {
+        li_test_fill_chunk_layer(mut ch_region.chunks[4], resolver, wy, netherrack)
+    }
+    let ch_dscratch = DecorationScratch.new()
+    let ch_out = StructureDecorationOutput.new()
+    let ch_starts: Vec<StructureStart264> = [move ch_start]
+    decorate_with_structures(
+        4242i64,
+        .Nether,
+        fpack,
+        resolver,
+        mut ch_region,
+        mut ch_dscratch,
+        true,
+        ch_starts.view_of(),
+        spack,
+        mut ch_out,
+    )
+    let expected_stream = st_decoration_stream(4242i64, xb_math.ChunkPos.new(ch_cx, ch_cz), 0, 7)
+    let want_nf_seed = expected_stream.next_long()
+    assert ch_out.placed_kinds.contains(StructureKind.NetherFortress)
+    assert ch_out.chest_markers.len() == 1u64
+    let ch_pos = xb_math.BlockPos.new(ch_wx, ch_wy, ch_wz)
+    assert ch_out.chest_markers[0].pos == ch_pos
+    assert ch_out.chest_markers[0].loot_table == "minecraft:chests/nether_bridge"
+    if ch_region.chunks[4].generated_entity_index(ch_pos) is .Some(be_idx) {
+        assert ch_region.chunks[4].generated_entities[be_idx].tag.get_str("LootTable") == .Some("minecraft:chests/nether_bridge")
+        assert ch_region.chunks[4].generated_entities[be_idx].tag.get_long("LootTableSeed") == .Some(want_nf_seed)
+    } else {
+        assert false
+    }
+
+    // 2. Full fortress start placed on the Blaze spawner chunk & Wart room chunk:
+    //    real Blaze spawner BE, nether wart + soul sand, regular `air` (never `cave_air`),
+    //    bedrock untouched, exact section counts.
+    let blaze_piece = nf_a.pieces[blaze_idx]
+    let (sp_wx, sp_wy, sp_wz) = nf_world_pos(blaze_piece.bbox, ms_dir_from_rot(blaze_piece.rotation), 3, 5, 5)
+    let sp_cx = sp_wx >> 4
+    let sp_cz = sp_wz >> 4
+    let sp_chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(sp_cx, sp_cz), 0, 16u64, BIOME_NETHER_WASTES)
+    li_test_fill_chunk_layer(mut sp_chunk, resolver, 0, bedrock)
+    for wy in 1i32..=10i32 {
+        li_test_fill_chunk_layer(mut sp_chunk, resolver, wy, netherrack)
+    }
+    let nf_list: Vec<StructureStart264> = [nf_a.clone()]
+    let (sp_placed, _) = place_procedural_chunk_structures_with_loot(
+        resolver,
+        mut sp_chunk,
+        nf_list.view_of(),
+        blocks.duplicate(),
+        .Some(spack),
+        4242i64,
+    )
+    assert sp_placed.contains(StructureKind.NetherFortress)
+    assert sp_chunk.get_block((sp_wx & 15).to_u64(), sp_wy, (sp_wz & 15).to_u64()) == spawner
+    if sp_chunk.generated_entity_index(xb_math.BlockPos.new(sp_wx, sp_wy, sp_wz)) is .Some(sidx) {
+        if sp_chunk.generated_entities[sidx].tag.get_compound("SpawnData") is .Some(sd) {
+            if sd.get_compound("entity") is .Some(ent) {
+                assert ent.get_str("id") == .Some("minecraft:blaze")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    for si in 0u64..8u64 {
+        let (want_ne, want_fl) = sd_test_exact_counts(sp_chunk, resolver, si)
+        assert sp_chunk.sections[si].non_empty_block_count == want_ne
+        assert sp_chunk.sections[si].fluid_count == want_fl
+        for idx in 0u64..xb_world_core.BLOCK_SECTION_ENTRIES {
+            assert sp_chunk.sections[si].blocks.get_at(idx) != resolver.cave_air
+        }
+    }
+    assert sp_chunk.get_block(0u64, 0, 0u64) == bedrock
+
+    let wart_piece = nf_a.pieces[wart_idx]
+    let (wt_wx, wt_wy, wt_wz) = nf_world_pos(wart_piece.bbox, ms_dir_from_rot(wart_piece.rotation), 3, 5, 4)
+    let wt_cx = wt_wx >> 4
+    let wt_cz = wt_wz >> 4
+    let wt_chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(wt_cx, wt_cz), 0, 16u64, BIOME_NETHER_WASTES)
+    li_test_fill_chunk_layer(mut wt_chunk, resolver, 0, bedrock)
+    let (wt_placed, _) = place_procedural_chunk_structures_with_loot(
+        resolver,
+        mut wt_chunk,
+        nf_list.view_of(),
+        blocks.duplicate(),
+        .Some(spack),
+        4242i64,
+    )
+    assert wt_placed.contains(StructureKind.NetherFortress)
+    assert wt_chunk.get_block((wt_wx & 15).to_u64(), wt_wy - 1, (wt_wz & 15).to_u64()) == soul_sand
+    assert wt_chunk.get_block((wt_wx & 15).to_u64(), wt_wy, (wt_wz & 15).to_u64()) == wart
+}
+
+test "landmarks_stronghold_integrated_pipeline_cave_air_and_no_double_seed" {
+    let resolver = sh_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let bedrock = resolver.resolve("minecraft:bedrock")
+    let spawner = resolver.resolve("minecraft:spawner")
+
+    let sh_a = build_stronghold_start(20260930i64, 0, 0, "minecraft:strongholds")
+    let sh_b = build_stronghold_start(20260930i64, 0, 0, "minecraft:strongholds")
+    assert sh_a.is_valid()
+    assert sh_a.bbox == sh_b.bbox
+    assert sh_a.pieces.len() == sh_b.pieces.len()
+    assert sh_a.pieces.len() > 10u64
+    assert sh_a.bbox.min_y >= -64
+    assert sh_a.bbox.max_y <= OVERWORLD_SEA_LEVEL - 10
+    assert sh_a.bbox.intersecting_chunks().len() > 1u64
+
+    let portal_count: i32 = 0
+    let portal_idx: u64 = 0u64
+    for pi in 0u64..sh_a.pieces.len() {
+        let p = sh_a.pieces[pi]
+        assert sh_is_tagged_piece(p)
+        if p.kind == StructurePieceKind.StrongholdPortalRoom {
+            portal_count += 1
+            portal_idx = pi
+        }
+    }
+    assert portal_count == 1
+
+    let refs_0 = propagate_structure_references(0, 0, [sh_a.clone()])
+    assert refs_0.refs.contains("minecraft:stronghold")
+    let refs_far = propagate_structure_references(20, 20, [sh_a.clone()])
+    assert !refs_far.refs.contains("minecraft:stronghold")
+
+    let spack = li_test_pack_single(ms_test_sdef("minecraft:stronghold", StructureType.Stronghold, "strongholds", false))
+    let fpack = FeatureDataPack.empty(resolver)
+
+    // 1. Place every chunk intersecting the PortalRoom through `decorate_with_structures`:
+    //    verify 12 portal frames, 1 silverfish spawner, cave_air carving, bedrock safety,
+    //    and exact section counts.
+    let portal_bb = sh_a.pieces[portal_idx].bbox
+    let portal_chunks = portal_bb.intersecting_chunks()
+    let total_frames: i32 = 0
+    let total_silverfish: i32 = 0
+    let total_cave_air: i32 = 0
+    let sh_starts: Vec<StructureStart264> = [sh_a.clone()]
+    for ci in 0u64..portal_chunks.len() {
+        let cpos = portal_chunks[ci]
+        let r = Region3x3.empty(cpos.x, cpos.z, .Overworld, BIOME_PLAINS, resolver.clone())
+        li_test_fill_chunk_layer(mut r.chunks[4], resolver, -64, bedrock)
+        for wy in -63i32..=60i32 {
+            li_test_fill_chunk_layer(mut r.chunks[4], resolver, wy, blocks.stone)
+        }
+        let ds = DecorationScratch.new()
+        let out = StructureDecorationOutput.new()
+        decorate_with_structures(
+            20260930i64,
+            .Overworld,
+            fpack,
+            resolver,
+            mut r,
+            mut ds,
+            true,
+            sh_starts.view_of(),
+            spack,
+            mut out,
+        )
+        assert out.placed_kinds.contains(StructureKind.Stronghold)
+        assert r.chunks[4].get_block(0u64, -64, 0u64) == bedrock
+        let min_bx = cpos.x << 4
+        let min_bz = cpos.z << 4
+        let bx0 = if portal_bb.min_x > min_bx { portal_bb.min_x } else { min_bx }
+        let bx1 = if portal_bb.max_x < min_bx + 15 { portal_bb.max_x } else { min_bx + 15 }
+        let bz0 = if portal_bb.min_z > min_bz { portal_bb.min_z } else { min_bz }
+        let bz1 = if portal_bb.max_z < min_bz + 15 { portal_bb.max_z } else { min_bz + 15 }
+        let by0 = if portal_bb.min_y > -63 { portal_bb.min_y } else { -63 }
+        let by1 = if portal_bb.max_y < 319 { portal_bb.max_y } else { 319 }
+        for wy in by0..=by1 {
+            for wz in bz0..=bz1 {
+                for wx in bx0..=bx1 {
+                    let st = r.chunks[4].get_block((wx - min_bx).to_u64(), wy, (wz - min_bz).to_u64())
+                    if st == resolver.cave_air {
+                        total_cave_air += 1
+                    }
+                    if resolver.registry is .Some(reg) {
+                        if reg.state_by_id(st) is .Some(sr) {
+                            if reg.block_by_id(sr.block_id) is .Some(br) {
+                                if br.name == "minecraft:end_portal_frame" {
+                                    total_frames += 1
+                                }
+                            }
+                        }
+                    }
+                    if st == spawner {
+                        if r.chunks[4].generated_entity_index(xb_math.BlockPos.new(wx, wy, wz)) is .Some(sidx) {
+                            if r.chunks[4].generated_entities[sidx].tag.get_compound("SpawnData") is .Some(sd) {
+                                if sd.get_compound("entity") is .Some(ent) {
+                                    if ent.get_str("id") == .Some("minecraft:silverfish") {
+                                        total_silverfish += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let si0 = (by0 - r.chunks[4].min_y).to_u64() >> 4
+        let si1 = (by1 - r.chunks[4].min_y).to_u64() >> 4
+        for si in si0..=si1 {
+            let (want_ne, want_fl) = sd_test_exact_counts(r.chunks[4], resolver, si)
+            assert r.chunks[4].sections[si].non_empty_block_count == want_ne
+            assert r.chunks[4].sections[si].fluid_count == want_fl
+        }
+    }
+    assert total_frames == 12
+    assert total_silverfish == 1
+    assert total_cave_air > 0
+
+    // 2. Tagged ChestCorridor through `decorate_with_structures` must match direct
+    //    `sh_place_piece_in_chunk` LootTableSeed (zero double-draw by `seed_structure_chests`).
+    let cc_bb = BoundingBox.new(4, 20, 4, 8, 24, 10)
+    let cc_piece = sh_make_piece(SH_SUBTYPE_CHEST_CORRIDOR, SH_DOOR_OPENING, 0u64, cc_bb, Direction.South, 2)
+    let ref_chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, BIOME_PLAINS)
+    for wy in 18i32..=26i32 {
+        li_test_fill_chunk_layer(mut ref_chunk, resolver, wy, blocks.stone)
+    }
+    let ref_canvas = ChunkCanvas.new(ref_chunk, blocks.duplicate(), resolver.clone())
+    let ref_rng = st_decoration_stream(20260930i64, xb_math.ChunkPos.new(0, 0), 0, 5)
+    let ref_markers: Vec<StructureChestMarker> = []
+    sh_place_piece_in_chunk(mut ref_chunk, ref_canvas, cc_piece, mut ref_rng, mut ref_markers)
+    assert ref_markers.len() == 1u64
+    let cc_pos = ref_markers[0].pos
+    let ref_seed: i64 = 0
+    if ref_chunk.generated_entity_index(cc_pos) is .Some(ridx) {
+        if ref_chunk.generated_entities[ridx].tag.get_long("LootTableSeed") is .Some(rs) {
+            ref_seed = rs
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let dec_r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, resolver.clone())
+    for wy in 18i32..=26i32 {
+        li_test_fill_chunk_layer(mut dec_r.chunks[4], resolver, wy, blocks.stone)
+    }
+    let cc_start = StructureStart264 {
+        structure_id: "minecraft:stronghold",
+        set_id: "minecraft:strongholds",
+        structure_type: StructureType.Stronghold,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: cc_bb,
+        pieces: [move cc_piece],
+        terrain_adaptation: TerrainAdaptation.Bury,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let cc_starts: Vec<StructureStart264> = [move cc_start]
+    let cc_ds = DecorationScratch.new()
+    let cc_out = StructureDecorationOutput.new()
+    decorate_with_structures(
+        20260930i64,
+        .Overworld,
+        fpack,
+        resolver,
+        mut dec_r,
+        mut cc_ds,
+        true,
+        cc_starts.view_of(),
+        spack,
+        mut cc_out,
+    )
+    assert cc_out.chest_markers.len() == 1u64
+    assert cc_out.chest_markers[0].pos == cc_pos
+    assert cc_out.chest_markers[0].loot_table == "minecraft:chests/stronghold_corridor"
+    assert dec_r.chunks[4].get_block(5u64, 21, 5u64) == resolver.cave_air
+    if dec_r.chunks[4].generated_entity_index(cc_pos) is .Some(didx) {
+        assert dec_r.chunks[4].generated_entities[didx].tag.get_long("LootTableSeed") == .Some(ref_seed)
+    } else {
+        assert false
+    }
+}
+
+test "landmarks_end_city_integrated_template_routes_and_negative_gates" {
+    let resolver = ec_test_resolver()
+    let blocks = resolver.blocks.duplicate()
+    let sdef = ec_test_sdef("minecraft:end_city", "surface_structures")
+
+    // 1. Negative gate: `build_single_scattered_start` never fabricates purpur boxes for End City.
+    let scattered = build_single_scattered_start(sdef, "minecraft:end_cities", 42i64, 64, 64, 64)
+    assert !scattered.is_valid()
+    assert scattered.pieces.len() == 0u64
+
+    // 2. Integrated `generate_structure_start_for_def` for EndCity under MemFs with cached templates.
+    provide { std.sys.MemFs } {
+        let pack_ok = ec_test_make_pack("")
+        let st_ok = generate_structure_start_for_def(
+            mut pack_ok,
+            resolver,
+            sdef,
+            "minecraft:end_cities",
+            42i64,
+            64,
+            64,
+            { _x, _z => 64 },
+            0,
+            255,
+        )
+        if st_ok is .Some(st) {
+            assert st.is_valid()
+            assert st.pieces.len() >= 5u64
+            for pi in 0u64..st.pieces.len() {
+                assert st.pieces[pi].kind == StructurePieceKind.PoolElement
+                assert st.pieces[pi].template_id.starts_with("minecraft:end_city/")
+            }
+        } else {
+            assert false
+        }
+
+        // Low elevation (< 60) and missing templates fail cleanly with `.None`.
+        let pack_low = ec_test_make_pack("")
+        assert generate_structure_start_for_def(
+            mut pack_low,
+            resolver,
+            sdef,
+            "minecraft:end_cities",
+            42i64,
+            64,
+            64,
+            { _x, _z => 59 },
+            0,
+            255,
+        ) is .None
+
+        let pack_missing = ec_test_make_pack("base_floor")
+        assert generate_structure_start_for_def(
+            mut pack_missing,
+            resolver,
+            sdef,
+            "minecraft:end_cities",
+            42i64,
+            64,
+            64,
+            { _x, _z => 64 },
+            0,
+            255,
+        ) is .None
+    }
+
+    // 3. Integrated chunk (`place_template_piece_in_chunk_with_ref`) and region
+    //    (`decorate_with_structures` -> `st_place_cached_single_template_in_region`)
+    //    placement with real-style chest NBT (no inline LootTable) + Sentry + Elytra
+    //    + dummy template entity (proving `ignore_entities = true` and single RNG draw).
+    let chest_nbt = xb_nbt.NbtCompound.new()
+    chest_nbt.put_str("id", "minecraft:chest")
+    chest_nbt.put_list("Items", xb_nbt.NbtList.new())
+    let chest_blk = TemplateBlockInfo {
+        x: 2,
+        y: 0,
+        z: 2,
+        palette_index: 0u32,
+        name: "minecraft:chest",
+        props: Map.new(),
+        state_id: blocks.chest,
+        has_nbt: true,
+        nbt: .Some(move chest_nbt),
+    }
+    let dummy_ent_nbt = xb_nbt.NbtCompound.new()
+    dummy_ent_nbt.put_str("id", "minecraft:armor_stand")
+    let dummy_ent = TemplateEntityInfo {
+        x: 1.5,
+        y: 1.0,
+        z: 1.5,
+        block_x: 1,
+        block_y: 1,
+        block_z: 1,
+        entity_id: "minecraft:armor_stand",
+        nbt: .Some(move dummy_ent_nbt),
+    }
+    let tpl_id = "minecraft:end_city/integration_ship"
+    let tpl = StructureTemplate {
+        id: tpl_id.clone(),
+        size_x: 6,
+        size_y: 3,
+        size_z: 6,
+        palette: [],
+        extra_palettes: [],
+        blocks: [
+            move chest_blk,
+            ec_test_marker(2, 1, 2, "Chest"),
+            ec_test_marker(3, 1, 2, "Sentry"),
+            ec_test_marker(4, 1, 2, "Elytra"),
+        ],
+        entities: [move dummy_ent],
+        jigsaw_blocks: [],
+    }
+    let ranked_pack = ec_test_make_ranked_pack()
+    ranked_pack.template_cache.insert(tpl_id.clone(), move tpl)
+
+    let piece = StructurePiece.new_template(
+        tpl_id,
+        "",
+        BoundingBox.new(3, 64, 4, 8, 66, 9),
+        8,
+        64,
+        4,
+        Rotation.Cw90,
+        Mirror.None,
+        Projection.Rigid,
+        0,
+    )
+    let pos = xb_math.ChunkPos.new(0, 0)
+    let expected_stream = st_decoration_stream(20260930i64, pos, 1, 4)
+    let want_seed = expected_stream.next_long()
+
+    // Chunk route via `place_template_piece_in_chunk_with_ref`:
+    provide { std.sys.MemFs } {
+        let chunk = xb_world_core.ChunkColumn.empty(pos, DimensionKind.TheEnd.min_y(), DimensionKind.TheEnd.section_count(), BIOME_THE_END)
+        let canvas = ChunkCanvas.new(chunk, blocks.duplicate(), resolver.clone())
+        st_put_world_clipped(mut chunk, canvas, 6, 65, 6, blocks.end_stone)
+        let rolls = StructureRolls { seed: 20260930i64, streams: Map.new() }
+        let markers: Vec<StructureChestMarker> = []
+        place_template_piece_in_chunk_with_ref(
+            mut ranked_pack,
+            mut chunk,
+            canvas,
+            piece,
+            "minecraft:end_city",
+            8,
+            64,
+            4,
+            mut rolls,
+            mut markers,
+        )
+        assert chunk.get_block(6u64, 65, 6u64) == blocks.air
+        assert markers.len() == 1u64
+        assert markers[0].pos == xb_math.BlockPos.new(6, 64, 6)
+        assert markers[0].loot_table == "minecraft:chests/end_city_treasure"
+        if chunk.generated_entity_index(xb_math.BlockPos.new(6, 64, 6)) is .Some(be_idx) {
+            assert chunk.generated_entities[be_idx].tag.get_str("LootTable") == .Some("minecraft:chests/end_city_treasure")
+            assert chunk.generated_entities[be_idx].tag.get_long("LootTableSeed") == .Some(want_seed)
+        } else {
+            assert false
+        }
+        assert chunk.pregen_entities.len() == 2u64
+        assert chunk.pregen_entities[0].get_str("id") == .Some("minecraft:shulker")
+        assert chunk.pregen_entities[1].get_str("id") == .Some("minecraft:item_frame")
+        assert chunk.pregen_entities[1].get_byte("Facing") == .Some(4i8)
+        assert chunk.pregen_entities[1].get_byte("Invisible") is .None
+    }
+
+    // Region route via `decorate_with_structures` -> `st_place_cached_single_template_in_region`:
+    let fpack = FeatureDataPack.empty(resolver)
+    let test_region = Region3x3.empty(0, 0, DimensionKind.TheEnd, BIOME_THE_END, resolver.clone())
+    let _ = test_region.set_block_with_flags(6, 65, 6, blocks.end_stone, 2)
+    let piece_bb = piece.bbox
+    let ec_start = StructureStart264 {
+        structure_id: "minecraft:end_city",
+        set_id: "minecraft:end_cities",
+        structure_type: StructureType.EndCity,
+        origin_cx: 0,
+        origin_cz: 0,
+        bbox: piece_bb,
+        pieces: [move piece],
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+    let ec_starts: Vec<StructureStart264> = [move ec_start]
+    let ds = DecorationScratch.new()
+    let out = StructureDecorationOutput.new()
+    decorate_with_structures(
+        20260930i64,
+        DimensionKind.TheEnd,
+        fpack,
+        resolver,
+        mut test_region,
+        mut ds,
+        true,
+        ec_starts.view_of(),
+        ranked_pack,
+        mut out,
+    )
+    assert out.placed_kinds.contains(StructureKind.EndCity)
+    assert test_region.get_block(6, 65, 6) == blocks.air
+    assert out.chest_markers.len() == 1u64
+    assert out.chest_markers[0].pos == xb_math.BlockPos.new(6, 64, 6)
+    if test_region.chunks[4].generated_entity_index(xb_math.BlockPos.new(6, 64, 6)) is .Some(ridx) {
+        assert test_region.chunks[4].generated_entities[ridx].tag.get_str("LootTable") == .Some("minecraft:chests/end_city_treasure")
+        assert test_region.chunks[4].generated_entities[ridx].tag.get_long("LootTableSeed") == .Some(want_seed)
+    } else {
+        assert false
+    }
+    // `ignore_entities = true` skips `dummy_ent`; only `Sentry` shulker + `Elytra` item frame spawn.
+    assert test_region.chunks[4].pregen_entities.len() == 2u64
+    assert test_region.chunks[4].pregen_entities[0].get_str("id") == .Some("minecraft:shulker")
+    assert test_region.chunks[4].pregen_entities[1].get_str("id") == .Some("minecraft:item_frame")
+    assert test_region.chunks[4].pregen_entities[1].get_byte("Facing") == .Some(4i8)
+    assert test_region.chunks[4].pregen_entities[1].get_byte("Invisible") is .None
+}

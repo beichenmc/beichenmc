@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release bundler for BeichenMC (Blood 0.0.23, unified Java core + gateway).
+# Release bundler for BeichenMC (Blood 0.0.26, unified Java core + gateway).
 #
 # Builds from this single workspace (no sibling checkout or external proxy):
 #   - xbeichen host binary (--release --export-rt xbeichen.main)

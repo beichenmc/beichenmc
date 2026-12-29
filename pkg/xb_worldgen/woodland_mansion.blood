@@ -1,0 +1,2316 @@
+/// Vanilla MC 26.4.1 Woodland Mansion generator (`MansionGrid`, `MansionPiecePlacer`,
+/// template-backed `PoolElement` path with data markers, pure procedural `MansionRoom`
+/// fallback path with furnished rooms/stairs/loot/mobs, and `afterPlace` cobblestone backfill).
+/// Pure except `wm_build_start_with_pack`, which checks runtime `.nbt` templates via `std.sys.Fs`.
+/// ZERO embedded Mojang assets or `.nbt` templates.
+namespace xb_worldgen
+
+pub const WM_DEFAULT_SIZE: i32 = 11
+pub const WM_CLEAR: i32 = 0
+pub const WM_CORRIDOR: i32 = 1
+pub const WM_ROOM: i32 = 2
+pub const WM_START_ROOM: i32 = 3
+pub const WM_TEST_ROOM: i32 = 4
+pub const WM_BLOCKED: i32 = 5
+pub const WM_ROOM_1X1: i32 = 65536
+pub const WM_ROOM_1X2: i32 = 131072
+pub const WM_ROOM_2X2: i32 = 262144
+pub const WM_ROOM_ORIGIN_FLAG: i32 = 1048576
+pub const WM_ROOM_DOOR_FLAG: i32 = 2097152
+pub const WM_ROOM_STAIRS_FLAG: i32 = 4194304
+pub const WM_ROOM_CORRIDOR_FLAG: i32 = 8388608
+pub const WM_ROOM_TYPE_MASK: i32 = 983040
+pub const WM_ROOM_ID_MASK: i32 = 65535
+
+pub const WM_LOOT_TABLE: str = "minecraft:chests/woodland_mansion"
+priv const WM_TEMPLATE_PREFIX: str = "minecraft:woodland_mansion/"
+
+// ---------------------------------------------------------------------------
+// Direction & position helpers
+// ---------------------------------------------------------------------------
+
+priv fn wm_from_2d_data_value(v: i32) -> Direction {
+    match v {
+        0 => Direction.South,
+        1 => Direction.West,
+        2 => Direction.North,
+        _ => Direction.East,
+    }
+}
+
+priv fn wm_plane_horizontal() -> [Direction; 4] {
+    [Direction.North, Direction.East, Direction.South, Direction.West]
+}
+
+priv fn wm_rel_xz(x: i32, z: i32, dir: Direction, steps: i32) -> (i32, i32) {
+    (x + dir.step_x() * steps, z + dir.step_z() * steps)
+}
+
+priv fn wm_zero_pos_1x1(piece_rot: Rotation) -> (i32, i32) {
+    match piece_rot {
+        .Cw90 => (7, 0),
+        .Cw180 => (7, 6),
+        .Cw270 => (1, 6),
+        _ => (1, 0),
+    }
+}
+
+priv fn wm_shuffle(mut list: Vec<(i32, i32)>, mut rng: xb_rng.WorldgenRandom) {
+    let i = list.len().to_i32()
+    while i >= 2 {
+        let swap_to = rng.next_int_bounded(i).to_u64()
+        let hi = (i - 1).to_u64()
+        let tmp = list[swap_to]
+        list[swap_to] = list[hi]
+        list[hi] = tmp
+        i -= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WmSimpleGrid
+// ---------------------------------------------------------------------------
+
+/// `SimpleGrid` (`WoodlandMansionPieces`): `width x height` integer grid with
+/// `value_if_outside` returned on out-of-bounds reads and out-of-bounds writes ignored.
+pub struct WmSimpleGrid {
+    pub grid: Vec<i32>,
+    pub width: i32,
+    pub height: i32,
+    pub value_if_outside: i32,
+}
+
+pub fn WmSimpleGrid.new(width: i32, height: i32, value_if_outside: i32) -> WmSimpleGrid {
+    let total = (width * height).to_u64()
+    WmSimpleGrid {
+        grid: Vec.filled(total, 0),
+        width,
+        height,
+        value_if_outside,
+    }
+}
+
+pub fn WmSimpleGrid.set(mut g: WmSimpleGrid, x: i32, y: i32, value: i32) {
+    if x >= 0 && x < g.width && y >= 0 && y < g.height {
+        let idx = (x * g.height + y).to_u64()
+        g.grid[idx] = value
+    }
+}
+
+pub fn WmSimpleGrid.set_range(mut g: WmSimpleGrid, x0: i32, y0: i32, x1: i32, y1: i32, value: i32) {
+    loop (y: i32 = y0) {
+        if y > y1 { break }
+        loop (x: i32 = x0) {
+            if x > x1 { break }
+            g.set(x, y, value)
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+pub fn WmSimpleGrid.get(g: WmSimpleGrid, x: i32, y: i32) -> i32 {
+    if x >= 0 && x < g.width && y >= 0 && y < g.height {
+        g.grid[(x * g.height + y).to_u64()]
+    } else {
+        g.value_if_outside
+    }
+}
+
+pub fn WmSimpleGrid.set_if(mut g: WmSimpleGrid, x: i32, y: i32, if_value: i32, value: i32) {
+    if g.get(x, y) == if_value {
+        g.set(x, y, value)
+    }
+}
+
+pub fn WmSimpleGrid.edges_to(g: WmSimpleGrid, x: i32, y: i32, if_value: i32) -> bool {
+    g.get(x - 1, y) == if_value
+        || g.get(x + 1, y) == if_value
+        || g.get(x, y + 1) == if_value
+        || g.get(x, y - 1) == if_value
+}
+
+// ---------------------------------------------------------------------------
+// WmMansionGrid
+// ---------------------------------------------------------------------------
+
+/// `MansionGrid` (`WoodlandMansionPieces`): 11x11 ground/second layout, optional
+/// third-floor grid, and per-floor room metadata grids (`floor_rooms[0..3]`).
+pub struct WmMansionGrid {
+    pub base_grid: WmSimpleGrid,
+    pub third_floor_grid: WmSimpleGrid,
+    pub floor_rooms: Vec<WmSimpleGrid>,
+    pub entrance_x: i32,
+    pub entrance_y: i32,
+}
+
+priv fn wm_is_house(g: WmSimpleGrid, x: i32, y: i32) -> bool {
+    let v = g.get(x, y)
+    v == WM_CORRIDOR || v == WM_ROOM || v == WM_START_ROOM || v == WM_TEST_ROOM
+}
+
+priv fn wm_is_room_id(rooms: WmSimpleGrid, x: i32, y: i32, room_id: i32) -> bool {
+    (rooms.get(x, y) & WM_ROOM_ID_MASK) == room_id
+}
+
+priv fn wm_get_1x2_room_direction(rooms: WmSimpleGrid, x: i32, y: i32, room_id: i32) -> Option<Direction> {
+    let dirs = wm_plane_horizontal()
+    for di in 0u64..4u64 {
+        let d = dirs[di]
+        if wm_is_room_id(rooms, x + d.step_x(), y + d.step_z(), room_id) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+priv fn wm_recursive_corridor(
+    mut grid: WmSimpleGrid,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    heading: Direction,
+    depth: i32,
+) {
+    if depth <= 0 {
+        return
+    }
+    grid.set(x, y, WM_CORRIDOR)
+    let hx = x + heading.step_x()
+    let hy = y + heading.step_z()
+    grid.set_if(hx, hy, WM_CLEAR, WM_CORRIDOR)
+
+    let opp = heading.opposite()
+    for _ in 0i32..8i32 {
+        let next_dir = wm_from_2d_data_value(rng.next_int_bounded(4))
+        if next_dir != opp && (next_dir != Direction.East || !rng.next_bool()) {
+            let sx = next_dir.step_x()
+            let sy = next_dir.step_z()
+            if grid.get(hx + sx, hy + sy) == WM_CLEAR
+                && grid.get(hx + sx * 2, hy + sy * 2) == WM_CLEAR
+            {
+                wm_recursive_corridor(mut grid, mut rng, hx + sx, hy + sy, next_dir, depth - 1)
+                break
+            }
+        }
+    }
+
+    let cw = heading.rotate_cw()
+    let ccw = heading.rotate_ccw()
+    let cwx = cw.step_x()
+    let cwy = cw.step_z()
+    let ccwx = ccw.step_x()
+    let ccwy = ccw.step_z()
+    grid.set_if(x + cwx, y + cwy, WM_CLEAR, WM_ROOM)
+    grid.set_if(x + ccwx, y + ccwy, WM_CLEAR, WM_ROOM)
+    grid.set_if(hx + cwx, hy + cwy, WM_CLEAR, WM_ROOM)
+    grid.set_if(hx + ccwx, hy + ccwy, WM_CLEAR, WM_ROOM)
+    grid.set_if(x + heading.step_x() * 2, y + heading.step_z() * 2, WM_CLEAR, WM_ROOM)
+    grid.set_if(x + cwx * 2, y + cwy * 2, WM_CLEAR, WM_ROOM)
+    grid.set_if(x + ccwx * 2, y + ccwy * 2, WM_CLEAR, WM_ROOM)
+}
+
+priv fn wm_clean_edges(mut grid: WmSimpleGrid) -> bool {
+    let touched = false
+    loop (y: i32 = 0) {
+        if y >= grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= grid.width { break }
+            if grid.get(x, y) == WM_CLEAR {
+                let direct: i32 = 0
+                if wm_is_house(grid, x + 1, y) { direct += 1 }
+                if wm_is_house(grid, x - 1, y) { direct += 1 }
+                if wm_is_house(grid, x, y + 1) { direct += 1 }
+                if wm_is_house(grid, x, y - 1) { direct += 1 }
+                if direct >= 3 {
+                    grid.set(x, y, WM_ROOM)
+                    touched = true
+                } else if direct == 2 {
+                    let diag: i32 = 0
+                    if wm_is_house(grid, x + 1, y + 1) { diag += 1 }
+                    if wm_is_house(grid, x - 1, y + 1) { diag += 1 }
+                    if wm_is_house(grid, x + 1, y - 1) { diag += 1 }
+                    if wm_is_house(grid, x - 1, y - 1) { diag += 1 }
+                    if diag <= 1 {
+                        grid.set(x, y, WM_ROOM)
+                        touched = true
+                    }
+                }
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+    touched
+}
+
+priv fn wm_identify_rooms(
+    from_grid: WmSimpleGrid,
+    mut room_grid: WmSimpleGrid,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let room_pos: Vec<(i32, i32)> = []
+    loop (y: i32 = 0) {
+        if y >= from_grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= from_grid.width { break }
+            if from_grid.get(x, y) == WM_ROOM {
+                room_pos.push((x, y))
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+
+    wm_shuffle(mut room_pos, mut rng)
+    let room_id: i32 = 10
+
+    for pi in 0u64..room_pos.len() {
+        let (x, y) = room_pos[pi]
+        if room_grid.get(x, y) != 0 {
+            continue
+        }
+        let x0 = x
+        let x1 = x
+        let y0 = y
+        let y1 = y
+        let room_type = WM_ROOM_1X1
+        if room_grid.get(x + 1, y) == 0
+            && room_grid.get(x, y + 1) == 0
+            && room_grid.get(x + 1, y + 1) == 0
+            && from_grid.get(x + 1, y) == WM_ROOM
+            && from_grid.get(x, y + 1) == WM_ROOM
+            && from_grid.get(x + 1, y + 1) == WM_ROOM
+        {
+            x1 += 1
+            y1 += 1
+            room_type = WM_ROOM_2X2
+        } else if room_grid.get(x - 1, y) == 0
+            && room_grid.get(x, y + 1) == 0
+            && room_grid.get(x - 1, y + 1) == 0
+            && from_grid.get(x - 1, y) == WM_ROOM
+            && from_grid.get(x, y + 1) == WM_ROOM
+            && from_grid.get(x - 1, y + 1) == WM_ROOM
+        {
+            x0 -= 1
+            y1 += 1
+            room_type = WM_ROOM_2X2
+        } else if room_grid.get(x - 1, y) == 0
+            && room_grid.get(x, y - 1) == 0
+            && room_grid.get(x - 1, y - 1) == 0
+            && from_grid.get(x - 1, y) == WM_ROOM
+            && from_grid.get(x, y - 1) == WM_ROOM
+            && from_grid.get(x - 1, y - 1) == WM_ROOM
+        {
+            x0 -= 1
+            y0 -= 1
+            room_type = WM_ROOM_2X2
+        } else if room_grid.get(x + 1, y) == 0 && from_grid.get(x + 1, y) == WM_ROOM {
+            x1 += 1
+            room_type = WM_ROOM_1X2
+        } else if room_grid.get(x, y + 1) == 0 && from_grid.get(x, y + 1) == WM_ROOM {
+            y1 += 1
+            room_type = WM_ROOM_1X2
+        } else if room_grid.get(x - 1, y) == 0 && from_grid.get(x - 1, y) == WM_ROOM {
+            x0 -= 1
+            room_type = WM_ROOM_1X2
+        } else if room_grid.get(x, y - 1) == 0 && from_grid.get(x, y - 1) == WM_ROOM {
+            y0 -= 1
+            room_type = WM_ROOM_1X2
+        }
+
+        let door_x = if rng.next_bool() { x0 } else { x1 }
+        let door_y = if rng.next_bool() { y0 } else { y1 }
+        let door_flag = WM_ROOM_DOOR_FLAG
+        if !from_grid.edges_to(door_x, door_y, WM_CORRIDOR) {
+            door_x = if door_x == x0 { x1 } else { x0 }
+            door_y = if door_y == y0 { y1 } else { y0 }
+            if !from_grid.edges_to(door_x, door_y, WM_CORRIDOR) {
+                door_y = if door_y == y0 { y1 } else { y0 }
+                if !from_grid.edges_to(door_x, door_y, WM_CORRIDOR) {
+                    door_x = if door_x == x0 { x1 } else { x0 }
+                    door_y = if door_y == y0 { y1 } else { y0 }
+                    if !from_grid.edges_to(door_x, door_y, WM_CORRIDOR) {
+                        door_flag = 0
+                        door_x = x0
+                        door_y = y0
+                    }
+                }
+            }
+        }
+
+        loop (ry: i32 = y0) {
+            if ry > y1 { break }
+            loop (rx: i32 = x0) {
+                if rx > x1 { break }
+                if rx == door_x && ry == door_y {
+                    room_grid.set(rx, ry, WM_ROOM_ORIGIN_FLAG | door_flag | room_type | room_id)
+                } else {
+                    room_grid.set(rx, ry, room_type | room_id)
+                }
+                continue(rx + 1)
+            }
+            continue(ry + 1)
+        }
+        room_id += 1
+    }
+}
+
+priv fn wm_setup_third_floor(
+    base_grid: WmSimpleGrid,
+    mut third_grid: WmSimpleGrid,
+    mut floor_1: WmSimpleGrid,
+    mut floor_2: WmSimpleGrid,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let potential_rooms: Vec<(i32, i32)> = []
+    loop (y: i32 = 0) {
+        if y >= third_grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= third_grid.width { break }
+            let rd = floor_1.get(x, y)
+            let rt = rd & WM_ROOM_TYPE_MASK
+            if rt == WM_ROOM_1X2 && (rd & WM_ROOM_DOOR_FLAG) == WM_ROOM_DOOR_FLAG {
+                potential_rooms.push((x, y))
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+
+    if potential_rooms.is_empty() {
+        third_grid.set_range(0, 0, third_grid.width, third_grid.height, WM_BLOCKED)
+        return
+    }
+
+    let pick_idx = rng.next_int_bounded(potential_rooms.len().to_i32()).to_u64()
+    let (room_x, room_y) = potential_rooms[pick_idx]
+    let room_data = floor_1.get(room_x, room_y)
+    let .Some(room_dir) = wm_get_1x2_room_direction(floor_1, room_x, room_y, room_data & WM_ROOM_ID_MASK) else {
+        third_grid.set_range(0, 0, third_grid.width, third_grid.height, WM_BLOCKED)
+        return
+    }
+    floor_1.set(room_x, room_y, room_data | WM_ROOM_STAIRS_FLAG)
+    let room_end_x = room_x + room_dir.step_x()
+    let room_end_y = room_y + room_dir.step_z()
+
+    loop (y: i32 = 0) {
+        if y >= third_grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= third_grid.width { break }
+            if !wm_is_house(base_grid, x, y) {
+                third_grid.set(x, y, WM_BLOCKED)
+            } else if x == room_x && y == room_y {
+                third_grid.set(x, y, WM_START_ROOM)
+            } else if x == room_end_x && y == room_end_y {
+                third_grid.set(x, y, WM_START_ROOM)
+                floor_2.set(x, y, WM_ROOM_CORRIDOR_FLAG)
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+
+    let dirs = wm_plane_horizontal()
+    let potential_corridors: Vec<Direction> = []
+    for di in 0u64..4u64 {
+        let d = dirs[di]
+        if third_grid.get(room_end_x + d.step_x(), room_end_y + d.step_z()) == WM_CLEAR {
+            potential_corridors.push(d)
+        }
+    }
+
+    if potential_corridors.is_empty() {
+        third_grid.set_range(0, 0, third_grid.width, third_grid.height, WM_BLOCKED)
+        floor_1.set(room_x, room_y, room_data)
+        return
+    }
+
+    let cidx = rng.next_int_bounded(potential_corridors.len().to_i32()).to_u64()
+    let cdir = potential_corridors[cidx]
+    wm_recursive_corridor(
+        mut third_grid,
+        mut rng,
+        room_end_x + cdir.step_x(),
+        room_end_y + cdir.step_z(),
+        cdir,
+        4,
+    )
+    while wm_clean_edges(mut third_grid) {}
+}
+
+pub fn wm_new_mansion_grid(mut rng: xb_rng.WorldgenRandom) -> WmMansionGrid {
+    let entrance_x = 7
+    let entrance_y = 4
+    let base_grid = WmSimpleGrid.new(WM_DEFAULT_SIZE, WM_DEFAULT_SIZE, WM_BLOCKED)
+    base_grid.set_range(entrance_x, entrance_y, entrance_x + 1, entrance_y + 1, WM_START_ROOM)
+    base_grid.set_range(entrance_x - 1, entrance_y, entrance_x - 1, entrance_y + 1, WM_ROOM)
+    base_grid.set_range(entrance_x + 2, entrance_y - 2, entrance_x + 3, entrance_y + 3, WM_BLOCKED)
+    base_grid.set_range(entrance_x + 1, entrance_y - 2, entrance_x + 1, entrance_y - 1, WM_CORRIDOR)
+    base_grid.set_range(entrance_x + 1, entrance_y + 2, entrance_x + 1, entrance_y + 3, WM_CORRIDOR)
+    base_grid.set(entrance_x - 1, entrance_y - 1, WM_CORRIDOR)
+    base_grid.set(entrance_x - 1, entrance_y + 2, WM_CORRIDOR)
+    base_grid.set_range(0, 0, 11, 1, WM_BLOCKED)
+    base_grid.set_range(0, 9, 11, 11, WM_BLOCKED)
+    wm_recursive_corridor(mut base_grid, mut rng, entrance_x, entrance_y - 2, Direction.West, 6)
+    wm_recursive_corridor(mut base_grid, mut rng, entrance_x, entrance_y + 3, Direction.West, 6)
+    wm_recursive_corridor(mut base_grid, mut rng, entrance_x - 2, entrance_y - 1, Direction.West, 3)
+    wm_recursive_corridor(mut base_grid, mut rng, entrance_x - 2, entrance_y + 2, Direction.West, 3)
+
+    while wm_clean_edges(mut base_grid) {}
+
+    let f0 = WmSimpleGrid.new(WM_DEFAULT_SIZE, WM_DEFAULT_SIZE, WM_BLOCKED)
+    let f1 = WmSimpleGrid.new(WM_DEFAULT_SIZE, WM_DEFAULT_SIZE, WM_BLOCKED)
+    let f2 = WmSimpleGrid.new(WM_DEFAULT_SIZE, WM_DEFAULT_SIZE, WM_BLOCKED)
+    wm_identify_rooms(base_grid, mut f0, mut rng)
+    wm_identify_rooms(base_grid, mut f1, mut rng)
+    f0.set_range(entrance_x + 1, entrance_y, entrance_x + 1, entrance_y + 1, WM_ROOM_CORRIDOR_FLAG)
+    f1.set_range(entrance_x + 1, entrance_y, entrance_x + 1, entrance_y + 1, WM_ROOM_CORRIDOR_FLAG)
+
+    let third_grid = WmSimpleGrid.new(WM_DEFAULT_SIZE, WM_DEFAULT_SIZE, WM_BLOCKED)
+    wm_setup_third_floor(base_grid, mut third_grid, mut f1, mut f2, mut rng)
+    wm_identify_rooms(third_grid, mut f2, mut rng)
+
+    let floor_rooms: Vec<WmSimpleGrid> = []
+    floor_rooms.push(move f0)
+    floor_rooms.push(move f1)
+    floor_rooms.push(move f2)
+    WmMansionGrid {
+        base_grid,
+        third_floor_grid: third_grid,
+        floor_rooms,
+        entrance_x,
+        entrance_y,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floor room template collections (exact Vanilla draw order)
+// ---------------------------------------------------------------------------
+
+priv fn wm_pick_1x1(floor_num: u64, mut rng: xb_rng.WorldgenRandom) -> str {
+    let n = rng.next_int_bounded(5) + 1
+    if floor_num == 0u64 { "1x1_a$n" } else { "1x1_b$n" }
+}
+
+priv fn wm_pick_1x1_secret(mut rng: xb_rng.WorldgenRandom) -> str {
+    let n = rng.next_int_bounded(4) + 1
+    "1x1_as$n"
+}
+
+priv fn wm_pick_1x2_side(floor_num: u64, mut rng: xb_rng.WorldgenRandom, is_stairs_room: bool) -> str {
+    if floor_num == 0u64 {
+        let n = rng.next_int_bounded(9) + 1
+        "1x2_a$n"
+    } else if is_stairs_room {
+        "1x2_c_stairs"
+    } else {
+        let n = rng.next_int_bounded(4) + 1
+        "1x2_c$n"
+    }
+}
+
+priv fn wm_pick_1x2_front(floor_num: u64, mut rng: xb_rng.WorldgenRandom, is_stairs_room: bool) -> str {
+    if floor_num == 0u64 {
+        let n = rng.next_int_bounded(5) + 1
+        "1x2_b$n"
+    } else if is_stairs_room {
+        "1x2_d_stairs"
+    } else {
+        let n = rng.next_int_bounded(5) + 1
+        "1x2_d$n"
+    }
+}
+
+priv fn wm_pick_1x2_secret(floor_num: u64, mut rng: xb_rng.WorldgenRandom) -> str {
+    if floor_num == 0u64 {
+        let n = rng.next_int_bounded(2) + 1
+        "1x2_s$n"
+    } else {
+        // Keeps Vanilla's `nextInt(1)` draw.
+        let n = rng.next_int_bounded(1) + 1
+        "1x2_se$n"
+    }
+}
+
+priv fn wm_pick_2x2(floor_num: u64, mut rng: xb_rng.WorldgenRandom) -> str {
+    if floor_num == 0u64 {
+        let n = rng.next_int_bounded(4) + 1
+        "2x2_a$n"
+    } else {
+        let n = rng.next_int_bounded(5) + 1
+        "2x2_b$n"
+    }
+}
+
+priv fn wm_pick_2x2_secret() -> str {
+    "2x2_s1"
+}
+
+// ---------------------------------------------------------------------------
+// MansionPiecePlacer
+// ---------------------------------------------------------------------------
+
+pub struct WmPieceSpec {
+    pub name: str,
+    pub px: i32,
+    pub py: i32,
+    pub pz: i32,
+    pub rot: Rotation,
+    pub mirror: Mirror,
+}
+
+priv struct WmPlacementData {
+    rot: Rotation,
+    px: i32,
+    py: i32,
+    pz: i32,
+    wall_type: str,
+}
+
+priv fn wm_push_spec(
+    mut specs: Vec<WmPieceSpec>,
+    move name: str,
+    px: i32,
+    py: i32,
+    pz: i32,
+    rot: Rotation,
+    mirror: Mirror,
+) {
+    specs.push(WmPieceSpec { name, px, py, pz, rot, mirror })
+}
+
+priv fn wm_entrance(mut specs: Vec<WmPieceSpec>, mut data: WmPlacementData) {
+    let west = data.rot.rotate_dir(Direction.West)
+    let (ex, ez) = wm_rel_xz(data.px, data.pz, west, 9)
+    wm_push_spec(mut specs, "entrance", ex, data.py, ez, data.rot, Mirror.None)
+    let south = data.rot.rotate_dir(Direction.South)
+    let (nx, nz) = wm_rel_xz(data.px, data.pz, south, 16)
+    data.px = nx
+    data.pz = nz
+}
+
+priv fn wm_traverse_wall_piece(mut specs: Vec<WmPieceSpec>, mut data: WmPlacementData) {
+    let east = data.rot.rotate_dir(Direction.East)
+    let (wx, wz) = wm_rel_xz(data.px, data.pz, east, 7)
+    wm_push_spec(mut specs, data.wall_type.clone(), wx, data.py, wz, data.rot, Mirror.None)
+    let south = data.rot.rotate_dir(Direction.South)
+    let (nx, nz) = wm_rel_xz(data.px, data.pz, south, 8)
+    data.px = nx
+    data.pz = nz
+}
+
+priv fn wm_traverse_turn(mut specs: Vec<WmPieceSpec>, mut data: WmPlacementData) {
+    let south0 = data.rot.rotate_dir(Direction.South)
+    let (ax, az) = wm_rel_xz(data.px, data.pz, south0, -1)
+    data.px = ax
+    data.pz = az
+    wm_push_spec(mut specs, "wall_corner", data.px, data.py, data.pz, data.rot, Mirror.None)
+    let (bx, bz) = wm_rel_xz(data.px, data.pz, south0, -7)
+    let west0 = data.rot.rotate_dir(Direction.West)
+    let (cx, cz) = wm_rel_xz(bx, bz, west0, -6)
+    data.px = cx
+    data.pz = cz
+    data.rot = data.rot.combine(Rotation.Cw90)
+}
+
+priv fn wm_traverse_inner_turn(mut data: WmPlacementData) {
+    let south0 = data.rot.rotate_dir(Direction.South)
+    let east0 = data.rot.rotate_dir(Direction.East)
+    let (ax, az) = wm_rel_xz(data.px, data.pz, south0, 6)
+    let (bx, bz) = wm_rel_xz(ax, az, east0, 8)
+    data.px = bx
+    data.pz = bz
+    data.rot = data.rot.combine(Rotation.Cw270)
+}
+
+priv fn wm_traverse_outer_walls(
+    mut specs: Vec<WmPieceSpec>,
+    mut data: WmPlacementData,
+    grid: WmSimpleGrid,
+    initial_dir: Direction,
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+) {
+    let gx = start_x
+    let gy = start_y
+    let gdir = initial_dir
+    let start_dir = initial_dir
+    let steps: i32 = 0
+
+    loop () {
+        if !wm_is_house(grid, gx + gdir.step_x(), gy + gdir.step_z()) {
+            wm_traverse_turn(mut specs, mut data)
+            gdir = gdir.rotate_cw()
+            if gx != end_x || gy != end_y || start_dir != gdir {
+                wm_traverse_wall_piece(mut specs, mut data)
+            }
+        } else {
+            let ccw = gdir.rotate_ccw()
+            let diag_x = gx + gdir.step_x() + ccw.step_x()
+            let diag_y = gy + gdir.step_z() + ccw.step_z()
+            if wm_is_house(grid, diag_x, diag_y) {
+                wm_traverse_inner_turn(mut data)
+                gx += gdir.step_x()
+                gy += gdir.step_z()
+                gdir = ccw
+            } else {
+                gx += gdir.step_x()
+                gy += gdir.step_z()
+                if gx != end_x || gy != end_y || start_dir != gdir {
+                    wm_traverse_wall_piece(mut specs, mut data)
+                }
+            }
+        }
+        steps += 1
+        if (gx == end_x && gy == end_y && start_dir == gdir) || steps >= 1024 {
+            break
+        }
+        continue()
+    }
+}
+
+priv fn wm_create_roof(
+    mut specs: Vec<WmPieceSpec>,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    rot: Rotation,
+    start_x: i32,
+    start_y: i32,
+    grid: WmSimpleGrid,
+    third_grid: WmSimpleGrid,
+    below_third_floor: bool,
+) {
+    let d_north = rot.rotate_dir(Direction.North)
+    let d_east = rot.rotate_dir(Direction.East)
+    let d_south = rot.rotate_dir(Direction.South)
+    let d_west = rot.rotate_dir(Direction.West)
+    let rot_90 = rot.combine(Rotation.Cw90)
+    let rot_180 = rot.combine(Rotation.Cw180)
+    let rot_270 = rot.combine(Rotation.Cw270)
+
+    // Pass 1: roof slabs and roof fronts for uncovered cells.
+    loop (y: i32 = 0) {
+        if y >= grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= grid.width { break }
+            let (ax, az) = wm_rel_xz(origin_x, origin_z, d_south, 8 + (y - start_y) * 8)
+            let (px, pz) = wm_rel_xz(ax, az, d_east, (x - start_x) * 8)
+            let is_above = below_third_floor && wm_is_house(third_grid, x, y)
+            if wm_is_house(grid, x, y) && !is_above {
+                wm_push_spec(mut specs, "roof", px, origin_y + 3, pz, rot, Mirror.None)
+                if !wm_is_house(grid, x + 1, y) {
+                    let (p2x, p2z) = wm_rel_xz(px, pz, d_east, 6)
+                    wm_push_spec(mut specs, "roof_front", p2x, origin_y, p2z, rot, Mirror.None)
+                }
+                if !wm_is_house(grid, x - 1, y) {
+                    let (p2x, p2z) = wm_rel_xz(px, pz, d_south, 7)
+                    wm_push_spec(mut specs, "roof_front", p2x, origin_y, p2z, rot_180, Mirror.None)
+                }
+                if !wm_is_house(grid, x, y - 1) {
+                    let (p2x, p2z) = wm_rel_xz(px, pz, d_west, 1)
+                    wm_push_spec(mut specs, "roof_front", p2x, origin_y, p2z, rot_270, Mirror.None)
+                }
+                if !wm_is_house(grid, x, y + 1) {
+                    let (tx, tz) = wm_rel_xz(px, pz, d_east, 6)
+                    let (p2x, p2z) = wm_rel_xz(tx, tz, d_south, 6)
+                    wm_push_spec(mut specs, "roof_front", p2x, origin_y, p2z, rot_90, Mirror.None)
+                }
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+
+    // Pass 2: small walls and small wall corners where the third floor rises above.
+    if below_third_floor {
+        loop (y: i32 = 0) {
+            if y >= grid.height { break }
+            loop (x: i32 = 0) {
+                if x >= grid.width { break }
+                let (ax, az) = wm_rel_xz(origin_x, origin_z, d_south, 8 + (y - start_y) * 8)
+                let (px, pz) = wm_rel_xz(ax, az, d_east, (x - start_x) * 8)
+                if wm_is_house(grid, x, y) && wm_is_house(third_grid, x, y) {
+                    if !wm_is_house(grid, x + 1, y) {
+                        let (p2x, p2z) = wm_rel_xz(px, pz, d_east, 7)
+                        wm_push_spec(mut specs, "small_wall", p2x, origin_y, p2z, rot, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x - 1, y) {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_west, 1)
+                        let (p2x, p2z) = wm_rel_xz(tx, tz, d_south, 6)
+                        wm_push_spec(mut specs, "small_wall", p2x, origin_y, p2z, rot_180, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x, y - 1) {
+                        let (p2x, p2z) = wm_rel_xz(px, pz, d_north, 1)
+                        wm_push_spec(mut specs, "small_wall", p2x, origin_y, p2z, rot_270, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x, y + 1) {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_east, 6)
+                        let (p2x, p2z) = wm_rel_xz(tx, tz, d_south, 7)
+                        wm_push_spec(mut specs, "small_wall", p2x, origin_y, p2z, rot_90, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x + 1, y) {
+                        if !wm_is_house(grid, x, y - 1) {
+                            let (tx, tz) = wm_rel_xz(px, pz, d_east, 7)
+                            let (p2x, p2z) = wm_rel_xz(tx, tz, d_north, 2)
+                            wm_push_spec(mut specs, "small_wall_corner", p2x, origin_y, p2z, rot, Mirror.None)
+                        }
+                        if !wm_is_house(grid, x, y + 1) {
+                            let (tx, tz) = wm_rel_xz(px, pz, d_east, 8)
+                            let (p2x, p2z) = wm_rel_xz(tx, tz, d_south, 7)
+                            wm_push_spec(mut specs, "small_wall_corner", p2x, origin_y, p2z, rot_90, Mirror.None)
+                        }
+                    }
+                    if !wm_is_house(grid, x - 1, y) {
+                        if !wm_is_house(grid, x, y - 1) {
+                            let (tx, tz) = wm_rel_xz(px, pz, d_west, 2)
+                            let (p2x, p2z) = wm_rel_xz(tx, tz, d_north, 1)
+                            wm_push_spec(mut specs, "small_wall_corner", p2x, origin_y, p2z, rot_270, Mirror.None)
+                        }
+                        if !wm_is_house(grid, x, y + 1) {
+                            let (tx, tz) = wm_rel_xz(px, pz, d_west, 1)
+                            let (p2x, p2z) = wm_rel_xz(tx, tz, d_south, 8)
+                            wm_push_spec(mut specs, "small_wall_corner", p2x, origin_y, p2z, rot_180, Mirror.None)
+                        }
+                    }
+                }
+                continue(x + 1)
+            }
+            continue(y + 1)
+        }
+    }
+
+    // Pass 3: outer roof corners and inner valley corners.
+    loop (y: i32 = 0) {
+        if y >= grid.height { break }
+        loop (x: i32 = 0) {
+            if x >= grid.width { break }
+            let (ax, az) = wm_rel_xz(origin_x, origin_z, d_south, 8 + (y - start_y) * 8)
+            let (px, pz) = wm_rel_xz(ax, az, d_east, (x - start_x) * 8)
+            let is_above = below_third_floor && wm_is_house(third_grid, x, y)
+            if wm_is_house(grid, x, y) && !is_above {
+                if !wm_is_house(grid, x + 1, y) {
+                    let (p2x, p2z) = wm_rel_xz(px, pz, d_east, 6)
+                    if !wm_is_house(grid, x, y + 1) {
+                        let (p3x, p3z) = wm_rel_xz(p2x, p2z, d_south, 6)
+                        wm_push_spec(mut specs, "roof_corner", p3x, origin_y, p3z, rot, Mirror.None)
+                    } else if wm_is_house(grid, x + 1, y + 1) {
+                        let (p3x, p3z) = wm_rel_xz(p2x, p2z, d_south, 5)
+                        wm_push_spec(mut specs, "roof_inner_corner", p3x, origin_y, p3z, rot, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x, y - 1) {
+                        wm_push_spec(mut specs, "roof_corner", p2x, origin_y, p2z, rot_270, Mirror.None)
+                    } else if wm_is_house(grid, x + 1, y - 1) {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_east, 9)
+                        let (p3x, p3z) = wm_rel_xz(tx, tz, d_north, 2)
+                        wm_push_spec(mut specs, "roof_inner_corner", p3x, origin_y, p3z, rot_90, Mirror.None)
+                    }
+                }
+                if !wm_is_house(grid, x - 1, y) {
+                    if !wm_is_house(grid, x, y + 1) {
+                        let (p3x, p3z) = wm_rel_xz(px, pz, d_south, 6)
+                        wm_push_spec(mut specs, "roof_corner", p3x, origin_y, p3z, rot_90, Mirror.None)
+                    } else if wm_is_house(grid, x - 1, y + 1) {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_south, 8)
+                        let (p3x, p3z) = wm_rel_xz(tx, tz, d_west, 3)
+                        wm_push_spec(mut specs, "roof_inner_corner", p3x, origin_y, p3z, rot_270, Mirror.None)
+                    }
+                    if !wm_is_house(grid, x, y - 1) {
+                        wm_push_spec(mut specs, "roof_corner", px, origin_y, pz, rot_180, Mirror.None)
+                    } else if wm_is_house(grid, x - 1, y - 1) {
+                        let (p3x, p3z) = wm_rel_xz(px, pz, d_south, 1)
+                        wm_push_spec(mut specs, "roof_inner_corner", p3x, origin_y, p3z, rot_180, Mirror.None)
+                    }
+                }
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+priv fn wm_add_room_1x1(
+    mut specs: Vec<WmPieceSpec>,
+    room_x: i32,
+    room_y: i32,
+    room_z: i32,
+    rot: Rotation,
+    door_dir: Option<Direction>,
+    floor_num: u64,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let local_rot = Rotation.None
+    let room_name = wm_pick_1x1(floor_num, mut rng)
+    if door_dir != .Some(Direction.East) {
+        match door_dir {
+            .Some(.North) => { local_rot = Rotation.Cw270 },
+            .Some(.West) => { local_rot = Rotation.Cw180 },
+            .Some(.South) => { local_rot = Rotation.Cw90 },
+            _ => { room_name = wm_pick_1x1_secret(mut rng) },
+        }
+    }
+    let (zx, zz) = wm_zero_pos_1x1(local_rot)
+    let piece_rot = local_rot.combine(rot)
+    let (ox, _, oz) = rot.rotate_pos(zx, 0, zz)
+    wm_push_spec(mut specs, move room_name, room_x + ox, room_y, room_z + oz, piece_rot, Mirror.None)
+}
+
+priv fn wm_add_room_1x2(
+    mut specs: Vec<WmPieceSpec>,
+    room_x: i32,
+    room_y: i32,
+    room_z: i32,
+    rot: Rotation,
+    room_dir: Option<Direction>,
+    door_dir: Option<Direction>,
+    floor_num: u64,
+    is_stairs_room: bool,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let d_north = rot.rotate_dir(Direction.North)
+    let d_east = rot.rotate_dir(Direction.East)
+    let d_south = rot.rotate_dir(Direction.South)
+    let d_west = rot.rotate_dir(Direction.West)
+    let rot_90 = rot.combine(Rotation.Cw90)
+    let rot_180 = rot.combine(Rotation.Cw180)
+    let rot_270 = rot.combine(Rotation.Cw270)
+
+    if door_dir == .Some(Direction.East) && room_dir == .Some(Direction.South) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot, Mirror.None)
+    } else if door_dir == .Some(Direction.East) && room_dir == .Some(Direction.North) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 6)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot, Mirror.LeftRight)
+    } else if door_dir == .Some(Direction.West) && room_dir == .Some(Direction.North) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 7)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 6)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_180, Mirror.None)
+    } else if door_dir == .Some(Direction.West) && room_dir == .Some(Direction.South) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 7)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot, Mirror.FrontBack)
+    } else if door_dir == .Some(Direction.South) && room_dir == .Some(Direction.East) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_90, Mirror.LeftRight)
+    } else if door_dir == .Some(Direction.South) && room_dir == .Some(Direction.West) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 7)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_90, Mirror.None)
+    } else if door_dir == .Some(Direction.North) && room_dir == .Some(Direction.West) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 7)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 6)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_90, Mirror.FrontBack)
+    } else if door_dir == .Some(Direction.North) && room_dir == .Some(Direction.East) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 6)
+        let nm = wm_pick_1x2_side(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_270, Mirror.None)
+    } else if door_dir == .Some(Direction.South) && room_dir == .Some(Direction.North) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let (px, pz) = wm_rel_xz(tx, tz, d_north, 8)
+        let nm = wm_pick_1x2_front(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot, Mirror.None)
+    } else if door_dir == .Some(Direction.North) && room_dir == .Some(Direction.South) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_east, 7)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 14)
+        let nm = wm_pick_1x2_front(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_180, Mirror.None)
+    } else if door_dir == .Some(Direction.West) && room_dir == .Some(Direction.East) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 15)
+        let nm = wm_pick_1x2_front(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_90, Mirror.None)
+    } else if door_dir == .Some(Direction.East) && room_dir == .Some(Direction.West) {
+        let (tx, tz) = wm_rel_xz(room_x, room_z, d_west, 7)
+        let (px, pz) = wm_rel_xz(tx, tz, d_south, 6)
+        let nm = wm_pick_1x2_front(floor_num, mut rng, is_stairs_room)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_270, Mirror.None)
+    } else if door_dir == .Some(Direction.Up) && room_dir == .Some(Direction.East) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 15)
+        let nm = wm_pick_1x2_secret(floor_num, mut rng)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot_90, Mirror.None)
+    } else if door_dir == .Some(Direction.Up) && room_dir == .Some(Direction.South) {
+        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 1)
+        let nm = wm_pick_1x2_secret(floor_num, mut rng)
+        wm_push_spec(mut specs, move nm, px, room_y, pz, rot, Mirror.None)
+    }
+}
+
+priv fn wm_add_room_2x2(
+    mut specs: Vec<WmPieceSpec>,
+    room_x: i32,
+    room_y: i32,
+    room_z: i32,
+    rot: Rotation,
+    room_dir: Direction,
+    door_dir: Option<Direction>,
+    floor_num: u64,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let east: i32 = 0
+    let south: i32 = 0
+    let piece_rot = rot
+    let mirror = Mirror.None
+    if door_dir == .Some(Direction.East) && room_dir == Direction.South {
+        east = -7
+    } else if door_dir == .Some(Direction.East) && room_dir == Direction.North {
+        east = -7
+        south = 6
+        mirror = Mirror.LeftRight
+    } else if door_dir == .Some(Direction.North) && room_dir == Direction.East {
+        east = 1
+        south = 14
+        piece_rot = rot.combine(Rotation.Cw270)
+    } else if door_dir == .Some(Direction.North) && room_dir == Direction.West {
+        east = 7
+        south = 14
+        piece_rot = rot.combine(Rotation.Cw270)
+        mirror = Mirror.LeftRight
+    } else if door_dir == .Some(Direction.South) && room_dir == Direction.West {
+        east = 7
+        south = -8
+        piece_rot = rot.combine(Rotation.Cw90)
+    } else if door_dir == .Some(Direction.South) && room_dir == Direction.East {
+        east = 1
+        south = -8
+        piece_rot = rot.combine(Rotation.Cw90)
+        mirror = Mirror.LeftRight
+    } else if door_dir == .Some(Direction.West) && room_dir == Direction.North {
+        east = 15
+        south = 6
+        piece_rot = rot.combine(Rotation.Cw180)
+    } else if door_dir == .Some(Direction.West) && room_dir == Direction.South {
+        east = 15
+        mirror = Mirror.FrontBack
+    }
+
+    let (tx, tz) = wm_rel_xz(room_x, room_z, rot.rotate_dir(Direction.East), east)
+    let (px, pz) = wm_rel_xz(tx, tz, rot.rotate_dir(Direction.South), south)
+    let nm = wm_pick_2x2(floor_num, mut rng)
+    wm_push_spec(mut specs, move nm, px, room_y, pz, piece_rot, mirror)
+}
+
+priv fn wm_add_room_2x2_secret(
+    mut specs: Vec<WmPieceSpec>,
+    room_x: i32,
+    room_y: i32,
+    room_z: i32,
+    rot: Rotation,
+) {
+    let (px, pz) = wm_rel_xz(room_x, room_z, rot.rotate_dir(Direction.East), 1)
+    wm_push_spec(mut specs, wm_pick_2x2_secret(), px, room_y, pz, rot, Mirror.None)
+}
+
+pub fn wm_create_mansion_specs(
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    rot: Rotation,
+    mansion: WmMansionGrid,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Vec<WmPieceSpec> {
+    let specs: Vec<WmPieceSpec> = []
+    let data = WmPlacementData {
+        rot,
+        px: origin_x,
+        py: origin_y,
+        pz: origin_z,
+        wall_type: "wall_flat",
+    }
+    wm_entrance(mut specs, mut data)
+    let second_data = WmPlacementData {
+        rot: data.rot,
+        px: data.px,
+        py: data.py + 8,
+        pz: data.pz,
+        wall_type: "wall_window",
+    }
+
+    let base_grid = mansion.base_grid
+    let third_grid = mansion.third_floor_grid
+    let start_x = mansion.entrance_x + 1
+    let start_y = mansion.entrance_y + 1
+    let end_x = mansion.entrance_x + 1
+    let end_y = mansion.entrance_y
+
+    wm_traverse_outer_walls(mut specs, mut data, base_grid, Direction.South, start_x, start_y, end_x, end_y)
+    wm_traverse_outer_walls(mut specs, mut second_data, base_grid, Direction.South, start_x, start_y, end_x, end_y)
+
+    // `third_data` continues from `data` after the first-floor outer wall walk.
+    let third_data = WmPlacementData {
+        rot: data.rot,
+        px: data.px,
+        py: data.py + 19,
+        pz: data.pz,
+        wall_type: "wall_window",
+    }
+    let d_north = rot.rotate_dir(Direction.North)
+    let d_east = rot.rotate_dir(Direction.East)
+    let d_south = rot.rotate_dir(Direction.South)
+    let d_west = rot.rotate_dir(Direction.West)
+    let rot_90 = rot.combine(Rotation.Cw90)
+
+    let third_done = false
+    loop (y: i32 = 0) {
+        if y >= third_grid.height || third_done { break }
+        loop (x_rev: i32 = third_grid.width) {
+            if x_rev <= 0 || third_done { break }
+            let x = x_rev - 1
+            if wm_is_house(third_grid, x, y) {
+                let (ax, az) = wm_rel_xz(third_data.px, third_data.pz, d_south, 8 + (y - start_y) * 8)
+                let (bx, bz) = wm_rel_xz(ax, az, d_east, (x - start_x) * 8)
+                third_data.px = bx
+                third_data.pz = bz
+                wm_traverse_wall_piece(mut specs, mut third_data)
+                wm_traverse_outer_walls(mut specs, mut third_data, third_grid, Direction.South, x, y, x, y)
+                third_done = true
+            }
+            continue(x)
+        }
+        continue(y + 1)
+    }
+
+    wm_create_roof(mut specs, origin_x, origin_y + 16, origin_z, rot, start_x, start_y, base_grid, third_grid, true)
+    wm_create_roof(mut specs, origin_x, origin_y + 27, origin_z, rot, start_x, start_y, third_grid, third_grid, false)
+
+    let dirs = wm_plane_horizontal()
+    for floor_num in 0u64..3u64 {
+        let floor_y = origin_y + 8 * floor_num.to_i32() + (if floor_num == 2u64 { 3 } else { 0 })
+        let rooms = mansion.floor_rooms[floor_num]
+        let grid = if floor_num == 2u64 { third_grid } else { base_grid }
+        let south_piece = if floor_num == 0u64 { "carpet_south_1" } else { "carpet_south_2" }
+        let west_piece = if floor_num == 0u64 { "carpet_west_1" } else { "carpet_west_2" }
+
+        // Corridor floors & carpets
+        loop (y: i32 = 0) {
+            if y >= grid.height { break }
+            loop (x: i32 = 0) {
+                if x >= grid.width { break }
+                if grid.get(x, y) == WM_CORRIDOR {
+                    let (ax, az) = wm_rel_xz(origin_x, origin_z, d_south, 8 + (y - start_y) * 8)
+                    let (px, pz) = wm_rel_xz(ax, az, d_east, (x - start_x) * 8)
+                    wm_push_spec(mut specs, "corridor_floor", px, floor_y, pz, rot, Mirror.None)
+                    if grid.get(x, y - 1) == WM_CORRIDOR
+                        || (rooms.get(x, y - 1) & WM_ROOM_CORRIDOR_FLAG) == WM_ROOM_CORRIDOR_FLAG
+                    {
+                        let (cx, cz) = wm_rel_xz(px, pz, d_east, 1)
+                        wm_push_spec(mut specs, "carpet_north", cx, floor_y + 1, cz, rot, Mirror.None)
+                    }
+                    if grid.get(x + 1, y) == WM_CORRIDOR
+                        || (rooms.get(x + 1, y) & WM_ROOM_CORRIDOR_FLAG) == WM_ROOM_CORRIDOR_FLAG
+                    {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_south, 1)
+                        let (cx, cz) = wm_rel_xz(tx, tz, d_east, 5)
+                        wm_push_spec(mut specs, "carpet_east", cx, floor_y + 1, cz, rot, Mirror.None)
+                    }
+                    if grid.get(x, y + 1) == WM_CORRIDOR
+                        || (rooms.get(x, y + 1) & WM_ROOM_CORRIDOR_FLAG) == WM_ROOM_CORRIDOR_FLAG
+                    {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_south, 5)
+                        let (cx, cz) = wm_rel_xz(tx, tz, d_west, 1)
+                        wm_push_spec(mut specs, south_piece.clone(), cx, floor_y, cz, rot, Mirror.None)
+                    }
+                    if grid.get(x - 1, y) == WM_CORRIDOR
+                        || (rooms.get(x - 1, y) & WM_ROOM_CORRIDOR_FLAG) == WM_ROOM_CORRIDOR_FLAG
+                    {
+                        let (tx, tz) = wm_rel_xz(px, pz, d_west, 1)
+                        let (cx, cz) = wm_rel_xz(tx, tz, d_north, 1)
+                        wm_push_spec(mut specs, west_piece.clone(), cx, floor_y, cz, rot, Mirror.None)
+                    }
+                }
+                continue(x + 1)
+            }
+            continue(y + 1)
+        }
+
+        // Interior walls, doors, and room templates
+        let wall_piece = if floor_num == 0u64 { "indoors_wall_1" } else { "indoors_wall_2" }
+        let door_piece = if floor_num == 0u64 { "indoors_door_1" } else { "indoors_door_2" }
+        let door_dirs: Vec<Direction> = []
+
+        loop (y: i32 = 0) {
+            if y >= grid.height { break }
+            loop (x: i32 = 0) {
+                if x >= grid.width { break }
+                let third_floor_start_room = floor_num == 2u64 && grid.get(x, y) == WM_START_ROOM
+                if grid.get(x, y) == WM_ROOM || third_floor_start_room {
+                    let room_data = rooms.get(x, y)
+                    let room_type = room_data & WM_ROOM_TYPE_MASK
+                    let room_id = room_data & WM_ROOM_ID_MASK
+                    third_floor_start_room = third_floor_start_room
+                        && (room_data & WM_ROOM_CORRIDOR_FLAG) == WM_ROOM_CORRIDOR_FLAG
+                    door_dirs.clear()
+                    if (room_data & WM_ROOM_DOOR_FLAG) == WM_ROOM_DOOR_FLAG {
+                        for di in 0u64..4u64 {
+                            let d = dirs[di]
+                            if grid.get(x + d.step_x(), y + d.step_z()) == WM_CORRIDOR {
+                                door_dirs.push(d)
+                            }
+                        }
+                    }
+
+                    let door_dir: Option<Direction> = if !door_dirs.is_empty() {
+                        let di = rng.next_int_bounded(door_dirs.len().to_i32()).to_u64()
+                        .Some(door_dirs[di])
+                    } else if (room_data & WM_ROOM_ORIGIN_FLAG) == WM_ROOM_ORIGIN_FLAG {
+                        .Some(Direction.Up)
+                    } else {
+                        .None
+                    }
+
+                    let (ax, az) = wm_rel_xz(origin_x, origin_z, d_south, 8 + (y - start_y) * 8)
+                    let (room_x, room_z) = wm_rel_xz(ax, az, d_east, -1 + (x - start_x) * 8)
+
+                    if wm_is_house(grid, x - 1, y) && !wm_is_room_id(rooms, x - 1, y, room_id) {
+                        let nm = if door_dir == .Some(Direction.West) { door_piece } else { wall_piece }
+                        wm_push_spec(mut specs, nm.clone(), room_x, floor_y, room_z, rot, Mirror.None)
+                    }
+                    if grid.get(x + 1, y) == WM_CORRIDOR && !third_floor_start_room {
+                        let (px, pz) = wm_rel_xz(room_x, room_z, d_east, 8)
+                        let nm = if door_dir == .Some(Direction.East) { door_piece } else { wall_piece }
+                        wm_push_spec(mut specs, nm.clone(), px, floor_y, pz, rot, Mirror.None)
+                    }
+                    if wm_is_house(grid, x, y + 1) && !wm_is_room_id(rooms, x, y + 1, room_id) {
+                        let (tx, tz) = wm_rel_xz(room_x, room_z, d_south, 7)
+                        let (px, pz) = wm_rel_xz(tx, tz, d_east, 7)
+                        let nm = if door_dir == .Some(Direction.South) { door_piece } else { wall_piece }
+                        wm_push_spec(mut specs, nm.clone(), px, floor_y, pz, rot_90, Mirror.None)
+                    }
+                    if grid.get(x, y - 1) == WM_CORRIDOR && !third_floor_start_room {
+                        let (tx, tz) = wm_rel_xz(room_x, room_z, d_north, 1)
+                        let (px, pz) = wm_rel_xz(tx, tz, d_east, 7)
+                        let nm = if door_dir == .Some(Direction.North) { door_piece } else { wall_piece }
+                        wm_push_spec(mut specs, nm.clone(), px, floor_y, pz, rot_90, Mirror.None)
+                    }
+
+                    if room_type == WM_ROOM_1X1 {
+                        wm_add_room_1x1(mut specs, room_x, floor_y, room_z, rot, door_dir, floor_num, mut rng)
+                    } else if room_type == WM_ROOM_1X2 && door_dir.is_some() {
+                        let room_dir = wm_get_1x2_room_direction(rooms, x, y, room_id)
+                        let is_stairs_room = (room_data & WM_ROOM_STAIRS_FLAG) == WM_ROOM_STAIRS_FLAG
+                        wm_add_room_1x2(
+                            mut specs,
+                            room_x,
+                            floor_y,
+                            room_z,
+                            rot,
+                            room_dir,
+                            door_dir,
+                            floor_num,
+                            is_stairs_room,
+                            mut rng,
+                        )
+                    } else if room_type == WM_ROOM_2X2 && door_dir.is_some() && door_dir != .Some(Direction.Up) {
+                        if door_dir is .Some(dd) {
+                            let rdir = dd.rotate_cw()
+                            if !wm_is_room_id(rooms, x + rdir.step_x(), y + rdir.step_z(), room_id) {
+                                rdir = rdir.opposite()
+                            }
+                            wm_add_room_2x2(mut specs, room_x, floor_y, room_z, rot, rdir, door_dir, floor_num, mut rng)
+                        }
+                    } else if room_type == WM_ROOM_2X2 && door_dir == .Some(Direction.Up) {
+                        wm_add_room_2x2_secret(mut specs, room_x, floor_y, room_z, rot)
+                    }
+                }
+                continue(x + 1)
+            }
+            continue(y + 1)
+        }
+    }
+
+    specs
+}
+
+// ---------------------------------------------------------------------------
+// Nominal piece dimensions (aligned to the 8-block cell grid)
+// ---------------------------------------------------------------------------
+
+priv fn wm_nominal_piece_size(name: str) -> (i32, i32, i32) {
+    if name == "entrance" { return (16, 16, 16) }
+    if name == "wall_flat" || name == "wall_window" { return (2, 8, 8) }
+    if name == "wall_corner" { return (8, 8, 2) }
+    if name == "small_wall" { return (2, 3, 8) }
+    if name == "small_wall_corner" { return (2, 3, 2) }
+    if name == "roof" { return (8, 4, 8) }
+    if name == "roof_front" { return (3, 4, 8) }
+    if name == "roof_corner" { return (3, 4, 3) }
+    if name == "roof_inner_corner" { return (4, 4, 4) }
+    if name == "corridor_floor" { return (7, 7, 7) }
+    if name == "carpet_north" { return (5, 1, 2) }
+    if name == "carpet_east" { return (3, 1, 5) }
+    if name == "carpet_south_1" || name == "carpet_south_2" { return (9, 2, 3) }
+    if name == "carpet_west_1" || name == "carpet_west_2" { return (2, 2, 9) }
+    if name.starts_with("indoors_") { return (1, 8, 7) }
+    if name == "1x2_c_stairs" || name == "1x2_d_stairs" { return (7, 13, 15) }
+    if name.starts_with("1x1_") { return (7, 8, 7) }
+    if name.starts_with("1x2_") { return (7, 8, 15) }
+    if name.starts_with("2x2_") { return (15, 8, 15) }
+    (7, 8, 7)
+}
+
+priv fn wm_strip_template_name(tid: str) -> str {
+    if tid.starts_with(WM_TEMPLATE_PREFIX) {
+        return tid[WM_TEMPLATE_PREFIX.len()..tid.len()].clone()
+    }
+    let short_pfx = "woodland_mansion/"
+    if tid.starts_with(short_pfx) {
+        return tid[short_pfx.len()..tid.len()].clone()
+    }
+    tid.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Public StructureStart264 builders
+// ---------------------------------------------------------------------------
+
+priv fn wm_build_procedural_pieces_from_specs(
+    specs: [WmPieceSpec],
+    seed: i64,
+    ground_y: i32,
+) -> Vec<StructurePiece> {
+    let pieces = Vec.with_capacity<StructurePiece>(specs.len())
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let (sx, sy, sz) = wm_nominal_piece_size(sp.name)
+        let bb = st_template_world_bbox_pivot(sx, sy, sz, sp.px, sp.py, sp.pz, sp.mirror, sp.rot, 0, 0)
+        let tid = "${WM_TEMPLATE_PREFIX}${sp.name}"
+        let p = StructurePiece.new_procedural(StructurePieceKind.MansionRoom, bb, sp.rot, i.to_i32())
+        p.template_id = move tid
+        p.template_pos_x = sp.px
+        p.template_pos_y = sp.py
+        p.template_pos_z = sp.pz
+        p.mirror = sp.mirror
+        p.projection = Projection.Rigid
+        p.ground_level_delta = ground_y
+        p.seed_salt = seed
+        pieces.push(move p)
+    }
+    pieces
+}
+
+/// Builds a Woodland Mansion start using runtime `.nbt` templates from `pack` when
+/// `"minecraft:woodland_mansion/entrance"` is available, or falls back to procedural
+/// `MansionRoom` pieces using the exact same `WmMansionGrid` and `MansionPiecePlacer`
+/// layout. Returns `.None` when the lowest corner of the 5x5 footprint offset by 7
+/// blocks is below Y = 60.
+pub fn wm_build_start_with_pack(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+) -> Option<StructureStart264> needs { std.sys.Fs } {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let rot = Rotation.random(mut rng)
+    let (gx, gy, gz) = st_lowest_y_5x5_offset7(cx, cz, rot, surface_y_at)
+    if gy < 60 {
+        return .None
+    }
+    let grid = wm_new_mansion_grid(mut rng)
+    let specs = wm_create_mansion_specs(gx, gy, gz, rot, grid, mut rng)
+
+    let use_templates = pack.ensure_template_cached("${WM_TEMPLATE_PREFIX}entrance", resolver)
+    let pieces: Vec<StructurePiece> = if use_templates {
+        let out = Vec.with_capacity<StructurePiece>(specs.len())
+        for i in 0u64..specs.len() {
+            let sp = specs[i]
+            let tid = "${WM_TEMPLATE_PREFIX}${sp.name}"
+            let has_tpl = pack.ensure_template_cached(tid, resolver)
+            let bb = if has_tpl {
+                match pack.template_cache.get_view(tid) {
+                    .Some(tpl) => st_template_world_bbox_pivot(
+                        tpl.size_x, tpl.size_y, tpl.size_z,
+                        sp.px, sp.py, sp.pz,
+                        sp.mirror, sp.rot, 0, 0,
+                    ),
+                    .None => {
+                        let (sx, sy, sz) = wm_nominal_piece_size(sp.name)
+                        st_template_world_bbox_pivot(sx, sy, sz, sp.px, sp.py, sp.pz, sp.mirror, sp.rot, 0, 0)
+                    },
+                }
+            } else {
+                let (sx, sy, sz) = wm_nominal_piece_size(sp.name)
+                st_template_world_bbox_pivot(sx, sy, sz, sp.px, sp.py, sp.pz, sp.mirror, sp.rot, 0, 0)
+            }
+            out.push(StructurePiece.new_template(
+                move tid,
+                "",
+                bb,
+                sp.px,
+                sp.py,
+                sp.pz,
+                sp.rot,
+                sp.mirror,
+                Projection.Rigid,
+                0,
+            ))
+        }
+        out
+    } else {
+        wm_build_procedural_pieces_from_specs(specs.view_of(), seed, gy)
+    }
+
+    let total = StructureStart264.compute_bbox(pieces)
+    .Some(StructureStart264 {
+        structure_id: "minecraft:mansion",
+        set_id,
+        structure_type: StructureType.WoodlandMansion,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    })
+}
+
+/// Pure (zero `std.sys.Fs`) procedural Woodland Mansion start builder using the
+/// exact same `WmMansionGrid` and `MansionPiecePlacer` layout as the template path.
+pub fn wm_build_procedural_start(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    move set_id: str,
+    ground_y: i32,
+) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let rot = Rotation.random(mut rng)
+    let gx = (cx << 4) + 7
+    let gz = (cz << 4) + 7
+    let grid = wm_new_mansion_grid(mut rng)
+    let specs = wm_create_mansion_specs(gx, ground_y, gz, rot, grid, mut rng)
+    let pieces = wm_build_procedural_pieces_from_specs(specs.view_of(), seed, ground_y)
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:mansion",
+        set_id,
+        structure_type: StructureType.WoodlandMansion,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entity NBT & data marker helpers
+// ---------------------------------------------------------------------------
+
+priv fn wm_build_mob_nbt(mob_id: str, wx: i32, wy: i32, wz: i32) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_str("id", mob_id.clone())
+    let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+    pos_list.push(xb_nbt.NbtTag.Double(wx.to_f64() + 0.5))
+    pos_list.push(xb_nbt.NbtTag.Double(wy.to_f64()))
+    pos_list.push(xb_nbt.NbtTag.Double(wz.to_f64() + 0.5))
+    tag.put_list("Pos", move pos_list)
+    tag.put_byte("PersistenceRequired", 1i8)
+
+    if mob_id == "minecraft:evoker" || mob_id == "minecraft:vindicator" {
+        tag.put_bool("CanJoinRaid", true)
+        let follow = xb_nbt.NbtCompound.new()
+        follow.put_str("id", "minecraft:follow_range")
+        follow.put_double("base", 12.0)
+        let attrs = xb_nbt.NbtList.with_capacity(1u64)
+        attrs.push(xb_nbt.NbtTag.Compound(move follow))
+        tag.put_list("attributes", move attrs)
+    }
+
+    if mob_id == "minecraft:vindicator" {
+        let axe = xb_nbt.NbtCompound.new()
+        axe.put_str("id", "minecraft:iron_axe")
+        axe.put_int("count", 1i32)
+        let equip = xb_nbt.NbtCompound.new()
+        equip.put_compound("mainhand", move axe)
+        tag.put_compound("equipment", move equip)
+    }
+
+    tag
+}
+
+priv fn wm_is_in_chunk_writable(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
+        && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
+        && st_is_writable_y(chunk, wy)
+}
+
+priv fn wm_place_loot_chest_world(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    facing_opt: Option<Direction>,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if !wm_is_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let chest_state = if facing_opt is .Some(dir) {
+        let props: Map<str, str> = Map.new()
+        props.insert("facing", dir.to_name())
+        canvas.resolver.resolve_with_props("minecraft:chest", props)
+    } else {
+        canvas.resolver.resolve("minecraft:chest")
+    }
+    st_put_world_clipped_force_be(mut chunk, canvas, wx, wy, wz, chest_state)
+    let pos = xb_math.BlockPos.new(wx, wy, wz)
+    if chunk.generated_entity_index(pos).is_none() {
+        add_generated_entity(mut chunk, pos, "minecraft:chest")
+    }
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", WM_LOOT_TABLE.clone())
+        chunk.generated_entities[idx].tag.put_long("LootTableSeed", rng.next_long())
+    }
+    markers.push(StructureChestMarker {
+        pos,
+        kind: StructureKind.Village,
+        loot_table: WM_LOOT_TABLE.clone(),
+    })
+}
+
+/// Exact Vanilla `WoodlandMansionPiece.handleDataMarker` for runtime `.nbt` templates.
+/// Strictly clipped to `chunk` bounds; unknown markers are no-ops.
+pub fn wm_handle_template_data_marker_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece_rot: Rotation,
+    marker_id: str,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if !wm_is_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    if marker_id.starts_with("Chest") {
+        let facing: Option<Direction> = match marker_id {
+            "ChestWest" => .Some(piece_rot.rotate_dir(Direction.West)),
+            "ChestEast" => .Some(piece_rot.rotate_dir(Direction.East)),
+            "ChestSouth" => .Some(piece_rot.rotate_dir(Direction.South)),
+            "ChestNorth" => .Some(piece_rot.rotate_dir(Direction.North)),
+            _ => .None,
+        }
+        wm_place_loot_chest_world(mut chunk, canvas, wx, wy, wz, facing, mut rng, mut markers)
+        return
+    }
+    if marker_id == "Mage" {
+        chunk.pregen_entities.push(wm_build_mob_nbt("minecraft:evoker", wx, wy, wz))
+        st_put_world_clipped(mut chunk, canvas, wx, wy, wz, canvas.blocks.air)
+    } else if marker_id == "Warrior" {
+        chunk.pregen_entities.push(wm_build_mob_nbt("minecraft:vindicator", wx, wy, wz))
+        st_put_world_clipped(mut chunk, canvas, wx, wy, wz, canvas.blocks.air)
+    } else if marker_id == "Group of Allays" {
+        let count = rng.next_int_bounded(3) + 1
+        loop (i: i32 = 0) {
+            if i >= count { break }
+            chunk.pregen_entities.push(wm_build_mob_nbt("minecraft:allay", wx, wy, wz))
+            continue(i + 1)
+        }
+        st_put_world_clipped(mut chunk, canvas, wx, wy, wz, canvas.blocks.air)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Liquid check & afterPlace cobblestone foundation backfill
+// ---------------------------------------------------------------------------
+
+priv fn wm_is_liquid_state(canvas: ChunkCanvas, state: u32) -> bool {
+    if canvas.resolver.is_fluid(state) {
+        return true
+    }
+    if canvas.resolver.registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(st) {
+            if st.liquid {
+                return true
+            }
+        }
+    }
+    let name = st_existing_block_name(canvas, state)
+    name == "minecraft:water" || name == "minecraft:lava"
+}
+
+/// Exact Vanilla `WoodlandMansionStructure.afterPlace`: for every column in `chunk`
+/// where `(wx, start.bbox.min_y, wz)` is non-air and inside both `start.bbox` and at
+/// least one piece bbox, fills `cobblestone` downward through air/liquid until hitting
+/// a solid block or `chunk.min_y + 1` (preserving bedrock at `chunk.min_y`).
+pub fn wm_after_place_foundation_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    start: StructureStart264,
+) {
+    if !start.is_valid() {
+        return
+    }
+    let bb = start.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let y_start = bb.min_y
+    if !st_is_writable_y(chunk, y_start) {
+        return
+    }
+    let cobble = canvas.blocks.cobblestone
+    let min_wy = chunk.min_y
+    loop (wx: i32 = canvas.chunk_min_x) {
+        if wx > canvas.chunk_max_x { break }
+        let lx = (wx - canvas.chunk_min_x).to_u64()
+        loop (wz: i32 = canvas.chunk_min_z) {
+            if wz > canvas.chunk_max_z { break }
+            if !bb.is_inside(wx, y_start, wz) {
+                continue(wz + 1)
+            }
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            let top_state = chunk.get_block(lx, y_start, lz)
+            if canvas.resolver.is_air(top_state) {
+                continue(wz + 1)
+            }
+            let in_piece = false
+            for pi in 0u64..start.pieces.len() {
+                if start.pieces[pi].bbox.is_inside(wx, y_start, wz) {
+                    in_piece = true
+                    break
+                }
+            }
+            if !in_piece {
+                continue(wz + 1)
+            }
+            loop (wy: i32 = y_start - 1) {
+                if wy <= min_wy { break }
+                let st = chunk.get_block(lx, wy, lz)
+                if !canvas.resolver.is_air(st) && !wm_is_liquid_state(canvas, st) {
+                    break
+                }
+                st_put_world_clipped(mut chunk, canvas, wx, wy, wz, cobble)
+                continue(wy - 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural piece rasterizer palette & transform helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WmPalette {
+    air: u32,
+    cobble: u32,
+    mossy_cobble: u32,
+    dark_oak_planks: u32,
+    dark_oak_log: u32,
+    dark_oak_fence: u32,
+    birch_planks: u32,
+    oak_planks: u32,
+    glass_pane: u32,
+    red_carpet: u32,
+    white_carpet: u32,
+    red_wool: u32,
+    white_wool: u32,
+    gray_wool: u32,
+    bookshelf: u32,
+    torch: u32,
+    iron_bars: u32,
+    crafting_table: u32,
+    cauldron: u32,
+    obsidian: u32,
+    gold_block: u32,
+}
+
+priv fn wm_resolve_or(canvas: ChunkCanvas, name: str, fb: u32) -> u32 {
+    if canvas.resolver.registry is .Some(reg) {
+        return reg.default_state_id(name) ?? fb
+    }
+    fb
+}
+
+priv fn wm_palette(canvas: ChunkCanvas) -> WmPalette {
+    let air = canvas.blocks.air
+    let cobble = canvas.blocks.cobblestone
+    let oak = canvas.blocks.oak_planks
+    let dark_planks = wm_resolve_or(canvas, "minecraft:dark_oak_planks", oak)
+    let dark_log = wm_resolve_or(canvas, "minecraft:dark_oak_log", canvas.resolver.dark_oak_log)
+    let red_c = wm_resolve_or(canvas, "minecraft:red_carpet", air)
+    let white_c = wm_resolve_or(canvas, "minecraft:white_carpet", air)
+    let gray_w = wm_resolve_or(canvas, "minecraft:gray_wool", cobble)
+    WmPalette {
+        air,
+        cobble,
+        mossy_cobble: wm_resolve_or(canvas, "minecraft:mossy_cobblestone", cobble),
+        dark_oak_planks: dark_planks,
+        dark_oak_log: dark_log,
+        dark_oak_fence: wm_resolve_or(canvas, "minecraft:dark_oak_fence", dark_planks),
+        birch_planks: wm_resolve_or(canvas, "minecraft:birch_planks", oak),
+        oak_planks: oak,
+        glass_pane: wm_resolve_or(canvas, "minecraft:glass_pane", air),
+        red_carpet: red_c,
+        white_carpet: white_c,
+        red_wool: wm_resolve_or(canvas, "minecraft:red_wool", red_c),
+        white_wool: wm_resolve_or(canvas, "minecraft:white_wool", white_c),
+        gray_wool: gray_w,
+        bookshelf: wm_resolve_or(canvas, "minecraft:bookshelf", oak),
+        torch: canvas.resolver.torch,
+        iron_bars: canvas.resolver.iron_bars,
+        crafting_table: wm_resolve_or(canvas, "minecraft:crafting_table", oak),
+        cauldron: wm_resolve_or(canvas, "minecraft:cauldron", cobble),
+        obsidian: canvas.blocks.obsidian,
+        gold_block: wm_resolve_or(canvas, "minecraft:gold_block", cobble),
+    }
+}
+
+priv fn wm_local_to_world(piece: StructurePiece, lx: i32, ly: i32, lz: i32) -> (i32, i32, i32) {
+    let (rx, ry, rz) = transform_local_pos_with_pivot(lx, ly, lz, piece.mirror, piece.rotation, 0, 0)
+    (piece.template_pos_x + rx, piece.template_pos_y + ry, piece.template_pos_z + rz)
+}
+
+priv fn wm_set_l(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    state: u32,
+) {
+    let (wx, wy, wz) = wm_local_to_world(piece, lx, ly, lz)
+    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, state)
+}
+
+priv fn wm_fill_l(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state: u32,
+) {
+    loop (ly: i32 = y0) {
+        if ly > y1 { break }
+        loop (lz: i32 = z0) {
+            if lz > z1 { break }
+            loop (lx: i32 = x0) {
+                if lx > x1 { break }
+                wm_set_l(mut chunk, canvas, piece, lx, ly, lz, state)
+                continue(lx + 1)
+            }
+            continue(lz + 1)
+        }
+        continue(ly + 1)
+    }
+}
+
+priv fn wm_stair_state(
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    block_name: str,
+    local_facing: Direction,
+    half: str,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", local_facing.to_name())
+    props.insert("half", half.clone())
+    let tp = transform_block_state_props_for_block(block_name, props, piece.rotation, piece.mirror)
+    canvas.resolver.resolve_with_props(block_name, tp)
+}
+
+priv fn wm_chest_l(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    local_facing: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let (wx, wy, wz) = wm_local_to_world(piece, lx, ly, lz)
+    let wdir = piece.rotation.rotate_dir(piece.mirror.mirror_dir(local_facing))
+    wm_place_loot_chest_world(mut chunk, canvas, wx, wy, wz, .Some(wdir), mut rng, mut markers)
+}
+
+priv fn wm_mob_l(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    mob_id: str,
+) {
+    let (wx, wy, wz) = wm_local_to_world(piece, lx, ly, lz)
+    if !wm_is_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    chunk.pregen_entities.push(wm_build_mob_nbt(mob_id, wx, wy, wz))
+}
+
+priv fn wm_backfill_piece_ground(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    size_x: i32,
+    size_z: i32,
+) {
+    if piece.template_pos_y != piece.ground_level_delta {
+        return
+    }
+    let cobble = canvas.blocks.cobblestone
+    let min_wy = chunk.min_y
+    loop (lz: i32 = 0) {
+        if lz >= size_z { break }
+        loop (lx: i32 = 0) {
+            if lx >= size_x { break }
+            let (wx, wy0, wz) = wm_local_to_world(piece, lx, 0, lz)
+            if !wm_is_in_chunk_writable(chunk, canvas, wx, wy0, wz) {
+                continue(lx + 1)
+            }
+            let clx = (wx - canvas.chunk_min_x).to_u64()
+            let clz = (wz - canvas.chunk_min_z).to_u64()
+            if canvas.resolver.is_air(chunk.get_block(clx, wy0, clz)) {
+                continue(lx + 1)
+            }
+            loop (wy: i32 = wy0 - 1) {
+                if wy <= min_wy { break }
+                let st = chunk.get_block(clx, wy, clz)
+                if !canvas.resolver.is_air(st) && !wm_is_liquid_state(canvas, st) {
+                    break
+                }
+                st_put_world_clipped(mut chunk, canvas, wx, wy, wz, cobble)
+                continue(wy - 1)
+            }
+            continue(lx + 1)
+        }
+        continue(lz + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural piece builders
+// ---------------------------------------------------------------------------
+
+priv fn wm_place_entrance(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+) {
+    // 16x16x16 two-story grand foyer opening East (lx = 15).
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 15, 0, 15, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 1, 0, 1, 14, 0, 14, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 15, 15, 15, p.air)
+
+    // Exterior East front facade with twin doorway arch and upper windows.
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 0, 15, 15, 15, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 0, 15, 1, 15, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 15, 1, 6, 15, 4, 9, p.air)
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 5, 15, 12, 5, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 10, 15, 12, 10, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 0, 15, 15, 0, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 15, 0, 15, 15, 15, 15, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 15, 9, 3, 15, 11, 4, p.glass_pane)
+    wm_fill_l(mut chunk, canvas, piece, 15, 9, 11, 15, 11, 12, p.glass_pane)
+
+    // Second-floor gallery deck and ceiling beams.
+    wm_fill_l(mut chunk, canvas, piece, 0, 8, 0, 14, 8, 3, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 8, 12, 14, 8, 15, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 8, 4, 4, 8, 11, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 4, 9, 4, 4, 9, 5, p.dark_oak_fence)
+    wm_fill_l(mut chunk, canvas, piece, 4, 9, 10, 4, 9, 11, p.dark_oak_fence)
+    wm_fill_l(mut chunk, canvas, piece, 1, 15, 1, 14, 15, 14, p.dark_oak_planks)
+
+    // Red carpet foyer runner and entry stairs ascending West toward the gallery.
+    wm_fill_l(mut chunk, canvas, piece, 5, 1, 6, 15, 1, 9, p.red_carpet)
+    wm_fill_l(mut chunk, canvas, piece, 14, 1, 5, 14, 1, 5, p.torch)
+    wm_fill_l(mut chunk, canvas, piece, 14, 1, 10, 14, 1, 10, p.torch)
+    let stair_w = wm_stair_state(canvas, piece, "minecraft:dark_oak_stairs", Direction.West, "bottom")
+    loop (s: i32 = 0) {
+        if s >= 8 { break }
+        let sx = 11 - s
+        let sy = 1 + s
+        wm_fill_l(mut chunk, canvas, piece, sx, sy, 6, sx, sy, 9, stair_w)
+        if sy > 1 {
+            wm_fill_l(mut chunk, canvas, piece, sx, sy - 1, 6, sx, sy - 1, 9, p.dark_oak_planks)
+        }
+        continue(s + 1)
+    }
+
+    // Interior columns and foyer torches.
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 15, 0, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 15, 0, 15, 15, p.dark_oak_log)
+    wm_set_l(mut chunk, canvas, piece, 2, 9, 2, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 2, 9, 13, p.torch)
+    wm_mob_l(mut chunk, canvas, piece, 10, 1, 7, "minecraft:vindicator")
+}
+
+priv fn wm_place_outer_wall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    with_window: bool,
+) {
+    // 2x8x8 exterior wall; lx = 0 is the wall line, lx = 1 is exterior trim/plinth.
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 7, 7, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 0, 7, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 1, 0, 0, 1, 0, 7, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 7, 0, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 7, 0, 7, 7, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 1, 7, 0, 1, 7, 7, p.dark_oak_planks)
+    if with_window {
+        wm_fill_l(mut chunk, canvas, piece, 0, 2, 2, 0, 4, 5, p.glass_pane)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 2, 1, 1, 5, p.dark_oak_log)
+        wm_fill_l(mut chunk, canvas, piece, 1, 5, 2, 1, 5, 5, p.dark_oak_log)
+    }
+}
+
+priv fn wm_place_wall_corner(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+) {
+    // 8x8x2 corner cap joining exterior East (+X) and South (+Z) wall planes.
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 7, 0, 0, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 7, 7, 0, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 7, 0, 0, 7, 0, 1, p.cobble)
+    wm_fill_l(mut chunk, canvas, piece, 7, 1, 0, 7, 7, 0, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 7, 1, 1, 7, 7, 1, p.dark_oak_log)
+}
+
+priv fn wm_place_roof_piece(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+) {
+    if name == "roof" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 7, 0, 7, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 7, 1, 7, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 1, 2, 1, 6, 2, 6, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 2, 3, 2, 5, 3, 5, p.cobble)
+    } else if name == "roof_front" {
+        let stair_e = wm_stair_state(canvas, piece, "minecraft:dark_oak_stairs", Direction.West, "bottom")
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 2, 7, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 1, 0, 0, 1, 1, 7, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 2, 0, 0, 2, 0, 7, p.cobble)
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 0, 2, 1, 7, stair_e)
+        wm_fill_l(mut chunk, canvas, piece, 1, 2, 0, 1, 2, 7, stair_e)
+        wm_fill_l(mut chunk, canvas, piece, 0, 3, 0, 0, 3, 7, p.cobble)
+    } else if name == "roof_corner" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 2, 0, 2, p.cobble)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 1, 1, 1, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 2, 0, 1, 2, 1, p.dark_oak_planks)
+        wm_set_l(mut chunk, canvas, piece, 0, 3, 0, p.cobble)
+    } else if name == "roof_inner_corner" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 3, 0, 3, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 2, 1, 2, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 2, 0, 1, 2, 1, p.dark_oak_planks)
+        wm_set_l(mut chunk, canvas, piece, 0, 3, 0, p.cobble)
+    } else if name == "small_wall" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 2, 7, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 1, 0, 0, 1, 0, 7, p.cobble)
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 2, 0, p.dark_oak_log)
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 7, 0, 2, 7, p.dark_oak_log)
+    } else if name == "small_wall_corner" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 1, 0, 1, p.cobble)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 1, 2, 1, p.dark_oak_log)
+    }
+}
+
+priv fn wm_place_corridor_or_carpet(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+) {
+    if name == "corridor_floor" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 6, 0, 6, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 6, 6, 6, p.air)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 5, 1, 5, p.white_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 2, 4, 1, 4, p.red_carpet)
+        // Corner lamp posts
+        wm_set_l(mut chunk, canvas, piece, 0, 1, 0, p.dark_oak_fence)
+        wm_set_l(mut chunk, canvas, piece, 0, 2, 0, p.torch)
+        wm_set_l(mut chunk, canvas, piece, 6, 1, 6, p.dark_oak_fence)
+        wm_set_l(mut chunk, canvas, piece, 6, 2, 6, p.torch)
+    } else if name == "carpet_north" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 4, 0, 1, p.white_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 1, 0, 0, 3, 0, 1, p.red_carpet)
+    } else if name == "carpet_east" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 2, 0, 4, p.white_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 1, 2, 0, 3, p.red_carpet)
+    } else if name == "carpet_south_1" || name == "carpet_south_2" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 8, 0, 2, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 8, 1, 2, p.air)
+        if name == "carpet_south_1" {
+            wm_fill_l(mut chunk, canvas, piece, 2, 1, 0, 6, 1, 2, p.red_carpet)
+        } else {
+            wm_fill_l(mut chunk, canvas, piece, 1, 1, 0, 7, 1, 2, p.white_carpet)
+            wm_fill_l(mut chunk, canvas, piece, 2, 1, 0, 6, 1, 2, p.red_carpet)
+        }
+    } else if name == "carpet_west_1" || name == "carpet_west_2" {
+        wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 1, 0, 8, p.dark_oak_planks)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 1, 1, 8, p.air)
+        if name == "carpet_west_1" {
+            wm_fill_l(mut chunk, canvas, piece, 0, 1, 2, 1, 1, 6, p.red_carpet)
+        } else {
+            wm_fill_l(mut chunk, canvas, piece, 0, 1, 1, 1, 1, 7, p.white_carpet)
+            wm_fill_l(mut chunk, canvas, piece, 0, 1, 2, 1, 1, 6, p.red_carpet)
+        }
+    }
+}
+
+priv fn wm_place_indoors_wall_or_door(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+) {
+    // 1x8x7 interior partition aligned to the cell seam at lx = 0.
+    let base = if name.ends_with("_2") { p.cobble } else { p.dark_oak_planks }
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 0, 0, 6, base)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 0, 7, 6, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 0, 7, 0, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 6, 0, 7, 6, p.dark_oak_log)
+    if name.starts_with("indoors_door_") {
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 1, 0, 3, 1, p.dark_oak_log)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 5, 0, 3, 5, p.dark_oak_log)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 2, 0, 3, 4, p.air)
+    }
+}
+
+priv fn wm_room_shell(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    floor_block: u32,
+) {
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, sx - 1, 0, sz - 1, floor_block)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, sx - 1, sy - 2, sz - 1, p.air)
+    wm_fill_l(mut chunk, canvas, piece, 0, sy - 1, 0, sx - 1, sy - 1, sz - 1, p.dark_oak_planks)
+}
+
+priv fn wm_place_room_1x1(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let is_secret = name.starts_with("1x1_as")
+    let floor_b = if is_secret { p.cobble } else if name.starts_with("1x1_b") { p.birch_planks } else { p.dark_oak_planks }
+    wm_room_shell(mut chunk, canvas, piece, p, 7, 8, 7, floor_b)
+    wm_set_l(mut chunk, canvas, piece, 1, 1, 1, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 5, 1, 5, p.torch)
+
+    if is_secret {
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 5, 1, 5, p.red_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 1, 3, 1, p.obsidian)
+        wm_fill_l(mut chunk, canvas, piece, 5, 1, 1, 5, 3, 1, p.obsidian)
+        wm_chest_l(mut chunk, canvas, piece, 3, 1, 2, Direction.South, mut rng, mut markers)
+        return
+    }
+    if name == "1x1_a1" || name == "1x1_b1" {
+        // Bedroom / parlor
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 2, 4, 1, 4, p.red_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 5, 2, 1, 5, p.red_wool)
+        wm_set_l(mut chunk, canvas, piece, 3, 1, 5, p.white_wool)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 1, 3, 1, p.bookshelf)
+        wm_mob_l(mut chunk, canvas, piece, 4, 1, 3, "minecraft:vindicator")
+    } else if name == "1x1_a2" || name == "1x1_a3" || name == "1x1_b2" {
+        // Study / library
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 1, 0, 3, 5, p.bookshelf)
+        wm_set_l(mut chunk, canvas, piece, 2, 1, 3, p.crafting_table)
+        wm_set_l(mut chunk, canvas, piece, 3, 1, 3, p.dark_oak_fence)
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 2, 4, 1, 4, p.white_carpet)
+        let mob = if name == "1x1_b2" || name == "1x1_a3" { "minecraft:evoker" } else { "minecraft:vindicator" }
+        wm_mob_l(mut chunk, canvas, piece, 4, 1, 3, mob)
+    } else if name == "1x1_a4" || name == "1x1_b4" {
+        // Storage room with loot chest
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 5, 5, 1, 5, p.cobble)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 2, 2, 1, p.oak_planks)
+        wm_chest_l(mut chunk, canvas, piece, 2, 1, 3, Direction.East, mut rng, mut markers)
+    } else if name == "1x1_b3" {
+        // Allay cell
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 2, 4, 3, 2, p.iron_bars)
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 4, "minecraft:allay")
+        wm_mob_l(mut chunk, canvas, piece, 2, 1, 4, "minecraft:allay")
+    } else {
+        // Parlor / dining
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 2, 4, 1, 4, p.red_carpet)
+        wm_set_l(mut chunk, canvas, piece, 3, 1, 3, p.cauldron)
+        wm_mob_l(mut chunk, canvas, piece, 4, 1, 2, "minecraft:vindicator")
+    }
+}
+
+priv fn wm_place_room_1x2_stairs(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    is_front: bool,
+) {
+    // 7x13x15 two-story stairwell linking floor 2 (ly = 0..1) up to floor 3 landing (ly = 11).
+    wm_fill_l(mut chunk, canvas, piece, 0, 0, 0, 6, 0, 14, p.dark_oak_planks)
+    wm_fill_l(mut chunk, canvas, piece, 0, 1, 0, 6, 12, 14, p.air)
+
+    // Upper landing connecting cleanly to the 3rd-floor START_ROOM cell.
+    let stair_dir = if is_front { Direction.North } else { Direction.South }
+    let stair_state = wm_stair_state(canvas, piece, "minecraft:birch_stairs", stair_dir, "bottom")
+    if is_front {
+        // d_stairs: enter from South (lz = 14), climb North to landing at lz = 0..2, ly = 11.
+        wm_fill_l(mut chunk, canvas, piece, 0, 11, 0, 6, 11, 2, p.birch_planks)
+        loop (s: i32 = 0) {
+            if s >= 11 { break }
+            let lz = 13 - s
+            let ly = 1 + s
+            wm_fill_l(mut chunk, canvas, piece, 2, ly, lz, 4, ly, lz, stair_state)
+            if ly > 1 {
+                wm_fill_l(mut chunk, canvas, piece, 2, ly - 1, lz, 4, ly - 1, lz, p.dark_oak_planks)
+            }
+            wm_set_l(mut chunk, canvas, piece, 1, ly, lz, p.dark_oak_fence)
+            wm_set_l(mut chunk, canvas, piece, 5, ly, lz, p.dark_oak_fence)
+            continue(s + 1)
+        }
+        wm_set_l(mut chunk, canvas, piece, 1, 12, 1, p.torch)
+        wm_set_l(mut chunk, canvas, piece, 5, 12, 1, p.torch)
+    } else {
+        // c_stairs: enter from East (lx = 6, lz = 1..3), climb South to landing at lz = 12..14, ly = 11.
+        wm_fill_l(mut chunk, canvas, piece, 0, 11, 12, 6, 11, 14, p.birch_planks)
+        loop (s: i32 = 0) {
+            if s >= 11 { break }
+            let lz = 1 + s
+            let ly = 1 + s
+            wm_fill_l(mut chunk, canvas, piece, 2, ly, lz, 4, ly, lz, stair_state)
+            if ly > 1 {
+                wm_fill_l(mut chunk, canvas, piece, 2, ly - 1, lz, 4, ly - 1, lz, p.dark_oak_planks)
+            }
+            wm_set_l(mut chunk, canvas, piece, 1, ly, lz, p.dark_oak_fence)
+            wm_set_l(mut chunk, canvas, piece, 5, ly, lz, p.dark_oak_fence)
+            continue(s + 1)
+        }
+        wm_set_l(mut chunk, canvas, piece, 1, 12, 13, p.torch)
+        wm_set_l(mut chunk, canvas, piece, 5, 12, 13, p.torch)
+    }
+    wm_set_l(mut chunk, canvas, piece, 1, 1, 7, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 5, 1, 7, p.torch)
+}
+
+priv fn wm_place_room_1x2(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if name == "1x2_c_stairs" {
+        wm_place_room_1x2_stairs(mut chunk, canvas, piece, p, false)
+        return
+    }
+    if name == "1x2_d_stairs" {
+        wm_place_room_1x2_stairs(mut chunk, canvas, piece, p, true)
+        return
+    }
+
+    let is_secret = name.starts_with("1x2_s")
+    let floor_b = if is_secret { p.cobble } else { p.dark_oak_planks }
+    wm_room_shell(mut chunk, canvas, piece, p, 7, 8, 15, floor_b)
+    wm_set_l(mut chunk, canvas, piece, 1, 1, 2, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 5, 1, 12, p.torch)
+
+    if is_secret {
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 1, 5, 1, 13, p.red_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 6, 4, 2, 8, p.obsidian)
+        wm_set_l(mut chunk, canvas, piece, 3, 2, 7, p.gold_block)
+        wm_chest_l(mut chunk, canvas, piece, 3, 1, 4, Direction.South, mut rng, mut markers)
+        wm_chest_l(mut chunk, canvas, piece, 3, 1, 10, Direction.North, mut rng, mut markers)
+        return
+    }
+
+    wm_fill_l(mut chunk, canvas, piece, 2, 1, 1, 4, 1, 13, p.red_carpet)
+    if name == "1x2_a1" || name == "1x2_a2" || name == "1x2_a3" || name == "1x2_b5" || name == "1x2_c1" {
+        // Long library / gallery (keep lx = 6, lz = 1..5 clear for side entrance doorway)
+        wm_fill_l(mut chunk, canvas, piece, 0, 1, 2, 0, 4, 12, p.bookshelf)
+        wm_fill_l(mut chunk, canvas, piece, 6, 1, 6, 6, 4, 12, p.bookshelf)
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 7, "minecraft:evoker")
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 11, "minecraft:vindicator")
+    } else if name == "1x2_a4" || name == "1x2_a5" || name == "1x2_a6" || name == "1x2_c2" || name == "1x2_d4" {
+        // Prison / allay cell hall
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 6, 5, 3, 6, p.dark_oak_fence)
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 10, 5, 3, 10, p.iron_bars)
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 8, "minecraft:allay")
+        wm_mob_l(mut chunk, canvas, piece, 2, 1, 12, "minecraft:allay")
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 3, "minecraft:vindicator")
+        if name == "1x2_a6" {
+            wm_chest_l(mut chunk, canvas, piece, 4, 1, 13, Direction.North, mut rng, mut markers)
+        }
+    } else {
+        // Dining / chapel / storage hall
+        let pew = wm_stair_state(canvas, piece, "minecraft:dark_oak_stairs", Direction.South, "bottom")
+        wm_fill_l(mut chunk, canvas, piece, 1, 1, 4, 1, 1, 5, pew)
+        wm_fill_l(mut chunk, canvas, piece, 5, 1, 4, 5, 1, 5, pew)
+        wm_fill_l(mut chunk, canvas, piece, 2, 1, 8, 4, 1, 10, p.birch_planks)
+        if name == "1x2_a8" || name == "1x2_a9" || name == "1x2_b3" || name == "1x2_b4"
+            || name == "1x2_c3" || name == "1x2_c4" || name == "1x2_d3" || name == "1x2_d5"
+        {
+            wm_chest_l(mut chunk, canvas, piece, 3, 1, 2, Direction.South, mut rng, mut markers)
+        }
+        let mob = if name == "1x2_b1" || name == "1x2_b2" { "minecraft:evoker" } else { "minecraft:vindicator" }
+        wm_mob_l(mut chunk, canvas, piece, 3, 1, 5, mob)
+    }
+}
+
+priv fn wm_place_room_2x2(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    p: WmPalette,
+    name: str,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    // 15x8x15 grand hall or secret vault.
+    let is_secret = name == "2x2_s1"
+    let floor_b = if is_secret { p.cobble } else { p.dark_oak_planks }
+    wm_room_shell(mut chunk, canvas, piece, p, 15, 8, 15, floor_b)
+
+    // Corner support pillars
+    wm_fill_l(mut chunk, canvas, piece, 2, 1, 2, 2, 6, 2, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 12, 1, 2, 12, 6, 2, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 2, 1, 12, 2, 6, 12, p.dark_oak_log)
+    wm_fill_l(mut chunk, canvas, piece, 12, 1, 12, 12, 6, 12, p.dark_oak_log)
+    wm_set_l(mut chunk, canvas, piece, 2, 2, 3, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 12, 2, 3, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 2, 2, 11, p.torch)
+    wm_set_l(mut chunk, canvas, piece, 12, 2, 11, p.torch)
+
+    if is_secret {
+        wm_fill_l(mut chunk, canvas, piece, 4, 1, 4, 10, 1, 10, p.red_carpet)
+        wm_fill_l(mut chunk, canvas, piece, 6, 1, 6, 8, 2, 8, p.obsidian)
+        wm_set_l(mut chunk, canvas, piece, 7, 3, 7, p.gold_block)
+        wm_chest_l(mut chunk, canvas, piece, 7, 1, 4, Direction.South, mut rng, mut markers)
+        wm_chest_l(mut chunk, canvas, piece, 7, 1, 10, Direction.North, mut rng, mut markers)
+        return
+    }
+
+    // Grand hall floor medallion and furnishings
+    wm_fill_l(mut chunk, canvas, piece, 3, 1, 3, 11, 1, 11, p.white_carpet)
+    wm_fill_l(mut chunk, canvas, piece, 5, 1, 5, 9, 1, 9, p.red_carpet)
+    wm_fill_l(mut chunk, canvas, piece, 6, 1, 6, 8, 2, 8, p.mossy_cobble)
+    wm_set_l(mut chunk, canvas, piece, 7, 3, 7, p.gray_wool)
+    wm_fill_l(mut chunk, canvas, piece, 1, 1, 4, 1, 3, 10, p.bookshelf)
+    wm_fill_l(mut chunk, canvas, piece, 13, 1, 6, 13, 3, 12, p.bookshelf)
+
+    wm_mob_l(mut chunk, canvas, piece, 7, 1, 4, "minecraft:evoker")
+    wm_mob_l(mut chunk, canvas, piece, 4, 1, 7, "minecraft:vindicator")
+    wm_mob_l(mut chunk, canvas, piece, 10, 1, 7, "minecraft:vindicator")
+    if name == "2x2_b4" {
+        wm_mob_l(mut chunk, canvas, piece, 7, 1, 11, "minecraft:allay")
+    }
+    if name == "2x2_a2" || name == "2x2_a4" || name == "2x2_b3" || name == "2x2_b5" {
+        wm_chest_l(mut chunk, canvas, piece, 7, 1, 12, Direction.North, mut rng, mut markers)
+    }
+}
+
+/// Procedurally rasterizes a Woodland Mansion piece strictly clipped to `chunk`.
+/// If `piece.template_id` is empty (legacy unit tests such as `carve_state_tests.blood`),
+/// emits a hollow dark-oak box with `canvas.blocks.air` interior and zero chests/entities.
+@overflow(wrap)
+pub fn wm_place_procedural_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let bb = piece.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let min_wy = chunk.min_y + 1
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    if bb.max_y < min_wy || bb.min_y > max_cy {
+        return
+    }
+
+    let p = wm_palette(canvas)
+    if piece.template_id.is_empty() {
+        st_hollow_box_clipped(
+            mut chunk,
+            canvas,
+            bb,
+            p.dark_oak_planks,
+            p.dark_oak_planks,
+            p.dark_oak_planks,
+            p.air,
+        )
+        return
+    }
+
+    let name = wm_strip_template_name(piece.template_id)
+    let (sx, _, sz) = wm_nominal_piece_size(name)
+    if name == "entrance" {
+        wm_place_entrance(mut chunk, canvas, piece, p)
+    } else if name == "wall_flat" {
+        wm_place_outer_wall(mut chunk, canvas, piece, p, false)
+    } else if name == "wall_window" {
+        wm_place_outer_wall(mut chunk, canvas, piece, p, true)
+    } else if name == "wall_corner" {
+        wm_place_wall_corner(mut chunk, canvas, piece, p)
+    } else if name.starts_with("roof") || name.starts_with("small_wall") {
+        wm_place_roof_piece(mut chunk, canvas, piece, p, name)
+    } else if name == "corridor_floor" || name.starts_with("carpet_") {
+        wm_place_corridor_or_carpet(mut chunk, canvas, piece, p, name)
+    } else if name.starts_with("indoors_") {
+        wm_place_indoors_wall_or_door(mut chunk, canvas, piece, p, name)
+    } else if name.starts_with("1x1_") {
+        wm_place_room_1x1(mut chunk, canvas, piece, p, name, mut rng, mut markers)
+    } else if name.starts_with("1x2_") {
+        wm_place_room_1x2(mut chunk, canvas, piece, p, name, mut rng, mut markers)
+    } else if name.starts_with("2x2_") {
+        wm_place_room_2x2(mut chunk, canvas, piece, p, name, mut rng, mut markers)
+    }
+
+    wm_backfill_piece_ground(mut chunk, canvas, piece, sx, sz)
+}

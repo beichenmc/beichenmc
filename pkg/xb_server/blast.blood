@@ -5,6 +5,14 @@
 /// protect. All explosions of the server run through `explode`.
 namespace xb_server
 
+@derive(Copy)
+pub struct BlastMotion {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub drag: f64,
+}
+
 /// The look and sound of an explosion.
 @derive(Copy, Eq)
 pub enum BlastStyle {
@@ -275,12 +283,24 @@ priv fn blast_players(mut srv: ServerState, b: Blast, eff_attacker: i32) -> Map<
         if mortal || !s.flying {
             let keep = 1.0 - std.num.clamp(attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0), 0.0, 1.0)
             let push = xb_math.Vec3.new(h.push.x * keep, h.push.y * keep, h.push.z * keep)
-            s.on_ground = false
             pushes.insert(cid, push)
             if b.hurts && mortal {
-                let sum = srv.stage8.blast_motion.lookup(cid) ?? xb_math.Vec3.new(0.0, 0.0, 0.0)
-                srv.stage8.blast_motion.insert(cid, xb_math.Vec3.new(sum.x + push.x, sum.y + push.y, sum.z + push.z))
+                // The client adds the raw push. Trackers see one travel step
+                // after all pushes, using the surface before leaving the floor.
+                let sum = match srv.stage8.blast_motion.lookup(cid) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let resting = s.on_ground && !s.flying && !fp_session_is_swimming(s) && s.vel_y == 0.0
+                        let y = if resting { -LIVING_GRAVITY * LIVING_AIR_DRAG_Y } else { s.vel_y }
+                        BlastMotion { x: s.vel_x, y, z: s.vel_z, drag: player_horizontal_drag(srv, s) }
+                    },
+                }
+                sum.x += push.x
+                sum.y += push.y
+                sum.z += push.z
+                srv.stage8.blast_motion.insert(cid, sum)
             }
+            s.on_ground = false
             if !b.hurts {
                 adv_note_explosion_knockback(mut srv, cid, b.source, b.y)
             }
@@ -354,9 +374,9 @@ pub fn blast_flush_motion(mut srv: ServerState) needs { xb_net.NetTransport } {
     for i in 0..ids.len() {
         let .Some(sum) = all.lookup(ids[i]) else { continue }
         let .Some(s) = srv.sessions.remove(ids[i]) else { continue }
-        s.vel_x = sum.x
-        s.vel_y = sum.y - 0.0784
-        s.vel_z = sum.z
+        s.vel_x = sum.x * sum.drag
+        s.vel_y = (sum.y - LIVING_GRAVITY) * LIVING_AIR_DRAG_Y
+        s.vel_z = sum.z * sum.drag
         srv.writer.clear()
         xb_proto.SetEntityMotion { id: s.entity_id, vx: s.vel_x, vy: s.vel_y, vz: s.vel_z }.encode(mut srv.writer)
         tr_broadcast_to_trackers(mut srv, s.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)

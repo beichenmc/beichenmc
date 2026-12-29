@@ -695,6 +695,14 @@ priv fn player_block_friction_below(srv: ServerState, s: Session) -> f64 {
     0.6
 }
 
+priv fn player_horizontal_drag(srv: ServerState, s: Session) -> f64 {
+    if s.on_ground && !s.flying && !fp_session_is_swimming(s) {
+        player_block_friction_below(srv, s) * LIVING_AIR_DRAG_XZ
+    } else {
+        LIVING_AIR_DRAG_XZ
+    }
+}
+
 priv fn send_entity_motion_all(
     mut srv: ServerState,
     entity_id: i32,
@@ -1493,6 +1501,8 @@ priv fn handle_player_death_with_killer(
         let (safe_kconn, safe_kname) = sanitize_deferred_death_killer(s.conn_id.raw, killer_conn, killer_name)
         srv.pending_plugin_events.push(.PlayerDeath {
             conn_raw: s.conn_id.raw,
+            death_world: canonical_player_world_for_srv_dim(srv, death_dim_enum),
+            death_pos: (s.x, s.y, s.z),
             name: s.name.clone(),
             uuid: s.uuid.to_dashed_str(),
             detail: death_msg.clone(),
@@ -1564,7 +1574,7 @@ pub fn handle_player_respawn(
     // A death Respawn drops the client's chunks and tracked entities even
     // when the new level and chunk center are unchanged.
     dim_stop_streams(mut srv, s.conn_id.raw)
-    chunk_batch_reset_window(mut srv, s.conn_id.raw)
+    chunk_batch_reset_window(mut srv, s.conn_id.raw, 0.0f32)
     tr_forget_conn(mut srv, s.conn_id.raw)
     if to_dim == .Overworld {
         let _ = srv.stage10.player_dims.remove(s.conn_id.raw)
@@ -1646,7 +1656,7 @@ pub fn handle_player_respawn(
         },
         relatives: 0,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    let _ = send_player_position(mut srv, s.conn_id, tid)
 
     dt_send_level_info_at(mut srv, s.conn_id, to_dim, s.x, s.y, s.z, s.yaw, s.pitch)
     s10_send_dim_chunks(mut srv, s.conn_id, to_dim, s.x, s.z)
@@ -2475,7 +2485,7 @@ priv fn release_using_item_action(
                     },
                     relatives: 0,
                 }.encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+                let _ = send_player_position(mut srv, s.conn_id, tid)
             }
             let sound = if riptide == 1 {
                 "minecraft:item.trident.riptide_1"
@@ -3799,11 +3809,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.N
                                     // Vanilla projectiles leave `hurtMarked` set until after one
                                     // `travelInAir` step: gravity then air drag on Y, and ground
                                     // friction * 0.91 (or 0.91 airborne) on XZ.
-                                    let h_drag = if tgt_s.on_ground {
-                                        player_block_friction_below(srv, tgt_s) * LIVING_AIR_DRAG_XZ
-                                    } else {
-                                        LIVING_AIR_DRAG_XZ
-                                    }
+                                    let h_drag = player_horizontal_drag(srv, tgt_s)
                                     let kvx = hit_vx * h_drag
                                     let kvy = (hit_vy - LIVING_GRAVITY) * LIVING_AIR_DRAG_Y
                                     let kvz = hit_vz * h_drag
@@ -4177,8 +4183,11 @@ pub fn tick_players(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTranspor
         combat_send_end_if_due(mut srv, s.conn_id, s)
         wi_tick_dig(mut srv, mut s)
         if s.vel_x != 0.0 || s.vel_z != 0.0 {
-            s.vel_x = s.vel_x * 0.98
-            s.vel_z = s.vel_z * 0.98
+            // Input is client-owned, but subsequent hits reuse this horizontal impulse.
+            // Apply the contacted surface's drag rather than vertical air resistance.
+            let drag = player_horizontal_drag(srv, s)
+            s.vel_x *= drag
+            s.vel_z *= drag
             if std.f64.abs(s.vel_x) < 0.001 { s.vel_x = 0.0 }
             if std.f64.abs(s.vel_z) < 0.001 { s.vel_z = 0.0 }
         }

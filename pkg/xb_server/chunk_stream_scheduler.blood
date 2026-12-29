@@ -1,0 +1,549 @@
+/// Bounded fair chunk streaming and generation scheduler shared across Overworld,
+/// Nether, End, and managed Custom dimensions.
+namespace xb_server
+
+pub const CS_MAX_SEND_BATCH: u64 = 64u64
+pub const CS_SEND_SCAN_MAX: u64 = 64u64
+pub const CS_GEN_LOOKAHEAD: u64 = 64u64
+pub const CS_GEN_SHARED_PROBE: u64 = 32u64
+pub const CS_MAX_SHARED_BYPASSES: u8 = 3u8
+pub const CS_DIM_SYNC_GEN_CAP: u64 = 1u64
+pub const CS_COMMIT_MAX_PER_TICK: u64 = 16u64
+pub const CS_PIPELINE_HARD_MAX: u64 = 48u64
+pub const CS_INFLIGHT_HARD_MAX: u64 = 32u64
+
+/// Dimension-qualified chunk key so identical `(cx, cz)` coordinates in different
+/// dimensions never collide during generation deduplication.
+@derive(Copy, Eq, Hash, Show)
+pub struct SchedChunkKey {
+    pub dim_code: u8,
+    pub pos_key: i64,
+}
+
+/// Round-robin cursors and reusable scratch buffers for `xb_server` chunk scheduling.
+pub struct ChunkStreamSchedState {
+    pub dim_stream_cursor: u64,
+    pub gen_rr_cursor: u64,
+    pub dim_sync_cursor: u64,
+    priv cids_buf: Vec<u64>,
+    priv dims_buf: Vec<u8>,
+    priv orig_buf: Vec<u64>,
+    priv pos_buf: Vec<u64>,
+    priv limit_buf: Vec<u64>,
+}
+
+pub fn ChunkStreamSchedState.new() -> ChunkStreamSchedState {
+    ChunkStreamSchedState {
+        dim_stream_cursor: 0u64,
+        gen_rr_cursor: 0u64,
+        dim_sync_cursor: 0u64,
+        cids_buf: Vec.new(),
+        dims_buf: Vec.new(),
+        orig_buf: Vec.new(),
+        pos_buf: Vec.new(),
+        limit_buf: Vec.new(),
+    }
+}
+
+/// Clamps total queued+in-flight pipeline depth to `[16, CS_PIPELINE_HARD_MAX]`
+/// (`num_workers * 10 + 4`: 1w=16, 2w=24, 4w=44, >=5w=48).
+pub fn cs_effective_pipeline_cap(num_workers: u64) -> u64 {
+    let max_w = (CS_PIPELINE_HARD_MAX - 4u64) / 10u64
+    if num_workers > max_w {
+        return CS_PIPELINE_HARD_MAX
+    }
+    let raw = num_workers * 10u64 + 4u64
+    if raw < 16u64 { 16u64 } else { raw }
+}
+
+/// Clamps in-flight generation depth to `[10, CS_INFLIGHT_HARD_MAX]`
+/// (`num_workers * 6 + 4`: 1w=10, 2w=16, 4w=28, >=5w=32), keeping workers fed
+/// through 50ms ticks while bounding FIFO lag.
+pub fn cs_effective_inflight_cap(num_workers: u64) -> u64 {
+    let max_w = (CS_INFLIGHT_HARD_MAX - 4u64) / 6u64
+    if num_workers > max_w {
+        return CS_INFLIGHT_HARD_MAX
+    }
+    let raw = num_workers * 6u64 + 4u64
+    if raw < 10u64 { 10u64 } else { raw }
+}
+
+/// Bounds how many pending chunks are scanned when gathering ready send batches.
+pub fn cs_send_scan_limit(plen: u64, max_batch: u64) -> u64 {
+    let doubled = if max_batch >= CS_SEND_SCAN_MAX / 2u64 {
+        CS_SEND_SCAN_MAX
+    } else {
+        max_batch * 2u64
+    }
+    let target = std.num.min(CS_SEND_SCAN_MAX, std.num.max(doubled, 32u64))
+    std.num.min(plen, target)
+}
+
+/// Bounds how many pending chunks are scanned when choosing generation jobs.
+pub fn cs_gen_scan_limit(plen: u64, send_budget: u64) -> u64 {
+    let doubled = if send_budget >= CS_GEN_LOOKAHEAD / 2u64 {
+        CS_GEN_LOOKAHEAD
+    } else {
+        send_budget * 2u64
+    }
+    let target = std.num.min(CS_GEN_LOOKAHEAD, std.num.max(doubled, CS_GEN_SHARED_PROBE))
+    std.num.min(plen, target)
+}
+
+/// Counts active trackers for `pos` in `dim`: Overworld uses `srv.tickets`;
+/// non-Overworld counts online players in `dim` tracking `pos` (loaded or pending).
+pub fn cs_count_dim_trackers(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+) -> u64 {
+    if dim == .Overworld {
+        return srv.tickets.ticket_count(pos)
+    }
+    if srv.stage10.dim_streamer.player_count() == 0u64 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if stage10_player_dim(srv.stage10, cid) != dim {
+            continue
+        }
+        if srv.stage10.dim_streamer.has_chunk_tracked(cid, pos) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Advances per-tick chunk-batch pacing once per tick for non-Overworld players
+/// with pending chunks. Zero-allocation idle fast path when none are pending.
+pub fn cs_advance_non_ow_pacing(mut srv: ServerState) {
+    if srv.stage10.dim_streamer.player_count() == 0u64 || srv.play_conns.is_empty() {
+        return
+    }
+    let has_pending = false
+    {
+        let pview = srv.play_conns.items_view()
+        for i in 0..pview.len() {
+            let cid = pview[i]
+            if stage10_player_dim(srv.stage10, cid) == .Overworld {
+                continue
+            }
+            if srv.stage10.dim_streamer.pending_send_len(cid) > 0u64 {
+                has_pending = true
+                break
+            }
+        }
+    }
+    if !has_pending {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stream_sched.cids_buf, [])
+    ids.clear()
+    {
+        let pview = srv.play_conns.items_view()
+        for i in 0..pview.len() {
+            let cid = pview[i]
+            if stage10_player_dim(srv.stage10, cid) == .Overworld {
+                continue
+            }
+            if srv.stage10.dim_streamer.pending_send_len(cid) == 0u64 {
+                continue
+            }
+            ids.push(cid)
+        }
+    }
+    for i in 0..ids.len() {
+        chunk_batch_advance_for_tick(mut srv, ids[i], true)
+    }
+    ids.clear()
+    srv.stream_sched.cids_buf = move ids
+}
+
+/// Advances non-Overworld pacing, then appends runnable `(cid, dim_code, budget)`
+/// entries in `dim_stream_cursor` round-robin order with budgets clamped to `CS_MAX_SEND_BATCH`.
+pub fn cs_plan_fair_dim_sends(
+    mut srv: ServerState,
+    mut out_cids: Vec<u64>,
+    mut out_dims: Vec<u8>,
+    mut out_budgets: Vec<u64>,
+) {
+    if srv.stage10.dim_streamer.player_count() == 0u64 || srv.play_conns.is_empty() {
+        return
+    }
+    cs_advance_non_ow_pacing(mut srv)
+    let n = srv.play_conns.len()
+    if n == 0u64 {
+        return
+    }
+    let start = srv.stream_sched.dim_stream_cursor % n
+    let next_cursor = (start + 1u64) % n
+    let first_selected = false
+    {
+        let ids_view = srv.play_conns.items_view()
+        for offset in 0..n {
+            let idx = (start + offset) % n
+            let cid = ids_view[idx]
+            let dim = stage10_player_dim(srv.stage10, cid)
+            if dim == .Overworld {
+                continue
+            }
+            if srv.stage10.dim_streamer.pending_send_len(cid) == 0u64 {
+                continue
+            }
+            let send_budget = chunk_send_budget(srv, cid)
+            if send_budget == 0u64 {
+                continue
+            }
+            let capped = std.num.min(send_budget, CS_MAX_SEND_BATCH)
+            out_cids.push(cid)
+            out_dims.push(ml_dim_code(dim))
+            out_budgets.push(capped)
+            if !first_selected {
+                first_selected = true
+                next_cursor = (idx + 1u64) % n
+            }
+        }
+    }
+    srv.stream_sched.dim_stream_cursor = next_cursor
+}
+
+/// Selects one missing, unqueued chunk for `cid` in `dim` within `[start, limit)`.
+/// Never defers the immediate 3x3 ring around the player; under multi-player
+/// contention prefers shared chunks within `CS_GEN_SHARED_PROBE`, bounded per
+/// player by `CS_MAX_SHARED_BYPASSES`.
+pub fn cs_pick_player_gen_candidate(
+    mut srv: ServerState,
+    cid: u64,
+    dim: xb_survival.SurvivalDim,
+    start: u64,
+    limit: u64,
+    competing: bool,
+    seen_batch: Set<SchedChunkKey>,
+) -> Option<(xb_math.ChunkPos, u64)> {
+    let dim_code = ml_dim_code(dim)
+    let bypasses = match srv.chunk_batch_pacing.get_view(cid) {
+        .Some(p) => p.shared_bypasses,
+        .None => 0u8,
+    }
+    let prefer_shared = competing && bypasses < CS_MAX_SHARED_BYPASSES
+    let first = start
+    let nearest: Option<(xb_math.ChunkPos, u64)> = .None
+    let selected: Option<(xb_math.ChunkPos, u64)> = .None
+    {
+        let pv_opt = if dim_code == 0u8 {
+            srv.streamer.get_player_view(cid)
+        } else {
+            srv.stage10.dim_streamer.get_player_view(cid)
+        }
+        let .Some(pv) = pv_opt else {
+            return .None
+        }
+        let plen = pv.pending_send.len()
+        let end = std.num.min(limit, plen)
+        if start >= end {
+            return .None
+        }
+        let center = pv.center
+        for off in start..end {
+            let pos = pv.pending_send[plen - 1u64 - off]
+            if dim_has_chunk(srv, dim_code, pos) || dim_async_is_pending_work(srv, dim_code, pos) {
+                continue
+            }
+            let pos_key = pos.pack_long()
+            if seen_batch.contains(SchedChunkKey { dim_code, pos_key }) {
+                continue
+            }
+            let count = cs_count_dim_trackers(srv, dim, pos)
+            if count == 0u64 {
+                continue
+            }
+            if nearest.is_none() {
+                first = off
+                nearest = .Some((pos, off + 1u64))
+                let dx = pos.x.to_i64() - center.x.to_i64()
+                let dz = pos.z.to_i64() - center.z.to_i64()
+                let in_first_ring = dx >= -1i64 && dx <= 1i64 && dz >= -1i64 && dz <= 1i64
+                if !prefer_shared || count > 1u64 || in_first_ring {
+                    break
+                }
+            } else if count > 1u64 {
+                // Resume at the skipped head next round; caller records the chosen chunk.
+                selected = .Some((pos, first))
+                break
+            }
+            if off - first + 1u64 >= CS_GEN_SHARED_PROBE {
+                break
+            }
+        }
+    }
+    if nearest.is_none() {
+        return .None
+    }
+    if selected.is_some() || bypasses != 0u8 {
+        if srv.chunk_batch_pacing.remove(cid) is .Some(previous) {
+            let p = previous
+            p.shared_bypasses = if selected.is_some() { bypasses + 1u8 } else { 0u8 }
+            srv.chunk_batch_pacing.insert(cid, p)
+        } else if selected.is_some() {
+            let p = new_chunk_batch_pacing(dim_code, false, srv.tick)
+            p.shared_bypasses = bypasses + 1u8
+            srv.chunk_batch_pacing.insert(cid, p)
+        }
+    }
+    if selected.is_some() { selected } else { nearest }
+}
+
+/// Collects up to `max_submit` unique `(dim_code, pos)` generation jobs in fair
+/// round-robin order across all active players in Overworld, Nether, End, and
+/// Custom dimensions. Strictly skips players whose ACK send budget is zero and
+/// dimensions where `dim_async_can_generate` is false.
+pub fn cs_collect_fair_gen_batch(
+    mut srv: ServerState,
+    max_submit: u64,
+    already_picked: Set<SchedChunkKey>,
+    mut out: Vec<(u8, xb_math.ChunkPos)>,
+) {
+    if max_submit == 0u64 {
+        return
+    }
+    let n = srv.play_conns.len()
+    if n == 0u64 {
+        return
+    }
+    let start = srv.stream_sched.gen_rr_cursor % n
+    let next_cursor = (start + 1u64) % n
+    let cids = std.mem.replace(mut srv.stream_sched.cids_buf, [])
+    let dims = std.mem.replace(mut srv.stream_sched.dims_buf, [])
+    let orig_idxs = std.mem.replace(mut srv.stream_sched.orig_buf, [])
+    let scan_pos = std.mem.replace(mut srv.stream_sched.pos_buf, [])
+    let scan_limits = std.mem.replace(mut srv.stream_sched.limit_buf, [])
+    cids.clear()
+    dims.clear()
+    orig_idxs.clear()
+    scan_pos.clear()
+    scan_limits.clear()
+
+    {
+        let ids_view = srv.play_conns.items_view()
+        for offset in 0..n {
+            let idx = (start + offset) % n
+            let cid = ids_view[idx]
+            let dim = stage10_player_dim(srv.stage10, cid)
+            let dim_code = ml_dim_code(dim)
+            if !dim_async_can_generate(srv, dim_code) {
+                continue
+            }
+            let plen = if dim_code == 0u8 {
+                srv.streamer.pending_send_len(cid)
+            } else {
+                srv.stage10.dim_streamer.pending_send_len(cid)
+            }
+            if plen == 0u64 {
+                continue
+            }
+            let send_budget = chunk_send_budget(srv, cid)
+            if send_budget == 0u64 {
+                continue
+            }
+            cids.push(cid)
+            dims.push(dim_code)
+            orig_idxs.push(idx)
+            scan_pos.push(0u64)
+            scan_limits.push(cs_gen_scan_limit(plen, send_budget))
+        }
+    }
+
+    let m = cids.len()
+    if m == 0u64 {
+        srv.stream_sched.gen_rr_cursor = next_cursor
+        srv.stream_sched.cids_buf = move cids
+        srv.stream_sched.dims_buf = move dims
+        srv.stream_sched.orig_buf = move orig_idxs
+        srv.stream_sched.pos_buf = move scan_pos
+        srv.stream_sched.limit_buf = move scan_limits
+        return
+    }
+
+    let seen_batch: Set<SchedChunkKey> = Set.new()
+    if !already_picked.is_empty() {
+        let prev = already_picked.items_view()
+        for i in 0..prev.len() {
+            let _ = seen_batch.insert(prev[i])
+        }
+    }
+
+    let added: u64 = 0u64
+    let remaining_active = m
+    let rot_start: u64 = 0u64
+    while added < max_submit && remaining_active > 0u64 {
+        let round_added = false
+        let round_start = rot_start
+        for offset in 0..m {
+            if added >= max_submit {
+                break
+            }
+            let ci = (round_start + offset) % m
+            let next_cur = scan_pos[ci]
+            let limit = scan_limits[ci]
+            if next_cur >= limit {
+                continue
+            }
+            let cid = cids[ci]
+            let dim_code = dims[ci]
+            let dim = dim_of_code(dim_code)
+            if cs_pick_player_gen_candidate(mut srv, cid, dim, next_cur, limit, m > 1u64, seen_batch) is .Some((pos, resume)) {
+                scan_pos[ci] = resume
+                let _ = seen_batch.insert(SchedChunkKey { dim_code, pos_key: pos.pack_long() })
+                out.push((dim_code, pos))
+                added += 1u64
+                round_added = true
+                rot_start = (ci + 1u64) % m
+                next_cursor = (orig_idxs[ci] + 1u64) % n
+            } else {
+                scan_pos[ci] = limit
+                remaining_active -= 1u64
+            }
+        }
+        if !round_added {
+            break
+        }
+    }
+
+    srv.stream_sched.gen_rr_cursor = next_cursor
+    cids.clear()
+    dims.clear()
+    orig_idxs.clear()
+    scan_pos.clear()
+    scan_limits.clear()
+    srv.stream_sched.cids_buf = move cids
+    srv.stream_sched.dims_buf = move dims
+    srv.stream_sched.orig_buf = move orig_idxs
+    srv.stream_sched.pos_buf = move scan_pos
+    srv.stream_sched.limit_buf = move scan_limits
+}
+
+priv fn cs_pop_with_world(
+    mut st: xb_world_sim.ChunkStreamer,
+    conn_raw: u64,
+    world: xb_world_core.WorldMap,
+    use_radius: bool,
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_batch: Vec<xb_math.ChunkPos>,
+) {
+    if use_radius {
+        st.pop_ready_in_radius(conn_raw, world, center, radius, max_chunks, max_scan, mut out_batch)
+    } else {
+        st.pop_ready_send_batch(conn_raw, world, max_chunks, max_scan, mut out_batch)
+    }
+}
+
+priv fn cs_pop_dim_dispatch(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim_code: u8,
+    use_radius: bool,
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_batch: Vec<xb_math.ChunkPos>,
+) {
+    if max_chunks == 0u64 || max_scan == 0u64 {
+        return
+    }
+    if use_radius && radius < 0i32 {
+        return
+    }
+    let plen = if dim_code == 0u8 {
+        srv.streamer.pending_send_len(conn_raw)
+    } else {
+        srv.stage10.dim_streamer.pending_send_len(conn_raw)
+    }
+    if plen == 0u64 {
+        return
+    }
+    let scan_bound = if use_radius {
+        let clamped_r = if radius > 16i32 { 16u64 } else { radius.to_u64() }
+        let side = clamped_r * 2u64 + 1u64
+        std.num.min(plen, std.num.min(CS_SEND_SCAN_MAX, side * side))
+    } else {
+        std.num.min(plen, max_scan)
+    }
+    let st = if dim_code == 0u8 {
+        std.mem.replace(mut srv.streamer, xb_world_sim.ChunkStreamer.new())
+    } else {
+        std.mem.replace(mut srv.stage10.dim_streamer, xb_world_sim.ChunkStreamer.new())
+    }
+    if dim_code == srv.active_dim {
+        cs_pop_with_world(mut st, conn_raw, srv.world, use_radius, center, radius, max_chunks, scan_bound, mut out_batch)
+    } else {
+        let slot = if dim_code == 0u8 { srv.active_dim } else { dim_code }
+        if slot == 1u8 {
+            cs_pop_with_world(mut st, conn_raw, srv.stage10.nether_world, use_radius, center, radius, max_chunks, scan_bound, mut out_batch)
+        } else if slot == 2u8 {
+            cs_pop_with_world(mut st, conn_raw, srv.stage10.end_world, use_radius, center, radius, max_chunks, scan_bound, mut out_batch)
+        } else if slot >= MANAGED_SLOT_MIN {
+            if srv.stage10.managed.get_view(slot) is .Some(ml) {
+                cs_pop_with_world(mut st, conn_raw, ml.world, use_radius, center, radius, max_chunks, scan_bound, mut out_batch)
+            }
+        }
+    }
+    if dim_code == 0u8 {
+        srv.streamer = move st
+    } else {
+        srv.stage10.dim_streamer = move st
+    }
+}
+
+/// Pops up to `max_chunks` closest-first resident chunks for `conn_raw` in `dim_code`,
+/// resolving the live `WorldMap` across `srv.active_dim` swaps.
+pub fn cs_pop_dim_ready_batch(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim_code: u8,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_batch: Vec<xb_math.ChunkPos>,
+) {
+    cs_pop_dim_dispatch(
+        mut srv,
+        conn_raw,
+        dim_code,
+        false,
+        xb_math.ChunkPos.new(0, 0),
+        0i32,
+        max_chunks,
+        max_scan,
+        mut out_batch,
+    )
+}
+
+/// Pops up to `max_chunks` resident chunks within Chebyshev `radius` of `center`
+/// for `conn_raw` in `dim_code`, resolving the live `WorldMap` across `srv.active_dim` swaps.
+pub fn cs_pop_dim_first_ring_ready(
+    mut srv: ServerState,
+    conn_raw: u64,
+    dim_code: u8,
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    mut out_batch: Vec<xb_math.ChunkPos>,
+) {
+    cs_pop_dim_dispatch(
+        mut srv,
+        conn_raw,
+        dim_code,
+        true,
+        center,
+        radius,
+        max_chunks,
+        CS_SEND_SCAN_MAX,
+        mut out_batch,
+    )
+}

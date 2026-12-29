@@ -500,7 +500,184 @@ test "load_file_config handles explicit paths, velocity_secret_file, validation,
         assert merge_config_texts(".", ".", .Some("difficulty = \"impossible\"\n"), .None, .None, .None).is_err()
         assert merge_config_texts(".", ".", .Some("gamemode = \"god\"\n"), .None, .None, .None).is_err()
         assert merge_config_texts(".", ".", .Some("bind = \"not-an-ip\"\n"), .None, .None, .None).is_err()
-        assert merge_config_texts(".", ".", .Some("forwarding = { velocity_secret_file = \"s\", trusted_proxies = [] }\n"), .None, .None, .None).is_err()
+        let empty_tp_err = match merge_config_texts(".", ".", .Some("forwarding = { velocity_secret_file = \"s\", trusted_proxies = [] }\n"), .None, .None, .None) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert !empty_tp_err.is_empty()
+        assert empty_tp_err.contains("trust local loopback only")
+        assert !empty_tp_err.contains("accept any source")
         assert merge_config_texts(".", ".", .None, .None, .None, .Some("misc:\n  shield-blocking-delay: -1\n")).is_err()
+
+        // Omitting trusted_proxies under forwarding leaves trusted_proxies as .None (loopback default at runtime).
+        std.sys.write_text("/etc/xb/loopback_default.toml", "forwarding = { velocity_secret_file = \"secrets/fwd.secret\" }\n")?
+        let loop_cfg = match load_file_config("/var/xb", .Some("/etc/xb/loopback_default.toml"), true) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert loop_cfg.forwarding == .Some(.Modern)
+        assert loop_cfg.trusted_proxies == .None
+        assert loop_cfg.plugin_console_allow.is_empty()
+        assert first_text.contains("Omitting trusted_proxies trusts local loopback only")
+        assert first_text.contains("# [plugins.console_allow]")
+    }
+}
+
+test "plugins console_allow parses exact grants and rejects malformed or wildcard configs" {
+    // Omitted [plugins] and default server.toml have zero grants.
+    let def_cfg = match merge_config_texts(".", ".", .Some(DEFAULT_SERVER_TOML), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert def_cfg.plugin_console_allow.is_empty()
+
+    // Empty table and empty plugin array are valid and grant nothing.
+    let empty_tbl = match merge_config_texts(".", ".", .Some("[plugins.console_allow]\n"), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert empty_tbl.plugin_console_allow.is_empty()
+
+    let empty_arr = match merge_config_texts(".", ".", .Some("[plugins.console_allow]\nxb_cmdhide = []\n"), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert empty_arr.plugin_console_allow.len() == 1u64
+    assert !has_console_allow_grant(empty_arr.plugin_console_allow.view_of(), "xb_cmdhide", "deop")
+
+    // Exact plugin -> exact canonical command heads.
+    let valid_toml = "[plugins.console_allow]\nxb_cmdhide = [\"deop\"]\nMy-Plugin_2 = [\"effect\", \"time-set\"]\n"
+    let ok_cfg = match merge_config_texts(".", ".", .Some(valid_toml), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let grants = ok_cfg.plugin_console_allow.view_of()
+    assert grants.len() == 2u64
+    assert has_console_allow_grant(grants, "xb_cmdhide", "deop")
+    assert !has_console_allow_grant(grants, "XB_CMDHIDE", "deop")
+    assert !has_console_allow_grant(grants, "xb_cmdhide", "op")
+    assert has_console_allow_grant(grants, "My-Plugin_2", "effect")
+    assert has_console_allow_grant(grants, "My-Plugin_2", "time-set")
+    assert !has_console_allow_grant(grants, "My-Plugin_2", "Effect")
+    assert !has_console_allow_grant(grants, "My-Plugin_2", "/effect")
+    assert !has_console_allow_grant(grants, "My-Plugin_2", "minecraft:effect")
+    assert !has_console_allow_grant(grants, "*", "deop")
+    assert !has_console_allow_grant(grants, "all", "deop")
+
+    // Inline table syntax works with identical validation.
+    let inline_ok = merge_config_texts(".", ".", .Some("plugins = { console_allow = { xb_cmdhide = [\"deop\"] } }\n"), .None, .None, .None)
+    assert inline_ok.is_ok()
+
+    // Length boundary checks (64 allowed, 65 rejected).
+    let b64 = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..64u64 {
+        b64.push_byte('a')
+    }
+    let s64 = b64.to_str() catch {
+        std.Malformed { .. } => "",
+    }
+    b64.push_byte('a')
+    let s65 = b64.to_str() catch {
+        std.Malformed { .. } => "",
+    }
+    assert is_valid_console_allow_plugin_name(s64)
+    assert !is_valid_console_allow_plugin_name(s65)
+    assert is_valid_console_allow_command_head(s64)
+    assert !is_valid_console_allow_command_head(s65)
+
+    let bad_configs = [
+        "plugins = [\"deop\"]\n",
+        "[plugins]\nunknown = true\n",
+        "[plugins]\nconsole_allow = [\"deop\"]\n",
+        "console_allow = [\"deop\"]\n",
+        "[[plugins.console_allow]]\nplugin = \"a\"\n",
+        "[plugins.console_allow]\n\"*\" = [\"deop\"]\n",
+        "[plugins.console_allow]\nall = [\"deop\"]\n",
+        "[plugins.console_allow]\nALL = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"bad name\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"bad\\tname\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"a/b\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"a\\\\b\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"a:b\" = [\"deop\"]\n",
+        "[plugins.console_allow]\n\"a.b\" = [\"deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = \"deop\"\n",
+        "[plugins.console_allow]\nxb_cmdhide = [123]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"/deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"minecraft:deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"Deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"*\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop alice\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\" deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop\\n\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop;stop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop|stop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop&stop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop,stop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"1deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"_deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"-deop\"]\n",
+        "[plugins.console_allow]\nxb_cmdhide = [\"deop\", \"deop\"]\n",
+        "[plugins.console_allow.nested]\na = [\"deop\"]\n",
+    ]
+    for i in 0u64..bad_configs.len() {
+        assert merge_config_texts(".", ".", .Some(bad_configs[i].clone()), .None, .None, .None).is_err()
+    }
+}
+
+test "is_valid_ip_literal strictly accepts bare IPv4/IPv6 literals and rejects malformed forms" {
+    let good = [
+        "127.0.0.1",
+        "10.0.0.10",
+        " 127.0.0.1 ",
+        "::1",
+        "0:0:0:0:0:0:0:1",
+        "::ffff:127.0.0.1",
+        "::FFFF:192.0.2.1",
+        "2001:db8::1",
+    ]
+    for i in 0u64..good.len() {
+        assert is_valid_ip_literal(good[i])
+    }
+
+    let bad = [
+        "",
+        "   ",
+        "localhost",
+        "*",
+        "127.0.0.1:25565",
+        "127.0.0.1/8",
+        "0127.0.0.1",
+        "127.00.0.1",
+        "127.0.0.256",
+        "127.0.0.1.",
+        "[::1]",
+        "[::1]:25565",
+        "::1/128",
+        "fe80::1%eth0",
+        ":::1",
+        "1:::2",
+        "::1::2",
+        "12345::1",
+        "::ffff:01.02.03.04",
+    ]
+    for i in 0u64..bad.len() {
+        assert !is_valid_ip_literal(bad[i])
     }
 }

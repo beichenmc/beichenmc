@@ -1,0 +1,1726 @@
+/// Vanilla MC 26.4.1 deterministic multi-piece Stronghold generation and
+/// strictly chunk-clipped placement (`[chunk_min_x..=chunk_max_x, chunk_min_z..=chunk_max_z]`).
+/// Pure package (`caps: []`). Zero embedded assets.
+namespace xb_worldgen
+
+/// Magic top byte stored in bits 56..63 of `StructurePiece.seed_salt` to tag
+/// multi-piece Stronghold pieces without modifying `StructurePieceKind`.
+pub const SH_PIECE_MAGIC: u64 = 0x53u64
+
+priv const SH_SMALL_DOOR_WIDTH: i32 = 3
+priv const SH_SMALL_DOOR_HEIGHT: i32 = 3
+priv const SH_MAX_DEPTH: i32 = 50
+priv const SH_LOWEST_Y_POSITION: i32 = 10
+priv const SH_MAGIC_START_Y: i32 = 64
+priv const SH_MAX_DISTANCE: i32 = 112
+priv const SH_MAX_TRIES: i32 = 256
+
+priv const SH_LOOT_CORRIDOR: str = "minecraft:chests/stronghold_corridor"
+priv const SH_LOOT_LIBRARY: str = "minecraft:chests/stronghold_library"
+priv const SH_LOOT_CROSSING: str = "minecraft:chests/stronghold_crossing"
+
+// Piece subtype tags (bits 48..55 of `seed_salt`).
+// Entries 0..10 match Vanilla `STRONGHOLD_PIECE_WEIGHTS` order.
+priv const SH_SUBTYPE_STRAIGHT: u8 = 0u8
+priv const SH_SUBTYPE_PRISON_HALL: u8 = 1u8
+priv const SH_SUBTYPE_LEFT_TURN: u8 = 2u8
+priv const SH_SUBTYPE_RIGHT_TURN: u8 = 3u8
+priv const SH_SUBTYPE_ROOM_CROSSING: u8 = 4u8
+priv const SH_SUBTYPE_STRAIGHT_STAIRS_DOWN: u8 = 5u8
+priv const SH_SUBTYPE_STAIRS_DOWN: u8 = 6u8
+priv const SH_SUBTYPE_FIVE_CROSSING: u8 = 7u8
+priv const SH_SUBTYPE_CHEST_CORRIDOR: u8 = 8u8
+priv const SH_SUBTYPE_LIBRARY: u8 = 9u8
+priv const SH_SUBTYPE_PORTAL_ROOM: u8 = 10u8
+priv const SH_SUBTYPE_START_PIECE: u8 = 11u8
+priv const SH_SUBTYPE_FILLER_CORRIDOR: u8 = 12u8
+
+// `SmallDoorType` tags (bits 40..47 of `seed_salt`).
+priv const SH_DOOR_OPENING: u8 = 0u8
+priv const SH_DOOR_WOOD: u8 = 1u8
+priv const SH_DOOR_GRATES: u8 = 2u8
+priv const SH_DOOR_IRON: u8 = 3u8
+
+// Flag masks in bits 0..39 of `seed_salt`.
+priv const SH_FLAG_IS_SOURCE: u64 = 1u64
+priv const SH_FLAG_LEFT_CHILD: u64 = 1u64
+priv const SH_FLAG_RIGHT_CHILD: u64 = 2u64
+priv const SH_FLAG_LEFT_LOW: u64 = 1u64
+priv const SH_FLAG_LEFT_HIGH: u64 = 2u64
+priv const SH_FLAG_RIGHT_LOW: u64 = 4u64
+priv const SH_FLAG_RIGHT_HIGH: u64 = 8u64
+priv const SH_FLAG_IS_TALL: u64 = 1u64
+
+// ---------------------------------------------------------------------------
+// Seed-salt encoding & public identification
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sh_encode_seed_salt(subtype: u8, entry_door: u8, flags: u64) -> i64 {
+    let bits = (SH_PIECE_MAGIC << 56)
+        | (subtype.to_u64() << 48)
+        | (entry_door.to_u64() << 40)
+        | (flags & 0xFF_FFFF_FFFFu64)
+    bits.cast_signed()
+}
+
+priv fn sh_is_stronghold_kind(kind: StructurePieceKind) -> bool {
+    match kind {
+        .StrongholdRoom | .StrongholdCorridor | .StrongholdLibrary | .StrongholdPortalRoom => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `piece` is a Stronghold kind created by the multi-piece generator.
+pub fn sh_is_tagged_piece(piece: StructurePiece) -> bool {
+    sh_is_stronghold_kind(piece.kind)
+        && (piece.seed_salt.cast_unsigned() >> 56) == SH_PIECE_MAGIC
+}
+
+priv fn sh_decode_subtype(seed_salt: i64) -> u8 {
+    ((seed_salt.cast_unsigned() >> 48) & 0xFFu64).to_u8()
+}
+
+priv fn sh_decode_entry_door(seed_salt: i64) -> u8 {
+    ((seed_salt.cast_unsigned() >> 40) & 0xFFu64).to_u8()
+}
+
+priv fn sh_decode_flags(seed_salt: i64) -> u64 {
+    seed_salt.cast_unsigned() & 0xFF_FFFF_FFFFu64
+}
+
+priv fn sh_piece_kind_for_subtype(subtype: u8) -> StructurePieceKind {
+    if subtype == SH_SUBTYPE_PORTAL_ROOM {
+        StructurePieceKind.StrongholdPortalRoom
+    } else if subtype == SH_SUBTYPE_LIBRARY {
+        StructurePieceKind.StrongholdLibrary
+    } else if subtype == SH_SUBTYPE_START_PIECE
+        || subtype == SH_SUBTYPE_PRISON_HALL
+        || subtype == SH_SUBTYPE_ROOM_CROSSING
+        || subtype == SH_SUBTYPE_FIVE_CROSSING
+    {
+        StructurePieceKind.StrongholdRoom
+    } else {
+        StructurePieceKind.StrongholdCorridor
+    }
+}
+
+priv fn sh_rot_from_dir(dir: Direction) -> Rotation {
+    match dir {
+        .East => Rotation.Cw90,
+        .South => Rotation.Cw180,
+        .West => Rotation.Cw270,
+        _ => Rotation.None,
+    }
+}
+
+priv fn sh_dir_from_rot(rot: Rotation) -> Direction {
+    match rot {
+        .Cw90 => Direction.East,
+        .Cw180 => Direction.South,
+        .Cw270 => Direction.West,
+        _ => Direction.North,
+    }
+}
+
+priv fn sh_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn sh_make_piece(
+    subtype: u8,
+    entry_door: u8,
+    flags: u64,
+    bbox: BoundingBox,
+    dir: Direction,
+    gen_depth: i32,
+) -> StructurePiece {
+    let p = StructurePiece.new_procedural(
+        sh_piece_kind_for_subtype(subtype),
+        bbox,
+        sh_rot_from_dir(dir),
+        subtype.to_i32(),
+    )
+    p.ground_level_delta = gen_depth
+    p.seed_salt = sh_encode_seed_salt(subtype, entry_door, flags)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Weighted piece table (exact Vanilla `STRONGHOLD_PIECE_WEIGHTS`)
+// ---------------------------------------------------------------------------
+
+priv fn sh_weight_of(subtype: u8) -> i32 {
+    if subtype == SH_SUBTYPE_STRAIGHT { 40 }
+    else if subtype == SH_SUBTYPE_PRISON_HALL { 5 }
+    else if subtype == SH_SUBTYPE_LEFT_TURN { 20 }
+    else if subtype == SH_SUBTYPE_RIGHT_TURN { 20 }
+    else if subtype == SH_SUBTYPE_ROOM_CROSSING { 10 }
+    else if subtype == SH_SUBTYPE_STRAIGHT_STAIRS_DOWN { 5 }
+    else if subtype == SH_SUBTYPE_STAIRS_DOWN { 5 }
+    else if subtype == SH_SUBTYPE_FIVE_CROSSING { 5 }
+    else if subtype == SH_SUBTYPE_CHEST_CORRIDOR { 5 }
+    else if subtype == SH_SUBTYPE_LIBRARY { 10 }
+    else if subtype == SH_SUBTYPE_PORTAL_ROOM { 20 }
+    else { 0 }
+}
+
+priv fn sh_max_place_count(subtype: u8) -> i32 {
+    if subtype == SH_SUBTYPE_STRAIGHT { 0 }
+    else if subtype == SH_SUBTYPE_PRISON_HALL { 5 }
+    else if subtype == SH_SUBTYPE_LEFT_TURN { 0 }
+    else if subtype == SH_SUBTYPE_RIGHT_TURN { 0 }
+    else if subtype == SH_SUBTYPE_ROOM_CROSSING { 6 }
+    else if subtype == SH_SUBTYPE_STRAIGHT_STAIRS_DOWN { 5 }
+    else if subtype == SH_SUBTYPE_STAIRS_DOWN { 5 }
+    else if subtype == SH_SUBTYPE_FIVE_CROSSING { 4 }
+    else if subtype == SH_SUBTYPE_CHEST_CORRIDOR { 4 }
+    else if subtype == SH_SUBTYPE_LIBRARY { 2 }
+    else if subtype == SH_SUBTYPE_PORTAL_ROOM { 1 }
+    else { 0 }
+}
+
+priv fn sh_is_valid_piece(subtype: u8, place_count: i32) -> bool {
+    let max_count = sh_max_place_count(subtype)
+    max_count == 0 || place_count < max_count
+}
+
+priv fn sh_do_place(subtype: u8, place_count: i32, depth: i32) -> bool {
+    if !sh_is_valid_piece(subtype, place_count) {
+        return false
+    }
+    if subtype == SH_SUBTYPE_LIBRARY {
+        depth > 4
+    } else if subtype == SH_SUBTYPE_PORTAL_ROOM {
+        depth > 5
+    } else {
+        true
+    }
+}
+
+priv fn sh_random_small_door(mut rng: xb_rng.WorldgenRandom) -> u8 {
+    let v = rng.next_int_bounded(5)
+    if v == 2 {
+        SH_DOOR_WOOD
+    } else if v == 3 {
+        SH_DOOR_GRATES
+    } else if v == 4 {
+        SH_DOOR_IRON
+    } else {
+        SH_DOOR_OPENING
+    }
+}
+
+priv fn sh_random_horizontal_dir(mut rng: xb_rng.WorldgenRandom) -> Direction {
+    let v = rng.next_int_bounded(4)
+    if v == 0 {
+        Direction.North
+    } else if v == 1 {
+        Direction.East
+    } else if v == 2 {
+        Direction.South
+    } else {
+        Direction.West
+    }
+}
+
+priv fn sh_make_bounding_box(x: i32, y: i32, z: i32, dir: Direction, width: i32, height: i32, depth: i32) -> BoundingBox {
+    if dir == Direction.North || dir == Direction.South {
+        BoundingBox.new(x, y, z, x + width - 1, y + height - 1, z + depth - 1)
+    } else {
+        BoundingBox.new(x, y, z, x + depth - 1, y + height - 1, z + width - 1)
+    }
+}
+
+priv fn sh_is_ok_box(bb: BoundingBox) -> bool {
+    bb.min_y > SH_LOWEST_Y_POSITION
+}
+
+priv fn sh_find_collision(pieces: [StructurePiece], cand: BoundingBox) -> Option<u64> {
+    for i in 0u64..pieces.len() {
+        if pieces[i].bbox.intersects(cand) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Generation context & retry loop
+// ---------------------------------------------------------------------------
+
+priv struct ShGenCtx {
+    current_pieces: Vec<u8>,
+    place_counts: Vec<i32>,
+    total_weight: i32,
+    imposed_piece: Option<u8>,
+    previous_piece: Option<u8>,
+    portal_room: Option<u64>,
+    pending_children: Vec<u64>,
+    start_min_x: i32,
+    start_min_z: i32,
+}
+
+priv fn ShGenCtx.reset(start_min_x: i32, start_min_z: i32) -> ShGenCtx {
+    let current_pieces: Vec<u8> = [
+        SH_SUBTYPE_STRAIGHT,
+        SH_SUBTYPE_PRISON_HALL,
+        SH_SUBTYPE_LEFT_TURN,
+        SH_SUBTYPE_RIGHT_TURN,
+        SH_SUBTYPE_ROOM_CROSSING,
+        SH_SUBTYPE_STRAIGHT_STAIRS_DOWN,
+        SH_SUBTYPE_STAIRS_DOWN,
+        SH_SUBTYPE_FIVE_CROSSING,
+        SH_SUBTYPE_CHEST_CORRIDOR,
+        SH_SUBTYPE_LIBRARY,
+        SH_SUBTYPE_PORTAL_ROOM,
+    ]
+    let place_counts: Vec<i32> = Vec.filled(11u64, 0)
+    ShGenCtx {
+        current_pieces,
+        place_counts,
+        total_weight: 0,
+        imposed_piece: .None,
+        previous_piece: .None,
+        portal_room: .None,
+        pending_children: [],
+        start_min_x,
+        start_min_z,
+    }
+}
+
+priv fn sh_update_piece_weight(mut gen_ctx: ShGenCtx) -> bool {
+    let has_any = false
+    gen_ctx.total_weight = 0
+    for i in 0u64..gen_ctx.current_pieces.len() {
+        let subtype = gen_ctx.current_pieces[i]
+        let count = gen_ctx.place_counts[subtype.to_u64()]
+        let max_count = sh_max_place_count(subtype)
+        if max_count > 0 && count < max_count {
+            has_any = true
+        }
+        gen_ctx.total_weight += sh_weight_of(subtype)
+    }
+    has_any
+}
+
+priv fn sh_find_filler_box(
+    pieces: [StructurePiece],
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+) -> Option<BoundingBox> {
+    let probe = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, 4, dir)
+    let .Some(ci) = sh_find_collision(pieces, probe) else { return .None }
+    let coll_bb = pieces[ci].bbox
+    if coll_bb.min_y == probe.min_y {
+        let d: i32 = 2
+        while d >= 1 {
+            let sub = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, d, dir)
+            if !coll_bb.intersects(sub) {
+                return .Some(BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, d + 1, dir))
+            }
+            d -= 1
+        }
+    }
+    .None
+}
+
+priv fn sh_create_piece_for_subtype(
+    subtype: u8,
+    pieces: [StructurePiece],
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+) -> Option<StructurePiece> {
+    if subtype == SH_SUBTYPE_STRAIGHT {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, 7, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            let left_child = rng.next_int_bounded(2) == 0
+            let right_child = rng.next_int_bounded(2) == 0
+            let flags: u64 = 0u64
+            if left_child { flags = flags | SH_FLAG_LEFT_CHILD }
+            if right_child { flags = flags | SH_FLAG_RIGHT_CHILD }
+            return .Some(sh_make_piece(SH_SUBTYPE_STRAIGHT, door, flags, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_PRISON_HALL {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 9, 5, 11, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_PRISON_HALL, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_LEFT_TURN {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, 5, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_LEFT_TURN, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_RIGHT_TURN {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, 5, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_RIGHT_TURN, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_ROOM_CROSSING {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -4, -1, 0, 11, 7, 11, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            let room_type = rng.next_int_bounded(5)
+            return .Some(sh_make_piece(SH_SUBTYPE_ROOM_CROSSING, door, room_type.to_u64() & 15u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_STRAIGHT_STAIRS_DOWN {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -7, 0, 5, 11, 8, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_STRAIGHT_STAIRS_DOWN, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_STAIRS_DOWN {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -7, 0, 5, 11, 5, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_STAIRS_DOWN, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_FIVE_CROSSING {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -4, -3, 0, 10, 9, 11, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            let left_low = rng.next_bool()
+            let left_high = rng.next_bool()
+            let right_low = rng.next_bool()
+            let right_high = rng.next_int_bounded(3) > 0
+            let flags: u64 = 0u64
+            if left_low { flags = flags | SH_FLAG_LEFT_LOW }
+            if left_high { flags = flags | SH_FLAG_LEFT_HIGH }
+            if right_low { flags = flags | SH_FLAG_RIGHT_LOW }
+            if right_high { flags = flags | SH_FLAG_RIGHT_HIGH }
+            return .Some(sh_make_piece(SH_SUBTYPE_FIVE_CROSSING, door, flags, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_CHEST_CORRIDOR {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -1, -1, 0, 5, 5, 7, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            let door = sh_random_small_door(mut rng)
+            return .Some(sh_make_piece(SH_SUBTYPE_CHEST_CORRIDOR, door, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    if subtype == SH_SUBTYPE_LIBRARY {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -4, -1, 0, 14, 11, 15, dir)
+        if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb).is_some() {
+            bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -4, -1, 0, 14, 6, 15, dir)
+            if !sh_is_ok_box(bb) || sh_find_collision(pieces, bb).is_some() {
+                return .None
+            }
+        }
+        let door = sh_random_small_door(mut rng)
+        let flags: u64 = if bb.y_span() > 6 { SH_FLAG_IS_TALL } else { 0u64 }
+        return .Some(sh_make_piece(SH_SUBTYPE_LIBRARY, door, flags, bb, dir, depth))
+    }
+    if subtype == SH_SUBTYPE_PORTAL_ROOM {
+        let bb = BoundingBox.orient_box(foot_x, foot_y, foot_z, -4, -1, 0, 11, 8, 16, dir)
+        if sh_is_ok_box(bb) && sh_find_collision(pieces, bb).is_none() {
+            return .Some(sh_make_piece(SH_SUBTYPE_PORTAL_ROOM, SH_DOOR_OPENING, 0u64, bb, dir, depth))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn sh_generate_piece_from_small_door(
+    mut gen_ctx: ShGenCtx,
+    pieces: [StructurePiece],
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+) -> Option<StructurePiece> {
+    if !sh_update_piece_weight(mut gen_ctx) {
+        return .None
+    }
+    if gen_ctx.imposed_piece is .Some(imposed) {
+        gen_ctx.imposed_piece = .None
+        let forced = sh_create_piece_for_subtype(imposed, pieces, mut rng, foot_x, foot_y, foot_z, dir, depth)
+        if forced is .Some(_) {
+            return forced
+        }
+    }
+    let num_attempts: i32 = 0
+    while num_attempts < 5 {
+        num_attempts += 1
+        let weight_selection = rng.next_int_bounded(gen_ctx.total_weight)
+        let i: u64 = 0u64
+        while i < gen_ctx.current_pieces.len() {
+            let subtype = gen_ctx.current_pieces[i]
+            weight_selection -= sh_weight_of(subtype)
+            if weight_selection < 0 {
+                let prev_eq = match gen_ctx.previous_piece {
+                    .Some(prev) => prev == subtype,
+                    .None => false,
+                }
+                if !sh_do_place(subtype, gen_ctx.place_counts[subtype.to_u64()], depth) || prev_eq {
+                    break
+                }
+                if sh_create_piece_for_subtype(subtype, pieces, mut rng, foot_x, foot_y, foot_z, dir, depth) is .Some(piece) {
+                    let cu = subtype.to_u64()
+                    gen_ctx.place_counts[cu] = gen_ctx.place_counts[cu] + 1
+                    gen_ctx.previous_piece = .Some(subtype)
+                    if !sh_is_valid_piece(subtype, gen_ctx.place_counts[cu]) {
+                        let _ = try { gen_ctx.current_pieces.remove(i)? } catch { std.NotFound { .. } => 0u8 }
+                    }
+                    return .Some(piece)
+                }
+            }
+            i += 1u64
+        }
+    }
+    if sh_find_filler_box(pieces, foot_x, foot_y, foot_z, dir) is .Some(fbb) {
+        if fbb.min_y > 1 {
+            let steps = if dir != Direction.North && dir != Direction.South {
+                fbb.x_span()
+            } else {
+                fbb.z_span()
+            }
+            return .Some(sh_make_piece(SH_SUBTYPE_FILLER_CORRIDOR, SH_DOOR_OPENING, steps.to_u64() & 0xFFu64, fbb, dir, depth))
+        }
+    }
+    .None
+}
+
+priv fn sh_generate_and_add_piece(
+    mut gen_ctx: ShGenCtx,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+    dir: Direction,
+    depth: i32,
+) {
+    if depth > SH_MAX_DEPTH {
+        return
+    }
+    if sh_abs_i32(foot_x - gen_ctx.start_min_x) > SH_MAX_DISTANCE
+        || sh_abs_i32(foot_z - gen_ctx.start_min_z) > SH_MAX_DISTANCE
+    {
+        return
+    }
+    let cand = sh_generate_piece_from_small_door(
+        mut gen_ctx,
+        pieces.view_of(),
+        mut rng,
+        foot_x,
+        foot_y,
+        foot_z,
+        dir,
+        depth + 1,
+    )
+    let .Some(new_piece) = cand else { return }
+    let idx = pieces.len()
+    pieces.push(new_piece)
+    gen_ctx.pending_children.push(idx)
+}
+
+priv fn sh_child_forward(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen_ctx: ShGenCtx,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    x_off: i32,
+    y_off: i32,
+) {
+    match dir {
+        .North => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x + x_off, bb.min_y + y_off, bb.min_z - 1, Direction.North, depth),
+        .South => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x + x_off, bb.min_y + y_off, bb.max_z + 1, Direction.South, depth),
+        .West => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x - 1, bb.min_y + y_off, bb.min_z + x_off, Direction.West, depth),
+        .East => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.max_x + 1, bb.min_y + y_off, bb.min_z + x_off, Direction.East, depth),
+        _ => {},
+    }
+}
+
+priv fn sh_child_left(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen_ctx: ShGenCtx,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    y_off: i32,
+    z_off: i32,
+) {
+    match dir {
+        .North | .South => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x - 1, bb.min_y + y_off, bb.min_z + z_off, Direction.West, depth),
+        .West | .East => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x + z_off, bb.min_y + y_off, bb.min_z - 1, Direction.North, depth),
+        _ => {},
+    }
+}
+
+priv fn sh_child_right(
+    bb: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    mut gen_ctx: ShGenCtx,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    y_off: i32,
+    z_off: i32,
+) {
+    match dir {
+        .North | .South => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.max_x + 1, bb.min_y + y_off, bb.min_z + z_off, Direction.East, depth),
+        .West | .East => sh_generate_and_add_piece(mut gen_ctx, mut pieces, mut rng, bb.min_x + z_off, bb.min_y + y_off, bb.max_z + 1, Direction.South, depth),
+        _ => {},
+    }
+}
+
+priv fn sh_expand_piece(
+    mut gen_ctx: ShGenCtx,
+    mut pieces: Vec<StructurePiece>,
+    mut rng: xb_rng.WorldgenRandom,
+    self_idx: u64,
+) {
+    let bb = pieces[self_idx].bbox
+    let dir = sh_dir_from_rot(pieces[self_idx].rotation)
+    let depth = pieces[self_idx].ground_level_delta
+    let salt = pieces[self_idx].seed_salt
+    let subtype = sh_decode_subtype(salt)
+    let flags = sh_decode_flags(salt)
+
+    if subtype == SH_SUBTYPE_START_PIECE || subtype == SH_SUBTYPE_STAIRS_DOWN {
+        if (flags & SH_FLAG_IS_SOURCE) != 0u64 {
+            gen_ctx.imposed_piece = .Some(SH_SUBTYPE_FIVE_CROSSING)
+        }
+        sh_child_forward(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        return
+    }
+    if subtype == SH_SUBTYPE_STRAIGHT {
+        sh_child_forward(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        if (flags & SH_FLAG_LEFT_CHILD) != 0u64 {
+            sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 2)
+        }
+        if (flags & SH_FLAG_RIGHT_CHILD) != 0u64 {
+            sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 2)
+        }
+        return
+    }
+    if subtype == SH_SUBTYPE_PRISON_HALL
+        || subtype == SH_SUBTYPE_CHEST_CORRIDOR
+        || subtype == SH_SUBTYPE_STRAIGHT_STAIRS_DOWN
+    {
+        sh_child_forward(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        return
+    }
+    if subtype == SH_SUBTYPE_LEFT_TURN {
+        if dir != Direction.North && dir != Direction.East {
+            sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        } else {
+            sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        }
+        return
+    }
+    if subtype == SH_SUBTYPE_RIGHT_TURN {
+        if dir != Direction.North && dir != Direction.East {
+            sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        } else {
+            sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 1)
+        }
+        return
+    }
+    if subtype == SH_SUBTYPE_ROOM_CROSSING {
+        sh_child_forward(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 4, 1)
+        sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 4)
+        sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 1, 4)
+        return
+    }
+    if subtype == SH_SUBTYPE_FIVE_CROSSING {
+        let z_off_a: i32 = 3
+        let z_off_b: i32 = 5
+        if dir == Direction.West || dir == Direction.North {
+            z_off_a = 8 - z_off_a
+            z_off_b = 8 - z_off_b
+        }
+        sh_child_forward(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, 5, 1)
+        if (flags & SH_FLAG_LEFT_LOW) != 0u64 {
+            sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, z_off_a, 1)
+        }
+        if (flags & SH_FLAG_LEFT_HIGH) != 0u64 {
+            sh_child_left(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, z_off_b, 7)
+        }
+        if (flags & SH_FLAG_RIGHT_LOW) != 0u64 {
+            sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, z_off_a, 1)
+        }
+        if (flags & SH_FLAG_RIGHT_HIGH) != 0u64 {
+            sh_child_right(bb, dir, depth, mut gen_ctx, mut pieces, mut rng, z_off_b, 7)
+        }
+        return
+    }
+    if subtype == SH_SUBTYPE_PORTAL_ROOM {
+        gen_ctx.portal_room = .Some(self_idx)
+    }
+}
+
+/// Builds a complete deterministic multi-piece Stronghold `StructureStart264`
+/// matching Vanilla MC 26.4.1 `StrongholdStructure.generatePieces`.
+@overflow(wrap)
+pub fn sh_build_stronghold_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let west = (cx << 4) + 2
+    let north = (cz << 4) + 2
+    let final_pieces: Vec<StructurePiece> = []
+    let tries: i32 = 0
+    while tries < SH_MAX_TRIES {
+        rng.set_large_feature_seed(seed + tries.to_i64(), cx, cz)
+        tries += 1
+        let gen_ctx = ShGenCtx.reset(west, north)
+        let pieces: Vec<StructurePiece> = []
+        let start_dir = sh_random_horizontal_dir(mut rng)
+        let start_bb = sh_make_bounding_box(west, SH_MAGIC_START_Y, north, start_dir, 5, 11, 5)
+        pieces.push(sh_make_piece(SH_SUBTYPE_START_PIECE, SH_DOOR_OPENING, SH_FLAG_IS_SOURCE, start_bb, start_dir, 0))
+        sh_expand_piece(mut gen_ctx, mut pieces, mut rng, 0u64)
+        while !gen_ctx.pending_children.is_empty() {
+            let pos = rng.next_int_bounded(gen_ctx.pending_children.len().to_i32()).to_u64()
+            let child_idx = try { gen_ctx.pending_children.remove(pos)? } catch { std.NotFound { .. } => break }
+            sh_expand_piece(mut gen_ctx, mut pieces, mut rng, child_idx)
+        }
+        st_move_below_sea_level(mut pieces, OVERWORLD_SEA_LEVEL, -64, mut rng, 10)
+        if !pieces.is_empty() && gen_ctx.portal_room.is_some() {
+            final_pieces = move pieces
+            break
+        }
+        final_pieces = move pieces
+    }
+    let total = StructureStart264.compute_bbox(final_pieces)
+    StructureStart264 {
+        structure_id: "minecraft:stronghold",
+        set_id,
+        structure_type: StructureType.Stronghold,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces: final_pieces,
+        terrain_adaptation: TerrainAdaptation.Bury,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Placement helpers (strictly chunk-clipped, orientation + mirror aware)
+// ---------------------------------------------------------------------------
+
+priv fn sh_place_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = ms_world_pos(bb, dir, true, x, y, z)
+    if !ms_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, state)
+    if st_is_shape_check_block_name(st_existing_block_name(canvas, state)) {
+        chunk.mark_post_processing_local((wx - canvas.chunk_min_x).to_u64(), wy, (wz - canvas.chunk_min_z).to_u64())
+    }
+}
+
+priv fn sh_place_fluid_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = ms_world_pos(bb, dir, true, x, y, z)
+    if !ms_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, state)
+    st_schedule_fluid_tick_if_fluid(mut chunk, canvas.resolver, wx, wy, wz, state)
+}
+
+priv fn sh_get_local(
+    chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    ms_get_local(chunk, canvas, bb, dir, true, x, y, z)
+}
+
+priv fn sh_maybe_local(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    prob: f32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) {
+    if rng.next_float() < prob {
+        sh_place_local(mut chunk, canvas, bb, dir, state, x, y, z)
+    }
+}
+
+priv fn sh_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    edge_state: u32,
+    fill_state: u32,
+    skip_air: bool,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if !skip_air || !canvas.resolver.is_air(sh_get_local(chunk, canvas, bb, dir, x, y, z)) {
+                    let is_edge = y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1
+                    let st = if is_edge { edge_state } else { fill_state }
+                    sh_place_local(mut chunk, canvas, bb, dir, st, x, y, z)
+                }
+                z += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn sh_maybe_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    prob: f32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    edge_state: u32,
+    fill_state: u32,
+    skip_air: bool,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if rng.next_float() < prob {
+                    if !skip_air || !canvas.resolver.is_air(sh_get_local(chunk, canvas, bb, dir, x, y, z)) {
+                        let is_edge = y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1
+                        let st = if is_edge { edge_state } else { fill_state }
+                        sh_place_local(mut chunk, canvas, bb, dir, st, x, y, z)
+                    }
+                }
+                z += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv struct ShStoneStates {
+    stone_bricks: u32,
+    mossy: u32,
+    cracked: u32,
+    infested: u32,
+    cave_air: u32,
+}
+
+priv fn sh_stone_states(canvas: ChunkCanvas) -> ShStoneStates {
+    ShStoneStates {
+        stone_bricks: canvas.blocks.stone_bricks,
+        mossy: canvas.resolver.resolve("minecraft:mossy_stone_bricks"),
+        cracked: canvas.resolver.resolve("minecraft:cracked_stone_bricks"),
+        infested: canvas.resolver.resolve("minecraft:infested_stone_bricks"),
+        cave_air: canvas.resolver.cave_air,
+    }
+}
+
+priv fn sh_smooth_stone_next(mut rng: xb_rng.WorldgenRandom, stones: ShStoneStates, is_edge: bool) -> u32 {
+    if !is_edge {
+        return stones.cave_air
+    }
+    let selection = rng.next_float()
+    if selection < 0.2f32 {
+        stones.cracked
+    } else if selection < 0.5f32 {
+        stones.mossy
+    } else if selection < 0.55f32 {
+        stones.infested
+    } else {
+        stones.stone_bricks
+    }
+}
+
+priv fn sh_smooth_box(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    stones: ShStoneStates,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    skip_air: bool,
+) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let z = z0
+            while z <= z1 {
+                if !skip_air || !canvas.resolver.is_air(sh_get_local(chunk, canvas, bb, dir, x, y, z)) {
+                    let is_edge = y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1
+                    let st = sh_smooth_stone_next(mut rng, stones, is_edge)
+                    sh_place_local(mut chunk, canvas, bb, dir, st, x, y, z)
+                }
+                z += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Explicit property builders ensure `transform_block_state` never skips rotation.
+priv fn sh_facing_state(canvas: ChunkCanvas, dir: Direction, name: str, facing: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    transform_block_state(canvas.resolver, name, props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+priv fn sh_door_state(
+    canvas: ChunkCanvas,
+    dir: Direction,
+    name: str,
+    facing: str,
+    hinge: str,
+    half: str,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    props.insert("hinge", hinge.clone())
+    props.insert("half", half.clone())
+    transform_block_state(canvas.resolver, name, props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+priv fn sh_conn_state(
+    canvas: ChunkCanvas,
+    dir: Direction,
+    name: str,
+    north: bool,
+    south: bool,
+    east: bool,
+    west: bool,
+) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("north", if north { "true" } else { "false" })
+    props.insert("south", if south { "true" } else { "false" })
+    props.insert("east", if east { "true" } else { "false" })
+    props.insert("west", if west { "true" } else { "false" })
+    transform_block_state(canvas.resolver, name, props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+priv fn sh_frame_state(canvas: ChunkCanvas, dir: Direction, facing: str, has_eye: bool) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    props.insert("eye", if has_eye { "true" } else { "false" })
+    transform_block_state(canvas.resolver, "minecraft:end_portal_frame", props, ms_orient_rot(dir), ms_orient_mirror(dir))
+}
+
+priv fn sh_slab_state(canvas: ChunkCanvas, name: str, slab_type: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("type", slab_type.clone())
+    canvas.resolver.resolve_with_props(name, props)
+}
+
+priv fn sh_create_chest(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+    loot_table: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let (wx, wy, wz) = ms_world_pos(bb, dir, true, x, y, z)
+    if !ms_in_chunk_writable(chunk, canvas, wx, wy, wz) {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    if st_existing_block_name(canvas, chunk.get_block(lx, wy, lz)) == "minecraft:chest" {
+        return
+    }
+    let facing = st_reorient_chest_facing(chunk, canvas, wx, wy, wz)
+    let cprops: Map<str, str> = Map.new()
+    cprops.insert("facing", facing.to_name())
+    let chest_state = canvas.resolver.resolve_with_props("minecraft:chest", cprops)
+    st_put_world_clipped_force_be(mut chunk, canvas, wx, wy, wz, chest_state)
+    let loot_seed = rng.next_long()
+    let pos = xb_math.BlockPos.new(wx, wy, wz)
+    if chunk.generated_entity_index(pos) is .Some(idx) {
+        chunk.generated_entities[idx].tag.put_str("LootTable", loot_table.clone())
+        chunk.generated_entities[idx].tag.put_long("LootTableSeed", loot_seed)
+    }
+    markers.push(StructureChestMarker {
+        pos,
+        kind: StructureKind.Stronghold,
+        loot_table: loot_table.clone(),
+    })
+}
+
+priv fn sh_place_small_door(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    door_type: u8,
+    foot_x: i32,
+    foot_y: i32,
+    foot_z: i32,
+) {
+    let air = canvas.resolver.cave_air
+    let stone_bricks = canvas.blocks.stone_bricks
+    if door_type == SH_DOOR_OPENING {
+        sh_box(
+            mut chunk,
+            canvas,
+            bb,
+            dir,
+            foot_x,
+            foot_y,
+            foot_z,
+            foot_x + SH_SMALL_DOOR_WIDTH - 1,
+            foot_y + SH_SMALL_DOOR_HEIGHT - 1,
+            foot_z,
+            air,
+            air,
+            false,
+        )
+        return
+    }
+    if door_type == SH_DOOR_WOOD {
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 1, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y, foot_z)
+        let door_lo = sh_door_state(canvas, dir, "minecraft:oak_door", "north", "left", "lower")
+        let door_hi = sh_door_state(canvas, dir, "minecraft:oak_door", "north", "left", "upper")
+        sh_place_local(mut chunk, canvas, bb, dir, door_lo, foot_x + 1, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, door_hi, foot_x + 1, foot_y + 1, foot_z)
+        return
+    }
+    if door_type == SH_DOOR_GRATES {
+        sh_place_local(mut chunk, canvas, bb, dir, air, foot_x + 1, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, air, foot_x + 1, foot_y + 1, foot_z)
+        let west_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", false, false, false, true)
+        let ew_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", false, false, true, true)
+        let east_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", false, false, true, false)
+        sh_place_local(mut chunk, canvas, bb, dir, west_bars, foot_x, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, west_bars, foot_x, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, ew_bars, foot_x, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, ew_bars, foot_x + 1, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, ew_bars, foot_x + 2, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, east_bars, foot_x + 2, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, east_bars, foot_x + 2, foot_y, foot_z)
+        return
+    }
+    if door_type == SH_DOOR_IRON {
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 1, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y + 2, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y + 1, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, stone_bricks, foot_x + 2, foot_y, foot_z)
+        let door_lo = sh_door_state(canvas, dir, "minecraft:iron_door", "north", "left", "lower")
+        let door_hi = sh_door_state(canvas, dir, "minecraft:iron_door", "north", "left", "upper")
+        sh_place_local(mut chunk, canvas, bb, dir, door_lo, foot_x + 1, foot_y, foot_z)
+        sh_place_local(mut chunk, canvas, bb, dir, door_hi, foot_x + 1, foot_y + 1, foot_z)
+        let btn_n = sh_facing_state(canvas, dir, "minecraft:stone_button", "north")
+        let btn_s = sh_facing_state(canvas, dir, "minecraft:stone_button", "south")
+        sh_place_local(mut chunk, canvas, bb, dir, btn_n, foot_x + 2, foot_y + 1, foot_z + 1)
+        sh_place_local(mut chunk, canvas, bb, dir, btn_s, foot_x + 2, foot_y + 1, foot_z - 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-piece rasterizers (all 13 Vanilla Stronghold piece classes)
+// ---------------------------------------------------------------------------
+
+priv fn sh_place_stairs_down_body(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let sb = stones.stone_bricks
+    let slab = sh_slab_state(canvas, "minecraft:smooth_stone_slab", "bottom")
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 10, 4, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 7, 0)
+    sh_place_small_door(mut chunk, canvas, bb, dir, SH_DOOR_OPENING, 1, 1, 4)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 2, 6, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 5, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 1, 6, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 5, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 4, 3)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 1, 5, 3)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 2, 4, 3)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 3, 3, 3)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 4, 3)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 3, 3, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 3, 2, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 3, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 2, 2, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 1, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 1, 2, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 1, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 1, 1, 3)
+}
+
+priv fn sh_place_straight(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    flags: u64,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 4, 6, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 1, 0)
+    sh_place_small_door(mut chunk, canvas, bb, dir, SH_DOOR_OPENING, 1, 1, 6)
+    let east_torch = sh_facing_state(canvas, dir, "minecraft:wall_torch", "east")
+    let west_torch = sh_facing_state(canvas, dir, "minecraft:wall_torch", "west")
+    sh_maybe_local(mut chunk, canvas, bb, dir, mut rng, 0.1f32, 1, 2, 1, east_torch)
+    sh_maybe_local(mut chunk, canvas, bb, dir, mut rng, 0.1f32, 3, 2, 1, west_torch)
+    sh_maybe_local(mut chunk, canvas, bb, dir, mut rng, 0.1f32, 1, 2, 5, east_torch)
+    sh_maybe_local(mut chunk, canvas, bb, dir, mut rng, 0.1f32, 3, 2, 5, west_torch)
+    if (flags & SH_FLAG_LEFT_CHILD) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 0, 1, 2, 0, 3, 4, air, air, false)
+    }
+    if (flags & SH_FLAG_RIGHT_CHILD) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 4, 1, 2, 4, 3, 4, air, air, false)
+    }
+}
+
+priv fn sh_place_prison_hall(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    let ns_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", true, true, false, false)
+    let nse_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", true, true, true, false)
+    let we_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", false, false, true, true)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 8, 4, 10, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 1, 0)
+    sh_box(mut chunk, canvas, bb, dir, 1, 1, 10, 3, 3, 10, air, air, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 1, 4, 3, 1, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 3, 4, 3, 3, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 7, 4, 3, 7, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 9, 4, 3, 9, false)
+    for y in 1i32..=3i32 {
+        sh_place_local(mut chunk, canvas, bb, dir, ns_bars, 4, y, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, nse_bars, 4, y, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, ns_bars, 4, y, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, we_bars, 5, y, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, we_bars, 6, y, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, we_bars, 7, y, 5)
+    }
+    sh_place_local(mut chunk, canvas, bb, dir, ns_bars, 4, 3, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, ns_bars, 4, 3, 8)
+    let door_lo = sh_door_state(canvas, dir, "minecraft:iron_door", "west", "left", "lower")
+    let door_hi = sh_door_state(canvas, dir, "minecraft:iron_door", "west", "left", "upper")
+    sh_place_local(mut chunk, canvas, bb, dir, door_lo, 4, 1, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, door_hi, 4, 2, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, door_lo, 4, 1, 8)
+    sh_place_local(mut chunk, canvas, bb, dir, door_hi, 4, 2, 8)
+}
+
+priv fn sh_place_left_turn(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 4, 4, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 1, 0)
+    if dir != Direction.North && dir != Direction.East {
+        sh_box(mut chunk, canvas, bb, dir, 4, 1, 1, 4, 3, 3, air, air, false)
+    } else {
+        sh_box(mut chunk, canvas, bb, dir, 0, 1, 1, 0, 3, 3, air, air, false)
+    }
+}
+
+priv fn sh_place_right_turn(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 4, 4, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 1, 0)
+    if dir != Direction.North && dir != Direction.East {
+        sh_box(mut chunk, canvas, bb, dir, 0, 1, 1, 0, 3, 3, air, air, false)
+    } else {
+        sh_box(mut chunk, canvas, bb, dir, 4, 1, 1, 4, 3, 3, air, air, false)
+    }
+}
+
+priv fn sh_place_room_crossing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    flags: u64,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    let sb = stones.stone_bricks
+    let cobble = canvas.blocks.cobblestone
+    let planks = canvas.blocks.oak_planks
+    let slab = sh_slab_state(canvas, "minecraft:smooth_stone_slab", "bottom")
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 10, 6, 10, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 4, 1, 0)
+    sh_box(mut chunk, canvas, bb, dir, 4, 1, 10, 6, 3, 10, air, air, false)
+    sh_box(mut chunk, canvas, bb, dir, 0, 1, 4, 0, 3, 6, air, air, false)
+    sh_box(mut chunk, canvas, bb, dir, 10, 1, 4, 10, 3, 6, air, air, false)
+    let room_type = (flags & 15u64).to_i32()
+    if room_type == 0 {
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 2, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 3, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "west"), 4, 3, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "east"), 6, 3, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "south"), 5, 3, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "north"), 5, 3, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 4, 1, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 4, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 4, 1, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 6, 1, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 6, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 6, 1, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 5, 1, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 5, 1, 6)
+        return
+    }
+    if room_type == 1 {
+        for i in 0i32..5i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 3, 1, 3 + i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 7, 1, 3 + i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 3 + i, 1, 3)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 3 + i, 1, 7)
+        }
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 2, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, sb, 5, 3, 5)
+        sh_place_fluid_local(mut chunk, canvas, bb, dir, canvas.blocks.water, 5, 4, 5)
+        return
+    }
+    if room_type == 2 {
+        for z in 1i32..=9i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 1, 3, z)
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 9, 3, z)
+        }
+        for x in 1i32..=9i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, x, 3, 1)
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, x, 3, 9)
+        }
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 5, 1, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 5, 1, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 5, 3, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 5, 3, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 4, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 6, 1, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 4, 3, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, cobble, 6, 3, 5)
+        for y in 1i32..=3i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 4, y, 4)
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 6, y, 4)
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 4, y, 6)
+            sh_place_local(mut chunk, canvas, bb, dir, cobble, 6, y, 6)
+        }
+        sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "north"), 5, 3, 5)
+        for z in 2i32..=8i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, planks, 2, 3, z)
+            sh_place_local(mut chunk, canvas, bb, dir, planks, 3, 3, z)
+            if z <= 3 || z >= 7 {
+                sh_place_local(mut chunk, canvas, bb, dir, planks, 4, 3, z)
+                sh_place_local(mut chunk, canvas, bb, dir, planks, 5, 3, z)
+                sh_place_local(mut chunk, canvas, bb, dir, planks, 6, 3, z)
+            }
+            sh_place_local(mut chunk, canvas, bb, dir, planks, 7, 3, z)
+            sh_place_local(mut chunk, canvas, bb, dir, planks, 8, 3, z)
+        }
+        let ladder = sh_facing_state(canvas, dir, "minecraft:ladder", "west")
+        sh_place_local(mut chunk, canvas, bb, dir, ladder, 9, 1, 3)
+        sh_place_local(mut chunk, canvas, bb, dir, ladder, 9, 2, 3)
+        sh_place_local(mut chunk, canvas, bb, dir, ladder, 9, 3, 3)
+        sh_create_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, SH_LOOT_CROSSING, 3, 4, 8)
+    }
+}
+
+priv fn sh_place_straight_stairs_down(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let sb = stones.stone_bricks
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 10, 7, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 7, 0)
+    sh_place_small_door(mut chunk, canvas, bb, dir, SH_DOOR_OPENING, 1, 1, 7)
+    let stairs = sh_facing_state(canvas, dir, "minecraft:cobblestone_stairs", "south")
+    for i in 0i32..6i32 {
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, 1, 6 - i, 1 + i)
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, 2, 6 - i, 1 + i)
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, 3, 6 - i, 1 + i)
+        if i < 5 {
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 1, 5 - i, 1 + i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 2, 5 - i, 1 + i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 3, 5 - i, 1 + i)
+        }
+    }
+}
+
+priv fn sh_place_five_crossing(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    flags: u64,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let air = stones.cave_air
+    let slab = sh_slab_state(canvas, "minecraft:smooth_stone_slab", "bottom")
+    let double_slab = sh_slab_state(canvas, "minecraft:smooth_stone_slab", "double")
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 9, 8, 10, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 4, 3, 0)
+    if (flags & SH_FLAG_LEFT_LOW) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 0, 3, 1, 0, 5, 3, air, air, false)
+    }
+    if (flags & SH_FLAG_RIGHT_LOW) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 9, 3, 1, 9, 5, 3, air, air, false)
+    }
+    if (flags & SH_FLAG_LEFT_HIGH) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 0, 5, 7, 0, 7, 9, air, air, false)
+    }
+    if (flags & SH_FLAG_RIGHT_HIGH) != 0u64 {
+        sh_box(mut chunk, canvas, bb, dir, 9, 5, 7, 9, 7, 9, air, air, false)
+    }
+    sh_box(mut chunk, canvas, bb, dir, 5, 1, 10, 7, 3, 10, air, air, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 1, 2, 1, 8, 2, 6, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 5, 4, 4, 9, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 8, 1, 5, 8, 4, 9, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 1, 4, 7, 3, 4, 9, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 1, 3, 5, 3, 3, 6, false)
+    sh_box(mut chunk, canvas, bb, dir, 1, 3, 4, 3, 3, 4, slab, slab, false)
+    sh_box(mut chunk, canvas, bb, dir, 1, 4, 6, 3, 4, 6, slab, slab, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 5, 1, 7, 7, 1, 8, false)
+    sh_box(mut chunk, canvas, bb, dir, 5, 1, 9, 7, 1, 9, slab, slab, false)
+    sh_box(mut chunk, canvas, bb, dir, 5, 2, 7, 7, 2, 7, slab, slab, false)
+    sh_box(mut chunk, canvas, bb, dir, 4, 5, 7, 4, 5, 9, slab, slab, false)
+    sh_box(mut chunk, canvas, bb, dir, 8, 5, 7, 8, 5, 9, slab, slab, false)
+    sh_box(mut chunk, canvas, bb, dir, 5, 5, 7, 7, 5, 9, double_slab, double_slab, false)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_facing_state(canvas, dir, "minecraft:wall_torch", "south"), 6, 5, 6)
+}
+
+priv fn sh_place_chest_corridor(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let stones = sh_stone_states(canvas)
+    let sb = stones.stone_bricks
+    let slab = sh_slab_state(canvas, "minecraft:stone_brick_slab", "bottom")
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 4, 4, 6, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 1, 1, 0)
+    sh_place_small_door(mut chunk, canvas, bb, dir, SH_DOOR_OPENING, 1, 1, 6)
+    sh_box(mut chunk, canvas, bb, dir, 3, 1, 2, 3, 1, 4, sb, sb, false)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 1, 1)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 1, 5)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 2, 2)
+    sh_place_local(mut chunk, canvas, bb, dir, slab, 3, 2, 4)
+    for z in 2i32..=4i32 {
+        sh_place_local(mut chunk, canvas, bb, dir, slab, 2, 1, z)
+    }
+    sh_create_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, SH_LOOT_CORRIDOR, 3, 2, 3)
+}
+
+priv fn sh_place_library(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    entry_door: u8,
+    flags: u64,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let is_tall = (flags & SH_FLAG_IS_TALL) != 0u64
+    let current_height: i32 = if is_tall { 11 } else { 6 }
+    let stones = sh_stone_states(canvas)
+    let planks = canvas.blocks.oak_planks
+    let bookshelf = canvas.resolver.resolve("minecraft:bookshelf")
+    let cobweb = canvas.resolver.resolve("minecraft:cobweb")
+    let east_torch = sh_facing_state(canvas, dir, "minecraft:wall_torch", "east")
+    let west_torch = sh_facing_state(canvas, dir, "minecraft:wall_torch", "west")
+
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 13, current_height - 1, 14, true)
+    sh_place_small_door(mut chunk, canvas, bb, dir, entry_door, 4, 1, 0)
+    sh_maybe_box(mut chunk, canvas, bb, dir, mut rng, 0.07f32, 2, 1, 1, 11, 4, 13, cobweb, cobweb, false)
+
+    for d in 1i32..=13i32 {
+        if (d - 1) % 4 == 0 {
+            sh_box(mut chunk, canvas, bb, dir, 1, 1, d, 1, 4, d, planks, planks, false)
+            sh_box(mut chunk, canvas, bb, dir, 12, 1, d, 12, 4, d, planks, planks, false)
+            sh_place_local(mut chunk, canvas, bb, dir, east_torch, 2, 3, d)
+            sh_place_local(mut chunk, canvas, bb, dir, west_torch, 11, 3, d)
+            if is_tall {
+                sh_box(mut chunk, canvas, bb, dir, 1, 6, d, 1, 9, d, planks, planks, false)
+                sh_box(mut chunk, canvas, bb, dir, 12, 6, d, 12, 9, d, planks, planks, false)
+            }
+        } else {
+            sh_box(mut chunk, canvas, bb, dir, 1, 1, d, 1, 4, d, bookshelf, bookshelf, false)
+            sh_box(mut chunk, canvas, bb, dir, 12, 1, d, 12, 4, d, bookshelf, bookshelf, false)
+            if is_tall {
+                sh_box(mut chunk, canvas, bb, dir, 1, 6, d, 1, 9, d, bookshelf, bookshelf, false)
+                sh_box(mut chunk, canvas, bb, dir, 12, 6, d, 12, 9, d, bookshelf, bookshelf, false)
+            }
+        }
+    }
+
+    let d: i32 = 3
+    while d < 12 {
+        sh_box(mut chunk, canvas, bb, dir, 3, 1, d, 4, 3, d, bookshelf, bookshelf, false)
+        sh_box(mut chunk, canvas, bb, dir, 6, 1, d, 7, 3, d, bookshelf, bookshelf, false)
+        sh_box(mut chunk, canvas, bb, dir, 9, 1, d, 10, 3, d, bookshelf, bookshelf, false)
+        d += 2
+    }
+
+    if is_tall {
+        sh_box(mut chunk, canvas, bb, dir, 1, 5, 1, 3, 5, 13, planks, planks, false)
+        sh_box(mut chunk, canvas, bb, dir, 10, 5, 1, 12, 5, 13, planks, planks, false)
+        sh_box(mut chunk, canvas, bb, dir, 4, 5, 1, 9, 5, 2, planks, planks, false)
+        sh_box(mut chunk, canvas, bb, dir, 4, 5, 12, 9, 5, 13, planks, planks, false)
+        sh_place_local(mut chunk, canvas, bb, dir, planks, 9, 5, 11)
+        sh_place_local(mut chunk, canvas, bb, dir, planks, 8, 5, 11)
+        sh_place_local(mut chunk, canvas, bb, dir, planks, 9, 5, 10)
+
+        let we_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", false, false, true, true)
+        let ns_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", true, true, false, false)
+        let ne_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", true, false, true, false)
+        let se_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", false, true, true, false)
+        let nw_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", true, false, false, true)
+        let sw_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", false, true, false, true)
+        let east_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", false, false, true, false)
+        let west_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", false, false, false, true)
+        let nswe_fence = sh_conn_state(canvas, dir, "minecraft:oak_fence", true, true, true, true)
+
+        sh_box(mut chunk, canvas, bb, dir, 3, 6, 3, 3, 6, 11, ns_fence, ns_fence, false)
+        sh_box(mut chunk, canvas, bb, dir, 10, 6, 3, 10, 6, 9, ns_fence, ns_fence, false)
+        sh_box(mut chunk, canvas, bb, dir, 4, 6, 2, 9, 6, 2, we_fence, we_fence, false)
+        sh_box(mut chunk, canvas, bb, dir, 4, 6, 12, 7, 6, 12, we_fence, we_fence, false)
+        sh_place_local(mut chunk, canvas, bb, dir, ne_fence, 3, 6, 2)
+        sh_place_local(mut chunk, canvas, bb, dir, se_fence, 3, 6, 12)
+        sh_place_local(mut chunk, canvas, bb, dir, nw_fence, 10, 6, 2)
+        for i in 0i32..=2i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, sw_fence, 8 + i, 6, 12 - i)
+            if i != 2 {
+                sh_place_local(mut chunk, canvas, bb, dir, ne_fence, 8 + i, 6, 11 - i)
+            }
+        }
+        let ladder = sh_facing_state(canvas, dir, "minecraft:ladder", "south")
+        for y in 1i32..=7i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, ladder, 10, y, 13)
+        }
+        sh_place_local(mut chunk, canvas, bb, dir, east_fence, 6, 9, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, west_fence, 7, 9, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, east_fence, 6, 8, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, west_fence, 7, 8, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, nswe_fence, 6, 7, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, nswe_fence, 7, 7, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, east_fence, 5, 7, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, west_fence, 8, 7, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, ne_fence, 6, 7, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, se_fence, 6, 7, 8)
+        sh_place_local(mut chunk, canvas, bb, dir, nw_fence, 7, 7, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, sw_fence, 7, 7, 8)
+        let torch = canvas.resolver.resolve("minecraft:torch")
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 5, 8, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 8, 8, 7)
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 6, 8, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 6, 8, 8)
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 7, 8, 6)
+        sh_place_local(mut chunk, canvas, bb, dir, torch, 7, 8, 8)
+    }
+
+    sh_create_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, SH_LOOT_LIBRARY, 3, 3, 5)
+    if is_tall {
+        sh_place_local(mut chunk, canvas, bb, dir, stones.cave_air, 12, 9, 1)
+        sh_create_chest(mut chunk, canvas, bb, dir, mut rng, mut markers, SH_LOOT_LIBRARY, 12, 8, 1)
+    }
+}
+
+/// Shared production helper placing the 12 inward-facing `end_portal_frame`
+/// blocks and the 3x3 `minecraft:end_portal` center when all 12 eyes are set.
+priv fn sh_place_portal_room_frames(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    eyes: [bool],
+) {
+    if eyes.len() != 12u64 {
+        return
+    }
+    let all_eyes = true
+    for i in 0u64..12u64 {
+        if !eyes[i] {
+            all_eyes = false
+            break
+        }
+    }
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "north", eyes[0u64]), 4, 3, 8)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "north", eyes[1u64]), 5, 3, 8)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "north", eyes[2u64]), 6, 3, 8)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "south", eyes[3u64]), 4, 3, 12)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "south", eyes[4u64]), 5, 3, 12)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "south", eyes[5u64]), 6, 3, 12)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "east", eyes[6u64]), 3, 3, 9)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "east", eyes[7u64]), 3, 3, 10)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "east", eyes[8u64]), 3, 3, 11)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "west", eyes[9u64]), 7, 3, 9)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "west", eyes[10u64]), 7, 3, 10)
+    sh_place_local(mut chunk, canvas, bb, dir, sh_frame_state(canvas, dir, "west", eyes[11u64]), 7, 3, 11)
+    if all_eyes {
+        let portal = canvas.resolver.resolve("minecraft:end_portal")
+        for pz in 9i32..=11i32 {
+            for px in 4i32..=6i32 {
+                sh_place_local(mut chunk, canvas, bb, dir, portal, px, 3, pz)
+            }
+        }
+    }
+}
+
+priv fn sh_place_portal_room(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stones = sh_stone_states(canvas)
+    let lava = canvas.blocks.lava
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 0, 0, 0, 10, 7, 15, false)
+    sh_place_small_door(mut chunk, canvas, bb, dir, SH_DOOR_GRATES, 4, 1, 0)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 1, 6, 1, 1, 6, 14, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 9, 6, 1, 9, 6, 14, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 2, 6, 1, 8, 6, 2, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 2, 6, 14, 8, 6, 14, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 1, 1, 1, 2, 1, 4, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 8, 1, 1, 9, 1, 4, false)
+    for lz in 1i32..=3i32 {
+        sh_place_fluid_local(mut chunk, canvas, bb, dir, lava, 1, 1, lz)
+        sh_place_fluid_local(mut chunk, canvas, bb, dir, lava, 9, 1, lz)
+    }
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 3, 1, 8, 7, 1, 12, false)
+    for lx in 4i32..=6i32 {
+        for lz in 9i32..=11i32 {
+            sh_place_fluid_local(mut chunk, canvas, bb, dir, lava, lx, 1, lz)
+        }
+    }
+    let ns_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", true, true, false, false)
+    let we_bars = sh_conn_state(canvas, dir, "minecraft:iron_bars", false, false, true, true)
+    let z: i32 = 3
+    while z < 14 {
+        sh_box(mut chunk, canvas, bb, dir, 0, 3, z, 0, 4, z, ns_bars, ns_bars, false)
+        sh_box(mut chunk, canvas, bb, dir, 10, 3, z, 10, 4, z, ns_bars, ns_bars, false)
+        z += 2
+    }
+    let x: i32 = 2
+    while x < 9 {
+        sh_box(mut chunk, canvas, bb, dir, x, 3, 15, x, 4, 15, we_bars, we_bars, false)
+        x += 2
+    }
+    let stairs = sh_facing_state(canvas, dir, "minecraft:stone_brick_stairs", "north")
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 1, 5, 6, 1, 7, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 2, 6, 6, 2, 7, false)
+    sh_smooth_box(mut chunk, canvas, bb, dir, mut rng, stones, 4, 3, 7, 6, 3, 7, false)
+    for sx in 4i32..=6i32 {
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, sx, 1, 4)
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, sx, 2, 5)
+        sh_place_local(mut chunk, canvas, bb, dir, stairs, sx, 3, 6)
+    }
+    let eyes: Vec<bool> = Vec.with_capacity(12u64)
+    for _ in 0u64..12u64 {
+        eyes.push(rng.next_float() > 0.9f32)
+    }
+    sh_place_portal_room_frames(mut chunk, canvas, bb, dir, eyes.view_of())
+    let (sp_x, sp_y, sp_z) = ms_world_pos(bb, dir, true, 5, 3, 6)
+    if ms_in_chunk_writable(chunk, canvas, sp_x, sp_y, sp_z) {
+        st_place_spawner(mut chunk, canvas, sp_x, sp_y, sp_z, "minecraft:silverfish")
+    }
+}
+
+priv fn sh_place_filler_corridor(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    dir: Direction,
+    flags: u64,
+) {
+    let steps = (flags & 0xFFu64).to_i32()
+    let sb = canvas.blocks.stone_bricks
+    let air = canvas.resolver.cave_air
+    let i: i32 = 0
+    while i < steps {
+        for x in 0i32..=4i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, sb, x, 0, i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, x, 4, i)
+        }
+        for y in 1i32..=3i32 {
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 0, y, i)
+            sh_place_local(mut chunk, canvas, bb, dir, air, 1, y, i)
+            sh_place_local(mut chunk, canvas, bb, dir, air, 2, y, i)
+            sh_place_local(mut chunk, canvas, bb, dir, air, 3, y, i)
+            sh_place_local(mut chunk, canvas, bb, dir, sb, 4, y, i)
+        }
+        i += 1
+    }
+}
+
+/// Strictly chunk-clipped placement dispatcher for a single tagged Stronghold piece.
+pub fn sh_place_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    mut rng: xb_rng.WorldgenRandom,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    if !sh_is_tagged_piece(piece) || !st_intersects_chunk_writable(chunk, canvas, piece.bbox) {
+        return
+    }
+    let bb = piece.bbox
+    let dir = sh_dir_from_rot(piece.rotation)
+    let subtype = sh_decode_subtype(piece.seed_salt)
+    let entry_door = sh_decode_entry_door(piece.seed_salt)
+    let flags = sh_decode_flags(piece.seed_salt)
+    if subtype == SH_SUBTYPE_START_PIECE || subtype == SH_SUBTYPE_STAIRS_DOWN {
+        sh_place_stairs_down_body(mut chunk, canvas, bb, dir, entry_door, mut rng)
+    } else if subtype == SH_SUBTYPE_STRAIGHT {
+        sh_place_straight(mut chunk, canvas, bb, dir, entry_door, flags, mut rng)
+    } else if subtype == SH_SUBTYPE_PRISON_HALL {
+        sh_place_prison_hall(mut chunk, canvas, bb, dir, entry_door, mut rng)
+    } else if subtype == SH_SUBTYPE_LEFT_TURN {
+        sh_place_left_turn(mut chunk, canvas, bb, dir, entry_door, mut rng)
+    } else if subtype == SH_SUBTYPE_RIGHT_TURN {
+        sh_place_right_turn(mut chunk, canvas, bb, dir, entry_door, mut rng)
+    } else if subtype == SH_SUBTYPE_ROOM_CROSSING {
+        sh_place_room_crossing(mut chunk, canvas, bb, dir, entry_door, flags, mut rng, mut markers)
+    } else if subtype == SH_SUBTYPE_STRAIGHT_STAIRS_DOWN {
+        sh_place_straight_stairs_down(mut chunk, canvas, bb, dir, entry_door, mut rng)
+    } else if subtype == SH_SUBTYPE_FIVE_CROSSING {
+        sh_place_five_crossing(mut chunk, canvas, bb, dir, entry_door, flags, mut rng)
+    } else if subtype == SH_SUBTYPE_CHEST_CORRIDOR {
+        sh_place_chest_corridor(mut chunk, canvas, bb, dir, entry_door, mut rng, mut markers)
+    } else if subtype == SH_SUBTYPE_LIBRARY {
+        sh_place_library(mut chunk, canvas, bb, dir, entry_door, flags, mut rng, mut markers)
+    } else if subtype == SH_SUBTYPE_PORTAL_ROOM {
+        sh_place_portal_room(mut chunk, canvas, bb, dir, mut rng)
+    } else if subtype == SH_SUBTYPE_FILLER_CORRIDOR {
+        sh_place_filler_corridor(mut chunk, canvas, bb, dir, flags)
+    }
+    lr_reconcile_section_counts_for_piece(mut chunk, canvas.resolver, piece)
+}

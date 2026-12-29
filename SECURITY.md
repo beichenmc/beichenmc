@@ -4,7 +4,7 @@
 
 | Version / Branch | Status |
 |---|---|
-| `1.x` (`main`, Pure Blood `0.0.23`) | Actively maintained (alpha) |
+| `1.x` (`main`, Pure Blood `0.0.26`) | Actively maintained (alpha) |
 | `rust-v0.5` | Archived / reference only — no active security fixes |
 
 ---
@@ -28,8 +28,8 @@ We will acknowledge reports as promptly as possible and coordinate disclosure on
 
 ## Security Scope & Known Boundaries
 
-### 1. Pre-Alpha Toolchain Notice (Blood `0.0.23`)
-BeichenMC is built on **Blood `0.0.23`**, a pre-alpha compiler and runtime. While compiler bugs and memory-safety issues in the generated runtime are in scope for hardening and coordination with upstream Blood, operators should run BeichenMC behind a firewall and reverse proxy rather than exposing backend ports directly to the public Internet.
+### 1. Pre-Alpha Toolchain Notice (Blood `0.0.26`)
+BeichenMC is built on **Blood `0.0.26`**, a pre-alpha compiler and runtime. While compiler bugs and memory-safety issues in the generated runtime are in scope for hardening and coordination with upstream Blood, operators should run BeichenMC behind a firewall and reverse proxy rather than exposing backend ports directly to the public Internet.
 
 ### 2. Proxy Cryptography Boundary (OpenSSL 3)
 `beichenmc-proxy` delegates TLS, Mojang session authentication, Java stream encryption, and Bedrock DTLS 1.2 to system **OpenSSL 3** (`libssl` / `libcrypto`) via a thin C shim (`xb_ossl`). Keep the host's OpenSSL 3 libraries patched with your OS security updates.

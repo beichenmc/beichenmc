@@ -487,10 +487,26 @@ priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
     srv.chunk_batch_pacing.insert(cid, next)
 }
 
-priv fn chunk_batch_reset_window(mut srv: ServerState, cid: u64) {
+priv fn chunk_batch_reset_window(mut srv: ServerState, cid: u64, opening_quota: f32) {
     if srv.chunk_batch_pacing.remove(cid) is .Some(existing) {
         let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
-        srv.chunk_batch_pacing.insert(cid, reset_chunk_batch_pacing_window(existing, cur_dim, true, srv.tick))
+        let p = reset_chunk_batch_pacing_window(existing, cur_dim, true, srv.tick)
+        p.batch_quota = opening_quota
+        srv.chunk_batch_pacing.insert(cid, p)
+    }
+}
+
+/// Clears `has_accrued` when `unacked_batches == 0` so a cold async transfer
+/// that deferred its initial batch can emit batch 1 as soon as chunks commit
+/// without widening the unacked protocol window.
+priv fn chunk_batch_clear_accrued_if_zero(mut srv: ServerState, cid: u64) {
+    if srv.chunk_batch_pacing.remove(cid) is .Some(existing) {
+        let p = existing
+        if p.unacked_batches == 0u32 {
+            p.has_accrued = false
+            p.last_accrued_tick = 0u64
+        }
+        srv.chunk_batch_pacing.insert(cid, p)
     }
 }
 
@@ -765,8 +781,7 @@ priv fn flush_chunk_list_sync(
     }
 
     let ok = save_res.is_ok()
-    for i in 0..entries.len() {
-        let entry = entries[i]
+    for entry in move entries {
         let pos = entry.chunk.pos
         let col = move entry.chunk
         col.dirty = !ok
@@ -994,7 +1009,6 @@ priv fn apply_view_changes(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
             let x = s.x
             let z = s.z
             let dim = stage10_player_dim(srv.stage10, changed[i])
-            chunk_batch_reset_window(mut srv, changed[i])
             s10_send_dim_chunks(mut srv, xb_net.ConnId { raw: changed[i] }, dim, x, z)
             tr_mark_scan_now(mut srv, changed[i])
         }
@@ -1371,7 +1385,9 @@ pub fn step_tick(
         let has_anvil = srv.anvil.is_some()
         for i in 0..ready_to_unload.len() {
             let upos = ready_to_unload[i]
-            if s10_dim_chunk_ticketed(srv, .Overworld, upos.pack_long()) {
+            if s10_dim_chunk_ticketed(srv, .Overworld, upos.pack_long())
+                || tpw_is_chunk_pinned(srv.transfer_prewarm, 0u8, upos.pack_long(), srv.tick, srv.dim_async.incarnation_of(0u8))
+            {
                 continue
             }
             if srv.tickets.complete_unload(upos) {
@@ -1766,6 +1782,20 @@ priv fn plugin_check_pending_consumables(
 
 // Begin at the configuration boundary so these tests exercise the real
 // join batch and tick clock without depending on the separate DST test batch.
+// Position acknowledgements are independent of chunk-batch credit.
+priv fn chunk_pacing_confirm_position(
+    srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) {
+    let .Some(s) = srv.sessions.get_view(id.raw) else { assert false; return }
+    let .Some(tid) = srv.pending_teleports.lookup(id.raw) else { assert false; return }
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_ACCEPT_TELEPORTATION)
+    xb_proto.AcceptTeleportation { id: tid, x: s.x, y: s.y, z: s.z, y_rot: s.yaw, x_rot: s.pitch }.encode(mut w)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+}
+
 priv fn chunk_pacing_join(
     mut srv: ServerState,
     hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
@@ -1783,6 +1813,8 @@ priv fn chunk_pacing_join(
     w.write_varint(xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
     xb_net.client_send_raw_frame(hub, id, w.view_of())
     step_tick(mut srv, .Some(0u64))
+    chunk_pacing_confirm_position(srv, hub, id)
+    drain_net_events(mut srv, .Some(0u64))
     id
 }
 
@@ -1858,6 +1890,8 @@ test "Paper chunk controls defer dirty writes and reject moves into missing terr
         process_io_once(mut srv, .Some(0u64))
         assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, id).view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
         assert !srv.world.contains_chunk(missing)
+        chunk_pacing_confirm_position(srv, hub, id)
+        drain_net_events(mut srv, .Some(0u64))
         if srv.sessions.get_view(id.raw) is .Some(sess) {
             assert sess.x != -32.5
         } else {
@@ -2243,7 +2277,7 @@ test "chunk batch resets across view change dimension switch and restart" {
         assert chunk_send_budget(srv, alice.raw) == 0u64
 
         // View-distance reset clears in-flight count and stall ticks while keeping 10-batch window.
-        chunk_batch_reset_window(mut srv, alice.raw)
+        chunk_batch_reset_window(mut srv, alice.raw, 0.0f32)
         if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
             assert p.unacked_batches == 0u32
             assert p.unacked_stall_ticks == 0u32

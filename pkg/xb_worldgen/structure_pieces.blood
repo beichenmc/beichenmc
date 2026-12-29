@@ -871,10 +871,15 @@ pub fn seed_structure_chests(
     markers: [StructureChestMarker], first: u64, mut rolls: StructureRolls,
 ) {
     for i in first..markers.len() {
-        if rolls.next(pack, structure_id, chunk.pos) is .Some(seed) {
-            if chunk.generated_entity_index(markers[i].pos) is .Some(idx) {
+        if chunk.generated_entity_index(markers[i].pos) is .Some(idx) {
+            if chunk.generated_entities[idx].tag.contains("LootTableSeed") {
+                continue
+            }
+            if rolls.next(pack, structure_id, chunk.pos) is .Some(seed) {
                 chunk.generated_entities[idx].tag.put_long("LootTableSeed", seed)
             }
+        } else {
+            let _ = rolls.next(pack, structure_id, chunk.pos)
         }
     }
 }
@@ -896,7 +901,7 @@ priv fn st_restore_template_entity(
             tag.put_int("x", pos.x)
             tag.put_int("y", pos.y)
             tag.put_int("z", pos.z)
-            if container {
+            if container && !(tag.get_str("LootTable") ?? "").is_empty() {
                 if rolls.next(pack, structure_id, chunk.pos) is .Some(seed) {
                     tag.put_long("LootTableSeed", seed)
                 }
@@ -1407,6 +1412,7 @@ priv fn place_single_template_in_chunk(
     let is_ocean_ruin_warm = s_short == "ocean_ruin_warm"
     let is_shipwreck = s_short == "shipwreck" || s_short == "shipwreck_beached"
     let is_shipwreck_beached = s_short == "shipwreck_beached"
+    let is_end_city = s_short == "end_city"
 
     let procs: Vec<StructureProcessorDef> = []
     if piece.is_legacy || is_ocean_ruin {
@@ -1548,11 +1554,13 @@ priv fn place_single_template_in_chunk(
         piece.mirror, piece.rotation, pivot_x, pivot_z,
     )
     let is_igloo = s_short == "igloo"
+    let is_mansion = s_short == "mansion"
     let is_large_ruin = piece.variant == 1
 
     // Collect DATA structure_block chest markers before BlockIgnore removes them.
     let data_marker_loot: Map<i64, str> = Map.new()
     let igloo_clear_pos: Vec<(i32, i32, i32)> = []
+    let mansion_markers: Vec<(str, i32, i32, i32)> = []
     let ocean_drowned_pos: Vec<(i32, i32, i32)> = []
     let ocean_chests: Vec<xb_math.BlockPos> = []
     for bi in 0..tpl.blocks.len() {
@@ -1577,7 +1585,9 @@ priv fn place_single_template_in_chunk(
                         if is_ocean_ruin && meta == "drowned" {
                             ocean_drowned_pos.push((wx, wy, wz))
                         }
-                        if st_data_marker_loot_table(structure_id, meta, is_large_ruin) is .Some(lt) {
+                        if is_mansion {
+                            mansion_markers.push((meta.clone(), wx, wy, wz))
+                        } else if !is_end_city && st_data_marker_loot_table(structure_id, meta, is_large_ruin) is .Some(lt) {
                             let ty = if is_ocean_ruin { wy } else { wy - 1 }
                             if wx >= canvas.chunk_min_x && wx <= canvas.chunk_max_x
                                 && wz >= canvas.chunk_min_z && wz <= canvas.chunk_max_z
@@ -1913,6 +1923,22 @@ priv fn place_single_template_in_chunk(
             }
         }
     }
+    if is_mansion && !mansion_markers.is_empty() {
+        if st_structure_stream(rolls, pack, structure_id, chunk.pos) is .Some((wm_idx, wm_rng_init)) {
+            let wm_rng = wm_rng_init
+            for mi in 0u64..mansion_markers.len() {
+                let (m_meta, mx, my, mz) = mansion_markers[mi]
+                wm_handle_template_data_marker_in_chunk(mut chunk, canvas, piece.rotation, m_meta, mx, my, mz, mut wm_rng, mut markers)
+            }
+            rolls.streams.insert(wm_idx, wm_rng)
+        } else {
+            let wm_rng = st_decoration_stream(rolls.seed, chunk.pos, 0, 4)
+            for mi in 0u64..mansion_markers.len() {
+                let (m_meta, mx, my, mz) = mansion_markers[mi]
+                wm_handle_template_data_marker_in_chunk(mut chunk, canvas, piece.rotation, m_meta, mx, my, mz, mut wm_rng, mut markers)
+            }
+        }
+    }
     if !ocean_chests.is_empty() {
         or_place_chests(mut chunk, canvas, pack, structure_id, ocean_chests.view_of(), data_marker_loot, mut markers, mut rolls)
     }
@@ -1933,6 +1959,20 @@ priv fn place_single_template_in_chunk(
         }
         let fill_st = if wy > OVERWORLD_SEA_LEVEL { canvas.blocks.air } else { canvas.blocks.water }
         st_put_world_clipped(mut chunk, canvas, wx, wy, wz, fill_st)
+    }
+
+    if is_end_city {
+        ec_handle_data_markers_in_chunk(
+            mut chunk,
+            canvas,
+            pack,
+            structure_id,
+            piece,
+            tpl,
+            palette_idx,
+            mut rolls,
+            mut markers,
+        )
     }
 
     // Ruined portal post-placement: spread netherrack/magma (including underwater), drip columns, vines/leaves.
@@ -2040,98 +2080,11 @@ priv fn st_move_inside_heights(
 }
 
 pub fn build_stronghold_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
-    let rng = st_piece_rng(seed, 0, cx, cz)
-    let bx = (cx << 4) + 2
-    let bz = (cz << 4) + 2
-    let sy = 0
-    let pieces: Vec<StructurePiece> = []
-    let rot = Rotation.random(mut rng)
-
-    // Starting staircase room
-    let start_bb = BoundingBox.new(bx, sy, bz, bx + 4, sy + 10, bz + 4)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdRoom, start_bb, rot, 0))
-
-    // Main corridor ring (variant=1 marks ChestCorridor only)
-    let c1 = BoundingBox.new(bx + 5, sy, bz, bx + 15, sy + 4, bz + 4)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c1, rot, 0))
-    let c2 = BoundingBox.new(bx - 10, sy, bz, bx - 1, sy + 4, bz + 4)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c2, rot, 1))
-    let c3 = BoundingBox.new(bx, sy, bz + 5, bx + 4, sy + 4, bz + 15)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c3, rot, 2))
-
-    // Library
-    let lib_bb = BoundingBox.new(bx - 24, sy, bz - 6, bx - 11, sy + 14, bz + 8)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdLibrary, lib_bb, rot, 0))
-
-    // Portal room with end portal frames + lava pool + silverfish spawner (no chest in Vanilla)
-    let pr_bb = BoundingBox.new(bx + 16, sy - 1, bz - 3, bx + 26, sy + 7, bz + 12)
-    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdPortalRoom, pr_bb, rot, 0))
-
-    st_move_below_sea_level(mut pieces, OVERWORLD_SEA_LEVEL, -64, mut rng, 10)
-    let total = StructureStart264.compute_bbox(pieces)
-    StructureStart264 {
-        structure_id: "minecraft:stronghold",
-        set_id,
-        structure_type: StructureType.Stronghold,
-        origin_cx: cx,
-        origin_cz: cz,
-        bbox: total,
-        pieces,
-        terrain_adaptation: TerrainAdaptation.Bury,
-        liquid_settings: LiquidSettings.ApplyWaterlogging,
-    }
+    sh_build_stronghold_start(seed, cx, cz, move set_id)
 }
 
 pub fn build_nether_fortress_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
-    let rng = st_piece_rng(seed, 0, cx, cz)
-    let bx = (cx << 4) + 2
-    let bz = (cz << 4) + 2
-    let sy = 64
-    let pieces: Vec<StructurePiece> = []
-    let rot = Rotation.random(mut rng)
-
-    // Central crossing bridge (no chest in Vanilla)
-    pieces.push(StructurePiece.new_procedural(
-        StructurePieceKind.FortressBridge,
-        BoundingBox.new(bx, sy - 14, bz, bx + 18, sy + 6, bz + 18),
-        rot,
-        0,
-    ))
-    // Blaze spawner balcony
-    pieces.push(StructurePiece.new_procedural(
-        StructurePieceKind.FortressBlazeBalcony,
-        BoundingBox.new(bx + 19, sy - 2, bz + 4, bx + 27, sy + 6, bz + 12),
-        rot,
-        0,
-    ))
-    // Corridor wing (variant=1 carries loot chest)
-    pieces.push(StructurePiece.new_procedural(
-        StructurePieceKind.FortressCorridor,
-        BoundingBox.new(bx - 16, sy, bz + 6, bx - 1, sy + 6, bz + 11),
-        rot,
-        1,
-    ))
-    // Nether wart stairwell room
-    pieces.push(StructurePiece.new_procedural(
-        StructurePieceKind.FortressWartStairs,
-        BoundingBox.new(bx + 4, sy, bz + 19, bx + 14, sy + 10, bz + 29),
-        rot,
-        0,
-    ))
-
-    st_move_inside_heights(mut pieces, mut rng, 48, 70)
-    let total = StructureStart264.compute_bbox(pieces)
-    StructureStart264 {
-        structure_id: "minecraft:fortress",
-        set_id,
-        structure_type: StructureType.Fortress,
-        origin_cx: cx,
-        origin_cz: cz,
-        bbox: total,
-        pieces,
-        terrain_adaptation: TerrainAdaptation.None,
-        liquid_settings: LiquidSettings.ApplyWaterlogging,
-    }
+    nf_build_fortress_start(seed, cx, cz, move set_id)
 }
 
 const MS_MAX_DEPTH: i32 = 8
@@ -2597,65 +2550,9 @@ pub fn build_mineshaft_start(seed: i64, cx: i32, cz: i32, move set_id: str, is_m
 }
 
 pub fn build_ocean_monument_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
-    let rng = st_piece_rng(seed, 0, cx, cz)
-    let bx = (cx << 4) - 21
-    let bz = (cz << 4) - 21
-    let bb = BoundingBox.new(bx, 39, bz, bx + 57, 61, bz + 57)
-    let pieces: Vec<StructurePiece> = [
-        StructurePiece.new_procedural(StructurePieceKind.OceanMonument, bb, Rotation.random(mut rng), 0),
-    ]
-    StructureStart264 {
-        structure_id: "minecraft:monument",
-        set_id,
-        structure_type: StructureType.OceanMonument,
-        origin_cx: cx,
-        origin_cz: cz,
-        bbox: bb,
-        pieces,
-        terrain_adaptation: TerrainAdaptation.None,
-        liquid_settings: LiquidSettings.ApplyWaterlogging,
-    }
+    om_build_start(seed, cx, cz, move set_id)
 }
 
 pub fn build_woodland_mansion_start(seed: i64, cx: i32, cz: i32, move set_id: str, ground_y: i32) -> StructureStart264 {
-    let rng = st_piece_rng(seed, 0, cx, cz)
-    let bx = cx << 4
-    let bz = cz << 4
-    let pieces: Vec<StructurePiece> = []
-    let rot = Rotation.random(mut rng)
-    // 3-floor multi-room mansion grid (4x4 room blocks of 8x8 each)
-    for floor in 0i32..3i32 {
-        let fy = ground_y + floor * 7
-        let cols: i32 = if floor == 2 { 2 } else { 4 }
-        for rz in 0i32..cols {
-            for rx in 0i32..cols {
-                let rbb = BoundingBox.new(
-                    bx + rx * 8,
-                    fy,
-                    bz + rz * 8,
-                    bx + rx * 8 + 8,
-                    fy + 7,
-                    bz + rz * 8 + 8,
-                )
-                pieces.push(StructurePiece.new_procedural(
-                    StructurePieceKind.MansionRoom,
-                    rbb,
-                    rot,
-                    floor * 16 + rz * 4 + rx,
-                ))
-            }
-        }
-    }
-    let total = StructureStart264.compute_bbox(pieces)
-    StructureStart264 {
-        structure_id: "minecraft:mansion",
-        set_id,
-        structure_type: StructureType.WoodlandMansion,
-        origin_cx: cx,
-        origin_cz: cz,
-        bbox: total,
-        pieces,
-        terrain_adaptation: TerrainAdaptation.None,
-        liquid_settings: LiquidSettings.ApplyWaterlogging,
-    }
+    wm_build_procedural_start(seed, cx, cz, move set_id, ground_y)
 }

@@ -6,20 +6,20 @@ We don't take pull requests from outside right now. The project moves fast, and 
 
 Please describe Minecraft's behavior from playing or testing it. Don't paste decompiled Minecraft code or attach Mojang files.
 
-It's [MIT](LICENSE), so forks are welcome. The rest of this guide is for collaborators and for anyone building their own fork. Everything in this repository is pure Blood (`0.0.23`).
+It's [MIT](LICENSE), so forks are welcome. The rest of this guide is for collaborators and for anyone building their own fork. Everything in this repository is pure Blood (`0.0.26`).
 
 ---
 
 ## 1. Environment Setup
 
-Install the pinned Blood `0.0.23` toolchain (pre-alpha):
+Install the pinned Blood `0.0.26` toolchain (pre-alpha):
 
 Linux prerequisites: glibc 2.27+, Clang 16+, and a Haswell/Zen or newer CPU (set `BLOOD_CPU=generic` for older/mixed CPUs).
 
 ```bash
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/blood-install.sh
-echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  /tmp/blood-install.sh" | sha256sum -c -
-sh /tmp/blood-install.sh --version 0.0.23
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh -o /tmp/blood-install.sh
+echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.26
 rm -f /tmp/blood-install.sh
 blood --version
 ```

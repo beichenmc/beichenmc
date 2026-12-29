@@ -505,10 +505,10 @@ test "streamer closest-first join, multi-border walk, pacing, viewer routing, an
     }
 
     // Default pacing is 16.0; ignore NaN/Inf/<=0 and clamp to [1.0, 64.0].
-    st.on_chunk_batch_received(1u64, 0.0)
-    st.on_chunk_batch_received(1u64, -5.0)
-    st.on_chunk_batch_received(1u64, 0.0 / 0.0)
-    st.on_chunk_batch_received(1u64, 1.0 / 0.0)
+    st.on_chunk_batch_received(1u64, 0.0f32)
+    st.on_chunk_batch_received(1u64, -5.0f32)
+    st.on_chunk_batch_received(1u64, std.f32.NAN)
+    st.on_chunk_batch_received(1u64, std.f32.INFINITY)
     st.pop_send_batch(1u64, 64u64, mut sent)
     assert sent.len() == 16
     assert sent[0] == xb_math.ChunkPos.new(0, 0)
@@ -701,7 +701,7 @@ test "vm fuzz multi-player walks, block mutations, flushes, and disconnects keep
         } else {
             // Adjust ChunkBatchReceived budget.
             if online[p] {
-                let desired = (random.pick(20).to_f32()) + 1.0
+                let desired = (random.pick(20).to_f32()) + 1.0f32
                 st.on_chunk_batch_received(p, desired)
             }
         }
@@ -877,4 +877,285 @@ test "ChunkStreamer VD=6 delivers full 169-chunk ring past 121 and across tp/bor
     assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(107, -56))
     assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(107, -44))
     assert !st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(94, -50))
+}
+
+priv fn insert_test_chunk(mut world: xb_world_core.WorldMap, pos: xb_math.ChunkPos) {
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 0u32)
+    world.insert_chunk(move col)
+}
+
+priv fn assert_pending_closest_first(
+    st: ChunkStreamer,
+    player_id: u64,
+    center: xb_math.ChunkPos,
+) {
+    let plen = st.pending_send_len(player_id)
+    let cx = center.x.to_i64()
+    let cz = center.z.to_i64()
+    let prev: Option<xb_math.ChunkPos> = .None
+    for i in 0..plen {
+        let .Some(pos) = st.pending_send_at(player_id, i) else {
+            assert false
+            return
+        }
+        if prev is .Some(pp) {
+            let ord = cmp_chunk_dist(cx, cz, pp, pos)
+            assert !(ord is .Greater)
+        }
+        prev = .Some(pos)
+    }
+}
+
+priv fn assert_loaded_pending_invariant(
+    st: ChunkStreamer,
+    player_id: u64,
+    expected_total: u64,
+) {
+    let .Some(pv) = st.get_player_view(player_id) else {
+        assert false
+        return
+    }
+    let pend_set: Set<i64> = Set.new()
+    for i in 0..pv.pending_send.len() {
+        let key = pv.pending_send[i].pack_long()
+        assert !pv.loaded.contains(key)
+        assert pend_set.insert(key)
+    }
+    assert pv.loaded.len() + pv.pending_send.len() == expected_total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_pop_ready_send_batch(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    world: xb_world_core.WorldMap,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_to_send: Vec<xb_math.ChunkPos>,
+) {
+    st.pop_ready_send_batch(player_id, world, max_chunks, max_scan, mut out_to_send)
+}
+
+test "streamer has_chunk_tracked has_chunk_pending and collect_trackers_of_chunk across lifecycle" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    let sent: Vec<xb_math.ChunkPos> = Vec.new()
+    let trackers: Vec<u64> = Vec.new()
+
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 1u8, mut entered)
+    assert st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(0, 0))
+    assert st.has_chunk_pending(1u64, xb_math.ChunkPos.new(0, 0))
+    assert st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(-1, 1))
+    assert st.has_chunk_pending(1u64, xb_math.ChunkPos.new(-1, 1))
+    assert !st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(2, 0))
+    assert !st.has_chunk_pending(1u64, xb_math.ChunkPos.new(2, 0))
+
+    // Pop (0, 0) into loaded: still tracked, no longer pending.
+    st.pop_send_batch(1u64, 1u64, mut sent)
+    assert sent.len() == 1 && sent[0] == xb_math.ChunkPos.new(0, 0)
+    assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(0, 0))
+    assert st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(0, 0))
+    assert !st.has_chunk_pending(1u64, xb_math.ChunkPos.new(0, 0))
+    assert st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(1, 0))
+    assert st.has_chunk_pending(1u64, xb_math.ChunkPos.new(1, 0))
+
+    // Add player 2 overlapping (0, 0) and tracking (2, 0) as pending only.
+    entered.clear()
+    st.add_player(2u64, xb_math.ChunkPos.new(1, 0), 1u8, mut entered)
+
+    trackers.clear()
+    st.collect_trackers_of_chunk(xb_math.ChunkPos.new(0, 0), mut trackers)
+    assert trackers.len() == 2 && trackers.contains(1u64) && trackers.contains(2u64)
+
+    trackers.clear()
+    st.collect_trackers_of_chunk(xb_math.ChunkPos.new(2, 0), mut trackers)
+    assert trackers.len() == 1 && trackers[0] == 2u64
+
+    // Walk player 1 far away: player 2 still tracks (0, 0) as pending.
+    entered.clear()
+    left.clear()
+    assert st.update_player_center(1u64, xb_math.ChunkPos.new(5, 0), mut entered, mut left)
+    assert !st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(0, 0))
+    assert !st.has_chunk_pending(1u64, xb_math.ChunkPos.new(0, 0))
+    assert st.has_chunk_tracked(1u64, xb_math.ChunkPos.new(5, 0))
+    assert st.has_chunk_pending(1u64, xb_math.ChunkPos.new(5, 0))
+
+    trackers.clear()
+    st.collect_trackers_of_chunk(xb_math.ChunkPos.new(0, 0), mut trackers)
+    assert trackers.len() == 1 && trackers[0] == 2u64
+
+    // Remove both players: zero trackers remain.
+    left.clear()
+    st.remove_player(1u64, mut left)
+    left.clear()
+    st.remove_player(2u64, mut left)
+    assert !st.has_chunk_tracked(2u64, xb_math.ChunkPos.new(0, 0))
+    assert !st.has_chunk_pending(2u64, xb_math.ChunkPos.new(0, 0))
+    trackers.clear()
+    st.collect_trackers_of_chunk(xb_math.ChunkPos.new(0, 0), mut trackers)
+    assert trackers.is_empty()
+}
+
+test "pop_ready_send_batch covers contiguous prefix, missing-head skip, caps, and >64 scan" {
+    // 1. Contiguous prefix fast path.
+    let st = ChunkStreamer.new()
+    let center = xb_math.ChunkPos.new(0, 0)
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, center, 2u8, mut entered)
+    let world = xb_world_core.WorldMap.new()
+    for i in 0..4u64 {
+        insert_test_chunk(mut world, entered[i])
+    }
+    let out: Vec<xb_math.ChunkPos> = Vec.new()
+    st.pop_ready_send_batch(1u64, world, 16u64, 16u64, mut out)
+    assert out.len() == 4
+    for i in 0..4u64 {
+        assert out[i] == entered[i]
+        assert st.has_chunk_loaded(1u64, entered[i])
+    }
+    assert_pending_closest_first(st, 1u64, center)
+    assert_loaded_pending_invariant(st, 1u64, 25u64)
+
+    // 2. Non-contiguous missing-head skip path with scan cap and chunk cap.
+    let st2 = ChunkStreamer.new()
+    entered.clear()
+    st2.add_player(2u64, center, 2u8, mut entered)
+    let world2 = xb_world_core.WorldMap.new()
+    // Leave indices 0 and 1 missing; mark 2, 5, 7, and 24 (beyond max_scan=10) ready.
+    insert_test_chunk(mut world2, entered[2])
+    insert_test_chunk(mut world2, entered[5])
+    insert_test_chunk(mut world2, entered[7])
+    insert_test_chunk(mut world2, entered[24])
+
+    out.clear()
+    st2.pop_ready_send_batch(2u64, world2, 2u64, 10u64, mut out)
+    assert out.len() == 2
+    assert out[0] == entered[2]
+    assert out[1] == entered[5]
+    assert st2.pending_send_at(2u64, 0u64) == .Some(entered[0])
+    assert st2.pending_send_at(2u64, 1u64) == .Some(entered[1])
+    assert st2.pending_send_at(2u64, 2u64) == .Some(entered[3])
+    assert !st2.has_chunk_loaded(2u64, entered[7])
+    assert !st2.has_chunk_loaded(2u64, entered[24])
+    assert_pending_closest_first(st2, 2u64, center)
+    assert_loaded_pending_invariant(st2, 2u64, 25u64)
+
+    // Second pass picks entered[7] while still skipping missing head and leaving entered[24].
+    out.clear()
+    st2.pop_ready_send_batch(2u64, world2, 8u64, 10u64, mut out)
+    assert out.len() == 1
+    assert out[0] == entered[7]
+    assert !st2.has_chunk_loaded(2u64, entered[24])
+    assert_pending_closest_first(st2, 2u64, center)
+    assert_loaded_pending_invariant(st2, 2u64, 25u64)
+
+    // 3. max_scan > 64 (no 64-bit mask limit).
+    let st3 = ChunkStreamer.new()
+    entered.clear()
+    st3.add_player(3u64, center, 5u8, mut entered)
+    assert entered.len() == 121
+    let world3 = xb_world_core.WorldMap.new()
+    insert_test_chunk(mut world3, entered[70])
+    out.clear()
+    st3.pop_ready_send_batch(3u64, world3, 4u64, 80u64, mut out)
+    assert out.len() == 1
+    assert out[0] == entered[70]
+    assert st3.pending_send_at(3u64, 0u64) == .Some(entered[0])
+    assert_pending_closest_first(st3, 3u64, center)
+    assert_loaded_pending_invariant(st3, 3u64, 121u64)
+}
+
+test "pop_ready_send_batch satisfies @budget(max_heap_allocs: 0) when idle or contiguous" {
+    let st = ChunkStreamer.new()
+    let center = xb_math.ChunkPos.new(2, -3)
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, center, 2u8, mut entered)
+    let empty_world = xb_world_core.WorldMap.new()
+    let out: Vec<xb_math.ChunkPos> = Vec.with_capacity(8)
+
+    for _ in 0..20 {
+        guarded_pop_ready_send_batch(mut st, 1u64, empty_world, 8u64, 16u64, mut out)
+    }
+    assert out.is_empty()
+    assert st.pending_send_len(1u64) == 25
+
+    // Populate world and warm state.loaded so popping 2 more contiguous chunks needs 0 allocs.
+    let warm_world = xb_world_core.WorldMap.new()
+    for i in 0..entered.len() {
+        insert_test_chunk(mut warm_world, entered[i])
+    }
+    st.pop_send_batch(1u64, 16u64, mut out)
+    out.clear()
+    guarded_pop_ready_send_batch(mut st, 1u64, warm_world, 2u64, 8u64, mut out)
+    assert out.len() == 2
+    assert out[0] == entered[16]
+    assert out[1] == entered[17]
+    assert_loaded_pending_invariant(st, 1u64, 25u64)
+}
+
+test "pop_ready_in_radius handles warm partial and cold 3x3 transfer rings" {
+    let center = xb_math.ChunkPos.new(0, 0)
+
+    // 1. Warm 3x3: all 9 inner chunks popped closest-first, outer 16 remain pending.
+    let st_warm = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st_warm.add_player(1u64, center, 2u8, mut entered)
+    let w_warm = xb_world_core.WorldMap.new()
+    for i in 0..9u64 {
+        insert_test_chunk(mut w_warm, entered[i])
+    }
+    let out: Vec<xb_math.ChunkPos> = Vec.new()
+    st_warm.pop_ready_in_radius(1u64, w_warm, center, 1i32, 9u64, 9u64, mut out)
+    assert out.len() == 9
+    for i in 0..9u64 {
+        assert out[i] == entered[i]
+    }
+    assert st_warm.pending_send_len(1u64) == 16
+    assert_pending_closest_first(st_warm, 1u64, center)
+    assert_loaded_pending_invariant(st_warm, 1u64, 25u64)
+
+    // 2. Partial 3x3: only resident radius-1 chunks popped; outer resident chunks ignored.
+    let st_part = ChunkStreamer.new()
+    entered.clear()
+    st_part.add_player(1u64, center, 2u8, mut entered)
+    let w_part = xb_world_core.WorldMap.new()
+    let p_center = xb_math.ChunkPos.new(0, 0)
+    let p_east = xb_math.ChunkPos.new(1, 0)
+    let p_diag = xb_math.ChunkPos.new(-1, 1)
+    let p_outer1 = xb_math.ChunkPos.new(2, 0)
+    let p_outer2 = xb_math.ChunkPos.new(0, 2)
+    insert_test_chunk(mut w_part, p_center)
+    insert_test_chunk(mut w_part, p_east)
+    insert_test_chunk(mut w_part, p_diag)
+    insert_test_chunk(mut w_part, p_outer1)
+    insert_test_chunk(mut w_part, p_outer2)
+    out.clear()
+    st_part.pop_ready_in_radius(1u64, w_part, center, 1i32, 9u64, 25u64, mut out)
+    assert out.len() == 3
+    assert out[0] == p_center
+    assert out[1] == p_east
+    assert out[2] == p_diag
+    assert !st_part.has_chunk_loaded(1u64, p_outer1)
+    assert !st_part.has_chunk_loaded(1u64, p_outer2)
+    assert st_part.has_chunk_pending(1u64, xb_math.ChunkPos.new(-1, 0))
+    assert st_part.has_chunk_pending(1u64, xb_math.ChunkPos.new(0, 1))
+    assert_pending_closest_first(st_part, 1u64, center)
+    assert_loaded_pending_invariant(st_part, 1u64, 25u64)
+
+    // 3. Cold 3x3: 0 popped, pending_send untouched even when outer chunks are resident.
+    let st_cold = ChunkStreamer.new()
+    entered.clear()
+    st_cold.add_player(1u64, center, 2u8, mut entered)
+    let w_cold = xb_world_core.WorldMap.new()
+    insert_test_chunk(mut w_cold, p_outer1)
+    insert_test_chunk(mut w_cold, p_outer2)
+    out.clear()
+    st_cold.pop_ready_in_radius(1u64, w_cold, center, 1i32, 9u64, 25u64, mut out)
+    assert out.is_empty()
+    assert st_cold.pending_send_len(1u64) == 25
+    for i in 0..entered.len() {
+        assert st_cold.pending_send_at(1u64, i) == .Some(entered[i])
+    }
+    assert_loaded_pending_invariant(st_cold, 1u64, 25u64)
 }

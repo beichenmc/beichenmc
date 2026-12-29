@@ -25,7 +25,7 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 65_536u64
 pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576u64
 pub const SECRET_PLACEHOLDER: str = "__SET_ON_DEPLOY__"
 
-pub const DEFAULT_SERVER_TOML: str = "# XBeichen server configuration (server.toml)\n# Precedence: CLI > server.toml > server.properties > config/paper-*.yml > defaults\n\nbind = \"127.0.0.1\"\nport = 25565\nmotd = \"XBeichen (血染北辰) MC 26.4\"\nmax_players = 100\nview_distance = 4\n# simulation_distance = 4\ncompression_threshold = 256\ndifficulty = \"normal\"\ngamemode = \"survival\"\npvp = true\nonline_mode = false\nspawn_protection = 0\n# white_list = false\n\n# Proxy forwarding: \"none\" or { velocity_secret_file = \"forwarding.secret\" }\nforwarding = \"none\"\n# forwarding = { velocity_secret_file = \"forwarding.secret\", trusted_proxies = [\"127.0.0.1\"] }\n\n[rcon]\nenabled = false\nport = 25575\npassword = \"\"\n\n[native_plugins]\nenabled = false\naddons = []\n"
+pub const DEFAULT_SERVER_TOML: str = "# XBeichen server configuration (server.toml)\n# Precedence: CLI > server.toml > server.properties > config/paper-*.yml > defaults\n\nbind = \"127.0.0.1\"\nport = 25565\nmotd = \"XBeichen (血染北辰) MC 26.4\"\nmax_players = 100\nview_distance = 4\n# simulation_distance = 4\ncompression_threshold = 256\ndifficulty = \"normal\"\ngamemode = \"survival\"\npvp = true\nonline_mode = false\nspawn_protection = 0\n# white_list = false\n\n# Proxy forwarding: \"none\" or { velocity_secret_file = \"forwarding.secret\" }\n# Omitting trusted_proxies trusts local loopback only (127.0.0.0/8, ::1, ::ffff:127.0.0.0/104).\nforwarding = \"none\"\n# forwarding = { velocity_secret_file = \"forwarding.secret\", trusted_proxies = [\"127.0.0.1\"] }\n\n[rcon]\nenabled = false\nport = 25575\npassword = \"\"\n\n[native_plugins]\nenabled = false\naddons = []\n\n# Optional per-plugin console command allowlist (default: empty; no privileged grants).\n# Maps exact plugin name -> exact lowercase command heads (no '/', ':', '*', or wildcards).\n# [plugins.console_allow]\n# example_plugin = [\"weather\"]\n"
 
 @derive(Copy, Eq, Show)
 pub enum ForwardingMode {
@@ -84,6 +84,7 @@ pub struct LoadedFileConfig {
     pub rcon_port: Option<u16>
     pub rcon_password: Option<str>
     pub plugin_dir: Option<str>
+    pub plugin_console_allow: Vec<PluginConsoleGrant>
     pub native_plugins_enabled: Option<bool>
     pub native_plugin_dir: Option<str>
     pub native_plugins: Option<Vec<str>>
@@ -145,6 +146,7 @@ priv fn cfg_new_state(move work_dir: str, move config_dir: str, move config_path
             rcon_port: .None,
             rcon_password: .None,
             plugin_dir: .None,
+            plugin_console_allow: [],
             native_plugins_enabled: .None,
             native_plugin_dir: .None,
             native_plugins: .None,
@@ -178,82 +180,27 @@ priv fn cfg_ascii_lower(s: str) -> str {
     }
 }
 
-priv fn cfg_is_hex(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
-priv fn cfg_is_valid_ipv6(s: str) -> bool {
-    if s.is_empty() || s.len() > 45u64 || !s.contains(":") {
+/// Parses a strict bare IPv4 or RFC 4291 IPv6 literal (after trimming surrounding whitespace).
+/// Rejects brackets, ports, CIDR suffixes, zone IDs, leading zeros in IPv4 octets, and non-IP text.
+pub fn is_valid_ip_literal(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() {
         return false
     }
-    if s.starts_with(":") && !s.starts_with("::") {
-        return false
+    let v4_ok: bool = try {
+        let _ = std.sys.Ipv4Addr.parse(t)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
     }
-    if s.ends_with(":") && !s.ends_with("::") {
-        return false
+    if v4_ok {
+        return true
     }
-    let double_count: u64 = 0u64
-    let i: u64 = 0u64
-    let groups: u64 = 0u64
-    let cur_len: u64 = 0u64
-    let n = s.len()
-    let has_ipv4_tail = false
-    while i < n {
-        let b = s.byte(i)
-        if b == ':' {
-            if i + 1u64 < n && s.byte(i + 1u64) == ':' {
-                double_count += 1u64
-                if double_count > 1u64 {
-                    return false
-                }
-                if cur_len > 0u64 {
-                    groups += 1u64
-                    cur_len = 0u64
-                }
-                i += 2u64
-                continue
-            }
-            if cur_len == 0u64 {
-                return false
-            }
-            groups += 1u64
-            cur_len = 0u64
-            i += 1u64
-            continue
-        }
-        if b == '.' {
-            let tail_start = if i >= cur_len { i - cur_len } else { 0u64 }
-            let tail: view str = s[tail_start..n]
-            let v4_ok: bool = try {
-                let _ = std.sys.Ipv4Addr.parse(tail.to_owned())?
-                true
-            } catch {
-                std.Malformed { .. } => false,
-            }
-            if !v4_ok {
-                return false
-            }
-            has_ipv4_tail = true
-            groups += 2u64
-            cur_len = 0u64
-            break
-        }
-        if !cfg_is_hex(b) {
-            return false
-        }
-        cur_len += 1u64
-        if cur_len > 4u64 {
-            return false
-        }
-        i += 1u64
-    }
-    if !has_ipv4_tail && cur_len > 0u64 {
-        groups += 1u64
-    }
-    if double_count == 1u64 {
-        groups < 8u64
-    } else {
-        groups == 8u64
+    try {
+        let _ = std.sys.Ipv6Addr.parse(t)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
     }
 }
 
@@ -278,13 +225,7 @@ priv fn cfg_validate_ip_literal(raw: str, source: str, key: str) -> Result<(), s
     if t.is_empty() {
         return .Err("$source: empty IP address in $key")
     }
-    let v4_ok: bool = try {
-        let _ = std.sys.Ipv4Addr.parse(t)?
-        true
-    } catch {
-        std.Malformed { .. } => false,
-    }
-    if v4_ok || cfg_is_valid_ipv6(t) {
+    if is_valid_ip_literal(t) {
         .Ok(())
     } else {
         .Err("$source: invalid IP address in $key")
@@ -713,7 +654,7 @@ priv fn cfg_apply_toml_forwarding(mut st: MergeState, doc: TomlDoc, node_id: u64
             .Err(_) => return .Err("$SERVER_TOML_FILE: forwarding.trusted_proxies must be an array of IP strings"),
         }
         if addrs.is_empty() {
-            return .Err("$SERVER_TOML_FILE: forwarding.trusted_proxies must not be empty; omit it to accept any source")
+            return .Err("$SERVER_TOML_FILE: forwarding.trusted_proxies must not be empty; omit it to trust local loopback only")
         }
         let clean_addrs: Vec<str> = Vec.with_capacity(addrs.len())
         for i in 0u64..addrs.len() {
@@ -903,6 +844,12 @@ priv fn cfg_apply_toml(mut st: MergeState, text: str) -> Result<(), str> {
     }
     if toml_get_child(doc, root, "rcon") is .Some(nid) {
         cfg_apply_toml_rcon(mut st, doc, nid)?
+    }
+    if toml_get_child(doc, root, "console_allow").is_some() {
+        return .Err("$SERVER_TOML_FILE: console_allow must be configured as [plugins.console_allow]")
+    }
+    if toml_get_child(doc, root, "plugins") is .Some(nid) {
+        cfg_apply_toml_plugins(mut st, doc, nid)?
     }
     if toml_get_child(doc, root, "native_plugins") is .Some(nid) {
         cfg_apply_toml_native_plugins(mut st, doc, nid)?

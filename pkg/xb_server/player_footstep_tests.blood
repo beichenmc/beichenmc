@@ -1,0 +1,353 @@
+/// Player footstep emission: per-player distance cadence, witness-only audience
+/// in the player's dimension, material at the feet, suppression, and resets.
+namespace xb_server
+
+priv fn ps_collect_sounds(frames: [Vec<u8>]) -> Vec<xb_proto.SoundPacket> {
+    let out: Vec<xb_proto.SoundPacket> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.SoundPacket> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SOUND {
+                .Some(xb_proto.SoundPacket.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pkt) {
+            out.push(move pkt)
+        }
+    }
+    out
+}
+
+priv fn ps_place(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    if srv.sessions.remove(conn.raw) is .Some(s) {
+        s.loaded = true
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.on_ground = true
+        s.sneaking = false
+        s.flying = false
+        s.sprinting = false
+        s.fall_distance = 0.0
+        srv.sessions.insert(conn.raw, move s)
+    }
+}
+
+priv fn ps_move(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    on_ground: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if srv.sessions.remove(conn.raw) is .Some(s) {
+        let ok = validate_and_apply_player_move(mut srv, mut s, x, y, z, on_ground)
+        srv.sessions.insert(conn.raw, move s)
+        ok
+    } else {
+        false
+    }
+}
+
+priv fn ps_assert_cues(sounds: [xb_proto.SoundPacket], want_material: str) {
+    assert(sounds.len() > 0u64 && sounds.len() <= 6u64)
+    for i in 0..sounds.len() {
+        assert(sounds[i].source == xb_proto.SOUND_SRC_PLAYERS)
+        assert(sounds[i].sound.name == want_material)
+    }
+}
+
+priv fn ps_last_teleport_id(frames: [Vec<u8>]) -> i32 {
+    let id = 0i32
+    for i in 0..frames.len() {
+        let got: Option<i32> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_PLAYER_POSITION {
+                let pkt = xb_proto.PlayerPosition.decode(mut r)?
+                .Some(pkt.teleport_id)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if got is .Some(v) {
+            id = v
+        }
+    }
+    id
+}
+
+test "player_footsteps_walk_reaches_witness_without_self_echo_or_other_world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let nether = join_offline_player(mut srv, hub, "Nether")
+        srv.stage10.player_dims.insert(nether.raw, .Nether)
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        ps_place(mut srv, bob, 1.5, -60.0, 0.5)
+        ps_place(mut srv, nether, 0.5, -60.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, nether)
+
+        let sand_id = srv.stage6.blocks.ids.sand
+        for i in 0..12i32 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(i, -61, 0), sand_id)
+        }
+        for i in 0..20u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, nether).view_of()).is_empty())
+        let heard = ps_collect_sounds(drain_s2c(hub, bob).view_of())
+        ps_assert_cues(heard, "minecraft:block.sand.step")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_footsteps_sprint_ten_blocks_bounded_cadence" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        ps_place(mut srv, bob, 2.5, -60.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let sand_id = srv.stage6.blocks.ids.sand
+        for i in 0..12i32 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(i, -61, 0), sand_id)
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sprinting = true
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for i in 0..40u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.25
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        let heard = ps_collect_sounds(drain_s2c(hub, bob).view_of())
+        ps_assert_cues(heard, "minecraft:block.sand.step")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_footsteps_suppressed_while_sneaking_spectator_or_flying" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        ps_place(mut srv, bob, 2.5, -60.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Sneaking.
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = true
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for i in 0..20u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+
+        // Spectator.
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            s.flying = false
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for i in 0..20u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+
+        // Creative flying.
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            s.flying = true
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for i in 0..20u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+
+        // Creative walking with flying cleared still plays footsteps.
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        for i in 0..4u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, -60.0, 0.5, true))
+        }
+        let heard = ps_collect_sounds(drain_s2c(hub, bob).view_of())
+        assert(heard.len() > 0u64 && heard.len() <= 6u64)
+        for i in 0..heard.len() {
+            assert(heard[i].source == xb_proto.SOUND_SRC_PLAYERS)
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_footsteps_use_true_dimension_feet_material_and_audience" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let nether = join_offline_player(mut srv, hub, "Nether")
+        let overworld = join_offline_player(mut srv, hub, "Overworld")
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.stage10.player_dims.insert(nether.raw, .Nether)
+
+        let ncp = xb_math.ChunkPos.new(0, 0)
+        srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(
+            ncp,
+            S10_NETHER_MIN_Y,
+            S10_NETHER_SECTIONS,
+            srv.stage10.nether_wastes_biome_id,
+        ))
+        let sand_id = srv.stage6.blocks.ids.sand
+        for i in 0..5i32 {
+            let _ = srv.stage10.nether_world.set_block(xb_math.BlockPos.new(i, 64, 0), sand_id)
+            let _ = srv.world.set_block(xb_math.BlockPos.new(i, 64, 0), DEFAULT_STONE_STATE_ID)
+        }
+        ps_place(mut srv, alice, 0.5, 65.0, 0.5)
+        ps_place(mut srv, nether, 1.5, 65.0, 0.5)
+        ps_place(mut srv, overworld, 1.5, 65.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, nether)
+        let _ = drain_s2c(hub, overworld)
+
+        for i in 0..5u64 {
+            let nx = 0.5 + (i + 1u64).to_f64() * 0.5
+            assert(ps_move(mut srv, alice, nx, 65.0, 0.5, true))
+        }
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, overworld).view_of()).is_empty())
+        let heard = ps_collect_sounds(drain_s2c(hub, nether).view_of())
+        ps_assert_cues(heard, "minecraft:block.sand.step")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_footsteps_teleport_resets_partial_accumulation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(move cfg)
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        ps_place(mut srv, alice, 0.5, -60.0, 0.5)
+        ps_place(mut srv, bob, 2.5, -60.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Accrue a partial step (0.5 * 0.6 = 0.3) without emitting.
+        assert(ps_move(mut srv, alice, 1.0, -60.0, 0.5, true))
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+
+        apply_plugin_actions(mut srv, [
+            .Teleport {
+                target: alice.raw,
+                x: 4.5,
+                y: -60.0,
+                z: 0.5,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+            },
+        ])
+        let tp_frames = drain_s2c(hub, alice)
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+        let tp_id = ps_last_teleport_id(tp_frames.view_of())
+        assert(tp_id > 0i32)
+        let ack = xb_proto.PacketWriter.new()
+        xb_proto.AcceptTeleportation {
+            id: tp_id,
+            x: 4.5,
+            y: -60.0,
+            z: 0.5,
+            y_rot: 0.0f32,
+            x_rot: 0.0f32,
+        }.encode(mut ack)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_ACCEPT_TELEPORTATION, ack)
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+
+        // With the pre-teleport remainder cleared, 1.3 blocks stays silent.
+        assert(ps_move(mut srv, alice, 5.8, -60.0, 0.5, true))
+        assert(ps_collect_sounds(drain_s2c(hub, bob).view_of()).is_empty())
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+
+        // Another 0.4 blocks crosses the threshold and emits to the witness only.
+        assert(ps_move(mut srv, alice, 6.2, -60.0, 0.5, true))
+        assert(ps_collect_sounds(drain_s2c(hub, alice).view_of()).is_empty())
+        let heard = ps_collect_sounds(drain_s2c(hub, bob).view_of())
+        assert(heard.len() == 1u64)
+        assert(heard[0].source == xb_proto.SOUND_SRC_PLAYERS)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

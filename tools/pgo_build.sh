@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible 2-stage Blood 0.0.23 PGO + LTO build pipeline for XBeichen.
+# Reproducible 2-stage Blood 0.0.26 PGO + LTO build pipeline for XBeichen.
 #
 # Steps (server mode, default `xbeichen.main`):
 #   1. Build an instrumented release binary with `--pgo generate=$PROF_DIR`.
@@ -16,11 +16,12 @@
 #   3. Merge .profraw files via llvm-profdata.
 #   4. Rebuild final PGO+LTO `xb_pregen` without `--export-rt`.
 #
-# Note on Blood 0.0.23 `--export-rt`:
-#   `blood build --help` in 0.0.23 omits `--export-rt`, but the compiler still
-#   accepts it (and `blood guide ffi` still references it for Tier-B dylib hot
-#   plugins). We pass `--export-rt` by default for `xbeichen.main`; pregen mode
-#   always omits it, and `--no-export-rt` omits it explicitly.
+# Note on Blood 0.0.26 `--export-rt`:
+#   `blood build --help` documents `--export-rt` as building a host executable
+#   that exports the runtime for loading `--emit dylib` images built by the same
+#   Blood version (it cannot combine with `--emit`). We pass `--export-rt` by
+#   default for `xbeichen.main`; pregen mode always omits it, and `--no-export-rt`
+#   omits it explicitly.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

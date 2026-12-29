@@ -273,9 +273,9 @@ priv fn use_registry_biomes(mut col: xb_world_core.ChunkColumn, ids: [u32]) {
     }
 }
 
-/// Generates chunk `pos` of the active dimension `code` with the vanilla generator.
-priv fn dim_generate_chunk(mut srv: ServerState, code: u8, pos: xb_math.ChunkPos) {
-    let seed = srv.level_dat.seed
+priv fn dim_math_chunk(
+    mut srv: ServerState, code: u8, pos: xb_math.ChunkPos, seed: i64,
+) -> xb_worldgen.GeneratedChunk {
     let stored = if code == 1u8 {
         std.mem.replace(mut srv.stage10.nether_gen, .None)
     } else {
@@ -293,19 +293,23 @@ priv fn dim_generate_chunk(mut srv: ServerState, code: u8, pos: xb_math.ChunkPos
         },
     }
     let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
-    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
-        .Some(ir) => .Some(ir),
-        .None => .None,
-    }
-    s9_populate_chest_markers(mut srv.stage6, srv.stage7.loot_reg, items, seed, gc.chest_markers.view_of())
-    let col = gc.chunk
-    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
-    srv.world.insert_chunk(move col)
     if code == 1u8 {
         srv.stage10.nether_gen = .Some(move gen)
     } else {
         srv.stage10.end_gen = .Some(move gen)
     }
+    move gc
+}
+
+priv fn dim_install_chunk(mut srv: ServerState, seed: i64, move gc: xb_worldgen.GeneratedChunk) {
+    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(mut srv.stage6.block_entities, srv.stage7.loot_reg, items, seed, gc.chest_markers.view_of())
+    let col = move gc.chunk
+    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
+    s9_install_generated(mut srv, move col)
 }
 
 /// Loads chunk `pos` of the Nether (1), End (2), or managed level (3..255):
@@ -332,9 +336,20 @@ pub fn dim_ensure_chunk(
             } else {
                 s10_ensure_end_chunk(mut srv.stage10, pos)
             }
-        } else if dim_enter(mut srv, dim) {
-            dim_generate_chunk(mut srv, code, pos)
-            dim_leave(mut srv)
+        } else {
+            let seed = srv.level_dat.seed
+            let gc = match s9_builtin_chunk(mut srv, code, pos, seed) {
+                .Ok(g) => move g,
+                .Err(reason) => {
+                    srv.log_line("Dimension generation failed for $code at ${pos.x},${pos.z}: $reason")
+                    dim_resume(mut srv, resume)
+                    return
+                },
+            }
+            if dim_enter(mut srv, dim) {
+                dim_install_chunk(mut srv, seed, move gc)
+                dim_leave(mut srv)
+            }
         }
         // Entities are stored apart from blocks, so a chunk without saved blocks can have some.
         persistence_on_chunk_loaded(mut srv, dim, pos)
@@ -360,7 +375,82 @@ priv fn dim_ensure_light(mut srv: ServerState, pos: xb_math.ChunkPos) needs { xb
     }
 }
 
+/// Encodes and sends a batch of resident chunks from non-Overworld dimension `code`
+/// wrapped in `ChunkBatchStart` / `ChunkBatchFinished`, preserving chunk-batch pacing.
+priv fn dim_send_chunk_batch_to_player(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    code: u8,
+    chunks: [xb_math.ChunkPos],
+) -> bool needs { xb_net.NetTransport } {
+    if chunks.is_empty() || code == 0u8 {
+        return true
+    }
+    let resume = dim_suspend(mut srv)
+    if !dim_enter(mut srv, dim_of_code(code)) {
+        dim_resume(mut srv, resume)
+        return false
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
+    let ok_start = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
+    if !ok_start {
+        dim_leave(mut srv)
+        dim_resume(mut srv, resume)
+        return false
+    }
+    let pkt = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    let sent_chunks: i32 = 0
+    let send_ok = true
+    for i in 0..chunks.len() {
+        if srv.world.get_chunk_view(chunks[i]).is_none() {
+            continue
+        }
+        dim_ensure_light(mut srv, chunks[i])
+        pkt.clear()
+        xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
+        let bes = s6_chunk_block_entity_wires(srv, chunks[i])
+        let encoded = false
+        if srv.world.get_chunk_view(chunks[i]) is .Some(col) {
+            match srv.light.get_chunk_light(chunks[i]) {
+                .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
+                .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
+            }
+            encoded = true
+        }
+        if encoded {
+            if !send_raw_packet(mut srv, conn_id, pkt.view_of()) {
+                send_ok = false
+                break
+            }
+            sent_chunks += 1
+        }
+    }
+    srv.tx_buf = move pkt
+    if !send_ok {
+        dim_leave(mut srv)
+        dim_resume(mut srv, resume)
+        return false
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchFinished { batch_size: sent_chunks }.encode(mut srv.writer)
+    let ok_fin = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+    dim_leave(mut srv)
+    dim_resume(mut srv, resume)
+    if ok_fin {
+        if sent_chunks > 0 {
+            chunk_batch_on_sent(mut srv, conn_id.raw, sent_chunks.cast_unsigned().to_u64())
+        }
+        tr_mark_scan_now(mut srv, conn_id.raw)
+    }
+    ok_fin
+}
+
 /// Starts streaming `dim` around a player whose client just dropped all its chunks.
+/// Delivers all resident first-ring (`3x3`) chunks immediately with zero sync
+/// generation stall, pins/prioritizes missing first-ring chunks for async `GenPool`
+/// work when active, and falls back to at most the single underfoot center chunk
+/// in sync-only mode (never synchronously generating 9 chunks per player on the tick thread).
 pub fn s10_send_dim_chunks(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
@@ -375,32 +465,69 @@ pub fn s10_send_dim_chunks(
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
 
     dim_stop_streams(mut srv, conn_id.raw)
-    chunk_batch_reset_window(mut srv, conn_id.raw)
     let entered = std.mem.replace(mut srv.stream_entered_buf, [])
     entered.clear()
     let vd = match srv.sessions.get_view(conn_id.raw) {
         .Some(ps) => player_view_distance(srv, ps),
         .None => srv.config.clamped_view_distance(),
     }
+    let code = ml_dim_code(dim)
     if dim == .Overworld {
         srv.streamer.add_player(conn_id.raw, center, vd, mut entered)
         for i in 0..entered.len() {
             let _ = srv.tickets.add_ticket(entered[i], .PlayerView, .None)
         }
-        let batch = std.mem.replace(mut srv.stream_send_buf, [])
-        batch.clear()
-        srv.streamer.pop_send_batch(conn_id.raw, 9u64, mut batch)
-        for i in 0..batch.len() {
-            ensure_chunk_loaded(mut srv, batch[i])
-        }
-        let _ = send_chunk_batch_to_player(mut srv, conn_id, batch.view_of())
-        batch.clear()
-        srv.stream_send_buf = move batch
     } else {
         srv.stage10.dim_streamer.add_player(conn_id.raw, center, vd, mut entered)
-        // The chunk under the player first; the rest follows tick by tick.
-        dim_stream_player(mut srv, conn_id.raw, ml_dim_code(dim), 1u64)
     }
+    // A transfer can be followed by a same-tick arena teleport. Charge the
+    // opening batch against one tick's actual quota, not an already-empty
+    // window. Only existing movement grace may spend it before the first ACK.
+    let opening = if dim == .Overworld { 0.0f32 } else { chunk_batch_current_desired(srv, conn_id.raw) }
+    chunk_batch_reset_window(mut srv, conn_id.raw, opening)
+    let batch = std.mem.replace(mut srv.stream_send_buf, [])
+    batch.clear()
+    let _ = tpw_collect_first_ring_resident(mut srv, conn_id.raw, dim, center, vd, mut batch)
+    if !batch.is_empty() {
+        if dim == .Overworld {
+            let _ = send_chunk_batch_to_player(mut srv, conn_id, batch.view_of())
+        } else {
+            let _ = dim_send_chunk_batch_to_player(mut srv, conn_id, code, batch.view_of())
+        }
+    } else {
+        let async_handles = if dim == .Overworld {
+            srv.stage9.enabled && srv.stage9.async_gen_active
+        } else {
+            srv.dim_async.active && dim_async_can_generate(srv, code)
+        }
+        if async_handles {
+            // Secondary dimensions already have their opening credit. Only
+            // the Overworld still needs to accrue for its first async batch.
+            if dim == .Overworld {
+                chunk_batch_clear_accrued_if_zero(mut srv, conn_id.raw)
+            }
+        } else {
+            // Sync fallback (unit tests / flat Overworld / disk-only region dims):
+            // ensure only the single center chunk underfoot (never 9 chunks/player).
+            if dim == .Overworld {
+                ensure_chunk_loaded(mut srv, center)
+            } else {
+                dim_ensure_chunk(mut srv, code, center)
+            }
+            cs_pop_dim_first_ring_ready(mut srv, conn_id.raw, code, center, 0i32, 1u64, mut batch)
+            if !batch.is_empty() {
+                if dim == .Overworld {
+                    let _ = send_chunk_batch_to_player(mut srv, conn_id, batch.view_of())
+                } else {
+                    let _ = dim_send_chunk_batch_to_player(mut srv, conn_id, code, batch.view_of())
+                }
+            } else if dim == .Overworld {
+                chunk_batch_clear_accrued_if_zero(mut srv, conn_id.raw)
+            }
+        }
+    }
+    batch.clear()
+    srv.stream_send_buf = move batch
     entered.clear()
     srv.stream_entered_buf = move entered
     dim_resume(mut srv, resume)
@@ -408,6 +535,7 @@ pub fn s10_send_dim_chunks(
 
 /// Forgets which chunks a client holds, in every dimension.
 pub fn dim_stop_streams(mut srv: ServerState, conn_raw: u64) {
+    tpw_on_player_leave(mut srv.transfer_prewarm, conn_raw)
     let left = std.mem.replace(mut srv.stream_left_buf, [])
     left.clear()
     srv.streamer.remove_player(conn_raw, mut left)
@@ -536,11 +664,14 @@ priv fn dim_move_center(
                 .Some(fs) => fs.contains(key),
                 .None => false,
             }
-            if is_forced || s10_dim_chunk_ticketed(srv, dim, key) {
+            if is_forced
+                || s10_dim_chunk_ticketed(srv, dim, key)
+                || tpw_is_chunk_pinned(srv.transfer_prewarm, code_u8, key, srv.tick, srv.dim_async.incarnation_of(code_u8))
+            {
                 continue
             }
             let viewers: Vec<u64> = Vec.new()
-            srv.stage10.dim_streamer.collect_viewers_of_chunk(cpos, mut viewers)
+            srv.stage10.dim_streamer.collect_trackers_of_chunk(cpos, mut viewers)
             let used = false
             for vi in 0..viewers.len() {
                 let vc = viewers[vi]
@@ -570,79 +701,52 @@ priv fn dim_move_center(
     srv.stream_left_pending_buf = move left_pending
 }
 
-/// Sends a player the next chunks of dimension `code`. At most `max_new` chunks that are not in
-/// memory are loaded or generated. Returns how many were.
-priv fn dim_stream_player(
+/// Sends a player up to `send_budget` closest-first chunks of dimension `code`.
+/// Resident chunks are always sent first without head-of-line blocking or sync
+/// generation; at most `max_new` unloaded chunks are ensured synchronously (0 in async mode).
+/// Returns how many unloaded chunks were ensured synchronously.
+priv fn dim_stream_player_budgeted(
     mut srv: ServerState,
     conn_raw: u64,
     code: u8,
+    send_budget: u64,
     max_new: u64,
 ) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
-    let waiting = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
-        .Some(p) => !p.pending_send.is_empty(),
-        .None => false,
+    if code == 0u8 || send_budget == 0u64 {
+        return 0u64
     }
-    if !waiting {
+    let plen = srv.stage10.dim_streamer.pending_send_len(conn_raw)
+    if plen == 0u64 {
         return 0u64
     }
     let conn_id = xb_net.ConnId { raw: conn_raw }
     let resume = dim_suspend(mut srv)
+    let limit = std.num.min(send_budget, CS_MAX_SEND_BATCH)
     let batch = std.mem.replace(mut srv.stream_send_buf, [])
     batch.clear()
-    let loaded = 0u64
-    let limit = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
-        .Some(p) => p.desired_chunks_per_tick.to_u64(),
-        .None => 0u64,
-    }
-    while batch.len() < limit {
-        let .Some(pos) = srv.stage10.dim_streamer.peek_pending_send(conn_raw) else { break }
+    cs_pop_dim_ready_batch(mut srv, conn_raw, code, limit, cs_send_scan_limit(plen, limit), mut batch)
+    let loaded: u64 = 0u64
+    while batch.len() < limit && loaded < max_new {
+        let .Some(pos) = srv.stage10.dim_streamer.peek_pending_send(conn_raw) else {
+            break
+        }
         if !dim_has_chunk(srv, code, pos) {
-            if loaded >= max_new {
-                break
-            }
             loaded += 1u64
             dim_ensure_chunk(mut srv, code, pos)
             if !dim_has_chunk(srv, code, pos) {
                 break
             }
         }
-        srv.stage10.dim_streamer.pop_send_batch(conn_raw, 1u64, mut batch)
+        let rem_space = limit - batch.len()
+        let cur_plen = srv.stage10.dim_streamer.pending_send_len(conn_raw)
+        let before = batch.len()
+        cs_pop_dim_ready_batch(mut srv, conn_raw, code, rem_space, cs_send_scan_limit(cur_plen, rem_space), mut batch)
+        if batch.len() == before {
+            break
+        }
     }
-    if !batch.is_empty() && dim_enter(mut srv, dim_of_code(code)) {
-        srv.writer.clear()
-        xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
-        let pkt = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-        let sent_chunks: i32 = 0
-        for i in 0..batch.len() {
-            if srv.world.get_chunk_view(batch[i]).is_none() {
-                continue
-            }
-            dim_ensure_light(mut srv, batch[i])
-            pkt.clear()
-            xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
-            let bes = s6_chunk_block_entity_wires(srv, batch[i])
-            let encoded = false
-            if srv.world.get_chunk_view(batch[i]) is .Some(col) {
-                match srv.light.get_chunk_light(batch[i]) {
-                    .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
-                    .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
-                }
-                encoded = true
-            }
-            if encoded {
-                let _ = send_raw_packet(mut srv, conn_id, pkt.view_of())
-                sent_chunks += 1
-            }
-        }
-        srv.tx_buf = move pkt
-        srv.writer.clear()
-        xb_proto.ChunkBatchFinished { batch_size: sent_chunks }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
-        dim_leave(mut srv)
-        if sent_chunks > 0 {
-            chunk_batch_on_sent(mut srv, conn_raw, sent_chunks.cast_unsigned().to_u64())
-        }
+    if !batch.is_empty() {
+        let _ = dim_send_chunk_batch_to_player(mut srv, conn_id, code, batch.view_of())
     }
     batch.clear()
     srv.stream_send_buf = move batch
@@ -650,22 +754,101 @@ priv fn dim_stream_player(
     loaded
 }
 
-/// Continues every chunk stream in the Nether and the End; generation is limited per tick.
+/// Sends a player the next chunks of dimension `code` under their current protocol
+/// send budget (or bounded pre-ACK move grace when called immediately after a
+/// same-dimension teleport). Enqueues first-ring pre-warm if missing chunks remain.
+priv fn dim_stream_player_after_move(
+    mut srv: ServerState,
+    conn_raw: u64,
+    code: u8,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if code == 0u8 || srv.stage10.dim_streamer.pending_send_len(conn_raw) == 0u64 {
+        return
+    }
+    chunk_batch_advance_for_tick(mut srv, conn_raw, true)
+    let budget = chunk_send_budget(srv, conn_raw)
+    if budget == 0u64 {
+        budget = chunk_batch_take_pre_ack_move_budget(mut srv, conn_raw)
+    }
+    let sync_cap: u64 = if srv.dim_async.active && dim_async_can_generate(srv, code) {
+        0u64
+    } else {
+        1u64
+    }
+    if budget > 0u64 {
+        let _ = dim_stream_player_budgeted(mut srv, conn_raw, code, budget, sync_cap)
+    }
+    let center_opt: Option<xb_math.ChunkPos> = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
+        .Some(pv) => .Some(pv.center),
+        .None => .None,
+    }
+    if center_opt is .Some(center) {
+        let dim = dim_of_code(code)
+        let missing_ring = false
+        for dz in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                let p = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+                if !dim_has_chunk(srv, code, p) {
+                    missing_ring = true
+                    break
+                }
+            }
+            if missing_ring {
+                break
+            }
+        }
+        if missing_ring {
+            tpw_enqueue_transfer_ring(mut srv, conn_raw, dim, center, TPW_FIRST_RING_RADIUS)
+        }
+    }
+}
+
+/// Continues every chunk stream in the Nether, End, and managed Custom worlds
+/// using fair round-robin scheduling, closest-first resident sends, and protocol
+/// backpressure (`chunk_send_budget`). Zero synchronous terrain generation runs
+/// when `srv.dim_async.active` is enabled.
 priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
     if srv.stage10.dim_streamer.player_count() == 0u64 {
         return
     }
-    let budget = S9_DEFAULT_MAX_CHUNKS_PER_TICK
-    let n = srv.play_conns.len()
-    for i in 0..n {
-        let cid = srv.play_conns.items_view()[i]
-        let code = ml_dim_code(stage10_player_dim(srv.stage10, cid))
-        if code == 0u8 {
-            continue
-        }
-        let used = dim_stream_player(mut srv, cid, code, budget)
-        budget = if used >= budget { 0u64 } else { budget - used }
+    let cids: Vec<u64> = Vec.with_capacity(srv.stage10.dim_streamer.player_count())
+    let dims: Vec<u8> = Vec.with_capacity(srv.stage10.dim_streamer.player_count())
+    let budgets: Vec<u64> = Vec.with_capacity(srv.stage10.dim_streamer.player_count())
+    cs_plan_fair_dim_sends(mut srv, mut cids, mut dims, mut budgets)
+    let m = cids.len()
+    if m == 0u64 {
+        return
     }
+    if srv.dim_async.active {
+        let region_disk_budget: u64 = 2u64
+        for i in 0u64..m {
+            let code = dims[i]
+            let sync_cap = if dim_async_can_generate(srv, code) {
+                0u64
+            } else {
+                region_disk_budget
+            }
+            let used = dim_stream_player_budgeted(mut srv, cids[i], code, budgets[i], sync_cap)
+            if sync_cap > 0u64 {
+                region_disk_budget = if used >= region_disk_budget { 0u64 } else { region_disk_budget - used }
+            }
+        }
+        return
+    }
+    // Sync fallback (no GenPool running): send all resident chunks closest-first to
+    // every runnable player while rotating the bounded sync-generation budget fairly.
+    let sync_budget = CS_DIM_SYNC_GEN_CAP
+    let sync_start = srv.stream_sched.dim_sync_cursor % m
+    let next_sync_cursor = (sync_start + 1u64) % m
+    for offset in 0u64..m {
+        let idx = (sync_start + offset) % m
+        let used = dim_stream_player_budgeted(mut srv, cids[idx], dims[idx], budgets[idx], sync_budget)
+        if used > 0u64 {
+            next_sync_cursor = (idx + 1u64) % m
+            sync_budget = if used >= sync_budget { 0u64 } else { sync_budget - used }
+        }
+    }
+    srv.stream_sched.dim_sync_cursor = next_sync_cursor
 }
 
 /// Drops the block state and light of chunks removed from dimension `code`.

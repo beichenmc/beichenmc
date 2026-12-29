@@ -725,6 +725,10 @@ pub fn spectator_target_pose(
         }
         return .None
     }
+    if srv.virtual_players.entries.get_view(target_eid) is .Some(vp) {
+        let valid = !vp.dead && vp.health > 0.0f32
+        return .Some((vp.dim, vp.x, vp.y, vp.z, vp.yaw, vp.pitch, valid))
+    }
     let ueid = target_eid.cast_unsigned()
     if srv.stage8.mobs.row_of(ueid) is .Some(row) {
         let v = srv.stage8.mobs.hot.view_of()
@@ -1151,11 +1155,57 @@ priv fn play_mob_for_uuid(srv: ServerState, u: xb_proto.Uuid, self_dim: u8) -> i
     -1i64
 }
 
+priv fn play_virtual_for_uuid(srv: ServerState, u: xb_proto.Uuid) -> Option<i32> {
+    let keys = srv.virtual_players.entries.keys_view()
+    for i in 0..keys.len() {
+        if srv.virtual_players.entries.get_view(keys[i]) is .Some(vp) {
+            if vp.uuid.hi == u.hi && vp.uuid.lo == u.lo && !vp.dead && vp.health > 0.0f32 {
+                return .Some(keys[i])
+            }
+        }
+    }
+    .None
+}
+
+priv fn play_spectator_teleport_to_target(
+    mut srv: ServerState,
+    move s: Session,
+    conn_raw: u64,
+    target_dim_u8: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let target_dim = dim_of_code(target_dim_u8)
+    if !exec_dim_is_loaded(srv, target_dim) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    // Reset the camera to self before moving (reference `setCamera(this)`).
+    let _ = srv.spectate_targets.remove(conn_raw)
+    let self_eid = s.entity_id
+    let conn_id = s.conn_id
+    srv.writer.clear()
+    xb_proto.SetCamera { entity_id: self_eid }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CAMERA)
+    if target_dim_u8 != self_dim {
+        srv.sessions.insert(conn_raw, move s)
+        s7_teleport_player_to_dim(mut srv, conn_raw, target_dim, x, y, z, yaw, pitch, true)
+        return
+    }
+    let spectator = s
+    s8_teleport_session(mut srv, mut spectator, x, y, z, yaw, pitch, 0i32)
+    srv.sessions.insert(conn_raw, move spectator)
+}
+
 pub fn play_teleport_to_entity(
     mut srv: ServerState,
     conn_raw: u64,
     uuid: xb_proto.Uuid,
-) needs { xb_net.NetTransport } {
+) needs { std.sys.Fs, xb_net.NetTransport } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     if !s.loaded || s.vitals.gamemode != .Spectator {
         srv.sessions.insert(conn_raw, move s)
@@ -1164,6 +1214,10 @@ pub fn play_teleport_to_entity(
     // Resolve a player by UUID first.
     let target_conn = play_conn_for_uuid(srv, uuid)
     if target_conn != 0u64 {
+        if srv.vanished_players.lookup(target_conn) is .Some(level) && ac_op_level(srv, s) < level {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
         let tx = 0.0f64
         let ty = 0.0f64
         let tz = 0.0f64
@@ -1176,14 +1230,22 @@ pub fn play_teleport_to_entity(
             tyaw = ps.yaw
             tpitch = ps.pitch
         }
-        // Reset the camera to self before moving (reference `setCamera(this)`).
-        let _ = srv.spectate_targets.remove(conn_raw)
-        srv.writer.clear()
-        xb_proto.SetCamera { entity_id: s.entity_id }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CAMERA)
-        let st = s
-        s8_teleport_session(mut srv, mut st, tx, ty, tz, tyaw, tpitch, 0i32)
-        srv.sessions.insert(conn_raw, move st)
+        let target_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, target_conn))
+        play_spectator_teleport_to_target(mut srv, move s, conn_raw, target_dim, tx, ty, tz, tyaw, tpitch)
+        return
+    }
+    // Resolve an active virtual player by UUID (real connections above win collisions).
+    if play_virtual_for_uuid(srv, uuid) is .Some(vp_eid) {
+        let .Some(pose) = spectator_target_pose(srv, vp_eid) else {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let (tdim, tx, ty, tz, tyaw, tpitch, valid) = pose
+        if !valid {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        play_spectator_teleport_to_target(mut srv, move s, conn_raw, tdim, tx, ty, tz, tyaw, tpitch)
         return
     }
     // Resolve a mob by UUID within the same dimension.

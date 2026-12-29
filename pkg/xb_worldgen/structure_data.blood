@@ -1937,7 +1937,11 @@ priv fn st_sort_indices_yxz(
     }
 }
 
-priv fn st_push_sorted_blocks(mut out: Vec<TemplateBlockInfo>, src: [TemplateBlockInfo], move group_idxs: Vec<u64>) {
+priv fn st_push_sorted_blocks(
+    mut out: Vec<TemplateBlockInfo>,
+    mut src: Vec<TemplateBlockInfo>,
+    move group_idxs: Vec<u64>,
+) {
     let n = group_idxs.len()
     if n == 0u64 {
         return
@@ -1948,25 +1952,26 @@ priv fn st_push_sorted_blocks(mut out: Vec<TemplateBlockInfo>, src: [TemplateBlo
         for _ in 0u64..n {
             scratch.push(0u64)
         }
-        st_sort_indices_yxz(src, mut sorted, mut scratch, 0u64, n)
+        st_sort_indices_yxz(src.view_of(), mut sorted, mut scratch, 0u64, n)
     }
     for i in 0u64..n {
-        let b = src[sorted[i]]
-        let nbt_copy: Option<xb_nbt.NbtCompound> = match b.nbt {
-            .Some(nc) => .Some(xb_nbt.clone_compound(nc)),
-            .None => .None,
-        }
-        out.push(TemplateBlockInfo {
-            x: b.x,
-            y: b.y,
-            z: b.z,
-            palette_index: b.palette_index,
-            name: b.name.clone(),
-            props: b.props.clone(),
-            state_id: b.state_id,
-            has_nbt: b.has_nbt,
-            nbt: nbt_copy,
-        })
+        let si = sorted[i]
+        let sl = src.items.slice_mut(si, si + 1u64)
+        let b = std.mem.replace(
+            mut sl[0],
+            TemplateBlockInfo {
+                x: 0,
+                y: 0,
+                z: 0,
+                palette_index: 0u32,
+                name: "",
+                props: Map.new(),
+                state_id: 0u32,
+                has_nbt: false,
+                nbt: .None,
+            },
+        )
+        out.push(move b)
     }
 }
 
@@ -2005,6 +2010,7 @@ pub fn decode_template_nbt(
     let other_idxs: Vec<u64> = []
     let be_idxs: Vec<u64> = []
     if root.get_list("blocks") is .Some(bl) {
+        raw_blocks = Vec.with_capacity<TemplateBlockInfo>(bl.len())
         for bi in 0..bl.len() {
             if bl.get_compound(bi) is .Some(bc) {
                 let (bx, by, bz) = read_nbt_int3(bc, "pos")
@@ -2019,7 +2025,9 @@ pub fn decode_template_nbt(
                 if pidx_u < primary_palette.len() {
                     let pe = primary_palette[pidx_u]
                     bname = pe.name.clone()
-                    bprops = pe.props.clone()
+                    if pe.props.len() > 0u64 {
+                        bprops = pe.props.clone()
+                    }
                     bstate = pe.state_id
                 }
                 let nbt_opt = bc.get_compound("nbt")
@@ -2050,9 +2058,9 @@ pub fn decode_template_nbt(
     }
 
     let blocks = Vec.with_capacity<TemplateBlockInfo>(raw_blocks.len())
-    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move full_idxs)
-    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move other_idxs)
-    st_push_sorted_blocks(mut blocks, raw_blocks.view_of(), move be_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, move full_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, move other_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, move be_idxs)
 
     let jigsaws: Vec<JigsawBlockInfo> = []
     for bi in 0u64..blocks.len() {
@@ -2145,13 +2153,140 @@ pub fn decode_template_nbt(
 // StructureDataPack loader & accessors
 // ---------------------------------------------------------------------------
 
+priv fn st_collect_alias_targets_for_pool(
+    bindings: [PoolAliasBinding],
+    start_pool_norm: str,
+    mut out: Vec<str>,
+) {
+    for i in 0..bindings.len() {
+        match bindings[i] {
+            .Direct { alias, target } => {
+                if normalize_mc_id(alias) == start_pool_norm {
+                    let norm_t = normalize_mc_id(target)
+                    if !out.contains(norm_t) {
+                        out.push(move norm_t)
+                    }
+                }
+            },
+            .Random { alias, targets } => {
+                if normalize_mc_id(alias) == start_pool_norm {
+                    for ti in 0..targets.len() {
+                        if targets[ti].weight > 0 {
+                            let norm_t = normalize_mc_id(targets[ti].target)
+                            if !out.contains(norm_t) {
+                                out.push(move norm_t)
+                            }
+                        }
+                    }
+                }
+            },
+            .RandomGroup { groups } => {
+                for gi in 0..groups.len() {
+                    if groups[gi].weight > 0 {
+                        st_collect_alias_targets_for_pool(
+                            groups[gi].bindings.view_of(),
+                            start_pool_norm,
+                            mut out,
+                        )
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn st_collect_pool_element_template_ids(el: PoolElementDef, mut out: Vec<str>) {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() > 0u64 {
+                let norm = normalize_mc_id(s.location)
+                if !out.contains(norm) {
+                    out.push(move norm)
+                }
+            }
+        },
+        .List { elements, .. } => {
+            for i in 0..elements.len() {
+                st_collect_pool_element_template_ids(elements[i].clone(), mut out)
+            }
+        },
+        .Feature { .. } | .Empty => {},
+    }
+}
+
+/// Pre-caches start-pool `.nbt` templates for every `Jigsaw` structure belonging to a
+/// mixed structure set (a set with multiple weighted entries containing both `Jigsaw`
+/// and non-`Jigsaw` structures), recording unreadable or absent `.nbt` files in
+/// `pack.template_missing`. This enables pure no-FS Stage A start selection to match
+/// Stage B's exact start-stub bounds, anchor offsets, dimension padding, and biome point.
+pub fn StructureDataPack.preload_mixed_set_jigsaw_start_templates(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+) needs { std.sys.Fs } {
+    let tpl_ids: Vec<str> = []
+    for si in 0..pack.structure_sets.len() {
+        let sset = pack.structure_sets[si]
+        if sset.structures.len() <= 1u64 {
+            continue
+        }
+        let has_jigsaw = false
+        let has_non_jigsaw = false
+        for ei in 0..sset.structures.len() {
+            if sset.structures[ei].weight <= 0 {
+                continue
+            }
+            if pack.structure_idx(sset.structures[ei].structure) is .Some(sidx) {
+                if pack.structures[sidx].structure_type == StructureType.Jigsaw {
+                    has_jigsaw = true
+                } else {
+                    has_non_jigsaw = true
+                }
+            }
+        }
+        if !has_jigsaw || !has_non_jigsaw {
+            continue
+        }
+        for ei in 0..sset.structures.len() {
+            if sset.structures[ei].weight <= 0 {
+                continue
+            }
+            let .Some(sidx) = pack.structure_idx(sset.structures[ei].structure) else {
+                continue
+            }
+            let sdef = pack.structures[sidx]
+            if sdef.structure_type != StructureType.Jigsaw || sdef.start_pool.len() == 0u64 {
+                continue
+            }
+            let norm_start = normalize_mc_id(sdef.start_pool)
+            let pool_ids: Vec<str> = [norm_start.clone()]
+            st_collect_alias_targets_for_pool(sdef.pool_aliases.view_of(), norm_start, mut pool_ids)
+            for pi in 0..pool_ids.len() {
+                if pack.template_pools.get_view(pool_ids[pi]) is .Some(pool) {
+                    for pei in 0..pool.elements.len() {
+                        if pool.elements[pei].weight > 0 {
+                            st_collect_pool_element_template_ids(
+                                pool.elements[pei].element.clone(),
+                                mut tpl_ids,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ti in 0..tpl_ids.len() {
+        let _ = pack.ensure_template_cached(tpl_ids[ti], resolver)
+    }
+}
+
 /// Loads all Vanilla 26.4.1 structure JSON registries and biome tags from `vanilla_root`
-/// (e.g. `/path/to/vanilla-data`). `.nbt` templates are decoded lazily via `load_template`.
+/// (e.g. `/path/to/vanilla-data`). `.nbt` templates are decoded lazily via `load_template`,
+/// except start-pool `.nbt`s for mixed-set `Jigsaw` structures which are pre-cached so
+/// pure no-FS Stage A agrees exactly with Stage B.
 pub fn StructureDataPack.load_from_vanilla_data(
     vanilla_root: str,
     resolver: BlockStateResolver,
 ) -> StructureDataPack needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
-    let _ = resolver
     let wg_root = st_join_path(vanilla_root, "worldgen")
     let wg_data = st_join_path(wg_root, "worldgen")
 
@@ -2246,7 +2381,7 @@ pub fn StructureDataPack.load_from_vanilla_data(
         }
     }
 
-    StructureDataPack {
+    let pack = StructureDataPack {
         vanilla_root: vanilla_root.clone(),
         structure_sets: sets,
         set_index_by_id: set_idx,
@@ -2258,6 +2393,8 @@ pub fn StructureDataPack.load_from_vanilla_data(
         template_cache: Map.new(),
         template_missing: Map.new(),
     }
+    pack.preload_mixed_set_jigsaw_start_templates(resolver)
+    pack
 }
 
 /// Ensures `template_id` is decoded and cached in `pack.template_cache` without cloning
@@ -2267,12 +2404,23 @@ pub fn StructureDataPack.ensure_template_cached(
     template_id: str,
     resolver: BlockStateResolver,
 ) -> bool needs { std.sys.Fs } {
-    let norm = if template_id.contains(":") { template_id.clone() } else { "minecraft:$template_id" }
-    if pack.template_cache.contains(norm) {
-        return true
+    let has_colon = template_id.contains(":")
+    if has_colon {
+        if pack.template_cache.contains(template_id) {
+            return true
+        }
+        if pack.template_missing.contains(template_id) {
+            return false
+        }
     }
-    if pack.template_missing.contains(norm) {
-        return false
+    let norm = if has_colon { template_id.clone() } else { "minecraft:$template_id" }
+    if !has_colon {
+        if pack.template_cache.contains(norm) {
+            return true
+        }
+        if pack.template_missing.contains(norm) {
+            return false
+        }
     }
     let rel = strip_mc_prefix(norm)
     let path = st_join_path(pack.vanilla_root, "worldgen/structure/$rel.nbt")
@@ -2301,8 +2449,12 @@ pub fn StructureDataPack.load_template(
     if !pack.ensure_template_cached(template_id, resolver) {
         return .None
     }
-    let norm = normalize_mc_id(template_id)
-    pack.template_cache.get_cloned(norm)
+    if template_id.contains(":") {
+        pack.template_cache.get_cloned(template_id)
+    } else {
+        let norm = normalize_mc_id(template_id)
+        pack.template_cache.get_cloned(norm)
+    }
 }
 
 pub fn StructureDataPack.get_structure_set(pack: StructureDataPack, id: str) -> Option<StructureSetDef> {

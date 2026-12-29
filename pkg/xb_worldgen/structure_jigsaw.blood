@@ -5,679 +5,6 @@
 namespace xb_worldgen
 
 // ---------------------------------------------------------------------------
-// Beardifier264 (exact Vanilla 24x24x24 BEARD_KERNEL + fastInvSqrt)
-// ---------------------------------------------------------------------------
-
-/// Exact Vanilla `Mth.fastInvSqrt` using the 6910469410427058090 magic constant.
-@overflow(wrap)
-@inline(always)
-priv fn fast_inv_sqrt(x: f64) -> f64 {
-    let xhalf = 0.5 * x
-    let bits = std.f64.to_bits(x)
-    let shifted = (bits.cast_signed() >> 1).cast_unsigned()
-    let i = 6910469410427058090u64.wrapping_sub(shifted)
-    let y = std.f64.from_bits(i)
-    y * (1.5 - xhalf * y * y)
-}
-
-@inline(always)
-priv fn compute_beard_kernel_entry(dx: i32, dy: i32, dz: i32) -> f64 {
-    let fx = dx.to_f64()
-    let fy = dy.to_f64() + 0.5
-    let fz = dz.to_f64()
-    let dist_sq = fx * fx + fy * fy + fz * fz
-    std.f64.pow(2.718281828459045, -dist_sq / 16.0)
-}
-
-/// Builds the exact 24x24x24 `BEARD_KERNEL` lookup table (`13824` `f32` entries).
-pub fn build_beard_kernel() -> Vec<f32> {
-    let k = Vec.with_capacity<f32>(24 * 24 * 24)
-    loop (zi: i32 = 0) {
-        if zi >= 24 { break }
-        loop (xi: i32 = 0) {
-            if xi >= 24 { break }
-            loop (yi: i32 = 0) {
-                if yi >= 24 { break }
-                k.push(compute_beard_kernel_entry(xi - 12, yi - 12, zi - 12).to_f32())
-                continue(yi + 1)
-            }
-            continue(xi + 1)
-        }
-        continue(zi + 1)
-    }
-    k
-}
-
-@inline(always)
-priv fn get_bury_contribution(dx: f32, dy: f32, dz: f32) -> f32 {
-    let dsq = dx * dx + dy * dy + dz * dz
-    if dsq >= 36.0f32 {
-        0.0f32
-    } else {
-        1.0f32 - dsq.sqrt() / 6.0f32
-    }
-}
-
-@inline(always)
-priv fn get_beard_contribution_k(
-    kernel: Vec<f32>,
-    dx: i32,
-    dy: i32,
-    dz: i32,
-    y_to_ground: i32,
-) -> f32 {
-    let xi = dx + 12
-    let yi = dy + 12
-    let zi = dz + 12
-    if xi >= 0 && xi < 24 && yi >= 0 && yi < 24 && zi >= 0 && zi < 24 {
-        let dy_off = y_to_ground.to_f32() + 0.5f32
-        let dxf = dx.to_f32()
-        let dzf = dz.to_f32()
-        let dsq = dxf * dxf + dy_off * dy_off + dzf * dzf
-        let inv = fast_inv_sqrt((dsq / 2.0f32).to_f64()).to_f32()
-        let val = -dy_off * inv / 2.0f32
-        let idx = (zi * 576 + xi * 24 + yi).to_u64()
-        val * kernel[idx]
-    } else {
-        0.0f32
-    }
-}
-
-/// One rigid structure piece contributing to `Beardifier264`.
-@derive(Copy, Eq, Show)
-pub struct BeardRigid {
-    pub bbox: BoundingBox,
-    pub terrain_adaptation: TerrainAdaptation,
-    pub ground_level_delta: i32,
-    pub ex_min_x: i32,
-    pub ex_max_x: i32,
-    pub ex_min_y: i32,
-    pub ex_max_y: i32,
-    pub ex_min_z: i32,
-    pub ex_max_z: i32,
-}
-
-priv fn make_beard_rigid(
-    bbox: BoundingBox,
-    ta: TerrainAdaptation,
-    ground_level_delta: i32,
-) -> BeardRigid {
-    let gy = bbox.min_y + ground_level_delta
-    let (ex0, ex1, ey0, ey1, ez0, ez1): (i32, i32, i32, i32, i32, i32) = match ta {
-        .None => (1, 0, 1, 0, 1, 0),
-        .Bury => (bbox.min_x - 5, bbox.max_x + 5, gy - 11, gy + 11, bbox.min_z - 5, bbox.max_z + 5),
-        .BeardThin => (bbox.min_x - 11, bbox.max_x + 11, gy - 12, gy + 11, bbox.min_z - 11, bbox.max_z + 11),
-        .BeardBox => (bbox.min_x - 11, bbox.max_x + 11, gy - 11, bbox.max_y + 11, bbox.min_z - 11, bbox.max_z + 11),
-        .Encapsulate => (bbox.min_x - 11, bbox.max_x + 11, bbox.min_y - 11, bbox.max_y + 11, bbox.min_z - 11, bbox.max_z + 11),
-    }
-    BeardRigid {
-        bbox,
-        terrain_adaptation: ta,
-        ground_level_delta,
-        ex_min_x: ex0,
-        ex_max_x: ex1,
-        ex_min_y: ey0,
-        ex_max_y: ey1,
-        ex_min_z: ez0,
-        ex_max_z: ez1,
-    }
-}
-
-/// Exact Vanilla `Beardifier` density contributor with precomputed 24x24x24 kernel.
-/// Zero heap allocations in `compute(bx, by, bz) -> f64`.
-pub struct Beardifier264 {
-    pub kernel: Vec<f32>,
-    pub rigids: Vec<BeardRigid>,
-    pub junctions: Vec<JigsawJunction>,
-    pub has_tight_box: bool,
-    pub tight_box: BoundingBox,
-}
-
-pub fn Beardifier264.empty() -> Beardifier264 {
-    Beardifier264 {
-        kernel: [],
-        rigids: [],
-        junctions: [],
-        has_tight_box: false,
-        tight_box: BoundingBox.from_pos(0, 0, 0),
-    }
-}
-
-pub fn Beardifier264.from_parts(
-    rigids_in: Vec<(BoundingBox, TerrainAdaptation, i32)>,
-    move junctions: Vec<JigsawJunction>,
-) -> Beardifier264 {
-    if rigids_in.len() == 0 && junctions.len() == 0 {
-        return Beardifier264.empty()
-    }
-    let rigids = Vec.with_capacity<BeardRigid>(rigids_in.len())
-    let has_tb = false
-    let tb = BoundingBox.from_pos(0, 0, 0)
-    for i in 0..rigids_in.len() {
-        let (bb, ta, gld) = rigids_in[i]
-        let r = make_beard_rigid(bb, ta, gld)
-        if r.ex_min_x <= r.ex_max_x && r.ex_min_y <= r.ex_max_y && r.ex_min_z <= r.ex_max_z {
-            let rbox = BoundingBox.new(r.ex_min_x, r.ex_min_y, r.ex_min_z, r.ex_max_x, r.ex_max_y, r.ex_max_z)
-            if has_tb {
-                tb = tb.encapsulate(rbox)
-            } else {
-                tb = rbox
-                has_tb = true
-            }
-        }
-        rigids.push(r)
-    }
-    for j in 0..junctions.len() {
-        let jn = junctions[j]
-        let jbox = BoundingBox.new(
-            jn.source_x - 12,
-            jn.source_ground_y - 12,
-            jn.source_z - 12,
-            jn.source_x + 11,
-            jn.source_ground_y + 11,
-            jn.source_z + 11,
-        )
-        if has_tb {
-            tb = tb.encapsulate(jbox)
-        } else {
-            tb = jbox
-            has_tb = true
-        }
-    }
-    if !has_tb {
-        return Beardifier264.empty()
-    }
-    Beardifier264 {
-        kernel: build_beard_kernel(),
-        rigids,
-        junctions,
-        has_tight_box: true,
-        tight_box: tb,
-    }
-}
-
-/// Builds a `Beardifier264` for chunk `(cx, cz)` from nearby `StructureStart264`s.
-pub fn Beardifier264.for_chunk(cx: i32, cz: i32, starts: Vec<StructureStart264>) -> Beardifier264 {
-    let min_bx = cx << 4
-    let min_bz = cz << 4
-    let rigids_in: Vec<(BoundingBox, TerrainAdaptation, i32)> = []
-    let junctions: Vec<JigsawJunction> = []
-
-    for si in 0..starts.len() {
-        let st = starts[si]
-        if st.terrain_adaptation == TerrainAdaptation.None {
-            continue
-        }
-        for pi in 0..st.pieces.len() {
-            let p = st.pieces[pi]
-            if !p.bbox.is_close_to_chunk(cx, cz, 12) {
-                continue
-            }
-            if p.kind == StructurePieceKind.PoolElement {
-                if p.projection == Projection.Rigid {
-                    rigids_in.push((p.bbox, st.terrain_adaptation, p.ground_level_delta))
-                }
-                for ji in 0..p.junctions.len() {
-                    let jn = p.junctions[ji]
-                    if jn.source_x > min_bx - 12 && jn.source_z > min_bz - 12
-                        && jn.source_x < min_bx + 27 && jn.source_z < min_bz + 27
-                    {
-                        junctions.push(jn)
-                    }
-                }
-            } else {
-                rigids_in.push((p.bbox, st.terrain_adaptation, 0))
-            }
-        }
-    }
-    Beardifier264.from_parts(rigids_in, junctions)
-}
-
-@inline(always)
-pub fn Beardifier264.overlaps_box(
-    b: Beardifier264,
-    min_x: i32,
-    min_y: i32,
-    min_z: i32,
-    max_x: i32,
-    max_y: i32,
-    max_z: i32,
-) -> bool {
-    if !b.has_tight_box {
-        return false
-    }
-    !(max_x < b.tight_box.min_x || min_x > b.tight_box.max_x
-        || max_y < b.tight_box.min_y || min_y > b.tight_box.max_y
-        || max_z < b.tight_box.min_z || min_z > b.tight_box.max_z)
-}
-
-/// Evaluates exact Vanilla terrain-adaptation density at `(bx, by, bz)`.
-/// Zero heap allocations.
-pub fn Beardifier264.compute(b: Beardifier264, bx: i32, by: i32, bz: i32) -> f64 {
-    if !b.has_tight_box || !b.tight_box.is_inside(bx, by, bz) {
-        return 0.0
-    }
-    let acc: f32 = 0.0f32
-    for i in 0..b.rigids.len() {
-        let r = b.rigids[i]
-        if bx < r.ex_min_x || bx > r.ex_max_x || bz < r.ex_min_z || bz > r.ex_max_z
-            || by < r.ex_min_y || by > r.ex_max_y
-        {
-            continue
-        }
-        let dx_l = r.bbox.min_x - bx
-        let dx_r = bx - r.bbox.max_x
-        let dx_m = if dx_l > dx_r { dx_l } else { dx_r }
-        let dx = if dx_m > 0 { dx_m } else { 0 }
-
-        let dz_l = r.bbox.min_z - bz
-        let dz_r = bz - r.bbox.max_z
-        let dz_m = if dz_l > dz_r { dz_l } else { dz_r }
-        let dz = if dz_m > 0 { dz_m } else { 0 }
-
-        let gy = r.bbox.min_y + r.ground_level_delta
-        let dy_g = by - gy
-
-        let contrib = match r.terrain_adaptation {
-            .None => 0.0f32,
-            .Bury => get_bury_contribution(dx.to_f32(), dy_g.to_f32() / 2.0f32, dz.to_f32()),
-            .BeardThin => get_beard_contribution_k(b.kernel, dx, dy_g, dz, dy_g) * 0.8f32,
-            .BeardBox => {
-                let dy_l = gy - by
-                let dy_r = by - r.bbox.max_y
-                let dy_m = if dy_l > dy_r { dy_l } else { dy_r }
-                let dy = if dy_m > 0 { dy_m } else { 0 }
-                get_beard_contribution_k(b.kernel, dx, dy, dz, dy_g) * 0.8f32
-            },
-            .Encapsulate => {
-                let dy_l = r.bbox.min_y - by
-                let dy_r = by - r.bbox.max_y
-                let dy_m = if dy_l > dy_r { dy_l } else { dy_r }
-                let dy = if dy_m > 0 { dy_m } else { 0 }
-                get_bury_contribution(dx.to_f32() / 2.0f32, dy.to_f32() / 2.0f32, dz.to_f32() / 2.0f32) * 0.8f32
-            },
-        }
-        acc += contrib
-    }
-    for j in 0..b.junctions.len() {
-        let jn = b.junctions[j]
-        let dx = bx - jn.source_x
-        if dx < -12 || dx >= 12 { continue }
-        let dz = bz - jn.source_z
-        if dz < -12 || dz >= 12 { continue }
-        let dy = by - jn.source_ground_y
-        if dy < -12 || dy >= 12 { continue }
-        acc += get_beard_contribution_k(b.kernel, dx, dy, dz, dy) * 0.4f32
-    }
-    acc.to_f64()
-}
-
-// ---------------------------------------------------------------------------
-// Block-state property rotation & mirroring transforms
-// ---------------------------------------------------------------------------
-
-priv fn st_parse_small_int(s: str) -> Option<i32> {
-    let bytes: [u8] = s
-    if bytes.len() == 0 {
-        return .None
-    }
-    let val: i32 = 0
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b < 48u8 || b > 57u8 {
-            return .None
-        }
-        val = val * 10 + (b - 48u8).to_i32()
-    }
-    .Some(val)
-}
-
-priv fn transform_axis_prop(axis: str, rot: Rotation) -> str {
-    match rot {
-        .Cw90 | .Cw270 => match axis {
-            "x" => "z",
-            "z" => "x",
-            other => other.clone(),
-        },
-        _ => axis.clone(),
-    }
-}
-
-priv fn transform_rail_shape(shape: str, rot: Rotation, mirror: Mirror) -> str {
-    let s = shape.clone()
-    match mirror {
-        .LeftRight => {
-            s = match s {
-                "ascending_north" => "ascending_south",
-                "ascending_south" => "ascending_north",
-                "south_east" => "north_east",
-                "south_west" => "north_west",
-                "north_east" => "south_east",
-                "north_west" => "south_west",
-                other => other,
-            }
-        },
-        .FrontBack => {
-            s = match s {
-                "ascending_east" => "ascending_west",
-                "ascending_west" => "ascending_east",
-                "south_east" => "south_west",
-                "south_west" => "south_east",
-                "north_east" => "north_west",
-                "north_west" => "north_east",
-                other => other,
-            }
-        },
-        .None => {},
-    }
-    let turns = rot.to_index()
-    loop (t: i32 = 0) {
-        if t >= turns { break }
-        s = match s {
-            "north_south" => "east_west",
-            "east_west" => "north_south",
-            "ascending_north" => "ascending_east",
-            "ascending_east" => "ascending_south",
-            "ascending_south" => "ascending_west",
-            "ascending_west" => "ascending_north",
-            "north_east" => "south_east",
-            "south_east" => "south_west",
-            "south_west" => "north_west",
-            "north_west" => "north_east",
-            other => other,
-        }
-        continue(t + 1)
-    }
-    s
-}
-
-priv fn transform_jigsaw_orientation(orient: str, rot: Rotation, mirror: Mirror) -> str {
-    let bytes: [u8] = orient
-    let split_idx: u64 = bytes.len()
-    for i in 0..bytes.len() {
-        if bytes[i] == 95u8 {
-            split_idx = i
-            break
-        }
-    }
-    if split_idx >= bytes.len() {
-        return orient.clone()
-    }
-    let front = Direction.from_name(orient[0u64..split_idx].clone())
-    let top = Direction.from_name(orient[(split_idx + 1u64)..orient.len()].clone())
-    let mf = rot.rotate_dir(mirror.mirror_dir(front))
-    let mt = rot.rotate_dir(mirror.mirror_dir(top))
-    let f_s = mf.to_name()
-    let t_s = mt.to_name()
-    "${f_s}_${t_s}"
-}
-
-priv fn is_no_rotate_or_mirror_block(block_name: str) -> bool {
-    block_name == "minecraft:chorus_plant"
-        || block_name == "minecraft:fire"
-        || block_name == "minecraft:pointed_dripstone"
-        || block_name == "minecraft:sulfur_spike"
-}
-
-priv fn is_anvil_block(block_name: str) -> bool {
-    block_name == "minecraft:anvil"
-        || block_name == "minecraft:chipped_anvil"
-        || block_name == "minecraft:damaged_anvil"
-}
-
-priv fn is_stair_shape(shape: str) -> bool {
-    shape == "straight"
-        || shape == "inner_left"
-        || shape == "inner_right"
-        || shape == "outer_left"
-        || shape == "outer_right"
-}
-
-priv fn apply_mirror_to_props(block_name: str, props: Map<str, str>, mirror: Mirror) -> Map<str, str> {
-    if mirror == Mirror.None || props.len() == 0 || is_anvil_block(block_name) {
-        return props.clone()
-    }
-    if props.get_view("shape") is .Some(shape_v) {
-        if is_stair_shape(shape_v) {
-                let on_axis = match props.get_view("facing") {
-                    .Some(facing_v) => match mirror {
-                        .LeftRight => facing_v == "north" || facing_v == "south",
-                        .FrontBack => facing_v == "east" || facing_v == "west",
-                        .None => false,
-                    },
-                    .None => false,
-            }
-            if !on_axis {
-                return props.clone()
-            }
-            let rot180 = apply_rotation_to_props(props, Rotation.Cw180)
-            if shape_v == "outer_left" {
-                rot180.insert("shape", "outer_right")
-            } else if shape_v == "outer_right" {
-                rot180.insert("shape", "outer_left")
-            } else if mirror == Mirror.LeftRight {
-                if shape_v == "inner_left" {
-                    rot180.insert("shape", "inner_right")
-                } else if shape_v == "inner_right" {
-                    rot180.insert("shape", "inner_left")
-                }
-            }
-            return rot180
-        }
-    }
-    let out: Map<str, str> = Map.new()
-    let keys = props.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        let .Some(v) = props.get_cloned(k) else { continue }
-        match k {
-            "facing" | "horizontal_facing" | "vertical_direction" => {
-                let d = mirror.mirror_dir(Direction.from_name(v))
-                out.insert(k.clone(), d.to_name())
-            },
-            "rotation" => {
-                if st_parse_small_int(v) is .Some(rv) {
-                    let nv = match mirror {
-                        .LeftRight => (8 - rv) & 15,
-                        .FrontBack => (16 - rv) & 15,
-                        .None => rv,
-                    }
-                    out.insert("rotation", "$nv")
-                } else {
-                    out.insert("rotation", v)
-                }
-            },
-            "shape" => {
-                out.insert("shape", transform_rail_shape(v, Rotation.None, mirror))
-            },
-            "hinge" => {
-                out.insert("hinge", if v == "left" { "right" } else if v == "right" { "left" } else { v })
-            },
-            "orientation" => {
-                out.insert("orientation", transform_jigsaw_orientation(v, Rotation.None, mirror))
-            },
-            "north" | "south" | "east" | "west" => {
-                let d = mirror.mirror_dir(Direction.from_name(k))
-                out.insert(d.to_name(), v)
-            },
-            "north_wall" => {
-                let target_k = if mirror == Mirror.LeftRight { "south_wall" } else { "north_wall" }
-                out.insert(target_k, v)
-            },
-            "south_wall" => {
-                let target_k = if mirror == Mirror.LeftRight { "north_wall" } else { "south_wall" }
-                out.insert(target_k, v)
-            },
-            "east_wall" => {
-                let target_k = if mirror == Mirror.FrontBack { "west_wall" } else { "east_wall" }
-                out.insert(target_k, v)
-            },
-            "west_wall" => {
-                let target_k = if mirror == Mirror.FrontBack { "east_wall" } else { "west_wall" }
-                out.insert(target_k, v)
-            },
-            _ => {
-                out.insert(k.clone(), v)
-            },
-        }
-    }
-    out
-}
-
-priv fn apply_rotation_to_props(props: Map<str, str>, rot: Rotation) -> Map<str, str> {
-    if rot == Rotation.None || props.len() == 0 {
-        return props.clone()
-    }
-    let out: Map<str, str> = Map.new()
-    let keys = props.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        let .Some(v) = props.get_cloned(k) else { continue }
-        match k {
-            "facing" | "horizontal_facing" | "vertical_direction" => {
-                let d = rot.rotate_dir(Direction.from_name(v))
-                out.insert(k.clone(), d.to_name())
-            },
-            "axis" => {
-                out.insert("axis", transform_axis_prop(v, rot))
-            },
-            "rotation" => {
-                if st_parse_small_int(v) is .Some(rv) {
-                    let rv2 = (rv + rot.to_index() * 4) & 15
-                    out.insert("rotation", "$rv2")
-                } else {
-                    out.insert("rotation", v)
-                }
-            },
-            "shape" => {
-                out.insert("shape", transform_rail_shape(v, rot, Mirror.None))
-            },
-            "orientation" => {
-                out.insert("orientation", transform_jigsaw_orientation(v, rot, Mirror.None))
-            },
-            "north" | "south" | "east" | "west" => {
-                let d = rot.rotate_dir(Direction.from_name(k))
-                out.insert(d.to_name(), v)
-            },
-            "north_wall" => {
-                let d = rot.rotate_dir(Direction.North).to_name()
-                out.insert("${d}_wall", v)
-            },
-            "south_wall" => {
-                let d = rot.rotate_dir(Direction.South).to_name()
-                out.insert("${d}_wall", v)
-            },
-            "east_wall" => {
-                let d = rot.rotate_dir(Direction.East).to_name()
-                out.insert("${d}_wall", v)
-            },
-            "west_wall" => {
-                let d = rot.rotate_dir(Direction.West).to_name()
-                out.insert("${d}_wall", v)
-            },
-            _ => {
-                out.insert(k.clone(), v)
-            },
-        }
-    }
-    out
-}
-
-/// Applies `mirror` then `rot` to a block state's directional properties using block-specific
-/// Vanilla rules (`StairBlock.mirror`, `AnvilBlock`, `NO_ROTATE_OR_MIRROR_OVERRIDE`, `*_wall`).
-pub fn transform_block_state_props_for_block(
-    block_name: str,
-    props: Map<str, str>,
-    rot: Rotation,
-    mirror: Mirror,
-) -> Map<str, str> {
-    if (rot == Rotation.None && mirror == Mirror.None) || props.len() == 0 {
-        return props.clone()
-    }
-    if block_name.len() > 0 && is_no_rotate_or_mirror_block(normalize_mc_id(block_name)) {
-        return props.clone()
-    }
-    let mirrored = apply_mirror_to_props(block_name, props, mirror)
-    apply_rotation_to_props(mirrored, rot)
-}
-
-/// Applies `mirror` then `rot` to a block state's directional properties and resolves the
-/// exact MC 26.4.1 block state ID via `BlockStateResolver.resolve_with_props`.
-pub fn transform_block_state_props(
-    props: Map<str, str>,
-    rot: Rotation,
-    mirror: Mirror,
-) -> Map<str, str> {
-    transform_block_state_props_for_block("", props, rot, mirror)
-}
-
-pub fn transform_block_state(
-    resolver: BlockStateResolver,
-    name: str,
-    props: Map<str, str>,
-    rot: Rotation,
-    mirror: Mirror,
-) -> u32 {
-    if props.len() == 0 {
-        return resolver.resolve(name)
-    }
-    let tp = transform_block_state_props_for_block(name, props, rot, mirror)
-    resolver.resolve_with_props(name, tp)
-}
-
-/// Parses a Vanilla block-state string like `minecraft:stone_brick_stairs[facing=north,half=bottom]{...}`.
-pub fn parse_block_state_string(raw: str) -> (str, Map<str, str>) {
-    let trimmed = raw.trim()
-    let tbytes: [u8] = trimmed
-    let brace_idx = tbytes.len()
-    for i in 0..tbytes.len() {
-        if tbytes[i] == 123u8 { // '{'
-            brace_idx = i
-            break
-        }
-    }
-    let s = if brace_idx < tbytes.len() {
-        trimmed[0u64..brace_idx].trim()
-    } else {
-        trimmed
-    }
-    let props: Map<str, str> = Map.new()
-
-    let bytes: [u8] = s
-    let open_idx = bytes.len()
-    for i in 0..bytes.len() {
-        if bytes[i] == 91u8 { // '['
-            open_idx = i
-            break
-        }
-    }
-    if open_idx < bytes.len() {
-
-        let end_idx = bytes.len()
-        if end_idx > open_idx + 1u64 && bytes[end_idx - 1u64] == 93u8 {
-            let inner = s[(open_idx + 1u64)..(end_idx - 1u64)].clone()
-            let parts = inner.split(",")
-            for pi in 0..parts.len() {
-                let pair = parts[pi].trim()
-                let pb: [u8] = pair
-                for ei in 0..pb.len() {
-                    if pb[ei] == 61u8 { // '='
-                        let k = pair[0u64..ei].trim()
-                        let v = pair[(ei + 1u64)..pair.len()].trim()
-                        if k.len() > 0 {
-                            props.insert(k, v)
-                        }
-                        break
-                    }
-                }
-            }
-        }
-    }
-    let name = if open_idx == 0u64 { "minecraft:air" } else { normalize_mc_id(s[0u64..open_idx].trim()) }
-    (move name, move props)
-}
-
-// ---------------------------------------------------------------------------
 // StructureProcessor pipeline
 // ---------------------------------------------------------------------------
 
@@ -694,44 +21,90 @@ priv fn props_subset_match(want: Map<str, str>, have: Map<str, str>) -> bool {
     true
 }
 
-priv fn match_block_predicate(
+priv fn match_tag_name(t: str, block_name: str) -> bool {
+    match t {
+        "base_stone_overworld" => block_name == "minecraft:stone" || block_name == "minecraft:granite" || block_name == "minecraft:diorite" || block_name == "minecraft:andesite",
+        "base_stone_nether" => block_name == "minecraft:netherrack" || block_name == "minecraft:basalt" || block_name == "minecraft:blackstone",
+        "replaceable" | "air" => block_name == "minecraft:air" || block_name == "minecraft:cave_air" || block_name == "minecraft:void_air",
+        "stairs" => block_name.ends_with("_stairs"),
+        "slabs" => block_name.ends_with("_slab"),
+        "walls" => block_name.ends_with("_wall"),
+        "planks" => block_name.ends_with("_planks"),
+        "logs" => block_name.ends_with("_log") || block_name.ends_with("_stem"),
+        "doors" => block_name.ends_with("_door"),
+        "trail_ruins_replaceable" => block_name == "minecraft:sand" || block_name == "minecraft:gravel" || block_name == "minecraft:suspicious_sand" || block_name == "minecraft:suspicious_gravel" || block_name == "minecraft:dirt" || block_name == "minecraft:coarse_dirt" || block_name == "minecraft:rooted_dirt" || block_name == "minecraft:podzol" || block_name == "minecraft:grass_block" || block_name == "minecraft:mycelium" || block_name == "minecraft:mud" || block_name == "minecraft:packed_mud" || block_name == "minecraft:clay" || block_name == "minecraft:terracotta" || block_name.ends_with("_terracotta"),
+        "ancient_city_replaceable" => block_name == "minecraft:deepslate" || block_name == "minecraft:deepslate_bricks" || block_name == "minecraft:deepslate_tiles" || block_name == "minecraft:deepslate_brick_slab" || block_name == "minecraft:deepslate_tile_slab" || block_name == "minecraft:deepslate_brick_stairs" || block_name == "minecraft:deepslate_tile_stairs" || block_name == "minecraft:deepslate_brick_wall" || block_name == "minecraft:deepslate_tile_wall" || block_name == "minecraft:cobbled_deepslate" || block_name == "minecraft:cobbled_deepslate_slab" || block_name == "minecraft:cobbled_deepslate_stairs" || block_name == "minecraft:cobbled_deepslate_wall" || block_name == "minecraft:chiseled_deepslate" || block_name == "minecraft:cracked_deepslate_bricks" || block_name == "minecraft:cracked_deepslate_tiles" || block_name == "minecraft:polished_deepslate" || block_name == "minecraft:polished_deepslate_slab" || block_name == "minecraft:polished_deepslate_stairs" || block_name == "minecraft:polished_deepslate_wall" || block_name == "minecraft:polished_basalt" || block_name == "minecraft:gray_wool" || block_name == "minecraft:gray_carpet" || block_name == "minecraft:cyan_carpet" || block_name == "minecraft:blue_wool" || block_name == "minecraft:cyan_wool" || block_name == "minecraft:light_blue_wool" || block_name == "minecraft:soul_lantern" || block_name == "minecraft:soul_fire" || block_name == "minecraft:soul_sand" || block_name == "minecraft:sculk" || block_name == "minecraft:sculk_catalyst" || block_name == "minecraft:sculk_sensor" || block_name == "minecraft:sculk_shrieker" || block_name == "minecraft:sculk_vein" || block_name == "minecraft:ice" || block_name == "minecraft:packed_ice" || block_name == "minecraft:blue_ice" || block_name == "minecraft:dark_oak_planks" || block_name == "minecraft:dark_oak_fence" || block_name == "minecraft:dark_oak_log" || block_name == "minecraft:dark_oak_slab" || block_name == "minecraft:dark_oak_stairs" || block_name == "minecraft:stripped_dark_oak_log" || block_name == "minecraft:basalt" || block_name == "minecraft:smooth_basalt" || block_name == "minecraft:stone_pressure_plate" || block_name == "minecraft:white_candle" || block_name == "minecraft:red_candle" || block_name == "minecraft:iron_chain" || block_name == "minecraft:chain" || block_name == "minecraft:ladder" || block_name == "minecraft:cobblestone" || block_name == "minecraft:chest" || block_name == "minecraft:moss_block" || block_name == "minecraft:moss_carpet",
+        "dirt" => block_name == "minecraft:dirt" || block_name == "minecraft:grass_block" || block_name == "minecraft:coarse_dirt" || block_name == "minecraft:podzol",
+        "sand" => block_name == "minecraft:sand" || block_name == "minecraft:red_sand",
+        "copper_chests" => block_name.contains("copper_chest"),
+        _ => false,
+    }
+}
+
+priv fn match_tag_raw(tag: str, block_name: str) -> bool {
+    if tag.starts_with("minecraft:") {
+        match_tag_name(tag[10u64..tag.len()], block_name)
+    } else {
+        match_tag_name(tag, block_name)
+    }
+}
+
+priv fn sj_eq_normalized_mc_id(existing_name: str, raw_value: str) -> bool {
+    if raw_value.contains(":") {
+        existing_name == raw_value
+    } else {
+        existing_name.starts_with("minecraft:")
+            && existing_name[10u64..existing_name.len()] == raw_value
+    }
+}
+
+@inline(always)
+priv fn ensure_rule_rng(
+    use_block_seed: bool,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut has_rule_rng: bool,
+    mut rule_rng: xb_rng.WorldgenRandom,
+) {
+    if use_block_seed && !has_rule_rng {
+        rule_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
+        has_rule_rng = true
+    }
+}
+
+priv fn match_block_predicate_lazy(
     pred: BlockPredicateDef,
     block_name: str,
     props: Map<str, str>,
-    mut rng: xb_rng.WorldgenRandom,
+    use_block_seed: bool,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut has_rule_rng: bool,
+    mut rule_rng: xb_rng.WorldgenRandom,
 ) -> bool {
     match pred {
         .AlwaysTrue => true,
         .BlockMatch { block } => block_name == block,
         .RandomBlockMatch { block, probability } => {
-            block_name == block && rng.next_float() < probability
+            if block_name != block {
+                return false
+            }
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+            rule_rng.next_float() < probability
         },
         .BlockStateMatch { block, props: wp } => {
             block_name == block && props_subset_match(wp, props)
         },
         .RandomBlockStateMatch { block, props: wp, probability } => {
-            block_name == block && props_subset_match(wp, props) && rng.next_float() < probability
-        },
-        .TagMatch { tag } => {
-            let t = strip_mc_prefix(tag)
-            match t {
-                "base_stone_overworld" => block_name == "minecraft:stone" || block_name == "minecraft:granite" || block_name == "minecraft:diorite" || block_name == "minecraft:andesite",
-                "base_stone_nether" => block_name == "minecraft:netherrack" || block_name == "minecraft:basalt" || block_name == "minecraft:blackstone",
-                "replaceable" | "air" => block_name == "minecraft:air" || block_name == "minecraft:cave_air" || block_name == "minecraft:void_air",
-                "stairs" => block_name.ends_with("_stairs"),
-                "slabs" => block_name.ends_with("_slab"),
-                "walls" => block_name.ends_with("_wall"),
-                "planks" => block_name.ends_with("_planks"),
-                "logs" => block_name.ends_with("_log") || block_name.ends_with("_stem"),
-                "doors" => block_name.ends_with("_door"),
-                "trail_ruins_replaceable" => block_name == "minecraft:sand" || block_name == "minecraft:gravel" || block_name == "minecraft:suspicious_sand" || block_name == "minecraft:suspicious_gravel" || block_name == "minecraft:dirt" || block_name == "minecraft:coarse_dirt" || block_name == "minecraft:rooted_dirt" || block_name == "minecraft:podzol" || block_name == "minecraft:grass_block" || block_name == "minecraft:mycelium" || block_name == "minecraft:mud" || block_name == "minecraft:packed_mud" || block_name == "minecraft:clay" || block_name == "minecraft:terracotta" || block_name.ends_with("_terracotta"),
-                "ancient_city_replaceable" => block_name == "minecraft:deepslate" || block_name == "minecraft:deepslate_bricks" || block_name == "minecraft:deepslate_tiles" || block_name == "minecraft:deepslate_brick_slab" || block_name == "minecraft:deepslate_tile_slab" || block_name == "minecraft:deepslate_brick_stairs" || block_name == "minecraft:deepslate_tile_stairs" || block_name == "minecraft:deepslate_brick_wall" || block_name == "minecraft:deepslate_tile_wall" || block_name == "minecraft:cobbled_deepslate" || block_name == "minecraft:cobbled_deepslate_slab" || block_name == "minecraft:cobbled_deepslate_stairs" || block_name == "minecraft:cobbled_deepslate_wall" || block_name == "minecraft:chiseled_deepslate" || block_name == "minecraft:cracked_deepslate_bricks" || block_name == "minecraft:cracked_deepslate_tiles" || block_name == "minecraft:polished_deepslate" || block_name == "minecraft:polished_deepslate_slab" || block_name == "minecraft:polished_deepslate_stairs" || block_name == "minecraft:polished_deepslate_wall" || block_name == "minecraft:polished_basalt" || block_name == "minecraft:gray_wool" || block_name == "minecraft:gray_carpet" || block_name == "minecraft:cyan_carpet" || block_name == "minecraft:blue_wool" || block_name == "minecraft:cyan_wool" || block_name == "minecraft:light_blue_wool" || block_name == "minecraft:soul_lantern" || block_name == "minecraft:soul_fire" || block_name == "minecraft:soul_sand" || block_name == "minecraft:sculk" || block_name == "minecraft:sculk_catalyst" || block_name == "minecraft:sculk_sensor" || block_name == "minecraft:sculk_shrieker" || block_name == "minecraft:sculk_vein" || block_name == "minecraft:ice" || block_name == "minecraft:packed_ice" || block_name == "minecraft:blue_ice" || block_name == "minecraft:dark_oak_planks" || block_name == "minecraft:dark_oak_fence" || block_name == "minecraft:dark_oak_log" || block_name == "minecraft:dark_oak_slab" || block_name == "minecraft:dark_oak_stairs" || block_name == "minecraft:stripped_dark_oak_log" || block_name == "minecraft:basalt" || block_name == "minecraft:smooth_basalt" || block_name == "minecraft:stone_pressure_plate" || block_name == "minecraft:white_candle" || block_name == "minecraft:red_candle" || block_name == "minecraft:iron_chain" || block_name == "minecraft:chain" || block_name == "minecraft:ladder" || block_name == "minecraft:cobblestone" || block_name == "minecraft:chest" || block_name == "minecraft:moss_block" || block_name == "minecraft:moss_carpet",
-                "dirt" => block_name == "minecraft:dirt" || block_name == "minecraft:grass_block" || block_name == "minecraft:coarse_dirt" || block_name == "minecraft:podzol",
-                "sand" => block_name == "minecraft:sand" || block_name == "minecraft:red_sand",
-                "copper_chests" => block_name.contains("copper_chest"),
-                _ => false,
+            if block_name != block || !props_subset_match(wp, props) {
+                return false
             }
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+            rule_rng.next_float() < probability
         },
+        .TagMatch { tag } => match_tag_raw(tag, block_name),
     }
 }
 
@@ -740,7 +113,7 @@ priv fn clamped_lerp_f32(factor: f32, min_c: f32, max_c: f32) -> f32 {
     min_c + alpha * (max_c - min_c)
 }
 
-priv fn match_pos_predicate_ref(
+priv fn match_pos_predicate_ref_lazy(
     pred: PosPredicateDef,
     lx: i32,
     ly: i32,
@@ -751,7 +124,9 @@ priv fn match_pos_predicate_ref(
     ref_x: i32,
     ref_y: i32,
     ref_z: i32,
-    mut rng: xb_rng.WorldgenRandom,
+    use_block_seed: bool,
+    mut has_rule_rng: bool,
+    mut rule_rng: xb_rng.WorldgenRandom,
 ) -> bool {
     let _ = lx
     let _ = ly
@@ -759,24 +134,27 @@ priv fn match_pos_predicate_ref(
     match pred {
         .AlwaysTrue => true,
         .LinearPos { min_chance, max_chance, min_dist, max_dist } => {
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
             if max_dist <= min_dist {
-                return rng.next_float() <= max_chance
+                return rule_rng.next_float() <= max_chance
             }
             let d = (wx - ref_x).abs() + (wy - ref_y).abs() + (wz - ref_z).abs()
             let factor = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
-            rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
+            rule_rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
         },
         .LinearWorldPos { min_chance, max_chance, min_dist, max_dist } => {
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
             if max_dist <= min_dist {
-                return rng.next_float() <= max_chance
+                return rule_rng.next_float() <= max_chance
             }
             let d = wx.abs() + wy.abs() + wz.abs()
             let factor = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
-            rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
+            rule_rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
         },
         .AxisAlignedLinearPos { axis, min_chance, max_chance, min_dist, max_dist } => {
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
             if max_dist <= min_dist {
-                return rng.next_float() <= max_chance
+                return rule_rng.next_float() <= max_chance
             }
             let d = match axis {
                 "x" => (wx - ref_x).abs(),
@@ -784,7 +162,7 @@ priv fn match_pos_predicate_ref(
                 _ => (wy - ref_y).abs(),
             }
             let factor = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
-            rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
+            rule_rng.next_float() <= clamped_lerp_f32(factor, min_chance, max_chance)
         },
     }
 }
@@ -895,10 +273,22 @@ priv fn merge_nbt_compound_into(mut dst: xb_nbt.NbtCompound, src: xb_nbt.NbtComp
     }
 }
 
-priv fn apply_block_entity_modifier(
+priv fn clone_nbt_opt(opt: Option<xb_nbt.NbtCompound>) -> Option<xb_nbt.NbtCompound> {
+    match opt {
+        .Some(c) => .Some(xb_nbt.clone_compound(c)),
+        .None => .None,
+    }
+}
+
+priv fn apply_block_entity_modifier_lazy(
     modifier: BlockEntityModifierDef,
     move existing_nbt: Option<xb_nbt.NbtCompound>,
-    mut rng: xb_rng.WorldgenRandom,
+    use_block_seed: bool,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut has_rule_rng: bool,
+    mut rule_rng: xb_rng.WorldgenRandom,
 ) -> Option<xb_nbt.NbtCompound> {
     match modifier {
         .Passthrough => move existing_nbt,
@@ -912,12 +302,13 @@ priv fn apply_block_entity_modifier(
             .Some(merged)
         },
         .AppendLoot { loot_table } => {
+            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
             let res = match move existing_nbt {
                 .Some(ex) => ex,
                 .None => xb_nbt.NbtCompound.new(),
             }
             res.put_str("LootTable", loot_table.clone())
-            res.put_long("LootTableSeed", rng.next_long())
+            res.put_long("LootTableSeed", rule_rng.next_long())
             .Some(res)
         },
     }
@@ -949,15 +340,24 @@ priv fn block_age_random_facing_stairs(mut rng: xb_rng.WorldgenRandom, name: str
     (name.clone(), p)
 }
 
-priv fn block_rot_matches_list(rottable_blocks: [str], cur_name: str, cur_props: Map<str, str>, mut rng: xb_rng.WorldgenRandom) -> bool {
+priv fn is_block_age_affected(name: str) -> bool {
+    name == "minecraft:stone_bricks"
+        || name == "minecraft:stone"
+        || name == "minecraft:chiseled_stone_bricks"
+        || name == "minecraft:obsidian"
+        || name.ends_with("_stairs")
+        || name.ends_with("_slab")
+        || name.ends_with("_wall")
+}
+
+priv fn block_rot_matches_list(rottable_blocks: [str], cur_name: str) -> bool {
     if rottable_blocks.len() == 0 {
         return true
     }
     for bi in 0..rottable_blocks.len() {
         let entry = rottable_blocks[bi]
         if entry.starts_with("#") {
-            let tag_name = entry[1u64..entry.len()].clone()
-            if match_block_predicate(BlockPredicateDef.TagMatch { tag: tag_name }, cur_name, cur_props, mut rng) {
+            if match_tag_raw(entry[1u64..entry.len()], cur_name) {
                 return true
             }
         } else if entry == cur_name {
@@ -1041,12 +441,7 @@ priv fn parse_block_state_string_strict(raw: str) -> Option<(str, Map<str, str>)
     .Some((move name, move props))
 }
 
-priv fn is_protected_block_for_value(
-    value: str,
-    existing_name: str,
-    existing_props: Map<str, str>,
-    mut rng: xb_rng.WorldgenRandom,
-) -> bool {
+priv fn is_protected_block_for_value(value: str, existing_name: str) -> bool {
     if value.len() == 0u64
         || value == "#minecraft:features_cannot_replace"
         || value == "#features_cannot_replace"
@@ -1054,14 +449,9 @@ priv fn is_protected_block_for_value(
         return is_protected_block(existing_name)
     }
     if value.starts_with("#") {
-        let tag_name = value[1u64..value.len()].clone()
-        let stripped = strip_mc_prefix(tag_name)
-        if stripped == "features_cannot_replace" {
-            return is_protected_block(existing_name)
-        }
-        return match_block_predicate(BlockPredicateDef.TagMatch { tag: tag_name }, existing_name, existing_props, mut rng)
+        return match_tag_raw(value[1u64..value.len()], existing_name)
     }
-    existing_name == normalize_mc_id(value)
+    sj_eq_normalized_mc_id(existing_name, value)
 }
 
 /// Extended processor runner supporting real existing block properties and an optional
@@ -1088,15 +478,203 @@ pub fn apply_processors_to_block_full_ex(
     use_block_seed: bool,
     mut rng: xb_rng.WorldgenRandom,
 ) -> Option<(str, Map<str, str>, Option<xb_nbt.NbtCompound>)> {
-    let cur_name = in_name.clone()
-    let cur_props = in_props.clone()
-    let cur_nbt: Option<xb_nbt.NbtCompound> = match in_nbt {
-        .Some(c) => .Some(xb_nbt.clone_compound(c)),
-        .None => .None,
+    if processors.len() == 0u64 {
+        return .Some((in_name.clone(), in_props.clone(), clone_nbt_opt(in_nbt)))
     }
-    let existing_props = existing_world_props
+    let cur_name: str = ""
+    let cur_props: Map<str, str> = Map.new()
+    let cur_nbt: Option<xb_nbt.NbtCompound> = .None
+    let start_pi: u64 = 0u64
+    let has_mutated = false
+    let kept_keys: [str; 3] = ["facing", "half", "type"]
 
-    for pi in 0..processors.len() {
+    // Phase 1: borrow `in_name`/`in_props`/`in_nbt` without cloning until a processor
+    // mutates the block (or returns `.None` on a drop).
+    loop (pi: u64 = 0u64) {
+        if pi >= processors.len() {
+            break
+        }
+        match processors[pi] {
+            .Nop | .Gravity { .. } => {
+                continue(pi + 1u64)
+            },
+            .BlockIgnore { blocks } => {
+                for bi in 0..blocks.len() {
+                    if blocks[bi] == in_name {
+                        return .None
+                    }
+                }
+                continue(pi + 1u64)
+            },
+            .BlockRot { integrity, rottable_blocks } => {
+                if block_rot_matches_list(rottable_blocks.view_of(), in_name) {
+                    let rot_rng = if use_block_seed {
+                        xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
+                    } else {
+                        rng
+                    }
+                    // A rejected block still consumes the shared placement stream.
+                    let dropped = !(rot_rng.next_float() <= integrity)
+                    if !use_block_seed {
+                        rng = rot_rng
+                    }
+                    if dropped { return .None }
+                }
+                continue(pi + 1u64)
+            },
+            .ProtectedBlocks { value } => {
+                if is_protected_block_for_value(value, existing_world_name) {
+                    return .None
+                }
+                continue(pi + 1u64)
+            },
+            .JigsawReplacement => {
+                if in_name != "minecraft:jigsaw" {
+                    continue(pi + 1u64)
+                }
+                let has_explicit_fs = final_state_if_jigsaw.len() > 0
+                let raw_fs_opt: Option<str> = if has_explicit_fs {
+                    .Some(final_state_if_jigsaw.clone())
+                } else {
+                    match in_nbt {
+                        .Some(nc) => match nc.get_str("final_state") {
+                            .Some(s) if s.len() > 0 => .Some(s),
+                            _ => .Some("minecraft:air"),
+                        },
+                        // Missing NBT leaves jigsaw unchanged.
+                        .None => .None,
+                    }
+                }
+                if raw_fs_opt is .Some(raw_fs) {
+                    let .Some((fs_name, fs_props)) = parse_block_state_string_strict(raw_fs) else {
+                        return .None
+                    }
+                    if fs_name == "minecraft:structure_void" {
+                        return .None
+                    }
+                    cur_name = fs_name
+                    cur_props = fs_props
+                    cur_nbt = .None
+                    has_mutated = true
+                    start_pi = pi + 1u64
+                    break
+                }
+                continue(pi + 1u64)
+            },
+            .BlackstoneReplace => {
+                if blackstone_replacement_for(in_name) is .Some(rep) {
+                    cur_props = copy_subset_props(in_props, kept_keys[0..3])
+                    cur_name = rep
+                    cur_nbt = clone_nbt_opt(in_nbt)
+                    has_mutated = true
+                    start_pi = pi + 1u64
+                    break
+                }
+                continue(pi + 1u64)
+            },
+            .LavaSubmergedBlock => {
+                if existing_world_name == "minecraft:lava" {
+                    let is_non_full = if incoming_full_override >= 0 {
+                        incoming_full_override == 0
+                    } else {
+                        is_non_full_for_lava_submerged(in_name)
+                    }
+                    if is_non_full {
+                        cur_name = "minecraft:lava"
+                        cur_props = Map.new()
+                        cur_nbt = clone_nbt_opt(in_nbt)
+                        has_mutated = true
+                        start_pi = pi + 1u64
+                        break
+                    }
+                }
+                continue(pi + 1u64)
+            },
+            .Rule { rules } => {
+                if rules.len() == 0u64 {
+                    continue(pi + 1u64)
+                }
+                let has_rule_rng = false
+                let rule_rng = rng
+                let matched_idx: u64 = rules.len()
+                for ri in 0u64..rules.len() {
+                    let r = rules[ri]
+                    if match_block_predicate_lazy(r.input_predicate, in_name, in_props, use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                        && match_block_predicate_lazy(r.location_predicate, existing_world_name, existing_world_props, use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                        && match_pos_predicate_ref_lazy(r.position_predicate, lx, ly, lz, wx, wy, wz, ref_x, ref_y, ref_z, use_block_seed, mut has_rule_rng, mut rule_rng)
+                    {
+                        matched_idx = ri
+                        break
+                    }
+                }
+                if matched_idx < rules.len() {
+                    let r = rules[matched_idx]
+                    cur_name = r.output_block.clone()
+                    cur_props = r.output_props.clone()
+                    cur_nbt = match r.block_entity_modifier {
+                        .Clear => .Some(xb_nbt.NbtCompound.new()),
+                        .Passthrough => clone_nbt_opt(in_nbt),
+                        .AppendStatic { data } => {
+                            let merged = match in_nbt {
+                                .Some(ex) => xb_nbt.clone_compound(ex),
+                                .None => xb_nbt.NbtCompound.new(),
+                            }
+                            merge_nbt_compound_into(mut merged, data)
+                            .Some(merged)
+                        },
+                        .AppendLoot { loot_table } => {
+                            ensure_rule_rng(use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                            let res = match in_nbt {
+                                .Some(ex) => xb_nbt.clone_compound(ex),
+                                .None => xb_nbt.NbtCompound.new(),
+                            }
+                            res.put_str("LootTable", loot_table.clone())
+                            res.put_long("LootTableSeed", rule_rng.next_long())
+                            .Some(res)
+                        },
+                    }
+                    if !use_block_seed {
+                        rng = rule_rng
+                    }
+                    has_mutated = true
+                    start_pi = pi + 1u64
+                    break
+                }
+                if !use_block_seed {
+                    rng = rule_rng
+                }
+                continue(pi + 1u64)
+            },
+            .BlockAge { .. } => {
+                if !is_block_age_affected(in_name) {
+                    continue(pi + 1u64)
+                }
+                cur_name = in_name.clone()
+                cur_props = in_props.clone()
+                cur_nbt = clone_nbt_opt(in_nbt)
+                has_mutated = true
+                start_pi = pi
+                break
+            },
+            .Capped { delegate, .. } => {
+                if use_block_seed || delegate.len() == 0u64 {
+                    continue(pi + 1u64)
+                }
+                cur_name = in_name.clone()
+                cur_props = in_props.clone()
+                cur_nbt = clone_nbt_opt(in_nbt)
+                has_mutated = true
+                start_pi = pi
+                break
+            },
+        }
+    }
+    if !has_mutated {
+        return .Some((in_name.clone(), in_props.clone(), clone_nbt_opt(in_nbt)))
+    }
+
+    // Phase 2: owned state loop for remaining processors from `start_pi`.
+    for pi in start_pi..processors.len() {
         match processors[pi] {
             .Nop => {},
             .BlockIgnore { blocks } => {
@@ -1107,18 +685,19 @@ pub fn apply_processors_to_block_full_ex(
                 }
             },
             .BlockRot { integrity, rottable_blocks } => {
-                let rot_rng = if use_block_seed {
-                    xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
-                } else {
-                    rng
+                if block_rot_matches_list(rottable_blocks.view_of(), cur_name) {
+                    let rot_rng = if use_block_seed {
+                        xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
+                    } else {
+                        rng
+                    }
+                    // A rejected block still consumes the shared placement stream.
+                    let dropped = !(rot_rng.next_float() <= integrity)
+                    if !use_block_seed {
+                        rng = rot_rng
+                    }
+                    if dropped { return .None }
                 }
-                let matches_rb = block_rot_matches_list(rottable_blocks.view_of(), cur_name, cur_props, mut rot_rng)
-                // A rejected block still consumes the shared placement stream.
-                let dropped = matches_rb && !(rot_rng.next_float() <= integrity)
-                if !use_block_seed {
-                    rng = rot_rng
-                }
-                if dropped { return .None }
             },
             .JigsawReplacement => {
                 if cur_name == "minecraft:jigsaw" {
@@ -1150,8 +729,7 @@ pub fn apply_processors_to_block_full_ex(
             },
             .BlackstoneReplace => {
                 if blackstone_replacement_for(cur_name) is .Some(rep) {
-                    let kept_keys: Vec<str> = ["facing", "half", "type"]
-                    cur_props = copy_subset_props(cur_props, kept_keys.view_of())
+                    cur_props = copy_subset_props(cur_props, kept_keys[0..3])
                     cur_name = rep
                 }
             },
@@ -1169,72 +747,74 @@ pub fn apply_processors_to_block_full_ex(
                 }
             },
             .BlockAge { mossiness } => {
-                let age_rng = if use_block_seed {
-                    xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
-                } else {
-                    rng
-                }
-                if cur_name == "minecraft:stone_bricks" || cur_name == "minecraft:stone" || cur_name == "minecraft:chiseled_stone_bricks" {
-                    if age_rng.next_float() < 0.5f32 {
-                        let (nm_sn, nm_sp) = block_age_random_facing_stairs(mut age_rng, "minecraft:stone_brick_stairs")
-                        let (m_sn, m_sp) = block_age_random_facing_stairs(mut age_rng, "minecraft:mossy_stone_brick_stairs")
-                        let pick_mossy = age_rng.next_float() < mossiness
-                        let idx = age_rng.next_int_bounded(2)
-                        if pick_mossy {
-                            if idx == 0 {
-                                cur_name = "minecraft:mossy_stone_bricks"
+                if is_block_age_affected(cur_name) {
+                    let age_rng = if use_block_seed {
+                        xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
+                    } else {
+                        rng
+                    }
+                    if cur_name == "minecraft:stone_bricks" || cur_name == "minecraft:stone" || cur_name == "minecraft:chiseled_stone_bricks" {
+                        if age_rng.next_float() < 0.5f32 {
+                            let (nm_sn, nm_sp) = block_age_random_facing_stairs(mut age_rng, "minecraft:stone_brick_stairs")
+                            let (m_sn, m_sp) = block_age_random_facing_stairs(mut age_rng, "minecraft:mossy_stone_brick_stairs")
+                            let pick_mossy = age_rng.next_float() < mossiness
+                            let idx = age_rng.next_int_bounded(2)
+                            if pick_mossy {
+                                if idx == 0 {
+                                    cur_name = "minecraft:mossy_stone_bricks"
+                                    cur_props = Map.new()
+                                } else {
+                                    cur_name = m_sn
+                                    cur_props = m_sp
+                                }
+                            } else if idx == 0 {
+                                cur_name = "minecraft:cracked_stone_bricks"
                                 cur_props = Map.new()
                             } else {
-                                cur_name = m_sn
-                                cur_props = m_sp
+                                cur_name = nm_sn
+                                cur_props = nm_sp
                             }
-                        } else if idx == 0 {
-                            cur_name = "minecraft:cracked_stone_bricks"
-                            cur_props = Map.new()
-                        } else {
-                            cur_name = nm_sn
-                            cur_props = nm_sp
                         }
-                    }
-                } else if cur_name.ends_with("_stairs") {
-                    if age_rng.next_float() < 0.5f32 {
-                        let pick_mossy = age_rng.next_float() < mossiness
-                        let idx = age_rng.next_int_bounded(2)
-                        if pick_mossy {
-                            if idx == 0 {
-                                cur_name = "minecraft:mossy_stone_brick_stairs"
+                    } else if cur_name.ends_with("_stairs") {
+                        if age_rng.next_float() < 0.5f32 {
+                            let pick_mossy = age_rng.next_float() < mossiness
+                            let idx = age_rng.next_int_bounded(2)
+                            if pick_mossy {
+                                if idx == 0 {
+                                    cur_name = "minecraft:mossy_stone_brick_stairs"
+                                } else {
+                                    cur_name = "minecraft:mossy_stone_brick_slab"
+                                    cur_props = Map.new()
+                                }
+                            } else if idx == 0 {
+                                cur_name = "minecraft:stone_slab"
+                                cur_props = Map.new()
                             } else {
-                                cur_name = "minecraft:mossy_stone_brick_slab"
+                                cur_name = "minecraft:stone_brick_slab"
                                 cur_props = Map.new()
                             }
-                        } else if idx == 0 {
-                            cur_name = "minecraft:stone_slab"
-                            cur_props = Map.new()
-                        } else {
-                            cur_name = "minecraft:stone_brick_slab"
+                        }
+                    } else if cur_name.ends_with("_slab") {
+                        if age_rng.next_float() < mossiness {
+                            cur_name = "minecraft:mossy_stone_brick_slab"
+                        }
+                    } else if cur_name.ends_with("_wall") {
+                        if age_rng.next_float() < mossiness {
+                            cur_name = "minecraft:mossy_stone_brick_wall"
+                        }
+                    } else if cur_name == "minecraft:obsidian" {
+                        if age_rng.next_float() < 0.15f32 {
+                            cur_name = "minecraft:crying_obsidian"
                             cur_props = Map.new()
                         }
                     }
-                } else if cur_name.ends_with("_slab") {
-                    if age_rng.next_float() < mossiness {
-                        cur_name = "minecraft:mossy_stone_brick_slab"
+                    if !use_block_seed {
+                        rng = age_rng
                     }
-                } else if cur_name.ends_with("_wall") {
-                    if age_rng.next_float() < mossiness {
-                        cur_name = "minecraft:mossy_stone_brick_wall"
-                    }
-                } else if cur_name == "minecraft:obsidian" {
-                    if age_rng.next_float() < 0.15f32 {
-                        cur_name = "minecraft:crying_obsidian"
-                        cur_props = Map.new()
-                    }
-                }
-                if !use_block_seed {
-                    rng = age_rng
                 }
             },
             .ProtectedBlocks { value } => {
-                if is_protected_block_for_value(value, existing_world_name, existing_props, mut rng) {
+                if is_protected_block_for_value(value, existing_world_name) {
                     return .None
                 }
             },
@@ -1243,25 +823,24 @@ pub fn apply_processors_to_block_full_ex(
                 let _ = offset
             },
             .Rule { rules } => {
-                let rule_rng = if use_block_seed {
-                    xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
-                } else {
-                    rng
-                }
-                for ri in 0..rules.len() {
-                    let r = rules[ri]
-                    if match_block_predicate(r.input_predicate, cur_name, cur_props, mut rule_rng)
-                        && match_block_predicate(r.location_predicate, existing_world_name, existing_props, mut rule_rng)
-                        && match_pos_predicate_ref(r.position_predicate, lx, ly, lz, wx, wy, wz, ref_x, ref_y, ref_z, mut rule_rng)
-                    {
-                        cur_name = r.output_block.clone()
-                        cur_props = r.output_props.clone()
-                        cur_nbt = apply_block_entity_modifier(r.block_entity_modifier, move cur_nbt, mut rule_rng)
-                        break
+                if rules.len() > 0u64 {
+                    let has_rule_rng = false
+                    let rule_rng = rng
+                    for ri in 0u64..rules.len() {
+                        let r = rules[ri]
+                        if match_block_predicate_lazy(r.input_predicate, cur_name, cur_props, use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                            && match_block_predicate_lazy(r.location_predicate, existing_world_name, existing_world_props, use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                            && match_pos_predicate_ref_lazy(r.position_predicate, lx, ly, lz, wx, wy, wz, ref_x, ref_y, ref_z, use_block_seed, mut has_rule_rng, mut rule_rng)
+                        {
+                            cur_name = r.output_block.clone()
+                            cur_props = r.output_props.clone()
+                            cur_nbt = apply_block_entity_modifier_lazy(r.block_entity_modifier, move cur_nbt, use_block_seed, wx, wy, wz, mut has_rule_rng, mut rule_rng)
+                            break
+                        }
                     }
-                }
-                if !use_block_seed {
-                    rng = rule_rng
+                    if !use_block_seed {
+                        rng = rule_rng
+                    }
                 }
             },
             .Capped { delegate, limit } => {
@@ -1274,7 +853,7 @@ pub fn apply_processors_to_block_full_ex(
                         cur_nbt,
                         final_state_if_jigsaw,
                         existing_world_name,
-                        existing_props,
+                        existing_world_props,
                         incoming_full_override,
                         lx, ly, lz, wx, wy, wz,
                         ref_x, ref_y, ref_z,
@@ -1489,10 +1068,18 @@ priv fn resolve_pool_id_with_alias(
     aliases: Map<str, str>,
     pool_id: str,
 ) -> Option<str> {
-    let norm = if pool_id.contains(":") { pool_id.clone() } else { "minecraft:$pool_id" }
-    if aliases.get_cloned(norm) is .Some(t) {
+    if pool_id.contains(":") {
+        if aliases.get_view(pool_id) is .Some(t) {
+            if pack.template_pools.contains(t) {
+                return .Some(t.to_owned())
+            }
+        }
+        return if pack.template_pools.contains(pool_id) { .Some(pool_id.clone()) } else { .None }
+    }
+    let norm = "minecraft:$pool_id"
+    if aliases.get_view(norm) is .Some(t) {
         if pack.template_pools.contains(t) {
-            return .Some(t)
+            return .Some(t.to_owned())
         }
     }
     if pack.template_pools.contains(norm) {
@@ -1507,20 +1094,28 @@ priv fn resolve_child_pool_id_with_alias(
     aliases: Map<str, str>,
     pool_id: str,
 ) -> Option<str> {
-    let norm = if pool_id.contains(":") { pool_id.clone() } else { "minecraft:$pool_id" }
-    let resolved = match aliases.get_cloned(norm) {
-        .Some(t) => t,
-        .None => norm,
+    if pool_id.contains(":") {
+        if aliases.get_view(pool_id) is .Some(t) {
+            return if pack.template_pools.contains(t) { .Some(t.to_owned()) } else { .None }
+        }
+        return if pack.template_pools.contains(pool_id) { .Some(pool_id.clone()) } else { .None }
     }
-    if pack.template_pools.contains(resolved) {
-        .Some(resolved)
+    let norm = "minecraft:$pool_id"
+    if aliases.get_view(norm) is .Some(t) {
+        return if pack.template_pools.contains(t) { .Some(t.to_owned()) } else { .None }
+    }
+    if pack.template_pools.contains(norm) {
+        .Some(norm)
     } else {
         .None
     }
 }
 
 priv fn resolve_direct_pool_id(pack: StructureDataPack, pool_id: str) -> Option<str> {
-    let norm = if pool_id.contains(":") { pool_id.clone() } else { "minecraft:$pool_id" }
+    if pool_id.contains(":") {
+        return if pack.template_pools.contains(pool_id) { .Some(pool_id.clone()) } else { .None }
+    }
+    let norm = "minecraft:$pool_id"
     if pack.template_pools.contains(norm) {
         .Some(norm)
     } else {
@@ -1535,17 +1130,6 @@ priv fn st_shuffle_u64(mut idxs: Vec<u64>, mut rng: xb_rng.WorldgenRandom) {
         let tmp = idxs[i - 1u64]
         idxs[i - 1u64] = idxs[swap_to]
         idxs[swap_to] = tmp
-        i -= 1u64
-    }
-}
-
-priv fn st_shuffle_rotations(mut rots: Vec<Rotation>, mut rng: xb_rng.WorldgenRandom) {
-    let i = rots.len()
-    while i >= 2u64 {
-        let swap_to = rng.next_int_bounded(i.to_i32()).to_u64()
-        let tmp = rots[i - 1u64]
-        rots[i - 1u64] = rots[swap_to]
-        rots[swap_to] = tmp
         i -= 1u64
     }
 }
@@ -1618,130 +1202,6 @@ priv fn collect_single_meta(el: PoolElementDef) -> Option<(str, str, Vec<Structu
         .Feature { projection, .. } => .Some(("", "", [], projection, false, .None, [])),
         .Empty => .None,
     }
-}
-
-priv fn pool_element_jigsaws(
-    mut pack: StructureDataPack,
-    resolver: BlockStateResolver,
-    el: PoolElementDef,
-) -> Vec<JigsawBlockInfo> needs { std.sys.Fs } {
-    match el {
-        .Single(s) | .LegacySingle(s) => {
-            if !pack.ensure_template_cached(s.location, resolver) {
-                return []
-            }
-            let norm = normalize_mc_id(s.location)
-            match pack.template_cache.get_view(norm) {
-                .Some(tpl) => tpl.jigsaw_blocks.clone(),
-                .None => [],
-            }
-        },
-        .List { elements, .. } => {
-            if elements.len() > 0 {
-                pool_element_jigsaws(mut pack, resolver, elements[0].clone())
-            } else {
-                []
-            }
-        },
-        .Feature { .. } => [
-            JigsawBlockInfo {
-                x: 0,
-                y: 0,
-                z: 0,
-                orientation: "down_south",
-                front: "down",
-                top: "south",
-                name: "",
-                target: "minecraft:empty",
-                pool: "minecraft:empty",
-                final_state: "minecraft:air",
-                joint: "rollable",
-                selection_priority: 0,
-                placement_priority: 0,
-            },
-        ],
-        .Empty => [],
-    }
-}
-
-priv fn pool_element_bbox(
-    mut pack: StructureDataPack,
-    resolver: BlockStateResolver,
-    el: PoolElementDef,
-    px: i32,
-    py: i32,
-    pz: i32,
-    rot: Rotation,
-) -> Option<BoundingBox> needs { std.sys.Fs } {
-    match el {
-        .Single(s) | .LegacySingle(s) => {
-            if !pack.ensure_template_cached(s.location, resolver) {
-                return .None
-            }
-            let norm = normalize_mc_id(s.location)
-            match pack.template_cache.get_view(norm) {
-                .Some(tpl) => .Some(template_size_world_bbox(tpl.size_x, tpl.size_y, tpl.size_z, px, py, pz, rot, Mirror.None)),
-                .None => .None,
-            }
-        },
-        .List { elements, .. } => {
-            let has_any = false
-            let acc = BoundingBox.from_pos(px, py, pz)
-            for i in 0..elements.len() {
-                let is_empty_el = match elements[i] {
-                    .Empty => true,
-                    _ => false,
-                }
-                if is_empty_el { continue }
-                if pool_element_bbox(mut pack, resolver, elements[i].clone(), px, py, pz, rot) is .Some(cb) {
-                    if has_any {
-                        acc = acc.encapsulate(cb)
-                    } else {
-                        acc = cb
-                        has_any = true
-                    }
-                }
-            }
-            if has_any { .Some(acc) } else { .None }
-        },
-        .Feature { .. } => .Some(BoundingBox.from_pos(px, py, pz)),
-        .Empty => .None,
-    }
-}
-
-priv fn pool_max_y_span(
-    mut pack: StructureDataPack,
-    resolver: BlockStateResolver,
-    pool_id: str,
-) -> i32 needs { std.sys.Fs } {
-    let norm = normalize_mc_id(pool_id)
-    let elems_opt: Option<Vec<PoolElementDef>> = match pack.template_pools.get_view(norm) {
-        .Some(p) => {
-            let list: Vec<PoolElementDef> = []
-            for i in 0..p.elements.len() {
-                let is_empty_el = match p.elements[i].element {
-                    .Empty => true,
-                    _ => false,
-                }
-                if p.elements[i].weight > 0 && !is_empty_el {
-                    list.push(p.elements[i].element.clone())
-                }
-            }
-            .Some(list)
-        },
-        .None => .None,
-    }
-    let .Some(elems) = elems_opt else { return 0 }
-    let best: i32 = 0
-    for i in 0..elems.len() {
-        if pool_element_bbox(mut pack, resolver, elems[i].clone(), 0, 0, 0, Rotation.None) is .Some(bb) {
-            let ys = bb.y_span()
-            if ys > best {
-                best = ys
-            }
-        }
-    }
-    best
 }
 
 priv fn template_size_world_bbox(
@@ -1902,29 +1362,181 @@ priv fn sj_heightmap_is_ocean_floor(name: str) -> bool {
     }
 }
 
-/// Runs full Vanilla MC 26.4.1 Jigsaw template-pool assembly starting from `sdef.start_pool`
-/// at chunk `(cx, cz)`. When `check_biome` is `true`, gates the start biome at the exact
-/// Vanilla stub position `(center_x, center_y, center_z)` before expanding children.
-pub fn assemble_jigsaw_start_gated(
+priv fn pool_element_jigsaws_cached(
+    pack: StructureDataPack,
+    el: PoolElementDef,
+) -> Vec<JigsawBlockInfo> {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() == 0u64 {
+                return []
+            }
+            let norm = normalize_mc_id(s.location)
+            match pack.template_cache.get_view(norm) {
+                .Some(tpl) => tpl.jigsaw_blocks.clone(),
+                .None => [],
+            }
+        },
+        .List { elements, .. } => {
+            if elements.len() > 0 {
+                pool_element_jigsaws_cached(pack, elements[0].clone())
+            } else {
+                []
+            }
+        },
+        .Feature { .. } => [
+            JigsawBlockInfo {
+                x: 0,
+                y: 0,
+                z: 0,
+                orientation: "down_south",
+                front: "down",
+                top: "south",
+                name: "",
+                target: "minecraft:empty",
+                pool: "minecraft:empty",
+                final_state: "minecraft:air",
+                joint: "rollable",
+                selection_priority: 0,
+                placement_priority: 0,
+            },
+        ],
+        .Empty => [],
+    }
+}
+
+priv fn pool_element_bbox_cached(
+    pack: StructureDataPack,
+    el: PoolElementDef,
+    px: i32,
+    py: i32,
+    pz: i32,
+    rot: Rotation,
+) -> Option<BoundingBox> {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() == 0u64 {
+                return .None
+            }
+            let norm = normalize_mc_id(s.location)
+            match pack.template_cache.get_view(norm) {
+                .Some(tpl) => .Some(template_size_world_bbox(tpl.size_x, tpl.size_y, tpl.size_z, px, py, pz, rot, Mirror.None)),
+                .None => .None,
+            }
+        },
+        .List { elements, .. } => {
+            let has_any = false
+            let acc = BoundingBox.from_pos(px, py, pz)
+            for i in 0..elements.len() {
+                let is_empty_el = match elements[i] {
+                    .Empty => true,
+                    _ => false,
+                }
+                if is_empty_el { continue }
+                if pool_element_bbox_cached(pack, elements[i].clone(), px, py, pz, rot) is .Some(cb) {
+                    if has_any {
+                        acc = acc.encapsulate(cb)
+                    } else {
+                        acc = cb
+                        has_any = true
+                    }
+                }
+            }
+            if has_any { .Some(acc) } else { .None }
+        },
+        .Feature { .. } => .Some(BoundingBox.from_pos(px, py, pz)),
+        .Empty => .None,
+    }
+}
+
+priv fn pool_element_has_uncached_template(pack: StructureDataPack, el: PoolElementDef) -> bool {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() == 0u64 {
+                return false
+            }
+            let norm = normalize_mc_id(s.location)
+            !pack.template_cache.contains(norm) && !pack.template_missing.contains(norm)
+        },
+        .List { elements, .. } => {
+            for i in 0..elements.len() {
+                let is_empty_el = match elements[i] {
+                    .Empty => true,
+                    _ => false,
+                }
+                if !is_empty_el && pool_element_has_uncached_template(pack, elements[i].clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        .Feature { .. } | .Empty => false,
+    }
+}
+
+priv fn ensure_pool_element_templates_cached(
     mut pack: StructureDataPack,
     resolver: BlockStateResolver,
+    el: PoolElementDef,
+) needs { std.sys.Fs } {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() > 0u64 {
+                let _ = pack.ensure_template_cached(s.location, resolver)
+            }
+        },
+        .List { elements, .. } => {
+            for i in 0..elements.len() {
+                let is_empty_el = match elements[i] {
+                    .Empty => true,
+                    _ => false,
+                }
+                if !is_empty_el {
+                    ensure_pool_element_templates_cached(mut pack, resolver, elements[i].clone())
+                }
+            }
+        },
+        .Feature { .. } | .Empty => {},
+    }
+}
+
+priv struct JigsawStartPick {
+    origin_x: i32,
+    origin_z: i32,
+    start_y: i32,
+    start_rot: Rotation,
+    aliases: Map<str, str>,
+    center_el: PoolElementDef,
+}
+
+priv struct JigsawStartStub {
+    start_piece: StructurePiece,
+    center_x: i32,
+    center_y: i32,
+    center_z: i32,
+    center_bb: BoundingBox,
+}
+
+priv enum JigsawStartStubOutcome {
+    Ready(JigsawStartStub)
+    Rejected
+    UncachedEligible
+}
+
+priv fn jigsaw_pick_start_element(
+    pack: StructureDataPack,
     sdef: StructureDef,
-    set_id: str,
     seed: i64,
     cx: i32,
     cz: i32,
-    base_height_at: |i32, i32, bool| -> i32,
-    check_biome: bool,
-    biome_at: |i32, i32, i32| -> u32,
     dim_min_y: i32,
     dim_max_y: i32,
-) -> Option<StructureStart264> needs { std.sys.Fs } {
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<JigsawStartPick> {
     if sdef.start_pool.len() == 0 {
         return .None
     }
-    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
     rng.set_large_feature_seed(seed, cx, cz)
-
     let origin_x = cx << 4
     let origin_z = cz << 4
     let start_y = sdef.start_height.sample(mut rng, dim_min_y, dim_max_y)
@@ -1948,44 +1560,111 @@ pub fn assemble_jigsaw_start_gated(
     if center_is_empty {
         return .None
     }
+    .Some(JigsawStartPick {
+        origin_x,
+        origin_z,
+        start_y,
+        start_rot,
+        aliases,
+        center_el,
+    })
+}
+
+/// Evaluates the exact Vanilla Jigsaw start stub (anchor offset, center bbox, heightmap
+/// projection, dimension padding, biome gate at `(center_x, center_y, center_z)`, and
+/// start-piece validity) using ONLY `pack.template_cache` + `pack.template_missing`.
+/// Shared by pure Stage A (`jigsaw_start_stub_gate_cached`) and FS Stage B
+/// (`assemble_jigsaw_start_gated`) so start-gating semantics cannot drift.
+priv fn evaluate_jigsaw_start_stub_after_pick(
+    pack: StructureDataPack,
+    sdef: StructureDef,
+    pick: JigsawStartPick,
+    mut rng: xb_rng.WorldgenRandom,
+    base_height_at: |i32, i32, bool| -> i32,
+    check_biome: bool,
+    biome_at: |i32, i32, i32| -> u32,
+    dim_min_y: i32,
+    dim_max_y: i32,
+) -> JigsawStartStubOutcome {
+    if pool_element_has_uncached_template(pack, pick.center_el) {
+        if collect_single_meta(pick.center_el) is .None {
+            return .Rejected
+        }
+        let approx_y = if sdef.project_start_to_heightmap.len() > 0 {
+            pick.start_y + base_height_at(
+                pick.origin_x,
+                pick.origin_z,
+                sj_heightmap_is_ocean_floor(sdef.project_start_to_heightmap),
+            )
+        } else {
+            pick.start_y
+        }
+        if sdef.start_jigsaw_name.len() == 0
+            && sdef.project_start_to_heightmap.len() == 0
+            && (sdef.dimension_padding_bottom != 0 || sdef.dimension_padding_top != 0)
+        {
+            let min_pad = dim_min_y + sdef.dimension_padding_bottom
+            let max_pad = dim_max_y - sdef.dimension_padding_top
+            if approx_y - 1 < min_pad || approx_y - 1 > max_pad {
+                return .Rejected
+            }
+        }
+        if check_biome {
+            let bid = biome_at(pick.origin_x, approx_y, pick.origin_z)
+            let .Some(sidx) = pack.structure_idx(sdef.id) else {
+                return .Rejected
+            }
+            if !pack.is_biome_allowed_by_idx(sidx, bid) {
+                return .Rejected
+            }
+        }
+        return .UncachedEligible
+    }
 
     let local_anchor_x: i32 = 0
     let local_anchor_y: i32 = 0
     let local_anchor_z: i32 = 0
     if sdef.start_jigsaw_name.len() > 0 {
-        let cjigs = pool_element_jigsaws(mut pack, resolver, center_el.clone())
+        let cjigs = pool_element_jigsaws_cached(pack, pick.center_el)
         let cidxs: Vec<u64> = []
         for i in 0..cjigs.len() { cidxs.push(i) }
         st_shuffle_u64(mut cidxs, mut rng)
         st_stable_sort_jigsaw_indices(mut cidxs, cjigs.view_of())
-        let found_anchor = false
-        for i in 0..cidxs.len() {
+        let found_anchor = for i in 0..cidxs.len() {
             let j = cjigs[cidxs[i]]
             if j.name == sdef.start_jigsaw_name {
-                let (ax, ay, az) = transform_local_pos(j.x, j.y, j.z, Mirror.None, start_rot)
+                let (ax, ay, az) = transform_local_pos(j.x, j.y, j.z, Mirror.None, pick.start_rot)
                 local_anchor_x = ax
                 local_anchor_y = ay
                 local_anchor_z = az
-                found_anchor = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !found_anchor {
-            return .None
+            return .Rejected
         }
     }
 
-    let adjusted_x = origin_x - local_anchor_x
-    let adjusted_y = start_y - local_anchor_y
-    let adjusted_z = origin_z - local_anchor_z
+    let adjusted_x = pick.origin_x - local_anchor_x
+    let adjusted_y = pick.start_y - local_anchor_y
+    let adjusted_z = pick.origin_z - local_anchor_z
     let center_gld: i32 = 1
-    let .Some(raw_center_bb) = pool_element_bbox(mut pack, resolver, center_el.clone(), adjusted_x, adjusted_y, adjusted_z, start_rot) else {
-        return .None
+    let .Some(raw_center_bb) = pool_element_bbox_cached(
+        pack,
+        pick.center_el,
+        adjusted_x,
+        adjusted_y,
+        adjusted_z,
+        pick.start_rot,
+    ) else {
+        return .Rejected
     }
     let center_x = (raw_center_bb.max_x + raw_center_bb.min_x) / 2
     let center_z = (raw_center_bb.max_z + raw_center_bb.min_z) / 2
     let bottom_y = if sdef.project_start_to_heightmap.len() > 0 {
-        start_y + base_height_at(
+        pick.start_y + base_height_at(
             center_x,
             center_z,
             sj_heightmap_is_ocean_floor(sdef.project_start_to_heightmap),
@@ -2001,7 +1680,7 @@ pub fn assemble_jigsaw_start_gated(
         let min_pad = dim_min_y + sdef.dimension_padding_bottom
         let max_pad = dim_max_y - sdef.dimension_padding_top
         if center_bb.min_y < min_pad || center_bb.max_y > max_pad {
-            return .None
+            return .Rejected
         }
     }
 
@@ -2009,27 +1688,597 @@ pub fn assemble_jigsaw_start_gated(
     if check_biome {
         let bid = biome_at(center_x, center_y, center_z)
         let .Some(sidx) = pack.structure_idx(sdef.id) else {
-            return .None
+            return .Rejected
         }
         if !pack.is_biome_allowed_by_idx(sidx, bid) {
-            return .None
+            return .Rejected
         }
     }
 
     let .Some(start_piece) = make_piece_from_pool_element(
-        center_el.clone(),
+        pick.center_el,
         center_bb,
         adjusted_x,
         center_pos_y,
         adjusted_z,
-        start_rot,
+        pick.start_rot,
         center_gld,
     ) else {
+        return .Rejected
+    }
+    .Ready(JigsawStartStub {
+        start_piece,
+        center_x,
+        center_y,
+        center_z,
+        center_bb,
+    })
+}
+
+/// Pure (`caps: []`, zero `std.sys.Fs`) Jigsaw start-stub eligibility gate matching
+/// `assemble_jigsaw_start_gated` whenever the start template is present in
+/// `pack.template_cache` or recorded in `pack.template_missing`.
+priv fn jigsaw_start_stub_gate_cached(
+    pack: StructureDataPack,
+    sdef: StructureDef,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    base_height_at: |i32, i32, bool| -> i32,
+    biome_at: |i32, i32, i32| -> u32,
+    dim_min_y: i32,
+    dim_max_y: i32,
+) -> JigsawStartStubOutcome {
+    if sdef.biome_ids.len() == 0 {
+        return .Rejected
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let .Some(pick) = jigsaw_pick_start_element(pack, sdef, seed, cx, cz, dim_min_y, dim_max_y, mut rng) else {
+        return .Rejected
+    }
+    evaluate_jigsaw_start_stub_after_pick(
+        pack,
+        sdef,
+        pick,
+        mut rng,
+        base_height_at,
+        true,
+        biome_at,
+        dim_min_y,
+        dim_max_y,
+    )
+}
+
+priv struct SjCompactJigsaw {
+    x: i32,
+    y: i32,
+    z: i32,
+    front: Direction,
+    top: Direction,
+    name: str,
+    target: str,
+    is_rollable: bool,
+    resolved_pool_id: str,
+    has_resolved_pool: bool,
+    selection_priority: i32,
+    placement_priority: i32,
+}
+
+priv struct SjCompactTplMeta {
+    valid: bool,
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+    jigsaws: Vec<SjCompactJigsaw>,
+}
+
+priv struct SjCompactElemMeta {
+    head_tpl_idx: u64,
+    has_bbox: bool,
+    hack_y_span: i32,
+    bbox_rot0: BoundingBox,
+    bbox_rot1: BoundingBox,
+    bbox_rot2: BoundingBox,
+    bbox_rot3: BoundingBox,
+}
+
+priv struct SjCompactPoolMeta {
+    id: str,
+    skip: bool,
+    has_fb: bool,
+    fb_pool_id: str,
+    fb_pool_idx_tag: u64,
+    expanded_idxs: Vec<u64>,
+    elem_is_empty: Vec<bool>,
+    elem_proj: Vec<Projection>,
+    elem_meta_idx: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct SjCandRef {
+    pool_idx: u64,
+    elem_idx: u64,
+}
+
+priv fn st_stable_sort_jigsaw_indices_compact(mut idxs: Vec<u64>, jigsaws: [SjCompactJigsaw]) {
+    let n = idxs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_idx = idxs[i]
+        let key_prio = jigsaws[key_idx].selection_priority
+        let j = i
+        while j > 0u64 && jigsaws[idxs[j - 1u64]].selection_priority < key_prio {
+            idxs[j] = idxs[j - 1u64]
+            j -= 1u64
+        }
+        idxs[j] = key_idx
+        i += 1u64
+    }
+}
+
+priv fn sj_extract_head_ref(el: PoolElementDef) -> (i32, str) {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() == 0u64 {
+                (0, "")
+            } else {
+                (2, s.location.clone())
+            }
+        },
+        .List { elements, .. } => {
+            if elements.len() > 0u64 {
+                sj_extract_head_ref(elements[0])
+            } else {
+                (0, "")
+            }
+        },
+        .Feature { .. } => (1, ""),
+        .Empty => (0, ""),
+    }
+}
+
+priv fn sj_collect_bbox_refs(el: PoolElementDef, mut has_feature: bool, mut locs: Vec<str>) {
+    match el {
+        .Single(s) | .LegacySingle(s) => {
+            if s.location.len() > 0u64 {
+                locs.push(s.location.clone())
+            }
+        },
+        .List { elements, .. } => {
+            for i in 0u64..elements.len() {
+                let is_empty_el = match elements[i] {
+                    .Empty => true,
+                    _ => false,
+                }
+                if !is_empty_el {
+                    sj_collect_bbox_refs(elements[i], mut has_feature, mut locs)
+                }
+            }
+        },
+        .Feature { .. } => {
+            has_feature = true
+        },
+        .Empty => {},
+    }
+}
+
+priv fn sj_build_tpl_meta(
+    pack: StructureDataPack,
+    aliases: Map<str, str>,
+    norm: str,
+) -> Option<SjCompactTplMeta> {
+    let .Some(tpl) = pack.template_cache.get_view(norm) else {
         return .None
+    }
+    let jlen = tpl.jigsaw_blocks.len()
+    let jigs: Vec<SjCompactJigsaw> = Vec.with_capacity(jlen)
+    for i in 0u64..jlen {
+        let jb = tpl.jigsaw_blocks[i]
+        let rpool_opt: Option<str> = if jb.pool.len() > 0u64 {
+            resolve_child_pool_id_with_alias(pack, aliases, jb.pool)
+        } else {
+            .None
+        }
+        let has_rp = rpool_opt is .Some(_)
+        let rpool = match move rpool_opt {
+            .Some(p) => p,
+            .None => "",
+        }
+        jigs.push(SjCompactJigsaw {
+            x: jb.x,
+            y: jb.y,
+            z: jb.z,
+            front: Direction.from_name(jb.front),
+            top: Direction.from_name(jb.top),
+            name: jb.name.clone(),
+            target: jb.target.clone(),
+            is_rollable: jb.joint == "rollable",
+            resolved_pool_id: rpool,
+            has_resolved_pool: has_rp,
+            selection_priority: jb.selection_priority,
+            placement_priority: jb.placement_priority,
+        })
+    }
+    .Some(SjCompactTplMeta {
+        valid: true,
+        size_x: tpl.size_x,
+        size_y: tpl.size_y,
+        size_z: tpl.size_z,
+        jigsaws: move jigs,
+    })
+}
+
+priv fn sj_ensure_tpl_meta(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    aliases: Map<str, str>,
+    loc: str,
+    mut tpl_id_to_idx: Map<str, u64>,
+    mut tpl_metas: Vec<SjCompactTplMeta>,
+) -> u64 needs { std.sys.Fs } {
+    if loc.len() == 0u64 {
+        return 1u64
+    }
+    if loc.contains(":") {
+        if tpl_id_to_idx.get_cloned(loc) is .Some(idx) {
+            return idx
+        }
+        if !pack.ensure_template_cached(loc, resolver) {
+            tpl_id_to_idx.insert(loc.clone(), 1u64)
+            return 1u64
+        }
+        let .Some(meta) = sj_build_tpl_meta(pack, aliases, loc) else {
+            tpl_id_to_idx.insert(loc.clone(), 1u64)
+            return 1u64
+        }
+        let new_idx = tpl_metas.len()
+        tpl_metas.push(move meta)
+        tpl_id_to_idx.insert(loc.clone(), new_idx)
+        return new_idx
+    }
+    let norm = "minecraft:$loc"
+    if tpl_id_to_idx.get_cloned(norm) is .Some(idx) {
+        return idx
+    }
+    if !pack.ensure_template_cached(norm, resolver) {
+        tpl_id_to_idx.insert(norm, 1u64)
+        return 1u64
+    }
+    let .Some(meta) = sj_build_tpl_meta(pack, aliases, norm) else {
+        tpl_id_to_idx.insert(norm, 1u64)
+        return 1u64
+    }
+    let new_idx = tpl_metas.len()
+    tpl_metas.push(move meta)
+    tpl_id_to_idx.insert(norm, new_idx)
+    new_idx
+}
+
+priv fn sj_ensure_pool_meta(
+    pack: StructureDataPack,
+    pool_id: str,
+    mut pool_id_to_idx: Map<str, u64>,
+    mut pool_metas: Vec<SjCompactPoolMeta>,
+) -> Option<u64> {
+    if pool_id_to_idx.get_cloned(pool_id) is .Some(idx) {
+        return .Some(idx)
+    }
+    let .Some(tp) = pack.template_pools.get_view(pool_id) else {
+        return .None
+    }
+    let total_weight = tp.total_weight
+    let fb_direct_opt = resolve_direct_pool_id(pack, tp.fallback)
+    let has_fb = fb_direct_opt is .Some(_)
+    let fb_id = match move fb_direct_opt {
+        .Some(fid) => fid,
+        .None => "",
+    }
+    let skip = total_weight == 0 && pool_id != "minecraft:empty"
+    if !skip && !has_fb && tp.fallback != "minecraft:empty" {
+        skip = true
+    }
+    if !skip && has_fb {
+        let fb_tw: i32 = match pack.template_pools.get_view(fb_id) {
+            .Some(fp) => fp.total_weight,
+            .None => 0,
+        }
+        if fb_tw == 0 && fb_id != "minecraft:empty" {
+            skip = true
+        }
+    }
+    // Always populate expanded indices even when `skip` is true because a pool used
+    // as another pool's fallback only checks its own `total_weight`.
+    let elem_count = tp.elements.len()
+    let expanded_idxs: Vec<u64> = []
+    let elem_is_empty: Vec<bool> = Vec.with_capacity(elem_count)
+    let elem_proj: Vec<Projection> = Vec.with_capacity(elem_count)
+    let elem_meta_idx: Vec<u64> = Vec.with_capacity(elem_count)
+    for ei in 0u64..elem_count {
+        let e_ref = tp.elements[ei]
+        let is_emp = match e_ref.element {
+            .Empty => true,
+            _ => false,
+        }
+        elem_is_empty.push(is_emp)
+        elem_proj.push(e_ref.element.projection())
+        elem_meta_idx.push(0u64)
+        let w = e_ref.weight
+        loop (c: i32 = 0) {
+            if c >= w { break }
+            expanded_idxs.push(ei)
+            continue(c + 1)
+        }
+    }
+    let new_idx = pool_metas.len()
+    pool_metas.push(SjCompactPoolMeta {
+        id: pool_id.clone(),
+        skip,
+        has_fb,
+        fb_pool_id: fb_id,
+        fb_pool_idx_tag: 0u64,
+        expanded_idxs: move expanded_idxs,
+        elem_is_empty: move elem_is_empty,
+        elem_proj: move elem_proj,
+        elem_meta_idx: move elem_meta_idx,
+    })
+    pool_id_to_idx.insert(pool_id.clone(), new_idx)
+    .Some(new_idx)
+}
+
+priv fn sj_ensure_elem_meta(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    aliases: Map<str, str>,
+    pool_idx: u64,
+    elem_idx: u64,
+    mut pool_metas: Vec<SjCompactPoolMeta>,
+    mut elem_metas: Vec<SjCompactElemMeta>,
+    mut tpl_id_to_idx: Map<str, u64>,
+    mut tpl_metas: Vec<SjCompactTplMeta>,
+) -> u64 needs { std.sys.Fs } {
+    let cached_tag = pool_metas[pool_idx].elem_meta_idx[elem_idx]
+    if cached_tag != 0u64 {
+        return cached_tag - 1u64
+    }
+    let pool_id = pool_metas[pool_idx].id.clone()
+    let head_kind: i32 = 0
+    let head_loc: str = ""
+    let bbox_has_feature = false
+    let bbox_locs: Vec<str> = []
+    if pack.template_pools.get_view(pool_id) is .Some(tp) {
+        if elem_idx < tp.elements.len() {
+            let el = tp.elements[elem_idx].element
+            let (hk, hl) = sj_extract_head_ref(el)
+            head_kind = hk
+            head_loc = hl
+            sj_collect_bbox_refs(el, mut bbox_has_feature, mut bbox_locs)
+        }
+    }
+    let head_tpl_idx: u64 = if head_kind == 1 {
+        0u64
+    } else if head_kind == 2 {
+        sj_ensure_tpl_meta(mut pack, resolver, aliases, head_loc, mut tpl_id_to_idx, mut tpl_metas)
+    } else {
+        1u64
+    }
+    let has_bb = bbox_has_feature
+    let bb0 = BoundingBox.from_pos(0, 0, 0)
+    let bb1 = BoundingBox.from_pos(0, 0, 0)
+    let bb2 = BoundingBox.from_pos(0, 0, 0)
+    let bb3 = BoundingBox.from_pos(0, 0, 0)
+    for bi in 0u64..bbox_locs.len() {
+        let b_tidx = sj_ensure_tpl_meta(mut pack, resolver, aliases, bbox_locs[bi], mut tpl_id_to_idx, mut tpl_metas)
+        if !tpl_metas[b_tidx].valid {
+            continue
+        }
+        let sx = tpl_metas[b_tidx].size_x
+        let sy = tpl_metas[b_tidx].size_y
+        let sz = tpl_metas[b_tidx].size_z
+        let r0 = template_size_world_bbox(sx, sy, sz, 0, 0, 0, Rotation.None, Mirror.None)
+        let r1 = template_size_world_bbox(sx, sy, sz, 0, 0, 0, Rotation.Cw90, Mirror.None)
+        let r2 = template_size_world_bbox(sx, sy, sz, 0, 0, 0, Rotation.Cw180, Mirror.None)
+        let r3 = template_size_world_bbox(sx, sy, sz, 0, 0, 0, Rotation.Cw270, Mirror.None)
+        if has_bb {
+            bb0 = bb0.encapsulate(r0)
+            bb1 = bb1.encapsulate(r1)
+            bb2 = bb2.encapsulate(r2)
+            bb3 = bb3.encapsulate(r3)
+        } else {
+            bb0 = r0
+            bb1 = r1
+            bb2 = r2
+            bb3 = r3
+            has_bb = true
+        }
+    }
+    let hack_y_span: i32 = if has_bb { bb0.y_span() } else { 0 }
+    let em_idx = elem_metas.len()
+    elem_metas.push(SjCompactElemMeta {
+        head_tpl_idx,
+        has_bbox: has_bb,
+        hack_y_span,
+        bbox_rot0: bb0,
+        bbox_rot1: bb1,
+        bbox_rot2: bb2,
+        bbox_rot3: bb3,
+    })
+    pool_metas[pool_idx].elem_meta_idx[elem_idx] = em_idx + 1u64
+    em_idx
+}
+
+priv fn sj_single_pool_max_y_cached(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    aliases: Map<str, str>,
+    pool_id: str,
+    mut pool_max_y_cache: Map<str, i32>,
+    mut tpl_id_to_idx: Map<str, u64>,
+    mut tpl_metas: Vec<SjCompactTplMeta>,
+) -> i32 needs { std.sys.Fs } {
+    if pool_max_y_cache.get_cloned(pool_id) is .Some(cached) {
+        return cached
+    }
+    let has_feature = false
+    let locs: Vec<str> = []
+    if pack.template_pools.get_view(pool_id) is .Some(p) {
+        for i in 0u64..p.elements.len() {
+            if p.elements[i].weight <= 0 {
+                continue
+            }
+            let is_emp = match p.elements[i].element {
+                .Empty => true,
+                _ => false,
+            }
+            if !is_emp {
+                sj_collect_bbox_refs(p.elements[i].element, mut has_feature, mut locs)
+            }
+        }
+    }
+    let best: i32 = if has_feature { 1 } else { 0 }
+    for i in 0u64..locs.len() {
+        let tidx = sj_ensure_tpl_meta(mut pack, resolver, aliases, locs[i], mut tpl_id_to_idx, mut tpl_metas)
+        if tpl_metas[tidx].valid {
+            let sy = tpl_metas[tidx].size_y
+            let ys = if sy > 0 { sy } else { 1 }
+            if ys > best {
+                best = ys
+            }
+        }
+    }
+    pool_max_y_cache.insert(pool_id.clone(), best)
+    best
+}
+
+priv fn sj_pool_max_y_span_with_fb_cached(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    aliases: Map<str, str>,
+    pool_id: str,
+    mut pool_max_y_cache: Map<str, i32>,
+    mut pool_fb_max_y_cache: Map<str, i32>,
+    mut tpl_id_to_idx: Map<str, u64>,
+    mut tpl_metas: Vec<SjCompactTplMeta>,
+) -> i32 needs { std.sys.Fs } {
+    if pool_fb_max_y_cache.get_cloned(pool_id) is .Some(cached) {
+        return cached
+    }
+    let best = sj_single_pool_max_y_cached(mut pack, resolver, aliases, pool_id, mut pool_max_y_cache, mut tpl_id_to_idx, mut tpl_metas)
+    let fb_opt: Option<str> = match pack.template_pools.get_view(pool_id) {
+        .Some(cp) => resolve_direct_pool_id(pack, cp.fallback),
+        .None => .None,
+    }
+    if fb_opt is .Some(fbid) {
+        let fbsz = sj_single_pool_max_y_cached(mut pack, resolver, aliases, fbid, mut pool_max_y_cache, mut tpl_id_to_idx, mut tpl_metas)
+        if fbsz > best {
+            best = fbsz
+        }
+    }
+    pool_fb_max_y_cache.insert(pool_id.clone(), best)
+    best
+}
+
+/// Runs full Vanilla MC 26.4.1 Jigsaw template-pool assembly starting from `sdef.start_pool`
+/// at chunk `(cx, cz)`. When `check_biome` is `true`, gates the start biome at the exact
+/// Vanilla stub position `(center_x, center_y, center_z)` before expanding children.
+pub fn assemble_jigsaw_start_gated(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    base_height_at: |i32, i32, bool| -> i32,
+    check_biome: bool,
+    biome_at: |i32, i32, i32| -> u32,
+    dim_min_y: i32,
+    dim_max_y: i32,
+) -> Option<StructureStart264> needs { std.sys.Fs } {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let .Some(pick) = jigsaw_pick_start_element(pack, sdef, seed, cx, cz, dim_min_y, dim_max_y, mut rng) else {
+        return .None
+    }
+    ensure_pool_element_templates_cached(mut pack, resolver, pick.center_el)
+    let stub = match evaluate_jigsaw_start_stub_after_pick(
+        pack,
+        sdef,
+        pick,
+        mut rng,
+        base_height_at,
+        check_biome,
+        biome_at,
+        dim_min_y,
+        dim_max_y,
+    ) {
+        .Ready(st) => st,
+        .Rejected | .UncachedEligible => return .None,
+    }
+    let aliases = pick.aliases
+    let start_piece = stub.start_piece
+    let center_x = stub.center_x
+    let center_y = stub.center_y
+    let center_z = stub.center_z
+    let center_bb = stub.center_bb
+
+    // Per-call local metadata caches (strictly scoped to this assembly; zero globals).
+    let tpl_id_to_idx: Map<str, u64> = Map.new()
+    let feat_pool_opt = resolve_child_pool_id_with_alias(pack, aliases, "minecraft:empty")
+    let feat_has_pool = feat_pool_opt is .Some(_)
+    let feat_pool_id = match move feat_pool_opt {
+        .Some(p) => p,
+        .None => "",
+    }
+    let tpl_metas: Vec<SjCompactTplMeta> = [
+        // 0u64: synthetic FeaturePoolElement metadata.
+        SjCompactTplMeta {
+            valid: true,
+            size_x: 1,
+            size_y: 1,
+            size_z: 1,
+            jigsaws: [
+                SjCompactJigsaw {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    front: Direction.Down,
+                    top: Direction.South,
+                    name: "",
+                    target: "minecraft:empty",
+                    is_rollable: true,
+                    resolved_pool_id: feat_pool_id,
+                    has_resolved_pool: feat_has_pool,
+                    selection_priority: 0,
+                    placement_priority: 0,
+                },
+            ],
+        },
+        // 1u64: empty / missing template sentinel.
+        SjCompactTplMeta {
+            valid: false,
+            size_x: 0,
+            size_y: 0,
+            size_z: 0,
+            jigsaws: [],
+        },
+    ]
+    let pool_id_to_idx: Map<str, u64> = Map.new()
+    let pool_metas: Vec<SjCompactPoolMeta> = []
+    let elem_metas: Vec<SjCompactElemMeta> = []
+    let pool_max_y_cache: Map<str, i32> = Map.new()
+    let pool_fb_max_y_cache: Map<str, i32> = Map.new()
+    let base_height_cache: Map<i64, i32> = Map.new()
+
+    let (center_head_kind, center_head_loc) = sj_extract_head_ref(pick.center_el)
+    let center_head_tpl_idx: u64 = if center_head_kind == 1 {
+        0u64
+    } else if center_head_kind == 2 {
+        sj_ensure_tpl_meta(mut pack, resolver, aliases, center_head_loc, mut tpl_id_to_idx, mut tpl_metas)
+    } else {
+        1u64
     }
 
     let pieces: Vec<StructurePiece> = [start_piece]
-    let piece_elements: Vec<PoolElementDef> = [center_el]
+    let piece_jigsaw_tpl_idx: Vec<u64> = [center_head_tpl_idx]
     let free_shapes: Vec<FreeShape264> = []
     let queue: Vec<JigsawQueueItem> = []
 
@@ -2058,6 +2307,12 @@ pub fn assemble_jigsaw_start_gated(
 
     let max_pieces: u64 = 4096
     let unset_height: i32 = -2147483648
+    let sidxs: Vec<u64> = []
+    let didxs: Vec<u64> = []
+    let tp_exp: Vec<u64> = []
+    let fb_exp: Vec<u64> = []
+    let cand_refs: Vec<SjCandRef> = []
+    let inner_pool_misses: Vec<str> = []
 
     loop () {
         if pieces.len() >= max_pieces {
@@ -2066,7 +2321,7 @@ pub fn assemble_jigsaw_start_gated(
         let .Some(item) = pop_highest_priority(mut queue) else {
             break
         }
-        let src_el = piece_elements[item.piece_idx].clone()
+        let src_tpl_idx = piece_jigsaw_tpl_idx[item.piece_idx]
         let src_rot = pieces[item.piece_idx].rotation
         let src_mirror = pieces[item.piece_idx].mirror
         let src_px = pieces[item.piece_idx].template_pos_x
@@ -2078,21 +2333,29 @@ pub fn assemble_jigsaw_start_gated(
         let src_gld = pieces[item.piece_idx].ground_level_delta
         let src_free_idx: Option<u64> = .None
 
-        let src_jigsaws = pool_element_jigsaws(mut pack, resolver, src_el)
-        let sidxs: Vec<u64> = []
-        for i in 0..src_jigsaws.len() { sidxs.push(i) }
+        let src_jlen = tpl_metas[src_tpl_idx].jigsaws.len()
+        sidxs.clear()
+        for i in 0u64..src_jlen { sidxs.push(i) }
         st_shuffle_u64(mut sidxs, mut rng)
-        st_stable_sort_jigsaw_indices(mut sidxs, src_jigsaws.view_of())
+        st_stable_sort_jigsaw_indices_compact(mut sidxs, tpl_metas[src_tpl_idx].jigsaws.view_of())
 
-        for si in 0..sidxs.len() {
+        for si in 0u64..sidxs.len() {
             if pieces.len() >= max_pieces {
                 break
             }
-            let sj = src_jigsaws[sidxs[si]]
+            let s_jidx = sidxs[si]
+            let sj_x = tpl_metas[src_tpl_idx].jigsaws[s_jidx].x
+            let sj_y = tpl_metas[src_tpl_idx].jigsaws[s_jidx].y
+            let sj_z = tpl_metas[src_tpl_idx].jigsaws[s_jidx].z
+            let sj_front_raw = tpl_metas[src_tpl_idx].jigsaws[s_jidx].front
+            let sj_top_raw = tpl_metas[src_tpl_idx].jigsaws[s_jidx].top
+            let sj_is_rollable = tpl_metas[src_tpl_idx].jigsaws[s_jidx].is_rollable
+            let sj_has_pool = tpl_metas[src_tpl_idx].jigsaws[s_jidx].has_resolved_pool
+            let sj_placement_prio = tpl_metas[src_tpl_idx].jigsaws[s_jidx].placement_priority
             let sj_base_height: i32 = unset_height
-            let src_front = src_rot.rotate_dir(Direction.from_name(sj.front))
-            let src_top = src_rot.rotate_dir(Direction.from_name(sj.top))
-            let (slx, sly, slz) = transform_local_pos(sj.x, sj.y, sj.z, src_mirror, src_rot)
+            let src_front = src_rot.rotate_dir(sj_front_raw)
+            let src_top = src_rot.rotate_dir(sj_top_raw)
+            let (slx, sly, slz) = transform_local_pos(sj_x, sj_y, sj_z, src_mirror, src_rot)
             let swx = src_px + slx
             let swy = src_py + sly
             let swz = src_pz + slz
@@ -2102,35 +2365,16 @@ pub fn assemble_jigsaw_start_gated(
             let attach_z = swz + src_front.step_z()
             let src_jigsaw_local_y = swy - src_bb.min_y
 
-            if sj.pool.len() == 0 {
+            if !sj_has_pool {
                 continue
             }
-            let .Some(target_pool_id) = resolve_child_pool_id_with_alias(pack, aliases, sj.pool) else {
+            let sj_target = tpl_metas[src_tpl_idx].jigsaws[s_jidx].target.clone()
+            let sj_rpool = tpl_metas[src_tpl_idx].jigsaws[s_jidx].resolved_pool_id.clone()
+            let .Some(tp_idx) = sj_ensure_pool_meta(pack, sj_rpool, mut pool_id_to_idx, mut pool_metas) else {
                 continue
             }
-            let tp_meta_opt: Option<(i32, str)> = match pack.template_pools.get_view(target_pool_id) {
-                .Some(tp) => .Some((tp.total_weight, tp.fallback.clone())),
-                .None => .None,
-            }
-            let .Some((tp_tw, tp_fallback)) = tp_meta_opt else {
+            if pool_metas[tp_idx].skip {
                 continue
-            }
-            if tp_tw == 0 && target_pool_id != "minecraft:empty" {
-                continue
-            }
-            let fb_pool_id_opt: Option<str> = resolve_direct_pool_id(pack, tp_fallback)
-            if fb_pool_id_opt is .None {
-                if tp_fallback != "minecraft:empty" {
-                    continue
-                }
-            } else if fb_pool_id_opt is .Some(fbid) {
-                let fb_tw: i32 = match pack.template_pools.get_view(fbid) {
-                    .Some(fp) => fp.total_weight,
-                    .None => 0,
-                }
-                if fb_tw == 0 && fbid != "minecraft:empty" {
-                    continue
-                }
             }
 
             let attach_inside = src_bb.is_inside(attach_x, attach_y, attach_z)
@@ -2148,122 +2392,194 @@ pub fn assemble_jigsaw_start_gated(
                 item.free_idx
             }
 
-            let cand_elements: Vec<PoolElementDef> = []
+            cand_refs.clear()
             if item.depth != sdef.size {
-                let tp_exp_opt: Option<Vec<PoolElementDef>> = match pack.template_pools.get_view(target_pool_id) {
-                    .Some(tp) => {
-                        let exp = pool_expanded_indices(tp)
-                        st_shuffle_u64(mut exp, mut rng)
-                        let out_e: Vec<PoolElementDef> = Vec.with_capacity(exp.len())
-                        for ei in 0..exp.len() {
-                            out_e.push(tp.elements[exp[ei]].element.clone())
-                        }
-                        .Some(out_e)
-                    },
-                    .None => .None,
+                tp_exp.clear()
+                let tp_exp_len = pool_metas[tp_idx].expanded_idxs.len()
+                for ei in 0u64..tp_exp_len {
+                    tp_exp.push(pool_metas[tp_idx].expanded_idxs[ei])
                 }
-                if tp_exp_opt is .Some(list) {
-                    for li in 0..list.len() { cand_elements.push(list[li].clone()) }
+                st_shuffle_u64(mut tp_exp, mut rng)
+                for ei in 0u64..tp_exp.len() {
+                    cand_refs.push(SjCandRef { pool_idx: tp_idx, elem_idx: tp_exp[ei] })
                 }
             }
-            if fb_pool_id_opt is .Some(fbid) {
-                let fb_exp_opt: Option<Vec<PoolElementDef>> = match pack.template_pools.get_view(fbid) {
-                    .Some(fp) => {
-                        let exp = pool_expanded_indices(fp)
-                        st_shuffle_u64(mut exp, mut rng)
-                        let out_e: Vec<PoolElementDef> = Vec.with_capacity(exp.len())
-                        for ei in 0..exp.len() {
-                            out_e.push(fp.elements[exp[ei]].element.clone())
-                        }
-                        .Some(out_e)
-                    },
-                    .None => .None,
+            if pool_metas[tp_idx].has_fb {
+                let fb_idx_opt: Option<u64> = if pool_metas[tp_idx].fb_pool_idx_tag != 0u64 {
+                    .Some(pool_metas[tp_idx].fb_pool_idx_tag - 1u64)
+                } else {
+                    let fbid = pool_metas[tp_idx].fb_pool_id.clone()
+                    match sj_ensure_pool_meta(pack, fbid, mut pool_id_to_idx, mut pool_metas) {
+                        .Some(fi) => {
+                            pool_metas[tp_idx].fb_pool_idx_tag = fi + 1u64
+                            .Some(fi)
+                        },
+                        .None => .None,
+                    }
                 }
-                if fb_exp_opt is .Some(list) {
-                    for li in 0..list.len() { cand_elements.push(list[li].clone()) }
+                if fb_idx_opt is .Some(fb_idx) {
+                    fb_exp.clear()
+                    let fb_exp_len = pool_metas[fb_idx].expanded_idxs.len()
+                    for ei in 0u64..fb_exp_len {
+                        fb_exp.push(pool_metas[fb_idx].expanded_idxs[ei])
+                    }
+                    st_shuffle_u64(mut fb_exp, mut rng)
+                    for ei in 0u64..fb_exp.len() {
+                        cand_refs.push(SjCandRef { pool_idx: fb_idx, elem_idx: fb_exp[ei] })
+                    }
                 }
             }
 
             let placed_match = false
-            for ci in 0..cand_elements.len() {
+            for ci in 0u64..cand_refs.len() {
                 if placed_match { break }
-                let cand_el = cand_elements[ci].clone()
-                let cand_is_empty = match cand_el {
-                    .Empty => true,
-                    _ => false,
-                }
-                if cand_is_empty {
+                let cand_ref = cand_refs[ci]
+                if pool_metas[cand_ref.pool_idx].elem_is_empty[cand_ref.elem_idx] {
                     break
                 }
-                let rots: Vec<Rotation> = [Rotation.None, Rotation.Cw90, Rotation.Cw180, Rotation.Cw270]
-                st_shuffle_rotations(mut rots, mut rng)
-                let cand_proj = cand_el.projection()
+                let rots: [Rotation; 4] = [Rotation.None, Rotation.Cw90, Rotation.Cw180, Rotation.Cw270]
+                let rot_shuf_i: u64 = 4u64
+                while rot_shuf_i >= 2u64 {
+                    let swap_to = rng.next_int_bounded(rot_shuf_i.to_i32()).to_u64()
+                    let tmp = rots[rot_shuf_i - 1u64]
+                    rots[rot_shuf_i - 1u64] = rots[swap_to]
+                    rots[swap_to] = tmp
+                    rot_shuf_i -= 1u64
+                }
+                let cand_proj = pool_metas[cand_ref.pool_idx].elem_proj[cand_ref.elem_idx]
                 let cand_rigid = cand_proj == Projection.Rigid
-                let cand_jigsaws = pool_element_jigsaws(mut pack, resolver, cand_el.clone())
+                let em_idx = sj_ensure_elem_meta(
+                    mut pack,
+                    resolver,
+                    aliases,
+                    cand_ref.pool_idx,
+                    cand_ref.elem_idx,
+                    mut pool_metas,
+                    mut elem_metas,
+                    mut tpl_id_to_idx,
+                    mut tpl_metas,
+                )
+                let cand_head_tpl_idx = elem_metas[em_idx].head_tpl_idx
+                let cand_has_bbox = elem_metas[em_idx].has_bbox
+                let cand_hack_y_span = elem_metas[em_idx].hack_y_span
+                let cand_jlen = tpl_metas[cand_head_tpl_idx].jigsaws.len()
 
-                for ri in 0..rots.len() {
+                for ri in 0u64..4u64 {
                     if placed_match { break }
                     let cand_rot = rots[ri]
-                    let didxs: Vec<u64> = []
-                    for i in 0..cand_jigsaws.len() { didxs.push(i) }
+                    didxs.clear()
+                    for i in 0u64..cand_jlen { didxs.push(i) }
                     st_shuffle_u64(mut didxs, mut rng)
-                    st_stable_sort_jigsaw_indices(mut didxs, cand_jigsaws.view_of())
+                    st_stable_sort_jigsaw_indices_compact(mut didxs, tpl_metas[cand_head_tpl_idx].jigsaws.view_of())
 
-                    let .Some(hack_box) = pool_element_bbox(mut pack, resolver, cand_el, 0, 0, 0, cand_rot) else {
+                    if !cand_has_bbox {
                         continue
                     }
-                    let expand_to: i32 = 0
-                    if sdef.use_expansion_hack && hack_box.y_span() <= 16 {
-                        for dki in 0..didxs.len() {
-                            let hj = cand_jigsaws[didxs[dki]]
-                            let (hrx, hry, hrz) = transform_local_pos(hj.x, hj.y, hj.z, Mirror.None, cand_rot)
-                            let hfront = cand_rot.rotate_dir(Direction.from_name(hj.front))
-                            let fpx = hrx + hfront.step_x()
-                            let fpy = hry + hfront.step_y()
-                            let fpz = hrz + hfront.step_z()
-                            if !hack_box.is_inside(fpx, fpy, fpz) {
-                                continue
-                            }
-                            let cpool_id_opt = resolve_child_pool_id_with_alias(pack, aliases, hj.pool)
-                            if cpool_id_opt is .Some(cpid) {
-                                let csz = pool_max_y_span(mut pack, resolver, cpid)
-                                if csz > expand_to { expand_to = csz }
-                                let cfb_opt: Option<str> = match pack.template_pools.get_view(cpid) {
-                                    .Some(cp) => resolve_direct_pool_id(pack, cp.fallback),
-                                    .None => .None,
-                                }
-                                if cfb_opt is .Some(cfbid) {
-                                    let fbsz = pool_max_y_span(mut pack, resolver, cfbid)
-                                    if fbsz > expand_to { expand_to = fbsz }
-                                }
-                            }
-                        }
+                    let hack_box = match cand_rot {
+                        .None => elem_metas[em_idx].bbox_rot0,
+                        .Cw90 => elem_metas[em_idx].bbox_rot1,
+                        .Cw180 => elem_metas[em_idx].bbox_rot2,
+                        .Cw270 => elem_metas[em_idx].bbox_rot3,
                     }
+                    let expand_computed = false
+                    let expand_to: i32 = 0
 
-                    for dji in 0..didxs.len() {
-                        let dj = cand_jigsaws[didxs[dji]]
-                        let dst_front = cand_rot.rotate_dir(Direction.from_name(dj.front))
-                        let dst_top = cand_rot.rotate_dir(Direction.from_name(dj.top))
-                        if !jigsaw_can_attach(src_front, src_top, sj.target, sj.joint, dst_front, dst_top, dj.name) {
+                    for dji in 0u64..didxs.len() {
+                        let d_jidx = didxs[dji]
+                        let dj_x = tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].x
+                        let dj_y = tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].y
+                        let dj_z = tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].z
+                        let dst_front = cand_rot.rotate_dir(tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].front)
+                        let dst_top = cand_rot.rotate_dir(tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].top)
+                        if src_front != dst_front.opposite() {
                             continue
                         }
-                        let (dlx, dly, dlz) = transform_local_pos(dj.x, dj.y, dj.z, Mirror.None, cand_rot)
+                        if tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].name.len() > 0u64
+                            && sj_target != tpl_metas[cand_head_tpl_idx].jigsaws[d_jidx].name
+                        {
+                            continue
+                        }
+                        if !sj_is_rollable && src_top != dst_top {
+                            continue
+                        }
+                        let (dlx, dly, dlz) = transform_local_pos(dj_x, dj_y, dj_z, Mirror.None, cand_rot)
                         let raw_px = attach_x - dlx
                         let raw_py = attach_y - dly
                         let raw_pz = attach_z - dlz
                         let raw_bb = hack_box.moved(raw_px, raw_py, raw_pz)
+                        // XZ bounds do not depend on `target_box_y` or `expand_to`; reject before
+                        // evaluating `base_height_at` or `use_expansion_hack`.
+                        let fbounds = free_shapes[children_free_idx].bounds
+                        let qmin_x = raw_bb.min_x.to_f64() + 0.25
+                        let qmax_x = (raw_bb.max_x + 1).to_f64() - 0.25
+                        let qmin_z = raw_bb.min_z.to_f64() + 0.25
+                        let qmax_z = (raw_bb.max_z + 1).to_f64() - 0.25
+                        if qmin_x < qmax_x && qmin_z < qmax_z
+                            && (fbounds.min_x > qmin_x || fbounds.max_x < qmax_x
+                                || fbounds.min_z > qmin_z || fbounds.max_z < qmax_z)
+                        {
+                            continue
+                        }
                         let delta_y = src_jigsaw_local_y - dly + step_y
                         let target_box_y = if src_rigid && cand_rigid {
                             src_bb.min_y + delta_y
                         } else {
                             if sj_base_height == unset_height {
-                                sj_base_height = base_height_at(swx, swz, false)
+                                let hkey = xb_math.ChunkPos.new(swx, swz).pack_long()
+                                sj_base_height = match base_height_cache.get_cloned(hkey) {
+                                    .Some(cached_h) => cached_h,
+                                    .None => {
+                                        let computed_h = base_height_at(swx, swz, false)
+                                        base_height_cache.insert(hkey, computed_h)
+                                        computed_h
+                                    },
+                                }
                             }
                             sj_base_height - dly
                         }
                         let y_off = target_box_y - raw_bb.min_y
                         let cbb = raw_bb.moved(0, y_off, 0)
                         let cpy = raw_py + y_off
+                        if !expand_computed {
+                            expand_computed = true
+                            if sdef.use_expansion_hack && cand_hack_y_span <= 16 {
+                                inner_pool_misses.clear()
+                                for dki in 0u64..cand_jlen {
+                                    if !tpl_metas[cand_head_tpl_idx].jigsaws[dki].has_resolved_pool {
+                                        continue
+                                    }
+                                    let hj_x = tpl_metas[cand_head_tpl_idx].jigsaws[dki].x
+                                    let hj_y = tpl_metas[cand_head_tpl_idx].jigsaws[dki].y
+                                    let hj_z = tpl_metas[cand_head_tpl_idx].jigsaws[dki].z
+                                    let hj_front = cand_rot.rotate_dir(tpl_metas[cand_head_tpl_idx].jigsaws[dki].front)
+                                    let (hrx, hry, hrz) = transform_local_pos(hj_x, hj_y, hj_z, Mirror.None, cand_rot)
+                                    let fpx = hrx + hj_front.step_x()
+                                    let fpy = hry + hj_front.step_y()
+                                    let fpz = hrz + hj_front.step_z()
+                                    if !hack_box.is_inside(fpx, fpy, fpz) {
+                                        continue
+                                    }
+                                    if pool_fb_max_y_cache.get_cloned(tpl_metas[cand_head_tpl_idx].jigsaws[dki].resolved_pool_id) is .Some(csz) {
+                                        if csz > expand_to { expand_to = csz }
+                                    } else {
+                                        inner_pool_misses.push(tpl_metas[cand_head_tpl_idx].jigsaws[dki].resolved_pool_id.clone())
+                                    }
+                                }
+                                for ipi in 0u64..inner_pool_misses.len() {
+                                    let csz = sj_pool_max_y_span_with_fb_cached(
+                                        mut pack,
+                                        resolver,
+                                        aliases,
+                                        inner_pool_misses[ipi],
+                                        mut pool_max_y_cache,
+                                        mut pool_fb_max_y_cache,
+                                        mut tpl_id_to_idx,
+                                        mut tpl_metas,
+                                    )
+                                    if csz > expand_to { expand_to = csz }
+                                }
+                            }
+                        }
                         if expand_to > 0 {
                             let h_diff = cbb.max_y - cbb.min_y
                             let new_sz = if expand_to + 1 > h_diff { expand_to + 1 } else { h_diff }
@@ -2275,6 +2591,17 @@ pub fn assemble_jigsaw_start_gated(
                         free_shapes[children_free_idx].subtract(aabb_of_bb(cbb))
 
                         let new_gld = if cand_rigid { src_gld - delta_y } else { 1 }
+                        let cand_el_opt: Option<PoolElementDef> = match pack.template_pools.get_view(pool_metas[cand_ref.pool_idx].id) {
+                            .Some(cp) => if cand_ref.elem_idx < cp.elements.len() {
+                                .Some(cp.elements[cand_ref.elem_idx].element.clone())
+                            } else {
+                                .None
+                            },
+                            .None => .None,
+                        }
+                        let .Some(cand_el) = cand_el_opt else {
+                            continue
+                        }
                         let .Some(new_piece) = make_piece_from_pool_element(
                             cand_el,
                             cbb,
@@ -2292,7 +2619,15 @@ pub fn assemble_jigsaw_start_gated(
                             target_box_y + dly
                         } else {
                             if sj_base_height == unset_height {
-                                sj_base_height = base_height_at(swx, swz, false)
+                                let hkey = xb_math.ChunkPos.new(swx, swz).pack_long()
+                                sj_base_height = match base_height_cache.get_cloned(hkey) {
+                                    .Some(cached_h) => cached_h,
+                                    .None => {
+                                        let computed_h = base_height_at(swx, swz, false)
+                                        base_height_cache.insert(hkey, computed_h)
+                                        computed_h
+                                    },
+                                }
                             }
                             sj_base_height + delta_y / 2
                         }
@@ -2312,13 +2647,13 @@ pub fn assemble_jigsaw_start_gated(
                         })
                         let new_idx = pieces.len()
                         pieces.push(new_piece)
-                        piece_elements.push(cand_el.clone())
+                        piece_jigsaw_tpl_idx.push(cand_head_tpl_idx)
                         if item.depth + 1 <= sdef.size {
                             queue.push(JigsawQueueItem {
                                 piece_idx: new_idx,
                                 free_idx: children_free_idx,
                                 depth: item.depth + 1,
-                                priority: sj.placement_priority,
+                                priority: sj_placement_prio,
                             })
                         }
                         placed_match = true

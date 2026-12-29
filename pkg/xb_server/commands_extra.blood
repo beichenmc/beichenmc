@@ -669,6 +669,21 @@ priv fn extra_make_ctx(
     yaw: f32,
     pitch: f32,
 ) -> CmdExecCtx {
+    if conn_raw == 0u64 {
+        return CmdExecCtx {
+            origin_id: -1,
+            origin_name: player_name.clone(),
+            ox: px,
+            oy: py,
+            oz: pz,
+            yaw,
+            pitch,
+            is_rcon: true,
+            op_level: 4u8,
+            depth: 0u32,
+            dim: dim_of_code(srv.active_dim),
+        }
+    }
     let origin_id: i32 = match srv.sessions.get_view(conn_raw) {
         .Some(s) => s.entity_id,
         .None => 0,
@@ -693,31 +708,25 @@ priv fn extra_make_ctx(
 priv fn extra_resolve_targets(
     mut srv: ServerState,
     sel: xb_commands.EntitySelector,
-    conn_raw: u64,
-    player_name: str,
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw: f32,
-    pitch: f32,
+    ctx: CmdExecCtx,
 ) -> Vec<u64> {
-    let ctx = extra_make_ctx(srv, conn_raw, player_name, px, py, pz, yaw, pitch)
     resolve_target_conns(mut srv, sel, ctx)
 }
 
 priv fn extra_resolve_entities(
     mut srv: ServerState,
     sel: xb_commands.EntitySelector,
-    conn_raw: u64,
-    player_name: str,
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw: f32,
-    pitch: f32,
+    ctx: CmdExecCtx,
 ) -> Vec<i32> {
-    let ctx = extra_make_ctx(srv, conn_raw, player_name, px, py, pz, yaw, pitch)
     resolve_selector_entities(mut srv, sel, ctx)
+}
+
+/// Connection id of the executor entity when it is an online player, else 0.
+priv fn extra_actor_conn(srv: ServerState, ctx: CmdExecCtx) -> u64 {
+    if ctx.origin_id > 0 {
+        return find_conn_by_entity_id(srv, ctx.origin_id) ?? 0u64
+    }
+    0u64
 }
 
 priv fn extra_send_title(
@@ -986,11 +995,7 @@ priv fn extra_teleport_session(
     s.vel_y = 0.0
     s.vel_z = 0.0
     s.on_ground = false
-    let tid = srv.next_teleport_id
-    srv.next_teleport_id += 1
-    if srv.next_teleport_id <= 0 {
-        srv.next_teleport_id = 1
-    }
+    let tid = dt_next_teleport_id(mut srv)
     srv.writer.clear()
     xb_proto.PlayerPosition {
         teleport_id: tid,
@@ -1001,7 +1006,7 @@ priv fn extra_teleport_session(
         },
         relatives: 0,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    let _ = send_player_position(mut srv, s.conn_id, tid)
 }
 
 /// Sends `InitializeBorder` (id 45) with the receiving player's level border state,
@@ -1621,16 +1626,11 @@ priv fn extra_parse_macro_args(raw: str) -> Map<str, str> {
 priv fn extra_exec_function(
     mut srv: ServerState,
     fids: Vec<str>,
-    conn_raw: u64,
-    player_name: str,
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw: f32,
-    pitch: f32,
-    is_console: bool,
+    conn_id: xb_net.ConnId,
+    ctx: CmdExecCtx,
     macro_args: Map<str, str>,
 ) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let is_console = conn_id.raw == 0u64
     let top = srv.extra.func_depth == 0u32
     let saved_stop = srv.extra.func_stop
     let saved_value = srv.extra.func_value
@@ -1716,18 +1716,8 @@ priv fn extra_exec_function(
             if srv.admin_ops.debug_trace.is_some() {
                 admin_trace_record(mut srv, "[C]", line)
             }
-            let (response, _) = execute_command_line(
-                mut srv,
-                xb_net.ConnId { raw: conn_raw },
-                player_name,
-                px,
-                py,
-                pz,
-                yaw,
-                pitch,
-                line,
-                is_console,
-                true,
+            let (response, _) = execute_command_line_with_context(
+                mut srv, conn_id, line, is_console, true, ctx,
             )
             if srv.admin_ops.debug_trace.is_some() {
                 let failed = srv.extra.func_failed || exec_is_reply_failure(response)
@@ -1759,14 +1749,8 @@ priv fn extra_call_function(
     mut srv: ServerState,
     raw_name: str,
     args_raw: str,
-    conn_raw: u64,
-    player_name: str,
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw: f32,
-    pitch: f32,
-    is_console: bool,
+    conn_id: xb_net.ConnId,
+    ctx: CmdExecCtx,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     extra_ensure_packs(mut srv)
     let name = extra_unquote(raw_name)
@@ -1779,9 +1763,7 @@ priv fn extra_call_function(
     let joined_ids = std.text.join(fids, ", ")
     let fids_exec = extra_function_ids(srv, name.clone())
     let macro_args = extra_parse_macro_args(args_raw)
-    let _ = extra_exec_function(
-        mut srv, fids_exec, conn_raw, player_name, px, py, pz, yaw, pitch, is_console, macro_args,
-    )
+    let _ = extra_exec_function(mut srv, fids_exec, conn_id, ctx, macro_args)
     let returned = srv.extra.func_returned
     let rval = srv.extra.func_value
     let rfail = srv.extra.func_failed
@@ -1854,15 +1836,18 @@ pub fn extra_tick_schedules(mut srv: ServerState) needs { std.sys.Fs, xb_net.Net
         let has_player = !e.is_console && srv.sessions.contains(e.conn_raw)
         if has_player {
             let no_args: Map<str, str> = Map.new()
+            let fctx = extra_make_ctx(
+                srv, e.conn_raw, e.player_name.clone(), e.px, e.py, e.pz, e.yaw, e.pitch,
+            )
             let _ = extra_exec_function(
-                mut srv, fids, e.conn_raw, e.player_name.clone(),
-                e.px, e.py, e.pz, e.yaw, e.pitch, false, no_args,
+                mut srv, fids, xb_net.ConnId { raw: e.conn_raw }, fctx, no_args,
             )
         } else {
             let sy = srv.spawn_y
             let no_args: Map<str, str> = Map.new()
+            let fctx = extra_make_ctx(srv, 0u64, "Server", 0.0, sy, 0.0, 0.0f32, 0.0f32)
             let _ = extra_exec_function(
-                mut srv, fids, 0u64, "Server", 0.0, sy, 0.0, 0.0f32, 0.0f32, true, no_args,
+                mut srv, fids, xb_net.ConnId { raw: 0u64 }, fctx, no_args,
             )
         }
     }
@@ -1894,14 +1879,8 @@ priv fn extra_block_display(raw: str) -> str {
 
 priv fn extra_roll_loot_source(
     mut srv: ServerState,
-    conn_raw: u64,
-    player_name: str,
+    ctx: CmdExecCtx,
     move source: xb_commands.LootSource,
-    px: f64,
-    py: f64,
-    pz: f64,
-    yaw: f32,
-    pitch: f32,
 ) -> (Vec<xb_menu.ItemStack>, str, str) {
     let drops: Vec<xb_menu.ItemStack> = Vec.new()
     let table_id = ""
@@ -1912,7 +1891,7 @@ priv fn extra_roll_loot_source(
         },
         .Mine { pos, tool } => {
             let _ = tool
-            let v = xb_commands.Coord3.resolve_with_rot(pos, px, py, pz, yaw, pitch)
+            let v = xb_commands.Coord3.resolve_with_rot(pos, ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
             let bname = block_name_at(srv, v.x, v.y, v.z)
             let short = if bname.starts_with("minecraft:") {
                 bname[10u64..bname.len()].clone()
@@ -1931,7 +1910,7 @@ priv fn extra_roll_loot_source(
             table_id = table
         },
         .Kill { target } => {
-            let ents = extra_resolve_entities(mut srv, target, conn_raw, player_name, px, py, pz, yaw, pitch)
+            let ents = extra_resolve_entities(mut srv, target, ctx)
             if ents.is_empty() {
                 return (drops, "No entity was found", "")
             }
@@ -2404,12 +2383,30 @@ pub fn handle_extra_command(
     pitch: f32,
     move parsed: xb_commands.ExtraCommand,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ctx = extra_make_ctx(srv, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+    handle_extra_command_ctx(mut srv, conn_id, ctx, move parsed)
+}
+
+/// Executes an extra command in an explicit execution context while keeping the
+/// reply connection separate for permissions and feedback.
+priv fn handle_extra_command_ctx(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    ctx: CmdExecCtx,
+    move parsed: xb_commands.ExtraCommand,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let player_name = ctx.origin_name.clone()
+    let px = ctx.ox
+    let py = ctx.oy
+    let pz = ctx.oz
+    let yaw = ctx.yaw
+    let pitch = ctx.pitch
     match parsed {
         .Title { targets, action, text, fade_in, stay, fade_out } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
@@ -2443,7 +2440,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
@@ -2453,7 +2450,16 @@ pub fn handle_extra_command(
             ""
         },
         .Me { text } => {
-            let name_tag: xb_nbt.NbtTag = if conn_id.raw == 0u64 {
+            let actor_conn = extra_actor_conn(srv, ctx)
+            let name_tag: xb_nbt.NbtTag = if actor_conn != 0u64 {
+                let sender_uuid = match srv.sessions.get_view(actor_conn) {
+                    .Some(ss) => ss.uuid,
+                    .None => xb_proto.Uuid.nil(),
+                }
+                chat_player_display_tag(srv, player_name.clone(), sender_uuid)
+            } else if ctx.origin_id >= 0 {
+                chat_player_display_tag(srv, player_name.clone(), xb_proto.Uuid.nil())
+            } else if conn_id.raw == 0u64 {
                 .String("rcon")
             } else {
                 let sender_uuid = match srv.sessions.get_view(conn_id.raw) {
@@ -2468,15 +2474,18 @@ pub fn handle_extra_command(
         },
         .Msg { targets, text } => {
             let caller_conn: Option<u64> = if conn_id.raw == 0u64 { .None } else { .Some(conn_id.raw) }
-            let outcome = cpr_deliver_whisper(mut srv, caller_conn, player_name, px, py, pz, yaw, pitch, "", targets, text)
+            let outcome = cpr_deliver_whisper_ctx(
+                mut srv, caller_conn, player_name, "", targets, text, ctx,
+            )
             cpr_whisper_feedback(mut srv, caller_conn, "", move outcome)
         },
         .TeamMsg { text } => {
-            let sname = match srv.sessions.get_view(conn_id.raw) {
+            let actor_conn = extra_actor_conn(srv, ctx)
+            let sname = match srv.sessions.get_view(actor_conn) {
                 .Some(s) => s.name.clone(),
                 .None => player_name.clone(),
             }
-            let sender_uuid = match srv.sessions.get_view(conn_id.raw) {
+            let sender_uuid = match srv.sessions.get_view(actor_conn) {
                 .Some(s) => s.uuid,
                 .None => xb_proto.Uuid.nil(),
             }
@@ -2499,7 +2508,7 @@ pub fn handle_extra_command(
             let sender_tag = chat_player_display_tag(srv, sname.clone(), sender_uuid)
             let conns = snapshot_play_conns(srv)
             for i in 0..conns.len() {
-                let is_sender = conns[i] == conn_id.raw
+                let is_sender = conns[i] == actor_conn
                 let on_team = is_sender || match srv.sessions.get_view(conns[i]) {
                     .Some(ts) => member_names.contains(ts.name),
                     .None => false,
@@ -2531,7 +2540,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
@@ -2572,7 +2581,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
@@ -2624,7 +2633,7 @@ pub fn handle_extra_command(
             srv.level_dat.spawn_y = by
             srv.level_dat.spawn_z = bz
             srv.extra.spawn_angle = new_yaw
-            let pdim = stage10_player_dim(srv.stage10, conn_id.raw)
+            let pdim = ctx.dim
             let dim_key = extra_dim_key(pdim)
             let ystr = extra_fmt_num(new_yaw.to_f64())
             let pstr = extra_fmt_num(new_pitch.to_f64())
@@ -2634,7 +2643,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 3u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
@@ -2660,14 +2669,14 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 3u8 {
                 return "You do not have permission to use this command"
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             op_handle_targets(mut srv, op, conns.view_of())
         },
         .AccessOp { op, names } => {
             if extra_op_level(srv, conn_id.raw) < 3u8 {
                 return "You do not have permission to use this command"
             }
-            op_handle_names(mut srv, conn_id.raw, player_name, px, py, pz, yaw, pitch, op, names.view_of())
+            op_handle_names_ctx(mut srv, ctx, op, names.view_of())
         },
         .Ban { names, reason } => {
             if extra_op_level(srv, conn_id.raw) < 3u8 {
@@ -2974,12 +2983,16 @@ pub fn handle_extra_command(
             }
             let conns: Vec<u64> = []
             if targets is .Some(sel) {
-                conns = extra_resolve_targets(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                conns = extra_resolve_targets(mut srv, sel, ctx)
                 if conns.is_empty() {
                     return "Must specify at least one player to transfer"
                 }
             } else {
-                conns.push(conn_id.raw)
+                let actor = extra_actor_conn(srv, ctx)
+                if actor == 0u64 {
+                    return "Must specify at least one player to transfer"
+                }
+                conns.push(actor)
             }
             for i in 0..conns.len() {
                 srv.writer.clear()
@@ -3056,7 +3069,7 @@ pub fn handle_extra_command(
                     "Only players may be affected by this command, but the provided selector includes entities",
                 )
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return extra_tr_or(srv, "argument.entity.notfound.player", [], "No player was found")
             }
@@ -3072,7 +3085,7 @@ pub fn handle_extra_command(
             let range: f32 = if volume > 1.0f32 { 16.0f32 * volume } else { 16.0f32 }
             let max_dist_sq: f64 = (range * range).to_f64()
             let seed = srv.stage8.rng.next_long()
-            let src_dim = stage10_player_dim(srv.stage10, conn_id.raw)
+            let src_dim = ctx.dim
             let heard: u64 = 0u64
             let single_conn: u64 = 0u64
             let holder = xb_proto.SoundEventHolder.inline(sound_id)
@@ -3189,7 +3202,7 @@ pub fn handle_extra_command(
                     "Only players may be affected by this command, but the provided selector includes entities",
                 )
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return extra_tr_or(srv, "argument.entity.notfound.player", [], "No player was found")
             }
@@ -3213,10 +3226,11 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            if conn_id.raw == 0u64 {
+            let actor_conn = extra_actor_conn(srv, ctx)
+            if actor_conn == 0u64 {
                 return "A player is required to run this command here"
             }
-            let self_spectator = match srv.sessions.get_view(conn_id.raw) {
+            let self_spectator = match srv.sessions.get_view(actor_conn) {
                 .Some(ss) => ss.vitals.gamemode == .Spectator,
                 .None => false,
             }
@@ -3224,15 +3238,15 @@ pub fn handle_extra_command(
                 return "$player_name is not in spectator mode"
             }
             if target is .None {
-                let _ = spectator_clear_camera(mut srv, conn_id.raw, true)
+                let _ = spectator_clear_camera(mut srv, actor_conn, true)
                 return "No longer spectating an entity"
             }
             let .Some(sel) = target else { return "" }
-            let conns = extra_resolve_targets(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, sel, ctx)
             if conns.is_empty() {
                 return "No player was found"
             }
-            if conns[0] == conn_id.raw {
+            if conns[0] == actor_conn {
                 return "Cannot spectate yourself"
             }
             let (eid, tname, target_spec): (i32, str, bool) = match srv.sessions.get_view(conns[0]) {
@@ -3245,7 +3259,7 @@ pub fn handle_extra_command(
             if target_spec {
                 return "Cannot spectate a spectator"
             }
-            if !ir_can_spectate_entity(srv, conn_id.raw, eid, false) || !spectator_enter_pov(mut srv, conn_id.raw, eid, false) {
+            if !ir_can_spectate_entity(srv, actor_conn, eid, false) || !spectator_enter_pov(mut srv, actor_conn, eid, false) {
                 return "Cannot spectate $tname"
             }
             "Now spectating $tname"
@@ -3256,14 +3270,10 @@ pub fn handle_extra_command(
             }
             let eids: Vec<i32> = []
             if targets is .Some(sel) {
-                eids = extra_resolve_entities(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                eids = extra_resolve_entities(mut srv, sel, ctx)
             } else {
-                let eid = match srv.sessions.get_view(conn_id.raw) {
-                    .Some(ss) => ss.entity_id,
-                    .None => 0,
-                }
-                if eid != 0 {
-                    eids.push(eid)
+                if ctx.origin_id > 0 {
+                    eids.push(ctx.origin_id)
                 }
             }
             let hand: i32 = if offhand { 1 } else { 0 }
@@ -3291,7 +3301,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let eids = extra_resolve_entities(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let eids = extra_resolve_entities(mut srv, targets, ctx)
             if eids.is_empty() {
                 return "No entity was found"
             }
@@ -3306,7 +3316,7 @@ pub fn handle_extra_command(
                 return "$tname is not riding any vehicle"
             }
             let .Some(vsel) = vehicle else { return "No entity was found" }
-            let veids = extra_resolve_entities(mut srv, vsel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let veids = extra_resolve_entities(mut srv, vsel, ctx)
             if veids.is_empty() {
                 return "No entity was found"
             }
@@ -3340,7 +3350,7 @@ pub fn handle_extra_command(
                     "Only players may be affected by this command, but the provided selector includes entities",
                 )
             }
-            let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let conns = extra_resolve_targets(mut srv, targets, ctx)
             if conns.is_empty() {
                 return extra_tr_or(srv, "argument.entity.notfound.player", [], "No player was found")
             }
@@ -3642,7 +3652,7 @@ pub fn handle_extra_command(
                 return "You do not have permission to use this command"
             }
             if kind == "biome" {
-                return extra_locate_biome(srv, conn_id.raw, px, py, pz, target)
+                return extra_locate_biome_in_dim(srv, ctx.dim, px, py, pz, target)
             }
             if kind != "structure" {
                 return "Could not find a $kind of type \"$target\" nearby"
@@ -3669,7 +3679,7 @@ pub fn handle_extra_command(
             let .Some(struct_kind) = sk else {
                 return "Could not find a structure of type $target nearby"
             }
-            let pdim = stage10_player_dim(srv.stage10, conn_id.raw)
+            let pdim = ctx.dim
             let dcode = s8_dim_to_u8(pdim)
             let dim = if dcode == 1u8 {
                 xb_worldgen.DimensionKind.Nether
@@ -3696,7 +3706,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let eids = extra_resolve_entities(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let eids = extra_resolve_entities(mut srv, targets, ctx)
             if eids.is_empty() {
                 return "No entity was found"
             }
@@ -3721,7 +3731,7 @@ pub fn handle_extra_command(
             let bound_max_x = cfx + range_f
             let bound_min_z = cfz - range_f
             let bound_max_z = cfz + range_f
-            let dim_code = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_id.raw))
+            let dim_code = s8_dim_to_u8(ctx.dim)
             // Build one position per target (or per team when respectTeams is set).
             let group_of: Vec<u64> = []
             let group_keys: Vec<str> = []
@@ -3910,7 +3920,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let eids = extra_resolve_entities(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let eids = extra_resolve_entities(mut srv, targets, ctx)
             if eids.is_empty() {
                 return "No entity was found"
             }
@@ -3935,7 +3945,7 @@ pub fn handle_extra_command(
                     fz = v.z
                 },
                 .FacingEntity { target, anchor } => {
-                    let fes = extra_resolve_entities(mut srv, target, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    let fes = extra_resolve_entities(mut srv, target, ctx)
                     if fes.is_empty() {
                         return "No entity was found"
                     }
@@ -4103,7 +4113,7 @@ pub fn handle_extra_command(
             }
             let target_conns: Vec<u64> = []
             if viewers is .Some(sel) {
-                target_conns = extra_resolve_targets(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                target_conns = extra_resolve_targets(mut srv, sel, ctx)
                 if target_conns.is_empty() {
                     return "No player was found"
                 }
@@ -4112,7 +4122,7 @@ pub fn handle_extra_command(
             }
             let range: f64 = if force { 512.0f64 } else { 32.0f64 }
             let max_d2 = range * range
-            let sdim = stage10_player_dim(srv.stage10, conn_id.raw)
+            let sdim = ctx.dim
             let sent: u64 = 0u64
             for i in 0..target_conns.len() {
                 let raw = target_conns[i]
@@ -4160,13 +4170,13 @@ pub fn handle_extra_command(
                 let .Some(id) = loot_slot_id(slot) else { return "Unknown slot '$slot'" }
                 id
             } else { 0u64 }
-            let (drops, err, table_label) = extra_roll_loot_source(mut srv, conn_id.raw, player_name.clone(), move source, px, py, pz, yaw, pitch)
+            let (drops, err, table_label) = extra_roll_loot_source(mut srv, ctx, move source)
             if !err.is_empty() {
                 return err
             }
             if action == "give" {
                 let .Some(sel) = targets else { return "No player was found" }
-                let conns = extra_resolve_targets(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                let conns = extra_resolve_targets(mut srv, sel, ctx)
                 if conns.is_empty() {
                     return "No player was found"
                 }
@@ -4228,7 +4238,7 @@ pub fn handle_extra_command(
             }
             // replace entity <targets> <slot>
             let .Some(sel) = targets else { return "No entity was found" }
-            let ents = extra_resolve_entities(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let ents = extra_resolve_entities(mut srv, sel, ctx)
             if ents.is_empty() {
                 return "No entity was found"
             }
@@ -4241,9 +4251,8 @@ pub fn handle_extra_command(
             }
             if mode == 2 {
                 let is_console = conn_id.raw == 0u64
-                let _ = execute_command_line(
-                    mut srv, xb_net.ConnId { raw: conn_id.raw }, player_name.clone(),
-                    px, py, pz, yaw, pitch, command.clone(), is_console, true,
+                let _ = execute_command_line_with_context(
+                    mut srv, conn_id, command.clone(), is_console, true, ctx,
                 )
             }
             if mode == 1 {
@@ -4319,11 +4328,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let is_console = conn_id.raw == 0u64
-            extra_call_function(
-                mut srv, name.clone(), args_raw.clone(), conn_id.raw, player_name.clone(),
-                px, py, pz, yaw, pitch, is_console,
-            )
+            extra_call_function(mut srv, name.clone(), args_raw.clone(), conn_id, ctx)
         },
         .Datapack { action, name, description } => {
             let required = if action == "create" { 4u8 } else { 2u8 }
@@ -4453,11 +4458,7 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            let caller_dim = if conn_id.raw == 0u64 {
-                s8_u8_to_dim(0u8)
-            } else {
-                stage10_player_dim(srv.stage10, conn_id.raw)
-            }
+            let caller_dim = ctx.dim
             let dim_name = pb_dim_name(caller_dim)
             if action == "list" {
                 let names: Vec<str> = Vec.new()
@@ -4485,7 +4486,7 @@ pub fn handle_extra_command(
                 return "$n waypoint(s) in $dim_name: $joined"
             }
             let .Some(sel) = targets else { return "Invalid waypoint" }
-            let ents = extra_resolve_entities(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let ents = extra_resolve_entities(mut srv, sel, ctx)
             if ents.is_empty() {
                 return "No entity was found"
             }

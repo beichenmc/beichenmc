@@ -1,0 +1,273 @@
+/// Focused deterministic tests for initial chunk-generation creature spawns
+/// (`spawnOriginalMobs` / `NaturalSpawner.spawnMobsForChunkGeneration`):
+/// weighted pack selection, count boundaries, category/dimension eligibility,
+/// Nether ceiling placement, and deterministic chunk RNG.
+namespace xb_worldgen
+
+priv fn os_test_set_layer(mut ch: xb_world_core.ChunkColumn, y: i32, state: u32) {
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let _ = ch.set_block(lx, y, lz, state)
+        }
+    }
+}
+
+priv fn os_test_flat_chunk(
+    min_y: i32,
+    section_count: u64,
+    surface_y: i32,
+    surface_state: u32,
+    biome_id: u32,
+    cx: i32,
+    cz: i32,
+) -> xb_world_core.ChunkColumn {
+    let ch = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(cx, cz),
+        min_y,
+        section_count,
+        biome_id,
+    )
+    os_test_set_layer(mut ch, surface_y, surface_state)
+    ch.recompute_heightmaps()
+    ch
+}
+
+priv fn os_test_pack(
+    blocks: WorldgenBlocks,
+    biome_id: u32,
+    prob: f32,
+    move spawners: Vec<SpawnerData>,
+) -> FeatureDataPack {
+    let resolver = BlockStateResolver.from_fallback(blocks.duplicate())
+    let pack = FeatureDataPack.empty(resolver)
+    let b = BiomeFeatureData.empty(biome_id, "os_test_biome")
+    b.creature_spawn_probability = prob
+    b.spawners = move spawners
+    let slot = pack.biomes.len().to_u32()
+    pack.biomes.push(move b)
+    pack.biome_slot_lut[biome_id.to_u64()] = slot.to_i32()
+    pack.biome_id_to_slot.insert(biome_id, slot)
+    pack
+}
+
+priv fn os_test_assert_entries(
+    actual: Vec<InitialMobSpawn>,
+    expected: Vec<InitialMobSpawn>,
+) {
+    assert(actual.len() == expected.len())
+    for i in 0..actual.len() {
+        assert(actual[i].entity_type == expected[i].entity_type)
+        assert(actual[i].x == expected[i].x)
+        assert(actual[i].y == expected[i].y)
+        assert(actual[i].z == expected[i].z)
+    }
+}
+
+test "initial spawns follow weighted pack count and chunk walk sequence" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:zombie", min_count: 4, max_count: 4, weight: 1000, category: .Monster },
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+        SpawnerData { entity_type: "minecraft:cow", min_count: 1, max_count: 2, weight: 7, category: .Creature },
+        SpawnerData { entity_type: "minecraft:pig", min_count: 3, max_count: 3, weight: 5, category: .Creature },
+        SpawnerData { entity_type: "minecraft:bat", min_count: 8, max_count: 8, weight: 10, category: .Ambient },
+    ]
+    let pack = os_test_pack(blocks, BIOME_PLAINS, 0.5f32, move spawners)
+    let ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 3, -2)
+    let got = apply_vanilla_initial_spawns(41, .Overworld, pack, ch, BIOME_PLAINS, 3, -2)
+    let expected: Vec<InitialMobSpawn> = [
+        InitialMobSpawn { entity_type: "minecraft:sheep", x: 57, y: 65, z: -32 },
+        InitialMobSpawn { entity_type: "minecraft:sheep", x: 57, y: 65, z: -28 },
+        InitialMobSpawn { entity_type: "minecraft:sheep", x: 60, y: 65, z: -27 },
+        InitialMobSpawn { entity_type: "minecraft:sheep", x: 58, y: 65, z: -28 },
+        InitialMobSpawn { entity_type: "minecraft:cow", x: 48, y: 65, z: -21 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 61, y: 65, z: -29 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 61, y: 65, z: -27 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 62, y: 65, z: -27 },
+        InitialMobSpawn { entity_type: "minecraft:cow", x: 57, y: 65, z: -21 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 61, y: 65, z: -21 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 63, y: 65, z: -21 },
+        InitialMobSpawn { entity_type: "minecraft:pig", x: 62, y: 65, z: -23 },
+    ]
+    os_test_assert_entries(got, expected)
+    let again = apply_vanilla_initial_spawns(41, .Overworld, pack, ch, BIOME_PLAINS, 3, -2)
+    os_test_assert_entries(again, got)
+}
+
+test "monster and ambient spawners are not eligible initial spawns" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:enderman", min_count: 1, max_count: 4, weight: 10, category: .Monster },
+        SpawnerData { entity_type: "minecraft:bat", min_count: 8, max_count: 8, weight: 10, category: .Ambient },
+    ]
+    let pack = os_test_pack(blocks, BIOME_THE_END, 0.9f32, move spawners)
+    let ch = os_test_flat_chunk(0, 16u64, 64, blocks.end_stone, BIOME_THE_END, 0, 0)
+    let got = apply_vanilla_initial_spawns(7, .TheEnd, pack, ch, BIOME_THE_END, 0, 0)
+    assert(got.is_empty())
+    let ow = apply_vanilla_initial_spawns(7, .Overworld, pack, ch, BIOME_THE_END, 0, 0)
+    assert(ow.is_empty())
+    let unknown = apply_vanilla_initial_spawns(7, .Overworld, pack, ch, 9999u32, 0, 0)
+    assert(unknown.is_empty())
+    let creature_spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let plains_pack = os_test_pack(blocks, BIOME_PLAINS, 0.9f32, move creature_spawners)
+    let plains_ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 0, 0)
+    let end_disabled = apply_vanilla_initial_spawns(7, .TheEnd, plains_pack, plains_ch, BIOME_PLAINS, 0, 0)
+    assert(end_disabled.is_empty())
+}
+
+test "zero creature spawn probability emits no spawns" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let pack = os_test_pack(blocks, BIOME_PLAINS, 0.0f32, move spawners)
+    let ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 0, 0)
+    let got = apply_vanilla_initial_spawns(41, .Overworld, pack, ch, BIOME_PLAINS, 0, 0)
+    assert(got.is_empty())
+}
+
+test "nether striders spawn below ceiling only on replaceable lava" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:ghast", min_count: 1, max_count: 1, weight: 100, category: .Monster },
+        SpawnerData { entity_type: "minecraft:strider", min_count: 1, max_count: 2, weight: 60, category: .Creature },
+    ]
+    let pack = os_test_pack(blocks, BIOME_NETHER_WASTES, 0.5f32, move spawners)
+    let lava_ch = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(1, 2),
+        0,
+        16u64,
+        BIOME_NETHER_WASTES,
+    )
+    os_test_set_layer(mut lava_ch, 30, blocks.netherrack)
+    os_test_set_layer(mut lava_ch, 31, blocks.lava)
+    os_test_set_layer(mut lava_ch, 127, blocks.bedrock)
+    lava_ch.recompute_heightmaps()
+    assert(lava_ch.world_surface.first_available(0, 0) == 128)
+    let got = apply_vanilla_initial_spawns(1, .Nether, pack, lava_ch, BIOME_NETHER_WASTES, 1, 2)
+    let expected: Vec<InitialMobSpawn> = [
+        InitialMobSpawn { entity_type: "minecraft:strider", x: 21, y: 31, z: 42 },
+        InitialMobSpawn { entity_type: "minecraft:strider", x: 20, y: 31, z: 40 },
+    ]
+    os_test_assert_entries(got, expected)
+
+    let solid_ch = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(1, 2),
+        0,
+        16u64,
+        BIOME_NETHER_WASTES,
+    )
+    os_test_set_layer(mut solid_ch, 30, blocks.netherrack)
+    os_test_set_layer(mut solid_ch, 31, blocks.netherrack)
+    os_test_set_layer(mut solid_ch, 127, blocks.bedrock)
+    solid_ch.recompute_heightmaps()
+    let none = apply_vanilla_initial_spawns(1, .Nether, pack, solid_ch, BIOME_NETHER_WASTES, 1, 2)
+    assert(none.is_empty())
+}
+
+test "initial spawns trace imported pack spawners, probability and biome slot changes" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let sheep_spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let sheep_pack = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.5f32, move sheep_spawners)
+    let ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 3, -2)
+    let sheep = apply_vanilla_initial_spawns(41, .Overworld, sheep_pack, ch, BIOME_PLAINS, 3, -2)
+    assert(!sheep.is_empty())
+    for i in 0..sheep.len() {
+        assert(sheep[i].entity_type == "minecraft:sheep")
+    }
+
+    let pig_spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:pig", min_count: 3, max_count: 3, weight: 5, category: .Creature },
+    ]
+    let pig_pack = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.5f32, move pig_spawners)
+    let pigs = apply_vanilla_initial_spawns(41, .Overworld, pig_pack, ch, BIOME_PLAINS, 3, -2)
+    assert(!pigs.is_empty())
+    for i in 0..pigs.len() {
+        assert(pigs[i].entity_type == "minecraft:pig")
+    }
+    assert(pigs[0].entity_type != sheep[0].entity_type)
+
+    let zero_spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let zero_pack = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.0f32, move zero_spawners)
+    assert(apply_vanilla_initial_spawns(41, .Overworld, zero_pack, ch, BIOME_PLAINS, 3, -2).is_empty())
+
+    let plains_only: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let multi = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.5f32, move plains_only)
+    let desert_spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:pig", min_count: 3, max_count: 3, weight: 5, category: .Creature },
+    ]
+    let desert = BiomeFeatureData.empty(BIOME_DESERT, "os_test_desert")
+    desert.creature_spawn_probability = 0.5f32
+    desert.spawners = move desert_spawners
+    let slot = multi.biomes.len().to_u32()
+    multi.biomes.push(move desert)
+    multi.biome_slot_lut[BIOME_DESERT.to_u64()] = slot.to_i32()
+    multi.biome_id_to_slot.insert(BIOME_DESERT, slot)
+    // Hold the seed and chunk constant to isolate the biome-slot change.
+    let desert_ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_DESERT, 3, -2)
+    let desert_got = apply_vanilla_initial_spawns(41, .Overworld, multi, desert_ch, BIOME_DESERT, 3, -2)
+    assert(!desert_got.is_empty())
+    for i in 0..desert_got.len() {
+        assert(desert_got[i].entity_type == "minecraft:pig")
+    }
+}
+
+test "initial spawn entities preserve pregen entities and append without duplicate packs" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let pack = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.5f32, move spawners)
+    let ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 3, -2)
+    let existing = xb_world_core.pregen_entity(
+        "minecraft:villager",
+        1.5,
+        65.0,
+        2.5,
+        "minecraft:chests/village/village_plains_house",
+        77i64,
+    )
+    ch.pregen_entities.push(move existing)
+    let spawns = apply_vanilla_initial_spawns(41, .Overworld, pack, ch, BIOME_PLAINS, 3, -2)
+    assert(!spawns.is_empty())
+    let appended = append_initial_spawn_entities(mut ch, spawns)
+    assert(appended == spawns.len())
+    assert(ch.pregen_entities.len() == 1u64 + spawns.len())
+    let first = ch.pregen_entities[0]
+    assert(first.get_str("id") is .Some("minecraft:villager"))
+    assert(first.get_str("LootTable") is .Some("minecraft:chests/village/village_plains_house"))
+    let second = ch.pregen_entities[1]
+    let .Some(second_id) = second.get_str("id") else { assert false; return }
+    assert(second_id == spawns[0].entity_type)
+    assert(append_initial_spawn_entities(mut ch, spawns) == 0u64)
+    assert(ch.pregen_entities.len() == 1u64 + spawns.len())
+}
+
+test "apply vanilla initial spawn entities stages packs once for pregen" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let spawners: Vec<SpawnerData> = [
+        SpawnerData { entity_type: "minecraft:sheep", min_count: 4, max_count: 4, weight: 12, category: .Creature },
+    ]
+    let pack = os_test_pack(blocks.duplicate(), BIOME_PLAINS, 0.5f32, move spawners)
+    let ch = os_test_flat_chunk(-64, 24u64, 64, blocks.grass_block, BIOME_PLAINS, 3, -2)
+    let count = apply_vanilla_initial_spawn_entities(mut ch, 41, .Overworld, pack, BIOME_PLAINS, 3, -2)
+    assert(count > 0u64)
+    assert(ch.pregen_entities.len() == count)
+    assert(apply_vanilla_initial_spawn_entities(mut ch, 41, .Overworld, pack, BIOME_PLAINS, 3, -2) == 0u64)
+    assert(ch.pregen_entities.len() == count)
+}

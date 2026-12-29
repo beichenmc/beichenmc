@@ -1,0 +1,176 @@
+/// Compact outer-loop samples for bounded console reads. Unlike span history,
+/// this ring stores only elapsed ns, addressed by contiguous server tick IDs.
+namespace xb_server
+
+priv const PROFILE_WINDOW: u64 = 4096u64
+priv const PROFILE_MARKS: u64 = 2048u64
+priv struct ProfileReceipt {
+    priv begin: bool,
+    priv generation: u64,
+    priv status: u8,
+    priv requested: u32,
+    priv applied: u32,
+    priv unchanged: u32,
+    priv missed: u32,
+    priv denied: u32,
+    priv invalid: u32,
+    priv unloaded: u32,
+}
+priv struct ProfileMark {
+    priv receipt: Option<ProfileReceipt>,
+    priv tick: u64,
+    priv owner: str,
+    priv ticket: str,
+    priv epoch: u64,
+    priv through: u64,
+}
+priv struct ProfileWindow {
+    priv elapsed: Vec<u64>,
+    priv next: u64,
+    priv newest: u64,
+    priv marks: Vec<ProfileMark>,
+    priv mark_next: u64,
+    priv lost_through: Option<u64>,
+}
+priv fn profile_new_window() -> ProfileWindow {
+    ProfileWindow { elapsed: [], next: 0, newest: 0, marks: [], mark_next: 0, lost_through: .None }
+}
+priv fn profile_record_window(mut w: ProfileWindow, tick: u64, ns: u64) {
+    if !w.elapsed.is_empty() && w.newest + 1u64 != tick {
+        w.elapsed.clear()
+        w.next = 0u64
+    }
+    if w.elapsed.is_empty() { w.elapsed = Vec.with_capacity(PROFILE_WINDOW) }
+    if w.elapsed.len() < PROFILE_WINDOW { w.elapsed.push(ns) }
+    else { w.elapsed[w.next] = ns }
+    w.newest = tick
+    w.next = (w.next + 1u64) % PROFILE_WINDOW
+}
+priv fn profile_mark(mut ops: OpsState, tick: u64, owner: str, ticket: str, epoch: u64, through: u64) {
+    if !ops.profiler_active || owner.is_empty() || owner.len() > 128u64 || ticket.len() > 128u64 { return }
+    profile_add(mut ops, ProfileMark { tick, owner: xb_api.own_str(owner), ticket: xb_api.own_str(ticket), epoch, through, receipt: .None })
+}
+priv fn profile_receipt(mut ops: OpsState, owner: str, begin: bool, r: xb_api.WorldReceipt) {
+    if !ops.profiler_active || owner.is_empty() || owner.len() > 128u64 { return }
+    let summary = ProfileReceipt {
+        begin, generation: r.generation, status: r.status, requested: r.requested, applied: r.applied,
+        unchanged: r.unchanged, missed: r.missed, denied: r.denied, invalid: r.invalid, unloaded: r.unloaded,
+    }
+    profile_add(mut ops, ProfileMark {
+        tick: r.tick, owner: xb_api.own_str(owner), ticket: "", epoch: r.epoch, through: r.request, receipt: .Some(move summary),
+    })
+}
+priv fn profile_add(mut ops: OpsState, move mark: ProfileMark) {
+    if ops.window.marks.len() < PROFILE_MARKS { ops.window.marks.push(move mark) }
+    else {
+        let i = ops.window.mark_next
+        ops.window.lost_through = .Some(ops.window.marks[i].tick)
+        ops.window.marks[i] = move mark
+    }
+    ops.window.mark_next = (ops.window.mark_next + 1u64) % PROFILE_MARKS
+}
+priv fn profile_num(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    .Some(n)
+}
+priv fn profile_read(w: ProfileWindow, sub: str, args: [str]) -> str {
+    if w.elapsed.is_empty() { return "ERR no samples" }
+    let oldest = w.newest - (w.elapsed.len() - 1u64)
+    if sub == "window" && args.len() == 2u64 { return "$oldest,${w.newest}" }
+    if sub == "ticks" && args.len() == 4u64 {
+        let .Some(first) = profile_num(args[2]) else { return "ERR first" }
+        let .Some(count) = profile_num(args[3]) else { return "ERR count" }
+        if count == 0u64 || count > 64u64 { return "ERR count" }
+        if first < oldest || first > w.newest || count - 1u64 > w.newest - first { return "ERR gap" }
+        let start = (w.next + PROFILE_WINDOW - w.elapsed.len() + (first - oldest)) % PROFILE_WINDOW
+        let b = std.text.Builder.with_capacity(count * 42u64)
+        for i in 0u64..count {
+            if i > 0u64 { b.push_str("\n") }
+            b.push_u64(first + i)
+            b.push_str(",")
+            b.push_u64(w.elapsed[(start + i) % PROFILE_WINDOW])
+        }
+        return b.finish()
+    }
+    if ((sub == "stage" || sub == "ack" || sub == "receipt") && args.len() == 5u64)
+        || (sub == "begin" && args.len() == 4u64) {
+        let .Some(n) = profile_num(args[args.len() - 1u64]) else { return "ERR number" }
+        let epoch: u64 = 0u64
+        if sub == "ack" || sub == "receipt" {
+            let .Some(e) = profile_num(args[3]) else { return "ERR epoch" }
+            if e == 0u64 { return "ERR epoch" }
+            epoch = e
+        } else if args[3].is_empty() || n < oldest { return "ERR gap" }
+        let since = if epoch == 0u64 { n } else { oldest }
+        if w.lost_through is .Some(lost) && since <= lost { return "ERR markers truncated" }
+        let start = w.mark_next + PROFILE_MARKS - w.marks.len()
+        for i in 0u64..w.marks.len() {
+            let m = w.marks[(start + i) % PROFILE_MARKS]
+            if m.tick < since || m.tick > w.newest || m.owner != args[2] { continue }
+            if m.receipt is .Some(r) {
+                if sub == "begin" && r.begin && r.status == xb_api.CELL_OK {
+                    return "${m.tick},${m.epoch},${r.generation}"
+                }
+                if sub == "receipt" && m.epoch == epoch && m.through == n {
+                    return "${m.tick},${r.generation},${r.status},${r.requested},${r.applied},${r.unchanged},${r.missed},${r.denied},${r.invalid},${r.unloaded}"
+                }
+                continue
+            }
+            if sub == "receipt" || sub == "begin" || m.epoch != epoch { continue }
+            if (epoch == 0u64 && m.ticket.starts_with(args[3])) || (epoch != 0u64 && m.through == n) {
+                return "${m.tick}"
+            }
+        }
+        return "ERR no marker"
+    }
+    "ERR arguments"
+}
+/// Read-only aggregate health summary for one `(owner, epoch)` scope over retained marks.
+/// Returns `"receipts,peak_requested,missed,denied,invalid,unloaded,bad_status"` or `"ERR ..."`.
+priv fn profile_read_epoch(w: ProfileWindow, args: [str]) -> str {
+    if args.len() != 4u64 { return "ERR arguments" }
+    let owner = args[2]
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) { return "ERR owner" }
+    let .Some(epoch) = profile_num(args[3]) else { return "ERR epoch" }
+    if epoch == 0u64 { return "ERR epoch" }
+    if w.elapsed.is_empty() { return "ERR no samples" }
+    let oldest = w.newest - (w.elapsed.len() - 1u64)
+    let saw_begin = false
+    let saw_receipt = false
+    let min_tick: u64 = 0u64
+    let max_tick: u64 = 0u64
+    let receipts: u64 = 0u64
+    let peak_requested: u64 = 0u64
+    let missed: u64 = 0u64
+    let denied: u64 = 0u64
+    let invalid: u64 = 0u64
+    let unloaded: u64 = 0u64
+    let bad_status: u64 = 0u64
+    let start = w.mark_next + PROFILE_MARKS - w.marks.len()
+    for i in 0u64..w.marks.len() {
+        let m = w.marks[(start + i) % PROFILE_MARKS]
+        if m.owner != owner || m.epoch != epoch { continue }
+        if m.receipt is .Some(r) {
+            if !saw_receipt || m.tick < min_tick { min_tick = m.tick }
+            if !saw_receipt || m.tick > max_tick { max_tick = m.tick }
+            saw_receipt = true
+            if r.begin && r.status == xb_api.CELL_OK { saw_begin = true }
+            receipts += 1u64
+            let req = r.requested.to_u64()
+            if req > peak_requested { peak_requested = req }
+            missed += r.missed.to_u64()
+            denied += r.denied.to_u64()
+            invalid += r.invalid.to_u64()
+            unloaded += r.unloaded.to_u64()
+            if r.status != xb_api.CELL_OK { bad_status += 1u64 }
+        }
+    }
+    if w.lost_through is .Some(lost) {
+        if !saw_begin || min_tick <= lost { return "ERR markers truncated" }
+    }
+    if !saw_begin { return "ERR no marker" }
+    if min_tick < oldest { return "ERR markers truncated" }
+    if min_tick > w.newest { return "ERR no marker" }
+    if max_tick > w.newest { return "ERR gap" }
+    "$receipts,$peak_requested,$missed,$denied,$invalid,$unloaded,$bad_status"
+}

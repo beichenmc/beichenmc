@@ -39,6 +39,9 @@ priv struct PendingWorldEdit {
 /// Server-owned FIFO queue of deferred plugin world-edit operations.
 pub struct WorldEdits {
     priv pending: Vec<PendingWorldEdit>,
+    priv scopes: Map<str, EditScope>,
+    priv budgets: Map<str, EditBudget>,
+    priv token: u64,
     pub snapshots: WorldSnapshots,
     pub template_jobs: TemplateJobs,
     priv op_owners: Map<str, WeOwnerState>,
@@ -52,6 +55,9 @@ pub struct WorldEdits {
 pub fn WorldEdits.new() -> WorldEdits {
     WorldEdits {
         pending: [],
+        scopes: Map.new(),
+        budgets: Map.new(),
+        token: 0u64,
         snapshots: WorldSnapshots.new(),
         template_jobs: TemplateJobs.new(),
         op_owners: Map.new(),
@@ -77,6 +83,7 @@ priv fn we_saturating_add(a: u64, b: u64) -> u64 {
 
 priv fn we_op_is_owner_gated(op: xb_api.WorldEditOp) -> bool {
     match op {
+        .Scoped { .. } => true,
         .PluginFile { .. }
         | .LevelFiles { .. }
         | .RollContainerLoot { .. }
@@ -100,8 +107,7 @@ priv fn we_is_known_plugin_file_op(op: str) -> bool {
 }
 
 priv fn we_is_traps_lane_op(op: str) -> bool {
-    op == "stage_chunks"
-        || op == "release_ticket"
+    op == "release_ticket"
         || op == "resolve_surface"
         || op == "cleanup_trap"
 }
@@ -112,6 +118,7 @@ priv fn we_is_known_level_files_op(op: str) -> bool {
         || op == "restore"
         || op == "remove"
         || op == "reset"
+        || op == "stage_chunks"
         || we_is_traps_lane_op(op)
 }
 
@@ -127,6 +134,95 @@ priv fn split_ticket_and_arg(label: str) -> Option<(str, str)> {
     .Some((xb_api.own_str(ticket_id), xb_api.own_str(arg)))
 }
 
+priv enum StageDispatchOutcome {
+    Ok(str)
+    Err(str)
+    Deferred
+}
+
+priv fn we_dispatch_stage_chunks_op(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    request: u64,
+    world: str,
+    label: str,
+) -> StageDispatchOutcome needs { std.sys.Fs, xb_net.NetTransport } {
+    if owner.is_empty() || !xb_plugins.is_safe_plugin_name(owner) {
+        return .Err("unsafe plugin owner identifier")
+    }
+    let .Some((ticket_id, spec)) = split_ticket_and_arg(label) else {
+        return .Err("invalid stage_chunks label; expected ticket_id|cx,cz;...")
+    }
+    let .Some(dim) = managed_resolve(srv, world.trim()) else {
+        let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
+            .Ok(c) => c,
+            .Err(_) => [],
+        }
+        for i in 0u64..coords.len() {
+            queue_plugin_chunk_stage_receipt(
+                mut srv,
+                world.trim(),
+                ticket_id,
+                coords[i],
+                xb_world_sim.ChunkStageStatus.DimUnloaded,
+                "dim_unloaded",
+            )
+        }
+        return .Err("dim_unloaded:$world")
+    }
+    let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
+        .Ok(c) => c,
+        .Err(reason) => return .Err(reason),
+    }
+    let key = stage_ticket_key(owner, ticket_id)
+    if srv.stage6.staged_tickets.contains(key) || acs_has_active_ticket(srv.async_stage, key) {
+        return .Err("stage ticket_id already active")
+    }
+    let code = ml_dim_code(dim)
+    let dim_loaded = match dim {
+        .Overworld | .Nether | .TheEnd => true,
+        .Custom(c) => ml_is_valid_slot_code(c) && srv.stage10.managed.contains(c),
+    }
+    let any_cold = false
+    if dim_loaded {
+        for i in 0u64..coords.len() {
+            if !dim_has_chunk(srv, code, coords[i]) {
+                any_cold = true
+                break
+            }
+        }
+    }
+    if dim_loaded && any_cold && acs_can_defer_dim(srv, code) {
+        profile_mark(mut srv.ops_state, srv.tick, owner, ticket_id, 0u64, 0u64)
+        let world_key = xb_api.own_str(managed_key(srv, dim))
+        match acs_enqueue_request(
+            mut srv,
+            owner,
+            owner_epoch,
+            request,
+            code,
+            world_key,
+            ticket_id,
+            key,
+            coords.view_of(),
+        ) {
+            .Ok(()) => return .Deferred,
+            .Err(reason) => return .Err(reason),
+        }
+    }
+    match stage_chunks_with_receipts_owned(mut srv, owner, dim, ticket_id, coords.view_of()) {
+        .Ok(batch) => {
+            if batch.all_resident() {
+                .Ok("resident=${batch.resident_count}/${batch.total},failed=0")
+            } else {
+                .Err("staging_failed:resident=${batch.resident_count}/${batch.total},failed=${batch.failed_count}")
+            }
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
 priv fn dispatch_traps_lane_action(
     mut srv: ServerState,
     owner: str,
@@ -138,48 +234,16 @@ priv fn dispatch_traps_lane_action(
         return .Err("unsafe plugin owner identifier")
     }
     match op {
-        "stage_chunks" => {
-            let .Some((ticket_id, spec)) = split_ticket_and_arg(label) else {
-                return .Err("invalid stage_chunks label; expected ticket_id|cx,cz;...")
-            }
-            let .Some(dim) = managed_resolve(srv, world.trim()) else {
-                let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
-                    .Ok(c) => c,
-                    .Err(_) => [],
-                }
-                for i in 0u64..coords.len() {
-                    queue_plugin_chunk_stage_receipt(
-                        mut srv,
-                        world.trim(),
-                        ticket_id,
-                        coords[i],
-                        xb_world_sim.ChunkStageStatus.DimUnloaded,
-                        "dim_unloaded",
-                    )
-                }
-                return .Err("dim_unloaded:$world")
-            }
-            let coords = match xb_world_sim.parse_bounded_stage_coords(spec, xb_world_sim.MAX_STAGE_BATCH_CHUNKS) {
-                .Ok(c) => c,
-                .Err(reason) => return .Err(reason),
-            }
-            match stage_chunks_with_receipts_owned(mut srv, owner, dim, ticket_id, coords.view_of()) {
-                .Ok(batch) => {
-                    if batch.all_resident() {
-                        .Ok("resident=${batch.resident_count}/${batch.total},failed=0")
-                    } else {
-                        .Err("staging_failed:resident=${batch.resident_count}/${batch.total},failed=${batch.failed_count}")
-                    }
-                },
-                .Err(reason) => .Err(reason),
-            }
-        },
         "release_ticket" => {
             let ticket_id = label.trim()
             if !is_safe_stage_ticket_id(ticket_id) {
                 return .Err("invalid stage ticket_id")
             }
             let key = stage_ticket_key(owner, ticket_id)
+            if acs_has_active_ticket(srv.async_stage, key) {
+                let _ = acs_cancel_ticket(mut srv, owner, ticket_id, true)
+                return .Ok("released=0")
+            }
             if !srv.stage6.staged_tickets.contains(key) {
                 return .Err("ticket not found")
             }
@@ -301,6 +365,7 @@ priv fn we_validate_ok_payload(
 /// Returns an owned copy of the target world name carried by `op`.
 pub fn we_op_world(op: xb_api.WorldEditOp) -> str {
     match op {
+        .Scoped { world, .. } => world.clone(),
         .Fill { world, .. } => world.clone(),
         .Batch { world, .. } => world.clone(),
         .Snapshot { world, .. } => world.clone(),
@@ -321,6 +386,7 @@ pub fn we_op_world(op: xb_api.WorldEditOp) -> str {
 
 priv fn we_op_cost_estimate(op: xb_api.WorldEditOp) -> u64 {
     match op {
+        .Scoped { action, .. } => scope_len(action),
         .Fill { x1, y1, z1, x2, y2, z2, .. } => {
             let sx = we_max_i32(x1, x2).to_i64() - we_min_i32(x1, x2).to_i64() + 1i64
             let sy = we_max_i32(y1, y2).to_i64() - we_min_i32(y1, y2).to_i64() + 1i64
@@ -654,6 +720,9 @@ priv fn we_publish_receipt(
 }
 
 priv fn we_clear_owner_receipts(mut srv: ServerState, owner: str, is_loaded: bool) {
+    let _ = srv.world_edits.scopes.remove(owner)
+    let _ = srv.world_edits.budgets.remove(owner)
+    if is_loaded { srv.hot_plugins.ack_world_receipts(owner, std.u64.MAX, std.u64.MAX) }
     let .Some(ring) = srv.world_edits.receipt_keys.remove(owner) else { return }
     if !is_loaded {
         return
@@ -684,6 +753,7 @@ priv fn we_reconcile_owner_with_rev(
     let cur_tj_epoch = tj_current_epoch(srv, owner)
     if !is_loaded {
         let _ = srv.world_edits.op_owners.remove(owner)
+        let _ = acs_cancel_owner(mut srv, owner)
         let _ = release_all_owner_stage_tickets(mut srv, owner)
         we_clear_owner_receipts(mut srv, owner, false)
         return 0u64
@@ -725,6 +795,10 @@ priv fn we_reconcile_owner_with_rev(
         observed_rev: cur_rev,
         observed_tj_epoch: cur_tj_epoch,
     })
+    let _ = acs_cancel_owner(mut srv, owner)
+    if existing_epoch != 0u64 {
+        let _ = release_all_owner_stage_tickets(mut srv, owner)
+    }
     we_clear_owner_receipts(mut srv, owner, true)
     epoch
 }
@@ -844,6 +918,7 @@ priv fn we_exec_op(
         return res
     }
     match op {
+        .Scoped { .. } => .Err("owner required"),
         .Fill { world, x1, y1, z1, x2, y2, z2, block } => {
             we_exec_fill(mut srv, world, x1, y1, z1, x2, y2, z2, block)
         },
@@ -919,6 +994,25 @@ priv fn we_exec_owner_gated_op(
         return 1u64
     }
     match op {
+        .Scoped { world, epoch, request, generation, action } => {
+            let receipt = scope_receipt(world, epoch, request, generation, srv.tick)
+            if srv.hot_plugins.is_quarantined(owner) {
+                srv.world_edits.failed_ops += 1u64
+                return 1u64
+            }
+            let ack = action is .Ack { .. }
+            let status = if !ack && srv.hot_plugins.world_receipt_count(owner) >= 32u64 {
+                xb_api.SCOPE_BUSY
+            } else {
+                scope_run(mut srv, owner, action, mut receipt)
+            }
+            receipt.status = status
+            if !ack { profile_receipt(mut srv.ops_state, owner, action is .Begin { .. }, receipt) }
+            if status == xb_api.CELL_OK { srv.world_edits.completed_ops += 1u64 }
+            else { srv.world_edits.failed_ops += 1u64 }
+            if !ack || status != xb_api.CELL_OK { srv.hot_plugins.publish_world_receipt(owner, receipt) }
+            est
+        },
         .PluginFile { request, op: file_op, path, value } => {
             if !we_is_known_plugin_file_op(file_op) {
                 let clean = we_sanitize_reason("unsupported plugin file operation")
@@ -967,7 +1061,13 @@ priv fn we_exec_owner_gated_op(
                 we_publish_receipt(mut srv, owner, "host.level.$request.result", "error:$clean")
                 return est
             }
-            let action_res = if we_is_traps_lane_op(level_op) {
+            let action_res: Result<str, str> = if level_op == "stage_chunks" {
+                match we_dispatch_stage_chunks_op(mut srv, owner, owner_epoch, request, world, label) {
+                    .Deferred => return est,
+                    .Ok(payload) => .Ok(move payload),
+                    .Err(reason) => .Err(move reason),
+                }
+            } else if we_is_traps_lane_op(level_op) {
                 dispatch_traps_lane_action(mut srv, owner, level_op, world, label)
             } else {
                 dispatch_level_files_action(mut srv, owner, request, level_op, world, label)
@@ -1183,6 +1283,12 @@ pub fn world_edit_queue(mut srv: ServerState, owner: str, op: xb_api.WorldEditOp
             srv.world_edits.dropped_ops += 1u64
             srv.world_edits.failed_ops += 1u64
             match owned_op {
+                .Scoped { world, epoch, request, generation, action } => {
+                    let receipt = scope_receipt(world, epoch, request, generation, srv.tick)
+                    receipt.status = xb_api.SCOPE_BUSY
+                    receipt.requested = scope_len(action).to_u32()
+                    srv.hot_plugins.publish_world_receipt(owner, receipt)
+                },
                 .PluginFile { request, .. } => {
                     we_publish_receipt(mut srv, owned_owner, "host.file.$request.result", "error:world edit queue full")
                     srv.log_line("[world-edit] dropped plugin_file op for owner=$owned_owner req=$request: queue full")
@@ -1251,6 +1357,7 @@ pub fn world_edit_flush(
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     template_jobs_poll(mut srv)
     we_reconcile_all_owners(mut srv)
+    acs_poll(mut srv)
     if srv.world_edits.pending.is_empty() {
         template_jobs_dispatch(mut srv)
         return

@@ -1,0 +1,770 @@
+/// Focused consumer tests for BUG-07 (spectator high-speed chunk loading) and
+/// BUG-10 (match start/end Loading terrain screens):
+/// 1. 4 simultaneous players warm cross-dim transfers (OW -> Custom and Custom -> OW)
+///    receiving full 3x3 within <= 2 ticks with zero sync generation stall.
+/// 2. Cold cross-dim transfers under active GenPool (zero tick-thread sync generation,
+///    priority 3x3 completion via transfer pre-warm + async GenPool).
+/// 3. Two clients: fair round-robin scheduling, shared-chunk deduplication, and strict
+///    same-coordinate isolation across different dimensions.
+/// 4. Delayed acknowledgments & movement safeguards: protocol windows (1 pre-ACK, 10
+///    post-ACK, congestion taper) gate both sends and async generation backpressure
+///    while ACKing peers keep progressing, and prevent_unloaded_moves stays intact.
+/// 5. Saturated queues & bounded memory/in-flight work across burst scheduling and pins.
+/// 6. Resident vs unloaded: closest-first resident chunks bypass missing head chunks
+///    without synchronous generation stalls.
+/// 7. Stale result rejection across unload/eviction, cross-dim transfer, player
+///    disconnect, managed_unload, world_snapshot restore, and plugin_regen_region.
+/// 8. Fresh 200-block spectator flight at view_distance=9 in Overworld and Nether
+///    exercising real GenPool + pump_gen + step_tick semantics (>= 90% window fill).
+namespace xb_server
+
+priv fn csa_make_vanilla_cfg(view_distance: u8, seed: i64) -> ServerConfig {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = view_distance
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = seed
+    cfg.dimension = .Overworld
+    cfg
+}
+
+priv fn csa_count_chunk_pkts(frames: [Vec<u8>]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid = (try r.read_varint()).ok() ?? -1i32
+        if pid == xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn csa_count_pid(frames: [Vec<u8>], want: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid = (try r.read_varint()).ok() ?? -1i32
+        if pid == want {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn csa_make_live_vanilla(view_distance: u8, seed: i64) -> ServerState {
+    let srv = ServerState.new_live(
+        csa_make_vanilla_cfg(view_distance, seed),
+        xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(),
+        .None,
+    )
+    srv.stage7.gamerules.spawn_radius = 0
+    srv
+}
+
+priv fn csa_ack_batches_in_frames(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    frames: [Vec<u8>],
+    desired: f32,
+) -> u64 {
+    let batches: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid = (try r.read_varint()).ok() ?? -1i32
+        if pid == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED {
+            chunk_pacing_send_ack(hub, id, desired)
+            batches += 1u64
+        } else if pid == xb_proto.PLAY_CB_KEEP_ALIVE {
+            if (try xb_proto.PlayKeepAlive.decode(mut r)).ok() is .Some(ka) {
+                let w = xb_proto.PacketWriter.new()
+                w.write_varint(xb_proto.PLAY_SB_KEEP_ALIVE)
+                xb_proto.PlayKeepAliveSb { id: ka.id }.encode(mut w)
+                xb_net.client_send_raw_frame(hub, id, w.view_of())
+            }
+        }
+    }
+    batches
+}
+
+priv fn csa_prewarm_dim_ring(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    center: xb_math.ChunkPos,
+    radius: i32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let code = ml_dim_code(dim)
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let pos = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            if code == 0u8 {
+                ensure_chunk_loaded(mut srv, pos)
+            } else {
+                dim_ensure_chunk(mut srv, code, pos)
+            }
+        }
+    }
+}
+
+priv fn csa_join_and_ack(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    desired: f32,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let id = chunk_pacing_join(mut srv, hub, name)
+    let _ = drain_s2c(hub, id)
+    chunk_pacing_send_ack(hub, id, desired)
+    drain_net_events(mut srv, .Some(0u64))
+    id
+}
+
+priv fn csa_step_async_tick(
+    mut srv: ServerState,
+    gen_pool: GenPool,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    desired: f32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let committed_before = srv.dim_async.committed_count
+    pump_gen(mut srv, gen_pool)
+    let total_in_flight = srv.stage9.in_flight_gen_set.len() + srv.dim_async.in_flight_count()
+    assert total_in_flight <= CS_INFLIGHT_HARD_MAX
+    assert srv.dim_async.ready_count() <= DIM_ASYNC_MAX_READY
+    if srv.dim_async.committed_count == committed_before
+        && srv.stage9.ready_gen_queue.len() == 0u64
+        && srv.dim_async.ready_count() == 0u64
+        && total_in_flight > 0u64
+    {
+        // Park until at least one real GenPool worker completes a chunk, avoiding
+        // wall-clock spin races without bypassing pump_gen or step_tick semantics.
+        let res = gen_pool.results.recv() ?? { return }
+        match move res {
+            .Failed { job, reason } => dim_failed_job(mut srv, job, reason),
+            .Overworld { incarnation, prep } => {
+                let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
+            },
+            .Dim(dprep) => {
+                let _ = dim_async_try_accept_result(mut srv, move dprep)
+            },
+        }
+        srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
+        pump_gen(mut srv, gen_pool)
+    }
+    step_tick(mut srv, .Some(0u64))
+    let frames = drain_s2c(hub, id)
+    if csa_ack_batches_in_frames(hub, id, frames.view_of(), desired) > 0u64 {
+        drain_net_events(mut srv, .Some(0u64))
+    }
+}
+
+test "four simultaneous players warm OW<->Custom transfers deliver 3x3 within 2 ticks without sync gen" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(4u8, 4242i64))
+    assert managed_create(mut srv, "arena_warm", "normal", "flat", 101i64)
+    let .Some(arena_dim) = managed_resolve(srv, "arena_warm") else {
+        assert false
+        return
+    }
+    let arena_code = ml_dim_code(arena_dim)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Warm 3x3 rings in both Custom arena and Overworld spawn before match transfer.
+        let arena_center = xb_math.ChunkPos.new(4, -3)
+        let ow_center = xb_math.ChunkPos.new(0, 0)
+        csa_prewarm_dim_ring(mut srv, arena_dim, arena_center, 1i32)
+        csa_prewarm_dim_ring(mut srv, .Overworld, ow_center, 1i32)
+        let arena_chunks_before = match srv.stage10.managed.get_view(arena_code) {
+            .Some(ml) => ml.world.chunks.len(),
+            .None => 0u64,
+        }
+        assert arena_chunks_before == 9u64
+
+        let p1 = csa_join_and_ack(mut srv, hub, "MatchP1", 16.0f32)
+        let p2 = csa_join_and_ack(mut srv, hub, "MatchP2", 16.0f32)
+        let p3 = csa_join_and_ack(mut srv, hub, "MatchP3", 16.0f32)
+        let p4 = csa_join_and_ack(mut srv, hub, "MatchP4", 16.0f32)
+        let players: Vec<xb_net.ConnId> = [p1, p2, p3, p4]
+        // Joining each subsequent connection ticks the earlier connections too.
+        // Finish and acknowledge their outstanding login batches before measuring
+        // the transfer; no destination frames have been sent yet.
+        for i in 0u64..players.len() {
+            let before = drain_s2c(hub, players[i])
+            assert csa_count_pid(before.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0u64
+            let _ = csa_ack_batches_in_frames(hub, players[i], before.view_of(), 16.0f32)
+        }
+        drain_net_events(mut srv, .Some(0u64))
+
+        // Enable async mode so any synchronous generation would violate zero-stall invariants.
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+
+        // 1. Simultaneous OW -> Custom warm transfer (match start).
+        let ax = (arena_center.x * 16).to_f64() + 8.5
+        let az = (arena_center.z * 16).to_f64() + 8.5
+        for i in 0u64..players.len() {
+            assert managed_transfer(mut srv, players[i].raw, arena_dim, ax, 65.0, az, 0.0f32, 0.0f32)
+        }
+        // Verify all 4 received Respawn + full 3x3 (9 chunks) immediately (0 ticks <= 2 ticks)
+        // and zero outer chunks were synchronously generated on the tick thread.
+        let arena_chunks_after = match srv.stage10.managed.get_view(arena_code) {
+            .Some(ml) => ml.world.chunks.len(),
+            .None => 0u64,
+        }
+        assert arena_chunks_after == arena_chunks_before
+        assert srv.transfer_prewarm.pinned_count() == 0u64
+        for i in 0u64..players.len() {
+            let pid = players[i]
+            let frames = drain_s2c(hub, pid)
+            assert csa_count_pid(frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+            assert csa_count_chunk_pkts(frames.view_of()) == 9u64
+            assert tpw_ring_received_count(srv, pid.raw, arena_dim, arena_center, 1i32) == 9u64
+            let _ = csa_ack_batches_in_frames(hub, pid, frames.view_of(), 16.0f32)
+        }
+        drain_net_events(mut srv, .Some(0u64))
+
+        // 2. Simultaneous Custom -> OW warm transfer (match end).
+        let ow_chunks_before = srv.world.chunk_count()
+        for i in 0u64..players.len() {
+            assert managed_transfer(mut srv, players[i].raw, .Overworld, 0.5, 70.0, 0.5, 0.0f32, 0.0f32)
+        }
+        assert srv.world.chunk_count() == ow_chunks_before
+        assert srv.transfer_prewarm.pinned_count() == 0u64
+        for i in 0u64..players.len() {
+            let pid = players[i]
+            let frames = drain_s2c(hub, pid)
+            assert csa_count_pid(frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+            assert csa_count_chunk_pkts(frames.view_of()) == 9u64
+            assert tpw_ring_received_count(srv, pid.raw, .Overworld, ow_center, 1i32) == 9u64
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cold cross-dim transfer defers generation to async GenPool and delivers full 3x3 ring" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 777i64))
+    assert managed_create(mut srv, "arena_cold", "normal", "flat", 303i64)
+    let .Some(cold_dim) = managed_resolve(srv, "arena_cold") else {
+        assert false
+        return
+    }
+    let cold_code = ml_dim_code(cold_dim)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = csa_join_and_ack(mut srv, hub, "ColdAlice", 16.0f32)
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                // First pump activates async mode before transfer.
+                pump_gen(mut srv, gen_pool)
+                assert srv.dim_async.active && srv.stage9.async_gen_active
+
+                // Transfer to cold Custom world: 0 synchronous generation on transfer tick!
+                let dest = xb_math.ChunkPos.new(20, -15)
+                assert !dim_has_chunk(srv, cold_code, dest)
+                assert managed_transfer(
+                    mut srv,
+                    alice.raw,
+                    cold_dim,
+                    (dest.x * 16).to_f64() + 8.5,
+                    65.0,
+                    (dest.z * 16).to_f64() + 8.5,
+                    0.0f32,
+                    0.0f32,
+                )
+                assert !dim_has_chunk(srv, cold_code, dest)
+                assert srv.transfer_prewarm.pinned_count() == 9u64
+                let f0 = drain_s2c(hub, alice)
+                assert csa_count_pid(f0.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+                assert csa_count_chunk_pkts(f0.view_of()) == 0u64
+
+                // Drive pump_gen + step_tick until async GenPool completes the full 3x3 ring.
+                let ticks: u64 = 0u64
+                while ticks < 64u64 && tpw_ring_received_count(srv, alice.raw, cold_dim, dest, 1i32) < 9u64 {
+                    csa_step_async_tick(mut srv, gen_pool, hub, alice, 16.0f32)
+                    ticks += 1u64
+                }
+                assert tpw_ring_received_count(srv, alice.raw, cold_dim, dest, 1i32) == 9u64
+
+                // Also test cold return to far Overworld chunk: zero sync generation on transfer tick!
+                let far_ow = xb_math.ChunkPos.new(40, 40)
+                assert !srv.world.contains_chunk(far_ow)
+                assert managed_transfer(
+                    mut srv,
+                    alice.raw,
+                    .Overworld,
+                    (far_ow.x * 16).to_f64() + 8.5,
+                    80.0,
+                    (far_ow.z * 16).to_f64() + 8.5,
+                    0.0f32,
+                    0.0f32,
+                )
+                assert !srv.world.contains_chunk(far_ow)
+                let f1 = drain_s2c(hub, alice)
+                assert csa_count_chunk_pkts(f1.view_of()) == 0u64
+
+                ticks = 0u64
+                while ticks < 64u64 && tpw_ring_received_count(srv, alice.raw, .Overworld, far_ow, 1i32) < 9u64 {
+                    csa_step_async_tick(mut srv, gen_pool, hub, alice, 16.0f32)
+                    ticks += 1u64
+                }
+                assert tpw_ring_received_count(srv, alice.raw, .Overworld, far_ow, 1i32) == 9u64
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "two clients deduplicate shared chunks, rotate fairly, and isolate same coords across dimensions" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 1234i64))
+    assert managed_create(mut srv, "arena_iso", "normal", "void", 55i64)
+    let .Some(iso_dim) = managed_resolve(srv, "arena_iso") else {
+        assert false
+        return
+    }
+    let iso_code = ml_dim_code(iso_dim)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = csa_join_and_ack(mut srv, hub, "TwoA", 16.0f32)
+        let bob = csa_join_and_ack(mut srv, hub, "TwoB", 16.0f32)
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+
+        // Place both Alice and Bob at the exact same chunk (10, 10) in Nether:
+        // generation batch must deduplicate shared chunks (each (1, pos) appears once).
+        let shared_pos = xb_math.ChunkPos.new(10, 10)
+        assert managed_transfer(mut srv, alice.raw, .Nether, 168.5, 64.0, 168.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, bob.raw, .Nether, 168.5, 64.0, 168.5, 0.0f32, 0.0f32)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        srv.tick += 1u64
+
+        // Transfer pre-warm pins are deduplicated: 9 entries, not 18!
+        assert srv.transfer_prewarm.pinned_count() == 9u64
+
+        // Scheduler batch deduplicates identical (dim=1, pos) across Alice and Bob.
+        let batch: Vec<(u8, xb_math.ChunkPos)> = []
+        cs_collect_fair_gen_batch(mut srv, 20u64, Set.new(), mut batch)
+        let seen_keys: Set<SchedChunkKey> = Set.new()
+        for i in 0u64..batch.len() {
+            let k = SchedChunkKey { dim_code: batch[i].0, pos_key: batch[i].1.pack_long() }
+            assert seen_keys.insert(k)
+        }
+        assert seen_keys.contains(SchedChunkKey { dim_code: 1u8, pos_key: shared_pos.pack_long() })
+
+        // Now move Bob to the SAME coordinates (10, 10) in Custom `arena_iso`:
+        // same (cx, cz) in dim 1 (Nether) vs dim `iso_code` MUST produce distinct jobs
+        // and never mix columns between dimensions!
+        assert managed_transfer(mut srv, bob.raw, iso_dim, 168.5, 64.0, 168.5, 0.0f32, 0.0f32)
+        let _ = drain_s2c(hub, bob)
+        srv.tick += 1u64
+
+        let mixed_batch: Vec<(u8, xb_math.ChunkPos)> = []
+        cs_collect_fair_gen_batch(mut srv, 8u64, Set.new(), mut mixed_batch)
+        let nether_count: u64 = 0u64
+        let custom_count: u64 = 0u64
+        for i in 0u64..mixed_batch.len() {
+            if mixed_batch[i].0 == 1u8 {
+                nether_count += 1u64
+            } else if mixed_batch[i].0 == iso_code {
+                custom_count += 1u64
+            }
+        }
+        // Fair round-robin gives both dimensions equal turns (4 each out of 8).
+        assert nether_count == 4u64
+        assert custom_count == 4u64
+
+        // Execute and commit both (1, (10,10)) and (iso_code, (10,10)) and prove isolation:
+        // Nether has bedrock at y=0, void Custom has air at y=0.
+        let cfg = DimWorkerConfig.from_server(srv)
+        let cache = DimWorkerCache.new()
+        let .Some(n_job) = dim_async_build_job(srv, 1u8, shared_pos) else { assert false; return }
+        let .Some(c_job) = dim_async_build_job(srv, iso_code, shared_pos) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(n_job)
+        assert srv.dim_async.mark_in_flight(c_job)
+        let n_prep = dim_async_execute_job(cfg, mut cache, n_job)
+        let c_prep = dim_async_execute_job(cfg, mut cache, c_job)
+        assert dim_async_try_accept_result(mut srv, move n_prep)
+        assert dim_async_try_accept_result(mut srv, move c_prep)
+        assert dim_async_commit_ready(mut srv, 4u64) == 2u64
+        assert dim_has_chunk(srv, 1u8, shared_pos)
+        assert dim_has_chunk(srv, iso_code, shared_pos)
+        assert !dim_has_chunk(srv, 0u8, shared_pos)
+        let bpos = xb_math.BlockPos.new(160, 0, 160)
+        assert dim_get_block(srv, 1u8, bpos) == srv.stage10.bedrock_state_id
+        assert dim_get_block(srv, iso_code, bpos) == 0u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "delayed acknowledgments enforce protocol backpressure without starving ACKing peer or bypassing move safeguard" {
+    let cfg = csa_make_vanilla_cfg(2u8, 8080i64)
+    cfg.prevent_unloaded_moves = true
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Stalled client joins without ACKing (max_unacked == 1), Active client ACKs (max_unacked == 10).
+        let stalled = chunk_pacing_join(mut srv, hub, "Stalled")
+        let _ = drain_s2c(hub, stalled)
+        let active = csa_join_and_ack(mut srv, hub, "Active", 16.0f32)
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+
+        // Pre-warm two distinct Nether zones: Stalled at (30, 0), Active at (-30, 0).
+        let s_center = xb_math.ChunkPos.new(30, 0)
+        // Warm only the center chunk for Stalled so transfer sends 1 batch -> unacked=1 == max_unacked=1!
+        dim_ensure_chunk(mut srv, 1u8, s_center)
+        assert managed_transfer(mut srv, stalled.raw, .Nether, 488.5, 64.0, 8.5, 0.0f32, 0.0f32)
+        chunk_pacing_confirm_position(srv, hub, stalled)
+        drain_net_events(mut srv, .Some(0u64))
+        let sf0 = drain_s2c(hub, stalled)
+        assert csa_count_chunk_pkts(sf0.view_of()) == 1u64
+        // Stalled now has unacked == 1 >= max_unacked == 1 -> send budget MUST be 0!
+        assert chunk_send_budget(srv, stalled.raw) == 0u64
+        assert !tpw_player_has_window(srv, stalled.raw)
+
+        // Move Active to cold Nether (-30, 0) where Active HAS ACK window!
+        assert managed_transfer(mut srv, active.raw, .Nether, -472.5, 64.0, 8.5, 0.0f32, 0.0f32)
+        chunk_pacing_confirm_position(srv, hub, active)
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, active)
+
+        // Backpressure check: neither priority pre-warm nor fair scheduler submits chunks
+        // for Stalled while unacked == max_unacked, whereas Active receives work!
+        srv.tick += 1u64
+        let prio: Vec<(u8, xb_math.ChunkPos)> = []
+        tpw_collect_priority_gen_jobs(srv, 16u64, mut prio)
+        assert !prio.is_empty()
+        for i in 0u64..prio.len() {
+            assert prio[i].1.x < 0
+        }
+        let fair: Vec<(u8, xb_math.ChunkPos)> = []
+        cs_collect_fair_gen_batch(mut srv, 16u64, Set.new(), mut fair)
+        assert !fair.is_empty()
+        for i in 0u64..fair.len() {
+            assert fair[i].1.x < 0
+        }
+
+        // Even when all neighbors around Stalled become resident, dim_flush_streams MUST NOT
+        // send another batch to Stalled until ACK (preserving the 1-batch handshake window!).
+        csa_prewarm_dim_ring(mut srv, .Nether, s_center, 1i32)
+        dim_flush_streams(mut srv)
+        assert csa_count_chunk_pkts(drain_s2c(hub, stalled).view_of()) == 0u64
+
+        // Movement safeguard check: Active trying to move into an unloaded Nether chunk is
+        // rejected with a corrective PlayerPosition and never triggers sync generation!
+        let unloaded_target = xb_math.ChunkPos.new(-28, 0)
+        assert !dim_has_chunk(srv, 1u8, unloaded_target)
+        chunk_pacing_send_move(hub, active, (-28i32 * 16i32).to_f64() + 8.5, 64.0, 8.5)
+        process_io_once(mut srv, .Some(0u64))
+        assert !dim_has_chunk(srv, 1u8, unloaded_target)
+        assert csa_count_pid(drain_s2c(hub, active).view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
+
+        // Once Stalled sends a valid ChunkBatchReceived ACK, the window unlocks cleanly.
+        chunk_pacing_send_ack(hub, stalled, 16.0f32)
+        drain_net_events(mut srv, .Some(0u64))
+        srv.tick += 1u64
+        dim_flush_streams(mut srv)
+        assert csa_count_chunk_pkts(drain_s2c(hub, stalled).view_of()) == 8u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "resident chunks stream closest-first past unloaded head without sync generation stall" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(3u8, 5150i64))
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = csa_join_and_ack(mut srv, hub, "ResAlice", 16.0f32)
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+
+        // Place Alice in Nether at (50, 50) where center (50, 50) and (51, 50) are UNLOADED,
+        // while (49, 50), (50, 51), (51, 51), and (52, 50) ARE resident!
+        let center = xb_math.ChunkPos.new(50, 50)
+        let r1 = xb_math.ChunkPos.new(49, 50)
+        let r2 = xb_math.ChunkPos.new(50, 51)
+        let r3 = xb_math.ChunkPos.new(51, 51)
+        let r4 = xb_math.ChunkPos.new(52, 50)
+        dim_ensure_chunk(mut srv, 1u8, r1)
+        dim_ensure_chunk(mut srv, 1u8, r2)
+        dim_ensure_chunk(mut srv, 1u8, r3)
+        dim_ensure_chunk(mut srv, 1u8, r4)
+        let count_before = srv.stage10.nether_world.chunks.len()
+        assert count_before == 4u64
+
+        assert managed_transfer(mut srv, alice.raw, .Nether, 808.5, 64.0, 808.5, 0.0f32, 0.0f32)
+        // First-ring transfer immediately delivers resident r1, r2, r3 without stalling on
+        // missing center (50, 50) and without generating any missing chunks synchronously!
+        assert srv.stage10.nether_world.chunks.len() == count_before
+        assert !dim_has_chunk(srv, 1u8, center)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(alice.raw, r1)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(alice.raw, r2)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(alice.raw, r3)
+        assert !srv.stage10.dim_streamer.has_chunk_loaded(alice.raw, r4)
+        let f0 = drain_s2c(hub, alice)
+        assert csa_count_chunk_pkts(f0.view_of()) == 3u64
+
+        // Next tick: dim_flush_streams delivers outer resident r4 past unloaded head (50, 50),
+        // still generating ZERO chunks synchronously!
+        srv.tick += 1u64
+        dim_flush_streams(mut srv)
+        assert srv.stage10.nether_world.chunks.len() == count_before
+        assert !dim_has_chunk(srv, 1u8, center)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(alice.raw, r4)
+        let f1 = drain_s2c(hub, alice)
+        assert csa_count_chunk_pkts(f1.view_of()) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "saturated queues stay strictly bounded under burst load and drain cleanly" {
+    let srv = csa_make_live_vanilla(9u8, 9001i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = csa_join_and_ack(mut srv, hub, "SatAlice", 64.0f32)
+        let bob = csa_join_and_ack(mut srv, hub, "SatBob", 64.0f32)
+        assert managed_transfer(mut srv, alice.raw, .Nether, 0.5, 64.0, 0.5, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, bob.raw, .Nether, 800.5, 64.0, 0.5, 0.0f32, 0.0f32)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Create GenPool WITHOUT starting workers so channel & in-flight queues saturate deterministically.
+        let gen_pool = GenPool.new(srv)
+        srv.tick += 1u64
+        for _ in 0..10 {
+            pump_gen(mut srv, gen_pool)
+            assert srv.dim_async.in_flight_count() <= cs_effective_inflight_cap(2u64)
+            assert srv.dim_async.ready_count() <= DIM_ASYNC_MAX_READY
+        }
+        let queued_count = srv.dim_async.in_flight_count()
+        assert queued_count == cs_effective_inflight_cap(2u64)
+
+        // Flood transfer pre-warm with 50 distinct players across 50 distant rings:
+        // pinned count MUST stay strictly <= TPW_MAX_PINNED_CHUNKS!
+        for p in 1000u64..1050u64 {
+            let far = xb_math.ChunkPos.new((p * 10u64).to_i32(), 0)
+            tpw_enqueue_transfer_ring(mut srv, p, .Nether, far, TPW_FIRST_RING_RADIUS)
+        }
+        assert srv.transfer_prewarm.pinned_count() <= TPW_MAX_PINNED_CHUNKS
+
+        // Ready-result queue hard cap: accepting DIM_ASYNC_MAX_READY + 8 results caps at DIM_ASYNC_MAX_READY.
+        let wcfg = DimWorkerConfig.from_server(srv)
+        let wcache = DimWorkerCache.new()
+        for dx in -5i32..=5i32 {
+            for dz in -2i32..=2i32 {
+                let pos = xb_math.ChunkPos.new(dx, dz)
+                if dim_has_chunk(srv, 1u8, pos) {
+                    continue
+                }
+                if dim_async_build_job(srv, 1u8, pos) is .Some(j) {
+                    let prep = dim_async_execute_job(wcfg, mut wcache, j)
+                    let _ = dim_async_try_accept_result(mut srv, move prep)
+                }
+            }
+        }
+        assert srv.dim_async.ready_count() <= DIM_ASYNC_MAX_READY
+
+        // Clean drain releases the saturated channel and pool without leaks.
+        gen_pool.close()
+        GenPool.release(move gen_pool)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stale worker results are discarded after transfer, disconnect, unload, and world replacement" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 31337i64))
+    assert managed_create(mut srv, "arena_stale", "normal", "flat", 44i64)
+    let .Some(stale_dim) = managed_resolve(srv, "arena_stale") else {
+        assert false
+        return
+    }
+    let stale_code = ml_dim_code(stale_dim)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = csa_join_and_ack(mut srv, hub, "StaleAlice", 16.0f32)
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+        let wcfg = DimWorkerConfig.from_server(srv)
+        let wcache = DimWorkerCache.new()
+
+        // 1. Stale after cross-dim transfer away.
+        let p_trans = xb_math.ChunkPos.new(12, 12)
+        assert managed_transfer(mut srv, alice.raw, .Nether, 200.5, 64.0, 200.5, 0.0f32, 0.0f32)
+        let .Some(j_trans) = dim_async_build_job(srv, 1u8, p_trans) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(j_trans)
+        let r_trans = dim_async_execute_job(wcfg, mut wcache, j_trans)
+        // Alice leaves Nether for Custom before result arrives.
+        assert managed_transfer(mut srv, alice.raw, stale_dim, 8.5, 64.0, 8.5, 0.0f32, 0.0f32)
+        let disc_before = srv.dim_async.stale_discarded_count
+        assert !dim_async_try_accept_result(mut srv, move r_trans)
+        assert srv.dim_async.stale_discarded_count == disc_before + 1u64
+        assert srv.dim_async.in_flight_count() == 0u64
+        assert !dim_has_chunk(srv, 1u8, p_trans)
+
+        // 2. Stale after epoch/world replacement (plugin_regen_region & world_snapshot restore).
+        let p_epoch = xb_math.ChunkPos.new(1, 0)
+        let .Some(j_epoch) = dim_async_build_job(srv, stale_code, p_epoch) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(j_epoch)
+        let r_epoch = dim_async_execute_job(wcfg, mut wcache, j_epoch)
+        // Bump world incarnation via real plugin_regen_region!
+        let _ = plugin_regen_region(mut srv, "arena_stale", 0, 64, 0, 1, 64, 1, "flat")
+        let disc_epoch = srv.dim_async.stale_discarded_count
+        assert !dim_async_try_accept_result(mut srv, move r_epoch)
+        assert srv.dim_async.stale_discarded_count == disc_epoch + 1u64
+        assert !dim_has_chunk(srv, stale_code, p_epoch)
+
+        // Also test stale result rejection via world_snapshot .Restore!
+        assert world_snapshot(
+            mut srv,
+            "stale_test",
+            .Snapshot { world: "arena_stale", id: "snap1", x1: 0, y1: 64, z1: 0, x2: 1, y2: 64, z2: 1 },
+        ).is_ok()
+        let .Some(j_snap) = dim_async_build_job(srv, stale_code, p_epoch) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(j_snap)
+        let r_snap = dim_async_execute_job(wcfg, mut wcache, j_snap)
+        assert world_snapshot(
+            mut srv,
+            "stale_test",
+            .Restore { world: "arena_stale", id: "snap1" },
+        ).is_ok()
+        let disc_snap = srv.dim_async.stale_discarded_count
+        assert !dim_async_try_accept_result(mut srv, move r_snap)
+        assert srv.dim_async.stale_discarded_count == disc_snap + 1u64
+        assert !dim_has_chunk(srv, stale_code, p_epoch)
+
+        // Also test stale result already sitting in ready_queue when incarnation bumps!
+        let .Some(j_ready) = dim_async_build_job(srv, stale_code, p_epoch) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(j_ready)
+        let r_ready = dim_async_execute_job(wcfg, mut wcache, j_ready)
+        assert dim_async_try_accept_result(mut srv, move r_ready)
+        assert srv.dim_async.ready_count() == 1u64
+        let _ = server_bump_world_incarnation(mut srv, stale_code)
+        assert srv.dim_async.ready_count() == 0u64
+        assert dim_async_commit_ready(mut srv, 8u64) == 0u64
+        assert !dim_has_chunk(srv, stale_code, p_epoch)
+
+        // 3. Stale after player disconnect & managed_unload.
+        let p_disc = xb_math.ChunkPos.new(0, 1)
+        let .Some(j_disc) = dim_async_build_job(srv, stale_code, p_disc) else { assert false; return }
+        assert srv.dim_async.mark_in_flight(j_disc)
+        let r_disc = dim_async_execute_job(wcfg, mut wcache, j_disc)
+        remove_session(mut srv, alice.raw)
+        assert managed_unload(mut srv, "arena_stale")
+        assert !dim_async_try_accept_result(mut srv, move r_disc)
+        assert srv.dim_async.in_flight_count() == 0u64
+        assert !dim_async_is_dim_loaded(srv, stale_code)
+
+        // 4. Overworld stale result discarded after player disconnect drops all tickets.
+        let bob = csa_join_and_ack(mut srv, hub, "StaleBob", 16.0f32)
+        let far_ow = xb_math.ChunkPos.new(80, 80)
+        assert managed_transfer(mut srv, bob.raw, .Overworld, 1288.5, 80.0, 1288.5, 0.0f32, 0.0f32)
+        assert !srv.world.contains_chunk(far_ow)
+        let ow_inc = srv.dim_async.incarnation_of(0u8)
+        let ow_prep_opt: Option<S9PreparedChunk> = match srv.stage9.gen {
+            .Some(ow_gen) => .Some(s9_generate_item(ow_gen, srv.light, far_ow)),
+            .None => .None,
+        }
+        let .Some(ow_prep) = ow_prep_opt else { assert false; return }
+        let _ = srv.stage9.in_flight_gen_set.insert(far_ow.pack_long())
+        srv.stage9.in_flight_ow_inc.insert(far_ow.pack_long(), ow_inc)
+        remove_session(mut srv, bob.raw)
+        assert srv.tickets.ticket_count(far_ow) == 0u64
+        assert !s9_accept_ow_result(mut srv, ow_inc, move ow_prep)
+        assert srv.stage9.in_flight_gen_set.is_empty()
+        assert !srv.world.contains_chunk(far_ow)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Overworld and Nether" {
+    let srv = csa_make_live_vanilla(9u8, 260426i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let spec = csa_join_and_ack(mut srv, hub, "SpecFlyer", 64.0f32)
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecFlyer spectator")
+        let _ = drain_s2c(hub, spec)
+
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+
+                // 1. Fresh 200-block Overworld spectator flight starting far from spawn (chunk x=40 -> 53).
+                assert managed_transfer(mut srv, spec.raw, .Overworld, 648.5, 110.0, 8.5, 0.0f32, 0.0f32)
+                chunk_pacing_confirm_position(srv, hub, spec)
+                drain_net_events(mut srv, .Some(0u64))
+                let _ = drain_s2c(hub, spec)
+
+                let ow_x: f64 = 648.5
+                let step_blocks: f64 = 10.0
+                for _ in 0u64..20u64 {
+                    ow_x += step_blocks
+                    chunk_pacing_send_move(hub, spec, ow_x, 110.0, 8.5)
+                    for _ in 0u64..3u64 {
+                        csa_step_async_tick(mut srv, gen_pool, hub, spec, 64.0f32)
+                    }
+                }
+                let final_ow_cpos = xb_math.ChunkPos.new(floor_to_i32(ow_x) >> 4, floor_to_i32(8.5) >> 4)
+                let ow_drain: u64 = 0u64
+                while ow_drain < 220u64 && tpw_ring_received_count(srv, spec.raw, .Overworld, final_ow_cpos, 9i32) < 325u64 {
+                    csa_step_async_tick(mut srv, gen_pool, hub, spec, 64.0f32)
+                    ow_drain += 1u64
+                }
+                let ow_loaded = tpw_ring_received_count(srv, spec.raw, .Overworld, final_ow_cpos, 9i32)
+                // View distance 9 => 19x19 = 361 chunks; 90% fill >= 325 chunks.
+                assert ow_loaded >= 325u64
+                assert srv.streamer.has_chunk_loaded(spec.raw, final_ow_cpos)
+
+                // 2. Fresh 200-block Nether spectator flight (chunk x=100 -> 113).
+                assert managed_transfer(mut srv, spec.raw, .Nether, 1608.5, 72.0, 8.5, 0.0f32, 0.0f32)
+                chunk_pacing_confirm_position(srv, hub, spec)
+                drain_net_events(mut srv, .Some(0u64))
+                let _ = drain_s2c(hub, spec)
+
+                let nw_x: f64 = 1608.5
+                for _ in 0u64..20u64 {
+                    nw_x += step_blocks
+                    chunk_pacing_send_move(hub, spec, nw_x, 72.0, 8.5)
+                    for _ in 0u64..3u64 {
+                        csa_step_async_tick(mut srv, gen_pool, hub, spec, 64.0f32)
+                    }
+                }
+                let final_nw_cpos = xb_math.ChunkPos.new(floor_to_i32(nw_x) >> 4, floor_to_i32(8.5) >> 4)
+                let nw_drain: u64 = 0u64
+                while nw_drain < 220u64 && tpw_ring_received_count(srv, spec.raw, .Nether, final_nw_cpos, 9i32) < 325u64 {
+                    csa_step_async_tick(mut srv, gen_pool, hub, spec, 64.0f32)
+                    nw_drain += 1u64
+                }
+                let nw_loaded = tpw_ring_received_count(srv, spec.raw, .Nether, final_nw_cpos, 9i32)
+                assert nw_loaded >= 325u64
+                assert srv.stage10.dim_streamer.has_chunk_loaded(spec.raw, final_nw_cpos)
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

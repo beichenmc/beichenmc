@@ -18,17 +18,17 @@ This is the first Blood alpha targeting **Minecraft: Java Edition 26.4.1** (`pro
 
 > **One archive, three launch modes:** `./beichenmc --standalone` (default unless `BEICHEN_EDGE_GATE=0`) supervises `xbeichen_proxy` and a loopback-only `xbeichen`. Use `./beichenmc --proxy` and `./beichenmc --backend` to `exec` either binary directly with its native CLI.
 
-BeichenMC (`xbeichen`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.23`) MIT workspace** — there is **no dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. `xbeichen` runs behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)** over IPv4 loopback or a private network, keeping TLS, Mojang authentication, and optional cross-version Java translation outside the simulation loop. **Bedrock crossplay is not native**: use the real Java GeyserMC add-on documented in [`docs/GEYSER.md`](docs/GEYSER.md).
+BeichenMC (`xbeichen`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.26`) MIT workspace** — there is **no dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. `xbeichen` runs behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)** over IPv4 loopback or a private network, keeping TLS, Mojang authentication, and optional cross-version Java translation outside the simulation loop. **Bedrock crossplay is not native**: use the real Java GeyserMC add-on documented in [`docs/GEYSER.md`](docs/GEYSER.md).
 
 Archived Rust history remains on [rust-v0.5](https://github.com/beichenmc/beichenmc/tree/rust-v0.5) for reference only. The optional [Paper bridge](https://github.com/beichenmc/beichen-paper-bridge) is a separate GPLv3 project.
 
-> **Pre-Alpha Toolchain Note:** Blood `0.0.23` is a **pre-alpha** compiler and runtime. Prebuilt Linux release tarballs are published on GitHub Releases so operators can run BeichenMC without building from source. To build from source, install the pinned Blood `0.0.23` toolchain (see [Build from source](#build-from-source)).
+> **Pre-Alpha Toolchain Note:** Blood `0.0.26` is a **pre-alpha** compiler and runtime. Prebuilt Linux release tarballs are published on GitHub Releases so operators can run BeichenMC without building from source. To build from source, install the pinned Blood `0.0.26` toolchain (see [Build from source](#build-from-source)).
 
 ---
 
 ## Highlights
 
-- **Pure Blood `0.0.23` unified workspace:** Backend packages under `pkg/`, 30 plugin/mod packages under `plugins/` (27 built-in MIT plugins + 3 reference/demo packages), and apps under `apps/` (`xbeichen`, `xbeichen_proxy`, `xb_pregen`, `xb_probe`, `xb_seedmap`). *(Pre-merge backend baseline recorded `78` packages and `988/988` tests; the combined backend+proxy workspace has **not** been re-run here.)*
+- **Pure Blood `0.0.26` unified workspace:** Backend packages under `pkg/`, 30 plugin/mod packages under `plugins/` (27 built-in MIT plugins + 3 reference/demo packages), and apps under `apps/` (`xbeichen`, `xbeichen_proxy`, `xb_pregen`, `xb_probe`, `xb_seedmap`). *(Pre-merge backend baseline recorded `78` packages and `988/988` tests; the combined backend+proxy workspace has **not** been re-run here.)*
 - **Vanilla 26.4.1 worldgen & differential checks:** Multi-dimension Overworld, Nether, and End noise world generation (`--worldgen vanilla` / `--generator vanilla`), flat generator support, and `apps/xb_probe` differential checks (`42/42` recorded on the pre-merge backend). Full Vanilla 26.4.1 gameplay/protocol parity is **not** claimed.
 - **Architecture gate (`tools/check-arch.sh`):** Strict acyclic Tier 0–5 package DAG (`270` edges, `0` cycles, `0` upward deps on the pre-merge backend `TIER_MAP`), mandatory `caps: []` across all 30 plugin/mod manifests, `<= 3,000` LOC hygiene gate (with ratcheted legacy allowlist), and zero-warning `blood lint` on `pkg/xb_server` and `pkg/xb_net`. *(Adding the proxy packages to `TIER_MAP` is still pending.)*
 - **Capability-isolated hot-reload plugins (full 27 vs priority 14 / 13 deferred):** Compiled against `pkg/xb_api` with `caps: []` so the Blood compiler statically forbids filesystem, network, process, environment, and unsafe access. Source checkouts contain all **27** built-in MIT plugins; Linux `tools/stage_release.sh` defaults to `--plugin-set full` (**27** `.so` plugins), while Windows `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred and not shipped). Priority bundles on either platform ship **14** and omit the **13** deferred plugins; packaged archives carry a generated header in `README.md` matching the staged plugin set. **None are enabled by default** — opt in with `--plugin-dir`, `server.toml` `plugins_dir`, or repeatable `--plugin <name=path.so>`. Live `/xreload` runs over `std.hot` boxed state with 64-bit `ABI_SCHEMA_HASH` probing (`0x93C4A7457C255BC0`), `sigsetjmp` signal containment, **3-fault / 60s quarantine**, and an **8-revision auto-rollback ring**.
@@ -109,7 +109,7 @@ Source checkouts include all **27** built-in MIT plugins. Check the manifest hea
 
 - **Enable all plugins in `./plugins`:** append `-- --plugin-dir ./plugins` to `./beichenmc --standalone`, pass `--plugin-dir ./plugins` to `--backend` / `./xbeichen`, or set `plugins_dir = "plugins"` in `server.toml` (plural key, resolved relative to `work_dir` unless absolute).
 - **Enable specific plugins:** repeat `--plugin <name>=./plugins/<name>.so`, e.g. `./beichenmc --standalone -- --plugin xb_sit=./plugins/xb_sit.so` (or `--plugin xb_sit=./plugins/xb_sit.so` on direct/`--backend`).
-- **Runtime RCON load:** `xload <name> <path.so>` loads a single `.so` (confined to `plugin_dir` when set).
+- **Runtime RCON load:** `xload <name> <path.so>` loads a single `.so` (confined to `plugin_dir` when set, or `<work_dir>/plugins` by default).
 
 ### Split Role & Direct Core Paths
 
@@ -166,16 +166,16 @@ Pass `--java /path/to/java` to choose a specific Java executable. For Bedrock ac
 
 ## Build from source
 
-### 1. Install Blood `0.0.23`
+### 1. Install Blood `0.0.26`
 
-Install the pinned Blood `0.0.23` toolchain (or download a prebuilt release tarball from GitHub Releases):
+Install the pinned Blood `0.0.26` toolchain (or download a prebuilt release tarball from GitHub Releases):
 
 Linux prerequisites (`linux-x86_64` and `linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`): glibc 2.27+, Clang 16+, OpenSSL 3 headers (`libssl-dev` for HTTPS/`xbeichen_proxy`), `pkg-config`, and a Haswell/Zen or newer CPU on x86-64 or Armv8.2+dot-product on arm64 (set `BLOOD_CPU=generic` for portable binaries).
 
 ```bash
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/blood-install.sh
-echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  /tmp/blood-install.sh" | sha256sum -c -
-sh /tmp/blood-install.sh --version 0.0.23
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh -o /tmp/blood-install.sh
+echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.26
 rm -f /tmp/blood-install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version

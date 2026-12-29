@@ -1,0 +1,921 @@
+/// Asynchronous non-Overworld chunk generation state, worker execution helpers,
+/// world/incarnation isolation, stale-result rejection, and disk-first commit logic.
+namespace xb_server
+
+pub const DIM_ASYNC_CHAN_CAP: u64 = 64u64
+pub const DIM_ASYNC_MAX_READY: u64 = 32u64
+pub const DIM_WORKER_GEN_CACHE_MAX: u64 = 4u64
+
+/// Dimension-qualified chunk coordinate key.
+@derive(Copy, Eq, Hash, Show)
+pub struct DimChunkKey {
+    pub dim_code: u8,
+    pub pos_key: i64,
+}
+
+/// Incarnation-qualified work key isolating jobs across world resets/imports/snapshots.
+@derive(Copy, Eq, Hash, Show)
+pub struct DimWorkKey {
+    pub dim_code: u8,
+    pub incarnation: u64,
+    pub pos_key: i64,
+}
+
+/// Environment family determining height bounds, skylight, and fallback terrain.
+@derive(Copy, Eq, Show)
+pub enum DimGenEnv {
+    Normal
+    Nether
+    End
+}
+
+/// Terrain generation mode for a non-Overworld dimension job.
+@derive(Copy, Eq, Show)
+pub enum DimGenMode {
+    VanillaOrDefault
+    Flat
+    Void
+}
+
+/// Immutable job specification sent to persistent `GenPool` workers.
+@derive(Copy, Eq, Show)
+pub struct DimGenJob {
+    pub dim_code: u8,
+    pub incarnation: u64,
+    pub pos: xb_math.ChunkPos,
+    pub seed: i64,
+    pub env: DimGenEnv,
+    pub mode: DimGenMode,
+}
+
+/// Pure worker output for one non-Overworld chunk column.
+pub struct DimPreparedChunk {
+    pub dim_code: u8,
+    pub incarnation: u64,
+    pub pos: xb_math.ChunkPos,
+    pub seed: i64,
+    pub col: xb_world_core.ChunkColumn,
+    pub chest_markers: Vec<xb_worldgen.StructureChestMarker>,
+    pub light_seed: xb_light.ChunkLightSeed,
+    pub biomes_remapped: bool,
+}
+
+/// Unified job envelope carried on `GenPool`'s bounded job channel.
+pub enum GenPoolJob {
+    Overworld { incarnation: u64, pos: xb_math.ChunkPos }
+    Dim(DimGenJob)
+}
+
+/// Unified result envelope carried on `GenPool`'s bounded result channel.
+pub enum GenPoolResult {
+    Overworld { incarnation: u64, prep: S9PreparedChunk }
+    Dim(DimPreparedChunk)
+    Failed { job: DimGenJob, reason: str }
+}
+
+/// Immutable per-worker configuration captured once when `GenPool` starts.
+pub struct DimWorkerConfig {
+    pub has_block_registry: bool,
+    priv vanilla_root: Option<str>,
+    pub wg_blocks: xb_worldgen.WorldgenBlocks,
+    pub normal_light: xb_light.LightEngine,
+    pub nether_light: xb_light.LightEngine,
+    pub end_light: xb_light.LightEngine,
+    pub bedrock_state_id: u32,
+    pub netherrack_state_id: u32,
+    pub end_stone_state_id: u32,
+    pub nether_wastes_biome_id: u32,
+    pub the_end_biome_id: u32,
+    pub plains_biome_id: u32,
+    pub flat_spec: xb_world_core.FlatSpec,
+    pub gen_biome_ids: Vec<u32>,
+}
+
+/// Snapshots immutable registry/light/fallback settings from `srv` for worker fibers.
+pub fn DimWorkerConfig.from_server(srv: ServerState) -> DimWorkerConfig {
+    let has_block_registry = srv.block_registry.is_some()
+    let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let wg_blocks = match reg {
+        .Some(r) => xb_worldgen.WorldgenBlocks.from_registry(r),
+        .None => xb_worldgen.WorldgenBlocks.default_fallback(),
+    }
+    let bedrock_id = srv.stage10.bedrock_state_id
+    let normal_opacity = build_light_opacity(reg, bedrock_id, 0u32, 0u32)
+    let nether_opacity = build_light_opacity(reg, bedrock_id, 0u32, 0u32)
+    let end_opacity = build_light_opacity(reg, bedrock_id, 0u32, 0u32)
+    let normal_light = xb_light.LightEngine.new(
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        true,
+        move normal_opacity,
+    )
+    let nether_light = xb_light.LightEngine.new(
+        S10_NETHER_MIN_Y,
+        S10_NETHER_SECTIONS,
+        false,
+        move nether_opacity,
+    )
+    let end_light = xb_light.LightEngine.new(
+        S10_END_MIN_Y,
+        S10_END_SECTIONS,
+        true,
+        move end_opacity,
+    )
+    let flat_layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(srv.flat_spec.layers.len())
+    for i in 0u64..srv.flat_spec.layers.len() {
+        flat_layers.push(srv.flat_spec.layers[i])
+    }
+    let flat_spec = xb_world_core.FlatSpec.custom(
+        srv.flat_spec.min_y,
+        srv.flat_spec.section_count,
+        srv.flat_spec.biome_id,
+        move flat_layers,
+    )
+    let gen_biome_ids: Vec<u32> = Vec.with_capacity(srv.gen_biome_ids.len())
+    for i in 0u64..srv.gen_biome_ids.len() {
+        gen_biome_ids.push(srv.gen_biome_ids[i])
+    }
+    DimWorkerConfig {
+        has_block_registry,
+        vanilla_root: if srv.stage9.enabled { srv.config.vanilla_data_dir.clone() } else { .None },
+        wg_blocks: move wg_blocks,
+        normal_light: move normal_light,
+        nether_light: move nether_light,
+        end_light: move end_light,
+        bedrock_state_id: bedrock_id,
+        netherrack_state_id: srv.stage10.netherrack_state_id,
+        end_stone_state_id: srv.stage10.end_stone_state_id,
+        nether_wastes_biome_id: srv.stage10.nether_wastes_biome_id,
+        the_end_biome_id: srv.stage10.the_end_biome_id,
+        plains_biome_id: srv.plains_biome_id,
+        flat_spec: move flat_spec,
+        gen_biome_ids: move gen_biome_ids,
+    }
+}
+
+priv struct DimWorkerGenEntry {
+    dim_code: u8,
+    incarnation: u64,
+    seed: i64,
+    env: DimGenEnv,
+    last_used: u64,
+    gen: xb_worldgen.WorldGenerator,
+}
+
+/// Bounded per-worker fiber cache of `WorldGenerator` instances keyed by
+/// `(dim_code, incarnation, seed, env)` with LRU eviction at `DIM_WORKER_GEN_CACHE_MAX`.
+pub struct DimWorkerCache {
+    priv entries: Vec<DimWorkerGenEntry>,
+    priv builtin_levels: Map<u8, BuiltinTerrain>,
+    priv builtin_inc: Map<u8, u64>,
+    priv clock: u64,
+}
+
+pub fn DimWorkerCache.new() -> DimWorkerCache {
+    DimWorkerCache {
+        entries: Vec.with_capacity(DIM_WORKER_GEN_CACHE_MAX),
+        clock: 0u64,
+        builtin_levels: Map.new(),
+        builtin_inc: Map.new(),
+    }
+}
+
+priv fn dim_gen_env_bounds(cfg: DimWorkerConfig, env: DimGenEnv) -> (i32, u64, u32) {
+    match env {
+        .Nether => (S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, cfg.nether_wastes_biome_id),
+        .End => (S10_END_MIN_Y, S10_END_SECTIONS, cfg.the_end_biome_id),
+        .Normal => (xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, cfg.plains_biome_id),
+    }
+}
+
+priv fn dim_gen_env_to_kind(env: DimGenEnv) -> xb_worldgen.DimensionKind {
+    match env {
+        .Nether => .Nether,
+        .End => .TheEnd,
+        .Normal => .Overworld,
+    }
+}
+
+priv fn dim_gen_flat_spec_for_env(cfg: DimWorkerConfig, env: DimGenEnv) -> xb_world_core.FlatSpec {
+    match env {
+        .Nether => {
+            let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(2)
+            layers.push(xb_world_core.FlatLayer.new(cfg.bedrock_state_id, 1u32))
+            layers.push(xb_world_core.FlatLayer.new(cfg.netherrack_state_id, 31u32))
+            xb_world_core.FlatSpec.custom(S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, cfg.nether_wastes_biome_id, move layers)
+        },
+        .End => {
+            let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(2)
+            layers.push(xb_world_core.FlatLayer.new(cfg.bedrock_state_id, 1u32))
+            layers.push(xb_world_core.FlatLayer.new(cfg.end_stone_state_id, 3u32))
+            xb_world_core.FlatSpec.custom(S10_END_MIN_Y, S10_END_SECTIONS, cfg.the_end_biome_id, move layers)
+        },
+        .Normal => {
+            let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(cfg.flat_spec.layers.len())
+            for i in 0u64..cfg.flat_spec.layers.len() {
+                layers.push(cfg.flat_spec.layers[i])
+            }
+            xb_world_core.FlatSpec.custom(cfg.flat_spec.min_y, cfg.flat_spec.section_count, cfg.flat_spec.biome_id, move layers)
+        },
+    }
+}
+
+priv fn dim_gen_fallback_vanilla_chunk(cfg: DimWorkerConfig, job: DimGenJob) -> xb_world_core.ChunkColumn {
+    match job.env {
+        .Nether => {
+            let col = xb_world_core.ChunkColumn.empty(
+                job.pos,
+                S10_NETHER_MIN_Y,
+                S10_NETHER_SECTIONS,
+                cfg.nether_wastes_biome_id,
+            )
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    let _ = col.set_block(lx, 0i32, lz, cfg.bedrock_state_id)
+                    for y in 1i32..=31i32 {
+                        let _ = col.set_block(lx, y, lz, cfg.netherrack_state_id)
+                    }
+                    let _ = col.set_block(lx, 127i32, lz, cfg.bedrock_state_id)
+                }
+            }
+            col.dirty = false
+            col
+        },
+        .End => {
+            let col = xb_world_core.ChunkColumn.empty(
+                job.pos,
+                S10_END_MIN_Y,
+                S10_END_SECTIONS,
+                cfg.the_end_biome_id,
+            )
+            col.dirty = false
+            col
+        },
+        .Normal => {
+            let col = xb_world_core.generate_flat_chunk(job.pos, cfg.flat_spec)
+            col.dirty = false
+            col
+        },
+    }
+}
+
+/// Isolated generator selection and invocation hook for non-Overworld async jobs.
+/// Preserves exact existing `dim_context.blood` / `managed_levels.blood` behavior
+/// behind one narrow entry point so external generator-selection changes stay isolated.
+pub fn dim_async_generate_terrain_hook(
+    cfg: DimWorkerConfig,
+    mut cache: DimWorkerCache,
+    job: DimGenJob,
+) -> (xb_world_core.ChunkColumn, Vec<xb_worldgen.StructureChestMarker>, bool) {
+    match job.mode {
+        .Void => {
+            let (min_y, sections, biome_id) = dim_gen_env_bounds(cfg, job.env)
+            let col = xb_world_core.generate_void_chunk(job.pos, min_y, sections, biome_id)
+            let markers: Vec<xb_worldgen.StructureChestMarker> = []
+            (move col, move markers, true)
+        },
+        .Flat => {
+            let spec = dim_gen_flat_spec_for_env(cfg, job.env)
+            let col = xb_world_core.generate_flat_chunk(job.pos, spec)
+            let markers: Vec<xb_worldgen.StructureChestMarker> = []
+            (move col, move markers, true)
+        },
+        .VanillaOrDefault => {
+            if !cfg.has_block_registry {
+                let col = dim_gen_fallback_vanilla_chunk(cfg, job)
+                let markers: Vec<xb_worldgen.StructureChestMarker> = []
+                return (move col, move markers, true)
+            }
+            let found_idx = cache.entries.len()
+            for i in 0u64..cache.entries.len() {
+                if cache.entries[i].dim_code == job.dim_code
+                    && cache.entries[i].incarnation == job.incarnation
+                    && cache.entries[i].seed == job.seed
+                    && cache.entries[i].env == job.env
+                {
+                    found_idx = i
+                    break
+                }
+            }
+            let gc = if found_idx < cache.entries.len() {
+                cache.clock += 1u64
+                cache.entries[found_idx].last_used = cache.clock
+                xb_worldgen.generate_chunk(cache.entries[found_idx].gen, job.pos.x, job.pos.z)
+            } else {
+                let dim_kind = dim_gen_env_to_kind(job.env)
+                let blocks = cfg.wg_blocks.duplicate()
+                let gen = xb_worldgen.WorldGenerator.new(job.seed, dim_kind, move blocks)
+                let generated = xb_worldgen.generate_chunk(gen, job.pos.x, job.pos.z)
+                cache.clock += 1u64
+                let entry = DimWorkerGenEntry {
+                    dim_code: job.dim_code,
+                    incarnation: job.incarnation,
+                    seed: job.seed,
+                    env: job.env,
+                    last_used: cache.clock,
+                    gen: move gen,
+                }
+                if cache.entries.len() < DIM_WORKER_GEN_CACHE_MAX {
+                    cache.entries.push(move entry)
+                } else {
+                    let evict_idx: u64 = 0u64
+                    let min_used = cache.entries[0u64].last_used
+                    for i in 1u64..cache.entries.len() {
+                        let u = cache.entries[i].last_used
+                        if u < min_used {
+                            min_used = u
+                            evict_idx = i
+                        }
+                    }
+                    cache.entries[evict_idx] = move entry
+                }
+                generated
+            }
+            let col = move gc.chunk
+            let markers = move gc.chest_markers
+            s9_trim_generated_block_palettes(mut col)
+            s9_remap_chunk_biomes(mut col, cfg.gen_biome_ids.view_of())
+            (move col, move markers, true)
+        },
+    }
+}
+
+// Only pool workers open data files here. A failed data-backed job must not
+// install a synthetic column or keep its in-flight slot forever.
+priv fn dim_worker_result(cfg: DimWorkerConfig, mut cache: DimWorkerCache, job: DimGenJob) -> GenPoolResult needs { std.sys.Fs } {
+    if job.dim_code < MANAGED_SLOT_MIN && cfg.vanilla_root is .Some(root) {
+        if cache.builtin_inc.lookup(job.dim_code) != .Some(job.incarnation) {
+            let _ = cache.builtin_levels.remove(job.dim_code)
+            cache.builtin_inc.insert(job.dim_code, job.incarnation)
+        }
+        match s9_cached_builtin(mut cache.builtin_levels, root, job.dim_code, job.pos, job.seed) {
+            .Err(reason) => { return .Failed { job, reason: move reason } },
+            .Ok(gc) => {
+                s9_trim_generated_block_palettes(mut gc.chunk)
+                s9_remap_chunk_biomes(mut gc.chunk, cfg.gen_biome_ids.view_of())
+                return .Dim(dim_prepare_column(cfg, job, move gc.chunk, move gc.chest_markers, true))
+            },
+        }
+    }
+    .Dim(dim_async_execute_job(cfg, mut cache, job))
+}
+
+/// Runs one non-Overworld generation job and computes its pure per-column light seed.
+pub fn dim_async_execute_job(
+    cfg: DimWorkerConfig,
+    mut cache: DimWorkerCache,
+    job: DimGenJob,
+) -> DimPreparedChunk {
+    let (col, chest_markers, biomes_remapped) = dim_async_generate_terrain_hook(cfg, mut cache, job)
+    dim_prepare_column(cfg, job, move col, move chest_markers, biomes_remapped)
+}
+
+priv fn dim_prepare_column(
+    cfg: DimWorkerConfig, job: DimGenJob, move col: xb_world_core.ChunkColumn,
+    move chest_markers: Vec<xb_worldgen.StructureChestMarker>, biomes_remapped: bool,
+) -> DimPreparedChunk {
+    let light_seed = match job.env {
+        .Normal => xb_light.LightEngine.seed_chunk(cfg.normal_light, col),
+        .Nether => xb_light.LightEngine.seed_chunk(cfg.nether_light, col),
+        .End => xb_light.LightEngine.seed_chunk(cfg.end_light, col),
+    }
+    col.dirty = false
+    DimPreparedChunk {
+        dim_code: job.dim_code,
+        incarnation: job.incarnation,
+        pos: job.pos,
+        seed: job.seed,
+        col: move col,
+        chest_markers: move chest_markers,
+        light_seed: move light_seed,
+        biomes_remapped,
+    }
+}
+
+/// Host-side tracking for async non-Overworld generation with incarnation isolation
+/// and strictly bounded in-memory ready results.
+pub struct DimAsyncState {
+    pub active: bool,
+    pub stale_discarded_count: u64,
+    pub committed_count: u64,
+    priv next_incarnation: u64,
+    priv incarnations: Map<u8, u64>,
+    priv in_flight: Set<DimWorkKey>,
+    priv ready_queue: std.VecDeque<DimWorkKey>,
+    priv ready_results: Map<DimWorkKey, DimPreparedChunk>,
+    priv retry_after: Map<DimWorkKey, u64>,
+}
+
+pub fn DimAsyncState.new() -> DimAsyncState {
+    DimAsyncState {
+        active: false,
+        stale_discarded_count: 0u64,
+        committed_count: 0u64,
+        next_incarnation: 2u64,
+        incarnations: Map.new(),
+        in_flight: Set.new(),
+        ready_queue: std.VecDeque.with_capacity(DIM_ASYNC_MAX_READY),
+        ready_results: Map.new(),
+        retry_after: Map.new(),
+    }
+}
+
+/// Returns the active incarnation for `dim_code` (defaults to `1u64` until bumped).
+pub fn DimAsyncState.incarnation_of(st: DimAsyncState, dim_code: u8) -> u64 {
+    st.incarnations.lookup(dim_code) ?? 1u64
+}
+
+/// Advances `dim_code` to a new monotonic incarnation and purges queued ready results
+/// for the old incarnation. In-flight worker outputs remain tracked until returned
+/// and are then discarded on incarnation mismatch.
+pub fn DimAsyncState.bump_incarnation(mut st: DimAsyncState, dim_code: u8) -> u64 {
+    let next = st.next_incarnation
+    st.next_incarnation = next + 1u64
+    st.incarnations.insert(dim_code, next)
+    let drop_keys: Vec<DimWorkKey> = []
+    {
+        let keys = st.ready_results.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k.dim_code == dim_code {
+                drop_keys.push(k)
+            }
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        if st.ready_results.remove(drop_keys[i]).is_some() {
+            st.stale_discarded_count += 1u64
+        }
+    }
+    if st.ready_queue.len() > 0u64 && !drop_keys.is_empty() {
+        let kept = std.VecDeque.with_capacity(st.ready_queue.len())
+        loop {
+            let .Some(wk) = st.ready_queue.pop_front() else {
+                break
+            }
+            if wk.dim_code != dim_code {
+                kept.push_back(wk)
+            }
+        }
+        st.ready_queue = move kept
+    }
+    next
+}
+
+pub fn DimAsyncState.in_flight_count(st: DimAsyncState) -> u64 {
+    st.in_flight.len()
+}
+
+pub fn DimAsyncState.ready_count(st: DimAsyncState) -> u64 {
+    st.ready_results.len()
+}
+
+pub fn DimAsyncState.is_dim_work_pending(
+    st: DimAsyncState,
+    dim_code: u8,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let wkey = DimWorkKey {
+        dim_code,
+        incarnation: st.incarnation_of(dim_code),
+        pos_key: pos.pack_long(),
+    }
+    st.in_flight.contains(wkey) || st.ready_results.contains(wkey)
+}
+
+pub fn DimAsyncState.mark_in_flight(mut st: DimAsyncState, job: DimGenJob) -> bool {
+    let wkey = DimWorkKey {
+        dim_code: job.dim_code,
+        incarnation: job.incarnation,
+        pos_key: job.pos.pack_long(),
+    }
+    st.in_flight.insert(wkey)
+}
+
+pub fn DimAsyncState.unmark_in_flight(mut st: DimAsyncState, job: DimGenJob) {
+    let wkey = DimWorkKey {
+        dim_code: job.dim_code,
+        incarnation: job.incarnation,
+        pos_key: job.pos.pack_long(),
+    }
+    let _ = st.in_flight.remove(wkey)
+}
+
+priv fn dim_retry_later(mut srv: ServerState, key: DimWorkKey) {
+    if srv.dim_async.retry_after.len() >= 256u64 { srv.dim_async.retry_after.clear() }
+    srv.dim_async.retry_after.insert(key, srv.tick + 200u64)
+}
+
+priv fn dim_failed_job(mut srv: ServerState, job: DimGenJob, reason: str) {
+    if job.dim_code == 0u8 {
+        let key = job.pos.pack_long()
+        let cur_inc = srv.dim_async.incarnation_of(0u8)
+        match srv.stage9.in_flight_ow_inc.lookup(key) {
+            .Some(exp_inc) => {
+                if exp_inc == job.incarnation {
+                    let _ = srv.stage9.in_flight_ow_inc.remove(key)
+                    let _ = srv.stage9.in_flight_gen_set.remove(key)
+                }
+            },
+            .None => {
+                if cur_inc == job.incarnation {
+                    let _ = srv.stage9.in_flight_gen_set.remove(key)
+                }
+            },
+        }
+        srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
+        if cur_inc != job.incarnation { return }
+        dim_retry_later(mut srv, DimWorkKey { dim_code: 0u8, incarnation: job.incarnation, pos_key: key })
+        acs_on_chunk_failed(mut srv, 0u8, job.incarnation, job.pos, reason)
+        srv.log_line("Overworld generation failed at ${job.pos.x},${job.pos.z}: $reason")
+        return
+    }
+    srv.dim_async.unmark_in_flight(job)
+    if srv.dim_async.incarnation_of(job.dim_code) != job.incarnation { return }
+    dim_retry_later(mut srv, DimWorkKey { dim_code: job.dim_code, incarnation: job.incarnation, pos_key: job.pos.pack_long() })
+    acs_on_chunk_failed(mut srv, job.dim_code, job.incarnation, job.pos, reason)
+    srv.log_line("Dimension ${job.dim_code} generation failed at ${job.pos.x},${job.pos.z}: $reason")
+}
+
+/// Returns `true` iff chunk `pos` in `dim_code` is currently inside a failure retry backoff window.
+pub fn dim_async_in_retry_backoff(srv: ServerState, dim_code: u8, pos: xb_math.ChunkPos) -> bool {
+    if srv.dim_async.retry_after.is_empty() {
+        return false
+    }
+    let key = DimWorkKey {
+        dim_code,
+        incarnation: srv.dim_async.incarnation_of(dim_code),
+        pos_key: pos.pack_long(),
+    }
+    (srv.dim_async.retry_after.lookup(key) ?? 0u64) > srv.tick
+}
+
+/// Returns `true` iff chunk `pos` in `dim_code` already has async generation work pending or ready.
+pub fn dim_async_is_pending_work(srv: ServerState, dim_code: u8, pos: xb_math.ChunkPos) -> bool {
+    if dim_async_in_retry_backoff(srv, dim_code, pos) {
+        return true
+    }
+    if dim_code == 0u8 {
+        let key = pos.pack_long()
+        return srv.stage9.in_flight_gen_set.contains(key) || srv.stage9.boot_results.contains(key)
+    }
+    srv.dim_async.is_dim_work_pending(dim_code, pos)
+}
+
+/// Returns `true` iff chunk `pos` in `dim_code` is cold and eligible to be scheduled now
+/// (skips resident columns, retry backoff, in-flight jobs, ready queues, and `boot_results`-only
+/// Overworld columns which `s9_drain_gen_results` promotes directly).
+pub fn dim_async_needs_schedule(srv: ServerState, dim_code: u8, pos: xb_math.ChunkPos) -> bool {
+    if dim_has_chunk(srv, dim_code, pos) || dim_async_in_retry_backoff(srv, dim_code, pos) {
+        return false
+    }
+    if dim_code == 0u8 {
+        let key = pos.pack_long()
+        return !srv.stage9.in_flight_gen_set.contains(key)
+            && !srv.stage9.ready_ow_inc.contains(key)
+            && !srv.stage9.boot_results.contains(key)
+    }
+    !srv.dim_async.is_dim_work_pending(dim_code, pos)
+}
+
+/// Returns `true` iff `dim_code` supports asynchronous terrain generation.
+pub fn dim_async_can_generate(srv: ServerState, dim_code: u8) -> bool {
+    if dim_code == 0u8 {
+        return srv.stage9.enabled
+    }
+    if dim_code == 1u8 || dim_code == 2u8 {
+        return true
+    }
+    if dim_code >= MANAGED_SLOT_MIN && dim_code <= MANAGED_SLOT_MAX {
+        return match srv.stage10.managed.get_view(dim_code) {
+            .Some(ml) => ml.generator != "region",
+            .None => false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `dim_code` refers to a builtin or currently loaded managed dimension.
+pub fn dim_async_is_dim_loaded(srv: ServerState, dim_code: u8) -> bool {
+    if dim_code <= 2u8 {
+        return true
+    }
+    if dim_code >= MANAGED_SLOT_MIN && dim_code <= MANAGED_SLOT_MAX {
+        return srv.stage10.managed.contains(dim_code)
+    }
+    false
+}
+
+/// Builds an isolated `DimGenJob` for `dim_code >= 1u8`, or `.None` if Overworld, unloaded, or `"region"`.
+pub fn dim_async_build_job(
+    srv: ServerState,
+    dim_code: u8,
+    pos: xb_math.ChunkPos,
+) -> Option<DimGenJob> {
+    if dim_code == 0u8 {
+        return .None
+    }
+    if dim_code == 1u8 {
+        return .Some(DimGenJob {
+            dim_code,
+            incarnation: srv.dim_async.incarnation_of(dim_code),
+            pos,
+            seed: srv.level_dat.seed,
+            env: .Nether,
+            mode: .VanillaOrDefault,
+        })
+    }
+    if dim_code == 2u8 {
+        return .Some(DimGenJob {
+            dim_code,
+            incarnation: srv.dim_async.incarnation_of(dim_code),
+            pos,
+            seed: srv.level_dat.seed,
+            env: .End,
+            mode: .VanillaOrDefault,
+        })
+    }
+    if dim_code >= MANAGED_SLOT_MIN && dim_code <= MANAGED_SLOT_MAX {
+        let .Some(ml) = srv.stage10.managed.get_view(dim_code) else {
+            return .None
+        }
+        if ml.generator == "region" {
+            return .None
+        }
+        let env_low = ascii_lower_str(ml.env.trim())
+        let env: DimGenEnv = if s10_env_is_nether(env_low) {
+            .Nether
+        } else if s10_env_is_end(env_low) {
+            .End
+        } else {
+            .Normal
+        }
+        let mode: DimGenMode = if ml.generator == "void" {
+            .Void
+        } else if ml.generator == "flat" {
+            .Flat
+        } else {
+            .VanillaOrDefault
+        }
+        return .Some(DimGenJob {
+            dim_code,
+            incarnation: srv.dim_async.incarnation_of(dim_code),
+            pos,
+            seed: ml.seed,
+            env,
+            mode,
+        })
+    }
+    .None
+}
+
+/// Returns `true` iff a non-Overworld chunk is still unloaded in a live dimension and
+/// retained by an online player, transfer prewarm pin, live ticket, or forced chunk set.
+pub fn dim_async_chunk_still_needed(
+    srv: ServerState,
+    dim_code: u8,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    if dim_code == 0u8 || !dim_async_is_dim_loaded(srv, dim_code) || dim_has_chunk(srv, dim_code, pos) {
+        return false
+    }
+    let pos_key = pos.pack_long()
+    let inc = srv.dim_async.incarnation_of(dim_code)
+    if tpw_is_chunk_pinned(srv.transfer_prewarm, dim_code, pos_key, srv.tick, inc)
+        || acs_is_chunk_pinned(srv.async_stage, dim_code, pos_key, srv.tick, inc)
+    {
+        return true
+    }
+    let dim = dim_of_code(dim_code)
+    if s10_dim_chunk_ticketed(srv, dim, pos_key) {
+        return true
+    }
+    let is_forced = match srv.stage7.forced_chunks.get_view(dim_code.to_i64()) {
+        .Some(fs) => fs.contains(pos_key),
+        .None => false,
+    }
+    if is_forced {
+        return true
+    }
+    let ids = srv.play_conns.items_view()
+    for i in 0u64..ids.len() {
+        let cid = ids[i]
+        if stage10_player_dim(srv.stage10, cid) == dim
+            && srv.stage10.dim_streamer.has_chunk_tracked(cid, pos)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Accepts one completed worker result if its incarnation and demand are still current
+/// and the ready buffer is below `DIM_ASYNC_MAX_READY`. Always removes its `in_flight` key.
+pub fn dim_async_try_accept_result(
+    mut srv: ServerState,
+    move prep: DimPreparedChunk,
+) -> bool {
+    let dim_code = prep.dim_code
+    let inc = prep.incarnation
+    let pos = prep.pos
+    let wkey = DimWorkKey {
+        dim_code,
+        incarnation: inc,
+        pos_key: pos.pack_long(),
+    }
+    let _ = srv.dim_async.in_flight.remove(wkey)
+    if dim_code == 0u8 || inc != srv.dim_async.incarnation_of(dim_code) {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    if dim_has_chunk(srv, dim_code, pos) {
+        acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    if !dim_async_chunk_still_needed(srv, dim_code, pos) {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    if srv.dim_async.ready_results.len() >= DIM_ASYNC_MAX_READY
+        || srv.dim_async.ready_results.contains(wkey)
+    {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    srv.dim_async.ready_results.insert(wkey, move prep)
+    srv.dim_async.ready_queue.push_back(wkey)
+    true
+}
+
+/// Commits up to `max_commits` ready non-Overworld chunks in FIFO order with
+/// re-validation, disk-first/memory-stash precedence, light seeding, and entity indexing.
+pub fn dim_async_commit_ready(
+    mut srv: ServerState,
+    max_commits: u64,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    if max_commits == 0u64 || srv.dim_async.ready_queue.len() == 0u64 {
+        return 0u64
+    }
+    let resume = dim_suspend(mut srv)
+    let committed: u64 = 0u64
+    while committed < max_commits {
+        let .Some(wkey) = srv.dim_async.ready_queue.pop_front() else {
+            break
+        }
+        let .Some(prep) = srv.dim_async.ready_results.remove(wkey) else {
+            continue
+        }
+        let dim_code = prep.dim_code
+        let inc = prep.incarnation
+        let pos = prep.pos
+        let seed = prep.seed
+        let biomes_remapped = prep.biomes_remapped
+        let col = move prep.col
+        let chest_markers = move prep.chest_markers
+        let light_seed = move prep.light_seed
+
+        if dim_code == 0u8
+            || inc != srv.dim_async.incarnation_of(dim_code)
+            || !dim_async_chunk_still_needed(srv, dim_code, pos)
+        {
+            srv.dim_async.stale_discarded_count += 1u64
+            continue
+        }
+
+        let dim = dim_of_code(dim_code)
+        if dim_code < MANAGED_SLOT_MIN {
+            if persistence_load_dim_chunk(mut srv, dim, pos) {
+                if dim_enter(mut srv, dim) {
+                    game_event_index_chunk(mut srv, pos)
+                    dim_leave(mut srv)
+                }
+                acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+                srv.dim_async.committed_count += 1u64
+                committed += 1u64
+                continue
+            }
+        } else {
+            let .Some((name, _, _, _)) = ml_meta(srv, dim_code) else {
+                acs_on_chunk_failed(mut srv, dim_code, inc, pos, "dim_unloaded")
+                srv.dim_async.stale_discarded_count += 1u64
+                continue
+            }
+            let load_res = ml_load_region_chunk(mut srv, dim_code, name, pos)
+            if load_res == ML_REGION_LOADED {
+                persistence_on_chunk_loaded(mut srv, dim, pos)
+                if dim_enter(mut srv, dim) {
+                    game_event_index_chunk(mut srv, pos)
+                    dim_leave(mut srv)
+                }
+                acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+                srv.dim_async.committed_count += 1u64
+                committed += 1u64
+                continue
+            }
+            if load_res == ML_REGION_FAILED {
+                dim_retry_later(mut srv, DimWorkKey { dim_code, incarnation: inc, pos_key: pos.pack_long() })
+                acs_on_chunk_failed(mut srv, dim_code, inc, pos, "region chunk load failed")
+                continue
+            }
+        }
+
+        if dim_has_chunk(srv, dim_code, pos) {
+            acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+            srv.dim_async.stale_discarded_count += 1u64
+            continue
+        }
+        if !dim_enter(mut srv, dim) {
+            acs_on_chunk_failed(mut srv, dim_code, inc, pos, "dimension unavailable")
+            srv.dim_async.stale_discarded_count += 1u64
+            continue
+        }
+        let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+            .Some(ir) => .Some(ir),
+            .None => .None,
+        }
+        s9_populate_chest_markers(
+            mut srv.stage6.block_entities,
+            srv.stage7.loot_reg,
+            items_view,
+            seed,
+            chest_markers.view_of(),
+        )
+        if !biomes_remapped {
+            s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
+        }
+        col.dirty = false
+        s9_install_generated(mut srv, move col)
+        srv.light.commit_seed(srv.world, pos, move light_seed)
+        let changed = srv.light.take_dirty_chunks()
+        for i in 0u64..changed.len() {
+            if changed[i].pos != pos {
+                send_light_update_to_viewers(mut srv, changed[i])
+            }
+        }
+        game_event_index_chunk(mut srv, pos)
+        dim_leave(mut srv)
+        persistence_on_chunk_loaded(mut srv, dim, pos)
+        acs_on_chunk_committed(mut srv, dim_code, inc, pos)
+        srv.dim_async.committed_count += 1u64
+        committed += 1u64
+    }
+    dim_resume(mut srv, resume)
+    committed
+}
+
+/// Fast in-memory restore helper for memory-only servers (`srv.anvil.is_none()`).
+/// Avoids spending worker CPU regenerating chunks already stashed in memory.
+pub fn dim_async_try_restore_memory_stash(
+    mut srv: ServerState,
+    dim_code: u8,
+    pos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs } {
+    if srv.anvil.is_some() || !dim_async_is_dim_loaded(srv, dim_code) || dim_has_chunk(srv, dim_code, pos) {
+        return false
+    }
+    let dim = dim_of_code(dim_code)
+    let resume = dim_suspend(mut srv)
+    let restored = if dim_code < MANAGED_SLOT_MIN {
+        let (ok, restored_light) = persistence_restore_chunk_memory(mut srv, dim, pos)
+        if ok {
+            if dim_code == 0u8 {
+                if !restored_light {
+                    s9_init_light(mut srv, pos)
+                    let dls = srv.light.take_dirty_chunks()
+                    for i in 0u64..dls.len() {
+                        let dl = dls[i]
+                        if dl.pos != pos {
+                            srv.tickets.mark_dirty(dl.pos)
+                            set_world_chunk_dirty(mut srv.world, dl.pos, true)
+                            let _ = srv.chunk_cache.remove(dl.pos.pack_long())
+                        }
+                    }
+                }
+                srv.block_mutation_epoch += 1u64
+                srv.tickets.mark_loaded(pos, false)
+                let _ = srv.chunk_cache.remove(pos.pack_long())
+                game_event_index_chunk(mut srv, pos)
+            } else if dim_enter(mut srv, dim) {
+                game_event_index_chunk(mut srv, pos)
+                dim_leave(mut srv)
+            }
+            persistence_on_chunk_loaded(mut srv, dim, pos)
+        }
+        ok
+    } else {
+        let ok = ml_restore_chunk_memory(mut srv, dim_code, pos)
+        if ok {
+            if dim_enter(mut srv, dim) {
+                game_event_index_chunk(mut srv, pos)
+                dim_leave(mut srv)
+            }
+        }
+        ok
+    }
+    dim_resume(mut srv, resume)
+    restored
+}

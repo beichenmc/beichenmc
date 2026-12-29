@@ -18,7 +18,7 @@ test "console execute at player selects live virtual health only in the player's
         }
         srv.access.loaded = true
         srv.stage10.player_dims.insert(player.raw, .Custom(3u8))
-        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
         vp_handle_spawn(mut srv, "vp1", "near", "Rival", "arena", 9.5, 64.0, 6.5, 0.0f32, 0.0f32, 18.0f32, false)
         vp_handle_spawn(mut srv, "vp1", "far", "Distant", "arena", 52.5, 64.0, 6.5, 0.0f32, 0.0f32, 8.0f32, true)
         vp_handle_spawn(mut srv, "vp1", "other", "Outside", "world", 9.5, 64.0, 6.5, 0.0f32, 0.0f32, 6.0f32, true)
@@ -49,7 +49,7 @@ test "virtual players have entity identity but no player connection and disappea
     let layer = hub.share()
     provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.VirtualPlayerMock } {
         let srv = ServerState.minimal(ServerConfig.default())
-        assert srv.hot_plugins.load_plugin("vp1", "sim://vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
         vp_handle_spawn(mut srv, "vp1", "bot", "Rival", "world", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, 12.0f32, true)
         let uuid = vp_uuid_for("vp1", "bot").to_dashed_str()
         let (by_uuid, _) = handle_rcon_command(mut srv, "data get entity $uuid Health")
@@ -71,6 +71,329 @@ test "virtual players have entity identity but no player connection and disappea
         let (gone, _) = handle_rcon_command(mut srv, query)
         assert !gone.contains("Rival")
     }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vp_test_position(srv: ServerState, conn: u64) -> (f64, f64, f64) {
+    let .Some(s) = srv.sessions.get_view(conn) else {
+        assert false
+        return (0.0, 0.0, 0.0)
+    }
+    (s.x, s.y, s.z)
+}
+
+test "name-based tp reaches live virtual players while exclusions and real collisions hold" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.VirtualPlayerMock } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        let srv = ServerState.minimal(move cfg)
+        assert managed_create(mut srv, "arena", "normal", "void", 17i64)
+        dim_ensure_chunk(mut srv, 3u8, xb_math.BlockPos.new(9, 64, 6).chunk_pos())
+        let scout = join_offline_player(mut srv, hub, "Scout")
+        if srv.sessions.remove(scout.raw) is .Some(s) {
+            s.x = 1.5
+            s.y = 65.0
+            s.z = 1.5
+            srv.sessions.insert(scout.raw, move s)
+        } else {
+            assert false
+        }
+        let scout_uuid = match srv.sessions.get_view(scout.raw) {
+            .Some(s) => s.uuid.to_dashed_str(),
+            .None => "",
+        }
+        let scout_name = match srv.sessions.get_view(scout.raw) {
+            .Some(s) => s.name.clone(),
+            .None => "",
+        }
+        assert !scout_uuid.is_empty()
+        assert access_op_add(mut srv, scout_uuid, scout_name, 4u8)
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vp_handle_spawn(mut srv, "vp1", "bot", "TestBot1", "arena", 9.5, 64.0, 6.5, 90.0f32, 15.0f32, 18.0f32, true)
+
+        // Named destination resolves an active virtual player across worlds and pose.
+        let _ = test_drain_packets(hub, scout)
+        let .Some((tp_reply, _)) = handle_stage7_command(mut srv, "tp @s TestBot1", .Some(scout.raw)) else {
+            assert false
+            return
+        }
+        // Player feedback goes over the wire; the command returns no duplicate plain reply.
+        assert tp_reply.is_empty()
+        let feedback = cpr_test_chat_component(test_drain_packets(hub, scout).view_of(), 0u64)
+        assert feedback.get_str("translate") == .Some("commands.teleport.success.entity.single")
+        assert feedback.get_str("fallback") == .Some("Teleported Scout to TestBot1")
+        assert stage10_player_dim(srv.stage10, scout.raw) == .Custom(3u8)
+        if srv.sessions.get_view(scout.raw) is .Some(s) {
+            assert s.x == 9.5 && s.y == 64.0 && s.z == 6.5
+            assert s.yaw == 90.0f32 && s.pitch == 15.0f32
+        } else {
+            assert false
+        }
+
+        // Non-op callers keep the command permission check.
+        let noop = join_offline_player(mut srv, hub, "NoOp")
+        let (nx, ny, nz) = vp_test_position(srv, noop.raw)
+        let .Some((deny_reply, _)) = handle_stage7_command(mut srv, "tp @s TestBot1", .Some(noop.raw)) else {
+            assert false
+            return
+        }
+        assert deny_reply.contains("permission denied")
+        if srv.sessions.get_view(noop.raw) is .Some(s) {
+            assert s.x == nx && s.y == ny && s.z == nz
+        } else {
+            assert false
+        }
+
+        // Dead and removed virtual players are not teleport destinations.
+        vp_handle_health(mut srv, "vp1", "bot", 0.0f32)
+        let .Some((dead_reply, _)) = handle_stage7_command(mut srv, "tp @s TestBot1", .Some(scout.raw)) else {
+            assert false
+            return
+        }
+        assert dead_reply == "No entity was found"
+        if srv.sessions.get_view(scout.raw) is .Some(s) {
+            assert s.x == 9.5 && s.y == 64.0 && s.z == 6.5
+        } else {
+            assert false
+        }
+        virtual_apply(mut srv, "vp1", .Remove { key: "bot" })
+        let .Some((removed_reply, _)) = handle_stage7_command(mut srv, "tp @s TestBot1", .Some(scout.raw)) else {
+            assert false
+            return
+        }
+        assert removed_reply == "No entity was found"
+
+        // Virtuals stay out of @a/@p/@r and connection-only commands.
+        let _ = handle_rcon_command(mut srv, "tp Scout 0.5 65.0 0.5")
+        assert stage10_player_dim(srv.stage10, scout.raw) == .Overworld
+        vp_handle_spawn(mut srv, "vp1", "close", "CloseBot", "world", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, 20.0f32, true)
+        vp_handle_spawn(mut srv, "vp1", "bot2", "TestBot1", "world", 9.5, 64.0, 6.5, 0.0f32, 0.0f32, 20.0f32, true)
+        let (all_reply, _) = handle_rcon_command(mut srv, "execute as @a run data get entity @s Health")
+        assert all_reply.contains("Scout has the following entity data")
+        assert !all_reply.contains("CloseBot") && !all_reply.contains("TestBot1")
+        let (near_reply, _) = handle_rcon_command(mut srv, "execute as @p run data get entity @s Health")
+        assert near_reply.contains("has the following entity data")
+        assert !near_reply.contains("CloseBot") && !near_reply.contains("TestBot1")
+        let (random_reply, _) = handle_rcon_command(mut srv, "execute as @r run data get entity @s Health")
+        assert random_reply.contains("has the following entity data")
+        assert !random_reply.contains("CloseBot") && !random_reply.contains("TestBot1")
+        let (give_reply, _) = handle_rcon_command(mut srv, "give TestBot1 minecraft:stone 1")
+        assert give_reply == "No player was found"
+
+        // A real player with the same name wins the collision; the bot is not chosen.
+        vp_handle_spawn(mut srv, "vp1", "shadow", "Shadow", "world", 12.5, 70.0, 12.5, 0.0f32, 0.0f32, 20.0f32, true)
+        let shadow = join_offline_player(mut srv, hub, "Shadow")
+        if srv.sessions.remove(shadow.raw) is .Some(s) {
+            s.x = 3.5
+            s.y = 65.0
+            s.z = 4.5
+            s.yaw = 45.0f32
+            s.pitch = 5.0f32
+            srv.sessions.insert(shadow.raw, move s)
+        } else {
+            assert false
+        }
+        let _ = test_drain_packets(hub, scout)
+        let .Some((collision_reply, _)) = handle_stage7_command(mut srv, "tp @s Shadow", .Some(scout.raw)) else {
+            assert false
+            return
+        }
+        assert collision_reply.is_empty()
+        let collision = cpr_test_chat_component(test_drain_packets(hub, scout).view_of(), 0u64)
+        assert collision.get_str("fallback") == .Some("Teleported Scout to Shadow")
+        if srv.sessions.get_view(scout.raw) is .Some(s) {
+            assert s.x == 3.5 && s.y == 65.0 && s.z == 4.5
+            assert s.yaw == 45.0f32 && s.pitch == 5.0f32
+        } else {
+            assert false
+        }
+        assert stage10_player_dim(srv.stage10, scout.raw) == .Overworld
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vp_test_send_teleport_packet(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    uuid: xb_proto.Uuid,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.SbTeleportToEntity { uuid }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_TELEPORT_TO_ENTITY, w)
+}
+
+test "spectator teleport packets reach active virtual players and reset cameras" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    let err_seen = false
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.VirtualPlayerMock } {
+      try {
+        assert managed_create(mut srv, "arena", "normal", "void", 17i64)
+        let spec = join_offline_player(mut srv, hub, "Watcher")
+        send_c2s_empty(hub, spec, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.loaded = true
+            s.vitals.gamemode = .Spectator
+            s.x = 4.5
+            s.y = 64.0
+            s.z = 4.5
+            s.yaw = 0.0f32
+            s.pitch = 0.0f32
+            srv.sessions.insert(spec.raw, move s)
+        } else {
+            assert false
+        }
+        let spec_eid = if srv.sessions.get_view(spec.raw) is .Some(s) { s.entity_id } else { 0i32 }
+        assert spec_eid > 0
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vp_handle_spawn(mut srv, "vp1", "near", "NearBot", "world", 9.5, 64.0, 4.5, 90.0f32, -15.0f32, 20.0f32, true)
+        vp_handle_spawn(mut srv, "vp1", "far", "FarBot", "arena", 21.5, 70.0, 13.5, -45.0f32, 30.0f32, 20.0f32, true)
+        vp_handle_spawn(mut srv, "vp1", "dead", "DeadBot", "world", 12.0, 64.0, 4.5, 10.0f32, 5.0f32, 0.0f32, true)
+        dim_ensure_chunk(mut srv, 3u8, xb_math.BlockPos.new(21, 70, 13).chunk_pos())
+        let far_eid = match vp_entity_id_for(srv, "vp1", "far") {
+            .Some(eid) => eid,
+            .None => 0i32,
+        }
+        assert far_eid > 0
+        let _ = spec_drain_cameras(hub, spec)?
+
+        // Same-dimension target: exact pose and stale camera reset.
+        srv.spectate_targets.insert(spec.raw, far_eid)
+        vp_test_send_teleport_packet(hub, spec, vp_uuid_for("vp1", "near"))
+        step_tick(mut srv, .Some(0u64))
+        let near_cams = spec_drain_cameras(hub, spec)?
+        assert spec_has_cam(near_cams.view_of(), spec_eid)
+        assert !srv.spectate_targets.contains(spec.raw)
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Overworld
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert s.x == 9.5 && s.y == 64.0 && s.z == 4.5
+            assert s.yaw == 90.0f32 && s.pitch == -15.0f32
+        } else {
+            assert false
+        }
+
+        // Cross-dimension target transitions the spectator world and pose.
+        vp_test_send_teleport_packet(hub, spec, vp_uuid_for("vp1", "far"))
+        step_tick(mut srv, .Some(0u64))
+        let far_cams = spec_drain_cameras(hub, spec)?
+        assert spec_has_cam(far_cams.view_of(), spec_eid)
+        assert !srv.spectate_targets.contains(spec.raw)
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Custom(3u8)
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert s.x == 21.5 && s.y == 70.0 && s.z == 13.5
+            assert s.yaw == -45.0f32 && s.pitch == 30.0f32
+        } else {
+            assert false
+        }
+
+        // Dead and removed/missing actors leave the spectator unchanged.
+        let (bx, by, bz) = vp_test_position(srv, spec.raw)
+        vp_test_send_teleport_packet(hub, spec, vp_uuid_for("vp1", "dead"))
+        step_tick(mut srv, .Some(0u64))
+        let dead_cams = spec_drain_cameras(hub, spec)?
+        assert dead_cams.is_empty()
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Custom(3u8)
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert s.x == bx && s.y == by && s.z == bz
+        } else {
+            assert false
+        }
+
+        // Spectator camera follows an active virtual and clears on death/removal.
+        assert spectator_enter_pov(mut srv, spec.raw, far_eid, false)
+        let _ = spec_drain_cameras(hub, spec)?
+        assert (srv.spectate_targets.lookup(spec.raw) ?? 0i32) == far_eid
+        vp_handle_move(mut srv, "vp1", "far", 22.5, 71.0, 15.5, 120.0f32, 12.0f32, true)
+        tick_spectator_cameras(mut srv)
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert s.x == 22.5 && s.y == 71.0 && s.z == 15.5
+            assert s.yaw == 120.0f32 && s.pitch == 12.0f32
+        } else {
+            assert false
+        }
+        vp_handle_health(mut srv, "vp1", "far", 0.0f32)
+        tick_spectator_cameras(mut srv)
+        let killed_cams = spec_drain_cameras(hub, spec)?
+        assert spec_has_cam(killed_cams.view_of(), spec_eid)
+        assert !srv.spectate_targets.contains(spec.raw)
+
+        vp_handle_health(mut srv, "vp1", "far", 20.0f32)
+        assert spectator_enter_pov(mut srv, spec.raw, far_eid, false)
+        let _ = spec_drain_cameras(hub, spec)?
+        assert srv.spectate_targets.contains(spec.raw)
+        virtual_apply(mut srv, "vp1", .Remove { key: "far" })
+        let removed_cams = spec_drain_cameras(hub, spec)?
+        assert spec_has_cam(removed_cams.view_of(), spec_eid)
+        assert !srv.spectate_targets.contains(spec.raw)
+
+        let (mx, my, mz) = vp_test_position(srv, spec.raw)
+        vp_test_send_teleport_packet(hub, spec, vp_uuid_for("vp1", "far"))
+        step_tick(mut srv, .Some(0u64))
+        let missing_cams = spec_drain_cameras(hub, spec)?
+        assert missing_cams.is_empty()
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert s.x == mx && s.y == my && s.z == mz
+        } else {
+            assert false
+        }
+
+        // A known UUID cannot reveal a vanished player. The same request works once visible.
+        let peer = join_offline_player(mut srv, hub, "Peer")
+        send_c2s_empty(hub, peer, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+        let .Some(target) = srv.sessions.get_view(peer.raw) else { assert false; return }
+        let peer_uuid = target.uuid
+        let _ = spec_drain_cameras(hub, spec)?
+        srv.vanished_players.insert(peer.raw, 2u8)
+        vp_test_send_teleport_packet(hub, spec, peer_uuid)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_drain_cameras(hub, spec)?.is_empty()
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Custom(3u8)
+        let _ = srv.vanished_players.remove(peer.raw)
+        vp_test_send_teleport_packet(hub, spec, peer_uuid)
+        step_tick(mut srv, .Some(0u64))
+        let peer_cams = spec_drain_cameras(hub, spec)?
+        assert spec_has_cam(peer_cams.view_of(), spec_eid)
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Overworld
+        assert managed_transfer(mut srv, spec.raw, .Custom(3u8), mx, my, mz, 0.0f32, 0.0f32)
+
+        // Non-spectators keep the spectator-only guard: no move and no camera packet.
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(spec.raw, move s)
+        } else {
+            assert false
+        }
+        let (sx, sy, sz) = vp_test_position(srv, spec.raw)
+        let _ = spec_drain_cameras(hub, spec)?
+        vp_test_send_teleport_packet(hub, spec, vp_uuid_for("vp1", "near"))
+        step_tick(mut srv, .Some(0u64))
+        let survival_cams = spec_drain_cameras(hub, spec)?
+        assert survival_cams.is_empty()
+        assert stage10_player_dim(srv.stage10, spec.raw) == .Custom(3u8)
+        if srv.sessions.get_view(spec.raw) is .Some(s) {
+            assert std.f64.abs(s.x - sx) < 0.01
+            assert std.f64.abs(s.y - sy) < 0.01
+            assert std.f64.abs(s.z - sz) < 0.01
+        } else {
+            assert false
+        }
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
     std.sync.Shared.release_mutex(move layer)
     std.sync.Shared.release_mutex(move hub)
 }

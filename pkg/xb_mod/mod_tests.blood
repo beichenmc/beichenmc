@@ -240,6 +240,28 @@ test "ModRegistry Polymer allocation, freeze immutability, fingerprint, and Sync
     assert frozen_reject
 }
 
+test "resource pack import preserves Unicode and rejects conflicting or duplicate names" {
+    let single = xb_datapack.build_zip([xb_datapack.zip_text_input("data/café/pack.json", "{}", true)])
+    let assets = read_zip_entries(single.view_of())?
+    assert assets.len() == 1 && assets[0].path == "data/café/pack.json"
+    assert std.text.from_utf8_slice(assets[0].data.view_of())? == "{}"
+    single[30] = 'D'
+    let conflict = try {
+        let _ = read_zip_entries(single.view_of())?
+        false
+    } catch { ModError.ZipError { .. } => true, other => fail other }
+    assert conflict
+    let archive = xb_datapack.build_zip([
+        xb_datapack.zip_text_input("assets/demo/icon.png", "one", false),
+        xb_datapack.zip_text_input("assets/demo/./icon.png", "two", false),
+    ])
+    let rejected = try {
+        let _ = read_zip_entries(archive.view_of())?
+        false
+    } catch { ModError.ZipError { .. } => true, other => fail other }
+    assert rejected
+}
+
 test "ResourcePackBuilder deterministic ZIP, SHA-1, UUID, Bedrock manifest, and push packet" {
     let reg = ModRegistry.new()
     let item = xb_api.CustomItemDef.new("example:ruby_blade", "minecraft:diamond_sword", "Ruby Blade")
@@ -361,6 +383,87 @@ test "bundle_loader discovers directory and .xbmod archive bundles in topo order
         assert std.sys.Fs.exists(discovered[0].dylib_path)?
         assert discovered[1].manifest.id == "addon"
         assert discovered[1].assets.len() == 1u64
+    }
+}
+
+test "bundle_loader rejects symlinks in mods, bundles, manifests, libraries, assets, and cache" {
+    let hex = current_abi_hex()
+    let core_toml = make_manifest_toml("core", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[]")
+    let zip_entries: Vec<PackAssetFile> = [
+        PackAssetFile { path: "mod.toml", data: std.bytes.of_str(core_toml) },
+        PackAssetFile { path: "libcore.so", data: [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8] },
+    ]
+    let core_xbmod = build_deterministic_zip(zip_entries.view_of())?
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/outside_mod")?
+        std.sys.Fs.write("/outside_mod/mod.toml", std.bytes.of_str(core_toml))?
+        std.sys.Fs.write("/outside_mod/libcore.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])?
+        std.sys.Fs.write("/outside_mod/core.xbmod", xb_api.own_bytes(core_xbmod.view_of()))?
+        std.sys.Fs.write("/outside_mod/asset.json", std.bytes.of_str("{}"))?
+
+        // Symlinked mods root rejected.
+        std.sys.Fs.symlink("/outside_mod", "/sym_mods_root")?
+        let r_root = try { let _ = discover_mod_bundles("/sym_mods_root", "/ok_cache")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_root
+
+        // Symlinked .xbmod archive inside mods rejected.
+        std.sys.Fs.create_dir("/mods_sym_arch")?
+        std.sys.Fs.symlink("/outside_mod/core.xbmod", "/mods_sym_arch/core.xbmod")?
+        let r_arch = try { let _ = discover_mod_bundles("/mods_sym_arch", "/ok_cache")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_arch
+
+        // Symlinked bundle dir inside mods rejected.
+        std.sys.Fs.create_dir("/mods_sym_dir")?
+        std.sys.Fs.symlink("/outside_mod", "/mods_sym_dir/core.xbmod")?
+        let r_dir = try { let _ = discover_mod_bundles("/mods_sym_dir", "/ok_cache")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_dir
+
+        // Symlinked mod.toml rejected.
+        std.sys.Fs.create_dir("/b_sym_toml")?
+        std.sys.Fs.symlink("/outside_mod/mod.toml", "/b_sym_toml/mod.toml")?
+        std.sys.Fs.write("/b_sym_toml/libcore.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])?
+        let r_toml = try { let _ = load_mod_bundle_dir("/b_sym_toml")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_toml
+
+        // Symlinked libcore.so rejected (even when regular fallback core.so exists).
+        std.sys.Fs.create_dir("/b_sym_so")?
+        std.sys.Fs.write("/b_sym_so/mod.toml", std.bytes.of_str(core_toml))?
+        std.sys.Fs.symlink("/outside_mod/libcore.so", "/b_sym_so/libcore.so")?
+        std.sys.Fs.write("/b_sym_so/core.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])?
+        let r_so = try { let _ = load_mod_bundle_dir("/b_sym_so")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_so
+
+        // Symlinked asset inside bundle rejected.
+        std.sys.Fs.create_dir("/b_sym_asset")?
+        std.sys.Fs.write("/b_sym_asset/mod.toml", std.bytes.of_str(core_toml))?
+        std.sys.Fs.write("/b_sym_asset/libcore.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])?
+        std.sys.Fs.create_dir("/b_sym_asset/assets")?
+        std.sys.Fs.symlink("/outside_mod/asset.json", "/b_sym_asset/assets/link.json")?
+        let r_asset = try { let _ = load_mod_bundle_dir("/b_sym_asset")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_asset
+
+        // Symlinked cache dir, owner cache dir, and target dylib rejected on archive extraction.
+        std.sys.Fs.symlink("/outside_mod", "/sym_cache")?
+        let r_c1 = try { let _ = load_mod_bundle_archive("/outside_mod/core.xbmod", "/sym_cache")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_c1
+
+        std.sys.Fs.create_dir("/cache_sym_owner")?
+        std.sys.Fs.symlink("/outside_mod", "/cache_sym_owner/core")?
+        let r_c2 = try { let _ = load_mod_bundle_archive("/outside_mod/core.xbmod", "/cache_sym_owner")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_c2
+
+        std.sys.Fs.create_dir("/cache_sym_dst")?
+        std.sys.Fs.create_dir("/cache_sym_dst/core")?
+        std.sys.Fs.symlink("/outside_mod/libcore.so", "/cache_sym_dst/core/libcore.so")?
+        let r_c3 = try { let _ = load_mod_bundle_archive("/outside_mod/core.xbmod", "/cache_sym_dst")?; false } catch { ModError.BundleIo { .. } => true, err => { fail err } }
+        assert r_c3
+
+        // Atomic re-extraction over existing regular file succeeds cleanly.
+        let first = load_mod_bundle_archive("/outside_mod/core.xbmod", "/ok_cache")?
+        let second = load_mod_bundle_archive("/outside_mod/core.xbmod", "/ok_cache")?
+        assert first.dylib_path == second.dylib_path
+        assert std.sys.Fs.exists(second.dylib_path)?
     }
 }
 

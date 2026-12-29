@@ -1,0 +1,144 @@
+/// Strict validation and TOML parsing for `[plugins.console_allow]`.
+/// Maps exact plugin names to exact canonical lowercase command heads.
+/// Default is empty (no privileged console command grants).
+namespace xb_config
+
+pub const MAX_PLUGIN_NAME_LEN: u64 = 64u64
+pub const MAX_COMMAND_HEAD_LEN: u64 = 64u64
+
+pub struct PluginConsoleGrant {
+    pub plugin: str
+    pub commands: Vec<str>
+}
+
+/// Validates an exact plugin key under `[plugins.console_allow]`.
+/// Allows ASCII `[a-zA-Z0-9_-]`, length `1..=64`, and rejects wildcard/global keys (`*`, `all`).
+pub fn is_valid_console_allow_plugin_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > MAX_PLUGIN_NAME_LEN {
+        return false
+    }
+    if cfg_ascii_lower(name) == "all" {
+        return false
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an exact canonical lowercase command head (ASCII `[a-z][a-z0-9_-]*`, length `1..=64`).
+/// Rejects whitespace, control chars, leading `/`, `:`, `*`, and separators/arguments.
+pub fn is_valid_console_allow_command_head(cmd: str) -> bool {
+    let n = cmd.len()
+    if n == 0u64 || n > MAX_COMMAND_HEAD_LEN {
+        return false
+    }
+    let first = cmd.byte(0u64)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    for i in 1u64..n {
+        let b = cmd.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `grants` explicitly authorizes exact `plugin` to run exact `cmd_head`.
+/// Re-validates both arguments so malformed names/heads always fail closed.
+/// Checks all matching entries (union semantics if constructed programmatically);
+/// `server.toml` itself rejects duplicate plugin keys via TOML table parsing.
+pub fn has_console_allow_grant(grants: [PluginConsoleGrant], plugin: str, cmd_head: str) -> bool {
+    if !is_valid_console_allow_plugin_name(plugin) || !is_valid_console_allow_command_head(cmd_head) {
+        return false
+    }
+    for i in 0u64..grants.len() {
+        if grants[i].plugin == plugin {
+            let cmds = grants[i].commands.view_of()
+            for j in 0u64..cmds.len() {
+                if cmds[j] == cmd_head {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cfg_apply_toml_console_allow(mut st: MergeState, doc: TomlDoc, tbl_id: u64) -> Result<(), str> {
+    if !toml_is_table(doc, tbl_id) {
+        return .Err("$SERVER_TOML_FILE: [plugins.console_allow] must be a table mapping plugin names to command head arrays")
+    }
+    let grants: Vec<PluginConsoleGrant> = []
+    match doc.nodes[tbl_id] {
+        .Table(entries) => {
+            for i in 0u64..entries.len() {
+                let plugin_name = entries[i].key
+                let val_id = entries[i].node
+                if !is_valid_console_allow_plugin_name(plugin_name) {
+                    return .Err("$SERVER_TOML_FILE: [plugins.console_allow] contains an invalid or disallowed plugin name")
+                }
+                let raw_cmds = match toml_get_str_array(doc, val_id) {
+                    .Ok(xs) => xs,
+                    .Err(_) => return .Err("$SERVER_TOML_FILE: [plugins.console_allow] values must be arrays of command head strings"),
+                }
+                let clean_cmds: Vec<str> = Vec.with_capacity(raw_cmds.len())
+                for j in 0u64..raw_cmds.len() {
+                    let head = raw_cmds[j]
+                    if !is_valid_console_allow_command_head(head) {
+                        return .Err("$SERVER_TOML_FILE: [plugins.console_allow] contains an invalid command head")
+                    }
+                    for k in 0u64..clean_cmds.len() {
+                        if clean_cmds[k] == head {
+                            return .Err("$SERVER_TOML_FILE: [plugins.console_allow] contains a duplicate command head")
+                        }
+                    }
+                    clean_cmds.push(head.clone())
+                }
+                grants.push(PluginConsoleGrant {
+                    plugin: plugin_name.clone(),
+                    commands: move clean_cmds,
+                })
+            }
+        },
+        _ => return .Err("$SERVER_TOML_FILE: [plugins.console_allow] must be a table"),
+    }
+    st.out.plugin_console_allow = move grants
+    .Ok(())
+}
+
+priv fn cfg_apply_toml_plugins(mut st: MergeState, doc: TomlDoc, tbl_id: u64) -> Result<(), str> {
+    if !toml_is_table(doc, tbl_id) {
+        return .Err("$SERVER_TOML_FILE: [plugins] must be a table")
+    }
+    match doc.nodes[tbl_id] {
+        .Table(entries) => {
+            for i in 0u64..entries.len() {
+                let key = entries[i].key
+                let child_id = entries[i].node
+                if key == "console_allow" {
+                    cfg_apply_toml_console_allow(mut st, doc, child_id)?
+                } else {
+                    return .Err("$SERVER_TOML_FILE: unknown key under [plugins] (only console_allow is supported)")
+                }
+            }
+        },
+        _ => return .Err("$SERVER_TOML_FILE: [plugins] must be a table"),
+    }
+    .Ok(())
+}

@@ -1,0 +1,395 @@
+/// Deterministic local regression tests for explicit console-origin metadata,
+/// reserved player login name rejection (offline and Velocity forwarded paths),
+/// and default-loopback proxy forwarding peer enforcement in `xb_server` login.
+namespace xb_server
+
+priv struct CalActorLog {
+    calls: u64,
+    last_event: u32,
+    last_id: u64,
+    last_op: u8,
+    last_uuid: str,
+    last_name: str,
+}
+
+priv fn cal_new_log() -> CalActorLog {
+    CalActorLog {
+        calls: 0u64,
+        last_event: 0u32,
+        last_id: 0u64,
+        last_op: 0u8,
+        last_uuid: "",
+        last_name: "",
+    }
+}
+
+priv layer HotLoader.CalMock(
+    st: std.sync.Shared<std.sync.Mutex<CalActorLog>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "sim://cal.so" { 201u64 } else { 0u64 }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                ctx.register_command_schema("{\"commands\":{\"cal_probe\":{\"op\":0}}}")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if (ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "cal_probe")
+                || ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME
+            {
+                std.sync.Shared.with_mutex(st) { mut m =>
+                    m.calls += 1u64
+                    m.last_event = ctx.event_kind
+                    m.last_id = ctx.actor_id
+                    m.last_op = ctx.actor_op_level
+                    m.last_uuid = xb_api.own_str(ctx.actor_uuid)
+                    m.last_name = xb_api.own_str(ctx.actor_name)
+                }
+                if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("probe-ok")
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn cal_decode_login_disconnect(frames: [Vec<u8>]) -> Option<str> {
+    for i in 0u64..frames.len() {
+        let dec: Option<str> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.LOGIN_CB_DISCONNECT {
+                .Some(r.read_str(32767u64)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if dec is .Some(msg) {
+            return .Some(move msg)
+        }
+    }
+    .None
+}
+
+priv fn cal_send_intention_hello(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    peer: str,
+    name: str,
+) -> xb_net.ConnId {
+    let cid = xb_net.client_connect(hub, peer)
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Intention {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        server_address: "localhost",
+        server_port: 25565,
+        next_state: xb_proto.INTENT_LOGIN,
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.HANDSHAKE_SB_INTENTION, w)
+
+    w.clear()
+    xb_proto.Hello { name: name.clone(), uuid: xb_proto.Uuid.nil() }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.LOGIN_SB_HELLO, w)
+    cid
+}
+
+test "console actor origin uses explicit metadata and never manufactures console from player lookup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let st = std.sync.Shared.new_mutex(cal_new_log())
+    let st_lay = st.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.CalMock(st_lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.access.loaded = true
+        match srv.hot_plugins.load_plugin("cal", "sim://cal.so", 0, 0) {
+            .Ok(actions) => finish_plugin_load(mut srv, "cal", actions.view_of(), true),
+            .Err(_) => { assert false },
+        }
+
+        // Real registered console command path passes explicit HotActorMeta.console metadata.
+        assert dispatch_registered_console_command(mut srv, "cal_probe") == .Some("probe-ok")
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 1u64
+            assert m.last_event == xb_api.HOT_EVENT_COMMAND
+            assert m.last_id == 0u64
+            assert m.last_op == 4u8
+            assert m.last_uuid.is_empty()
+            assert m.last_name == "CONSOLE"
+        }
+
+        // Player lookup never manufactures console metadata for reserved or empty names.
+        let denied_names: Vec<str> = ["", "CONSOLE", "console", "Server", "rcon", "SYSTEM", ".console"]
+        for i in 0u64..denied_names.len() {
+            let meta = resolve_actor_meta_by_name(srv, denied_names[i])
+            assert meta.actor_id == 0u64
+            assert meta.actor_op_level == 0u8
+            assert meta.actor_uuid.is_empty()
+            assert meta.actor_name.is_empty()
+            assert !xb_plugins.is_host_console_actor(meta)
+        }
+
+        // Even an offline op-4 player carries a non-empty offline UUID and is never treated as console.
+        let bob_uuid = xb_proto.Uuid.offline_player("OfflineBob").to_dashed_str()
+        assert access_op_add(mut srv, bob_uuid, "OfflineBob", 4u8)
+        let bob_meta = resolve_actor_meta_by_name(srv, "OfflineBob")
+        assert bob_meta.actor_id == 0u64
+        assert bob_meta.actor_name == "OfflineBob"
+        assert !bob_meta.actor_uuid.is_empty()
+        assert !xb_plugins.is_host_console_actor(bob_meta)
+
+        // xplugin_event resolves actor via player lookup, so "CONSOLE" becomes unset (not console).
+        let _ = handle_plugin_rcon_command(mut srv, "xplugin_event anvil_rename CONSOLE test")
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 2u64
+            assert m.last_event == xb_api.HOT_EVENT_ANVIL_RENAME
+            assert m.last_id == 0u64
+            assert m.last_op == 0u8
+            assert m.last_name.is_empty()
+        }
+
+        // Trusted RCON `xplugin_cmd CONSOLE` explicitly constructs console metadata.
+        let rcon_rep = handle_plugin_rcon_command(mut srv, "xplugin_cmd CONSOLE cal_probe") ?? ""
+        assert rcon_rep.contains("reply=probe-ok")
+        std.sync.Shared.with_mutex(st) { mut m =>
+            assert m.calls == 3u64
+            assert m.last_event == xb_api.HOT_EVENT_COMMAND
+            assert m.last_id == 0u64
+            assert m.last_op == 4u8
+            assert m.last_uuid.is_empty()
+            assert m.last_name == "CONSOLE"
+        }
+
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "offline and Velocity forwarded login reject reserved names while allowing normal names" {
+    let reserved: Vec<str> = [
+        "console", "CONSOLE", "Console",
+        "server", "Server",
+        "rcon", "RCON",
+        "system", "SYSTEM",
+        ".console", ".Server", ".rcon", ".SYSTEM",
+    ]
+    let valid_offline: Vec<str> = ["ConsolePlayer", "ServerAdmin", "rcon_bot", "System2"]
+
+    // Offline login path (forwarding = .None).
+    let off_srv = ServerState.minimal(ServerConfig.default())
+    let off_hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let off_hub_lay = off_hub.share()
+    let off_tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let off_tap_lay = off_tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(off_hub_lay, off_tap_lay) } {
+        for i in 0u64..reserved.len() {
+            let cid = cal_send_intention_hello(off_hub, "127.0.0.1:${43000u64 + i}", reserved[i])
+            step_tick(mut off_srv, .Some(0u64))
+            let sent = std.sync.Shared.with_mutex(off_tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+            let disc = cal_decode_login_disconnect(sent.view_of())
+            assert disc is .Some(msg) && msg.contains("Reserved username")
+            assert xb_net.is_client_disconnected(off_hub, cid)
+            assert off_srv.play_player_count() == 0u64
+        }
+        for i in 0u64..valid_offline.len() {
+            let cid = cal_send_intention_hello(off_hub, "127.0.0.1:${43100u64 + i}", valid_offline[i])
+            step_tick(mut off_srv, .Some(0u64))
+            let sent = std.sync.Shared.with_mutex(off_tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+            assert cal_decode_login_disconnect(sent.view_of()).is_none()
+            assert !xb_net.is_client_disconnected(off_hub, cid)
+            assert off_srv.sessions.get_view(cid.raw) is .Some(s) && s.name == valid_offline[i]
+        }
+    }
+    std.sync.Shared.release_mutex(move off_tap_lay)
+    std.sync.Shared.release_mutex(move off_tap)
+    std.sync.Shared.release_mutex(move off_hub_lay)
+    std.sync.Shared.release_mutex(move off_hub)
+
+    // Velocity Modern forwarding path (omitted trusted_proxies -> loopback default).
+    let secret = "cal-velocity-secret-26-4"
+    let secret_bytes = std.bytes.of_str(secret)
+    let cfg = ServerConfig.default()
+    cfg.forwarding = .Modern
+    cfg.velocity_secret = secret.clone()
+    let v_srv = ServerState.minimal(move cfg)
+    let v_hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let v_hub_lay = v_hub.share()
+    let v_tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let v_tap_lay = v_tap.share()
+    let v_err: Option<xb_proto.ProtoError> = try {
+        provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(v_hub_lay, v_tap_lay) } {
+            // Reserved Hello names rejected before CustomQuery.
+            let hello_res: Vec<str> = ["CONSOLE", "server", ".rcon", "SyStEm"]
+            for i in 0u64..hello_res.len() {
+                let cid = cal_send_intention_hello(v_hub, "127.0.0.1:${43200u64 + i}", hello_res[i])
+                step_tick(mut v_srv, .Some(0u64))
+                let sent = std.sync.Shared.with_mutex(v_tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+                let disc = cal_decode_login_disconnect(sent.view_of())
+                assert disc is .Some(msg) && msg.contains("Reserved username")
+                assert xb_net.is_client_disconnected(v_hub, cid)
+            }
+
+            // Reserved name spoofed inside signed Velocity forwarding profile rejected.
+            let spoof_names: Vec<str> = ["CONSOLE", ".Server"]
+            for i in 0u64..spoof_names.len() {
+                let cid = cal_send_intention_hello(v_hub, "127.0.0.1:${43300u64 + i}", "SafeName")
+                step_tick(mut v_srv, .Some(0u64))
+                let qframes = drain_s2c(v_hub, cid)
+                assert qframes.len() == 1u64
+                let (qid, qr) = read_pkt_id(qframes[0].view_of())?
+                assert qid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+                let q = xb_proto.CustomQuery.decode(mut qr)?
+                let payload = xb_proto.build_modern_forwarding_payload(
+                    secret_bytes.view_of(),
+                    4u8,
+                    "203.0.113.5",
+                    xb_proto.Uuid.offline_player("SafeName"),
+                    spoof_names[i],
+                    [],
+                )
+                let w = xb_proto.PacketWriter.new()
+                xb_proto.CustomQueryAnswer { msg_id: q.msg_id, payload: .Some(move payload) }.encode(mut w)
+                send_c2s(v_hub, cid, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+                step_tick(mut v_srv, .Some(0u64))
+                let sent = std.sync.Shared.with_mutex(v_tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+                assert has_packet_id(sent.view_of(), xb_proto.LOGIN_CB_DISCONNECT)
+                assert xb_net.is_client_disconnected(v_hub, cid)
+            }
+
+            // Valid forwarded names from loopback succeed.
+            for i in 0u64..valid_offline.len() {
+                let cid = cal_send_intention_hello(v_hub, "127.0.0.1:${43400u64 + i}", valid_offline[i])
+                step_tick(mut v_srv, .Some(0u64))
+                let qframes = drain_s2c(v_hub, cid)
+                assert qframes.len() == 1u64
+                let (qid, qr) = read_pkt_id(qframes[0].view_of())?
+                assert qid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+                let q = xb_proto.CustomQuery.decode(mut qr)?
+                let payload = xb_proto.build_modern_forwarding_payload(
+                    secret_bytes.view_of(),
+                    4u8,
+                    "203.0.113.${20u64 + i}",
+                    xb_proto.Uuid.offline_player(valid_offline[i]),
+                    valid_offline[i],
+                    [],
+                )
+                let w = xb_proto.PacketWriter.new()
+                xb_proto.CustomQueryAnswer { msg_id: q.msg_id, payload: .Some(move payload) }.encode(mut w)
+                send_c2s(v_hub, cid, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+                step_tick(mut v_srv, .Some(0u64))
+                let sent = std.sync.Shared.with_mutex(v_tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+                assert cal_decode_login_disconnect(sent.view_of()).is_none()
+                assert has_packet_id(sent.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+            }
+
+            // Dot-prefixed non-reserved Bedrock/Floodgate name succeeds with XUID UUID (hi == 0 && lo != 0).
+            let fg_cid = cal_send_intention_hello(v_hub, "127.0.0.1:43450", ".Steve")
+            step_tick(mut v_srv, .Some(0u64))
+            let fg_qframes = drain_s2c(v_hub, fg_cid)
+            assert fg_qframes.len() == 1u64
+            let (fg_qid, fg_qr) = read_pkt_id(fg_qframes[0].view_of())?
+            assert fg_qid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+            let fg_q = xb_proto.CustomQuery.decode(mut fg_qr)?
+            let fg_payload = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.50",
+                xb_proto.Uuid.new(0u64, 987654321u64),
+                ".Steve",
+                [],
+            )
+            let fg_w = xb_proto.PacketWriter.new()
+            xb_proto.CustomQueryAnswer { msg_id: fg_q.msg_id, payload: .Some(move fg_payload) }.encode(mut fg_w)
+            send_c2s(v_hub, fg_cid, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, fg_w)
+            step_tick(mut v_srv, .Some(0u64))
+            let fg_sent = std.sync.Shared.with_mutex(v_tap) { mut t => t.frames.remove(fg_cid.raw) ?? [] }
+            assert cal_decode_login_disconnect(fg_sent.view_of()).is_none()
+            assert has_packet_id(fg_sent.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sync.Shared.release_mutex(move v_tap_lay)
+    std.sync.Shared.release_mutex(move v_tap)
+    std.sync.Shared.release_mutex(move v_hub_lay)
+    std.sync.Shared.release_mutex(move v_hub)
+    assert v_err.is_none()
+}
+
+test "Velocity forwarding login trusts loopback by default and rejects non-loopback unless explicitly configured" {
+    let secret = "cal-proxy-loopback-secret"
+
+    // Default empty trusted_proxies: accepts IPv4 and IPv6 loopback, rejects 10.0.0.5:41000.
+    let def_cfg = ServerConfig.default()
+    def_cfg.forwarding = .Modern
+    def_cfg.velocity_secret = secret.clone()
+    let def_srv = ServerState.minimal(move def_cfg)
+    let def_hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let def_hub_lay = def_hub.share()
+    let def_tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let def_tap_lay = def_tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(def_hub_lay, def_tap_lay) } {
+        let c_v4 = cal_send_intention_hello(def_hub, "127.0.0.1:42001", "Alice")
+        let c_v6 = cal_send_intention_hello(def_hub, "[::1]:42002", "Bob")
+        let c_ext = cal_send_intention_hello(def_hub, "10.0.0.5:41000", "Eve")
+        step_tick(mut def_srv, .Some(0u64))
+
+        let f_v4 = drain_s2c(def_hub, c_v4)
+        let f_v6 = drain_s2c(def_hub, c_v6)
+        assert has_packet_id(f_v4.view_of(), xb_proto.LOGIN_CB_CUSTOM_QUERY)
+        assert has_packet_id(f_v6.view_of(), xb_proto.LOGIN_CB_CUSTOM_QUERY)
+
+        let ext_sent = std.sync.Shared.with_mutex(def_tap) { mut t => t.frames.remove(c_ext.raw) ?? [] }
+        let ext_disc = cal_decode_login_disconnect(ext_sent.view_of())
+        assert ext_disc is .Some(msg) && msg.contains("Untrusted proxy")
+        assert xb_net.is_client_disconnected(def_hub, c_ext)
+    }
+    std.sync.Shared.release_mutex(move def_tap_lay)
+    std.sync.Shared.release_mutex(move def_tap)
+    std.sync.Shared.release_mutex(move def_hub_lay)
+    std.sync.Shared.release_mutex(move def_hub)
+
+    // Explicit trusted_proxies = ["10.0.0.5"]: accepts 10.0.0.5:41000 and rejects loopback 127.0.0.1.
+    let exp_cfg = ServerConfig.default()
+    exp_cfg.forwarding = .Modern
+    exp_cfg.velocity_secret = secret.clone()
+    exp_cfg.trusted_proxies = ["10.0.0.5"]
+    let exp_srv = ServerState.minimal(move exp_cfg)
+    let exp_hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let exp_hub_lay = exp_hub.share()
+    let exp_tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let exp_tap_lay = exp_tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(exp_hub_lay, exp_tap_lay) } {
+        let c_ext = cal_send_intention_hello(exp_hub, "10.0.0.5:41000", "Alice")
+        let c_loop = cal_send_intention_hello(exp_hub, "127.0.0.1:42003", "Bob")
+        step_tick(mut exp_srv, .Some(0u64))
+
+        let f_ext = drain_s2c(exp_hub, c_ext)
+        assert has_packet_id(f_ext.view_of(), xb_proto.LOGIN_CB_CUSTOM_QUERY)
+
+        let loop_sent = std.sync.Shared.with_mutex(exp_tap) { mut t => t.frames.remove(c_loop.raw) ?? [] }
+        let loop_disc = cal_decode_login_disconnect(loop_sent.view_of())
+        assert loop_disc is .Some(msg) && msg.contains("Untrusted proxy")
+        assert xb_net.is_client_disconnected(exp_hub, c_loop)
+    }
+    std.sync.Shared.release_mutex(move exp_tap_lay)
+    std.sync.Shared.release_mutex(move exp_tap)
+    std.sync.Shared.release_mutex(move exp_hub_lay)
+    std.sync.Shared.release_mutex(move exp_hub)
+}

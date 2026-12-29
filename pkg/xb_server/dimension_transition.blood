@@ -1541,18 +1541,24 @@ priv fn dt_leave_player_world(mut srv: ServerState, mut s: Session, dim: xb_surv
     }
     spectator_on_target_gone(mut srv, s.entity_id)
     dim_stop_streams(mut srv, s.conn_id.raw)
-    chunk_batch_reset_window(mut srv, s.conn_id.raw)
+    chunk_batch_reset_window(mut srv, s.conn_id.raw, 0.0f32)
     tr_remove_entity(mut srv, s.entity_id)
     tr_forget_conn(mut srv, s.conn_id.raw)
 }
 
+// Initial login uses 1 per connection; subsequent corrections must not alias it.
 priv fn dt_next_teleport_id(mut srv: ServerState) -> i32 {
-    let tid = srv.next_teleport_id
-    srv.next_teleport_id += 1
-    if srv.next_teleport_id <= 0 {
-        srv.next_teleport_id = 1
-    }
+    let tid = if srv.next_teleport_id < 2 { 2 } else { srv.next_teleport_id }
+    srv.next_teleport_id = if tid == 2147483647 { 2 } else { tid + 1 }
     tid
+}
+
+/// Fence movement only once the client has actually been sent a position.
+/// A second teleport supersedes the first; an old confirmation cannot unlock it.
+priv fn send_player_position(mut srv: ServerState, conn: xb_net.ConnId, tid: i32) -> bool needs { xb_net.NetTransport } {
+    if !send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_PLAYER_POSITION) { return false }
+    srv.pending_teleports.insert(conn.raw, tid)
+    true
 }
 
 priv fn dt_send_respawn_and_header(
@@ -1681,7 +1687,7 @@ pub fn dt_perform_credits_respawn(
         },
         relatives: 0,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    let _ = send_player_position(mut srv, conn_id, tid)
     dt_attach_player(mut srv, conn_id, to_dim, rx, rz, ryaw, 0.0f32)
     adv_on_changed_dimension(mut srv, conn_raw, "minecraft:the_end", managed_key(srv, to_dim).clone())
     tr_mark_all_scan_now(mut srv)
@@ -2197,7 +2203,7 @@ priv fn dt_transfer_active(
         },
         relatives: wire_relatives,
     }.encode(mut srv.writer)
-    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    let _ = send_player_position(mut srv, conn_id, tid)
 
     if to_dim != from_dim {
         dt_attach_player(mut srv, conn_id, to_dim, fx, fz, wire_yaw, wire_pitch)

@@ -1,0 +1,170 @@
+/// Proxy forwarding peer allowlist policy.
+/// When `trusted_proxies` is empty (omitted in `server.toml`), only local loopback
+/// peers are trusted (`127.0.0.0/8`, `::1`, and IPv4-mapped `::ffff:127.0.0.0/104`).
+/// Deprecated IPv4-compatible addresses such as `::127.0.0.1` are NOT loopback.
+/// When `trusted_proxies` is non-empty, only exact canonical IP matches are trusted;
+/// malformed allowlist entries or peer strings fail closed.
+namespace xb_server
+
+priv struct CanonicalPeerIp {
+    is_loopback: bool
+    text: str
+}
+
+priv fn canonical_from_ipv4(ip4: std.sys.Ipv4Addr) -> CanonicalPeerIp {
+    let o = ip4.octets()
+    CanonicalPeerIp {
+        is_loopback: o[0] == 127u8,
+        text: ip4.text(),
+    }
+}
+
+priv fn canonical_from_ipv6(ip6: std.sys.Ipv6Addr) -> CanonicalPeerIp {
+    let o = ip6.octets()
+    let zero_prefix = true
+    for i in 0u64..10u64 {
+        if o[i] != 0u8 {
+            zero_prefix = false
+            break
+        }
+    }
+    if zero_prefix && o[10] == 255u8 && o[11] == 255u8 {
+        let v4 = std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]])
+        return CanonicalPeerIp {
+            is_loopback: o[12] == 127u8,
+            text: v4.text(),
+        }
+    }
+    let v6_loop = zero_prefix
+        && o[10] == 0u8
+        && o[11] == 0u8
+        && o[12] == 0u8
+        && o[13] == 0u8
+        && o[14] == 0u8
+        && o[15] == 1u8
+    CanonicalPeerIp {
+        is_loopback: v6_loop,
+        text: ip6.text(),
+    }
+}
+
+priv fn parse_ipv4_canonical(host: str) -> Option<CanonicalPeerIp> {
+    try {
+        .Some(canonical_from_ipv4(std.sys.Ipv4Addr.parse(host)?))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_ipv6_canonical(host: str) -> Option<CanonicalPeerIp> {
+    try {
+        .Some(canonical_from_ipv6(std.sys.Ipv6Addr.parse(host)?))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_bare_ip_canonical(raw: str) -> Option<CanonicalPeerIp> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    match parse_ipv4_canonical(s) {
+        .Some(ip) => .Some(move ip),
+        .None => parse_ipv6_canonical(s),
+    }
+}
+
+priv fn is_valid_peer_port(port: str) -> bool {
+    let n = port.len()
+    if n == 0u64 || n > 5u64 {
+        return false
+    }
+    if n > 1u64 && port.byte(0u64) == '0' {
+        return false
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = port.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    acc <= 65_535u64
+}
+
+priv fn parse_peer_ip_canonical(peer: str) -> Option<CanonicalPeerIp> {
+    let s = peer.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    if s.byte(0u64) == '[' {
+        let close: u64 = 0u64
+        let found = false
+        for i in 1u64..n {
+            if s.byte(i) == ']' {
+                close = i
+                found = true
+                break
+            }
+        }
+        if !found || close <= 1u64 {
+            return .None
+        }
+        if close + 1u64 < n {
+            if s.byte(close + 1u64) != ':' {
+                return .None
+            }
+            let port = s[(close + 2u64)..n].clone()
+            if !is_valid_peer_port(port) {
+                return .None
+            }
+        }
+        let host = s[1u64..close].clone()
+        return parse_ipv6_canonical(host)
+    }
+    let colons: u64 = 0u64
+    let last_colon: u64 = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == ':' {
+            colons += 1u64
+            last_colon = i
+        }
+    }
+    if colons == 1u64 {
+        if last_colon == 0u64 || last_colon + 1u64 >= n {
+            return .None
+        }
+        let host = s[0u64..last_colon].clone()
+        let port = s[(last_colon + 1u64)..n].clone()
+        if !is_valid_peer_port(port) {
+            return .None
+        }
+        parse_ipv4_canonical(host)
+    } else if colons >= 2u64 {
+        parse_ipv6_canonical(s)
+    } else {
+        parse_ipv4_canonical(s)
+    }
+}
+
+/// Checks whether socket `peer` (`ip`, `ip:port`, `[ipv6]`, or `[ipv6]:port`) is allowed
+/// to supply proxy forwarding headers under `trusted_proxies`.
+pub fn is_trusted_proxy_peer_addr(trusted_proxies: [str], peer: str) -> bool {
+    let .Some(peer_ip) = parse_peer_ip_canonical(peer) else {
+        return false
+    }
+    if trusted_proxies.is_empty() {
+        return peer_ip.is_loopback
+    }
+    for i in 0u64..trusted_proxies.len() {
+        if parse_bare_ip_canonical(trusted_proxies[i]) is .Some(allowed) {
+            if allowed.text == peer_ip.text {
+                return true
+            }
+        }
+    }
+    false
+}

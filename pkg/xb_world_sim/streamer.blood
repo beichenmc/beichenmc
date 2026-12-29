@@ -426,6 +426,230 @@ pub fn ChunkStreamer.has_chunk_loaded(
     state.loaded.contains(pos.pack_long())
 }
 
+/// Returns `true` iff `pos` is currently tracked by `player_id` (either already
+/// in `loaded` or inside the active pending view square). O(1), zero allocations.
+pub fn ChunkStreamer.has_chunk_tracked(
+    st: ChunkStreamer,
+    player_id: u64,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let .Some(state) = st.players.get_view(player_id) else {
+        return false
+    }
+    state.loaded.contains(pos.pack_long())
+        || in_chebyshev_square(state.center, state.view_distance, pos)
+}
+
+/// Returns `true` iff `pos` is inside `player_id`'s view square and not yet sent.
+/// O(1), zero allocations.
+pub fn ChunkStreamer.has_chunk_pending(
+    st: ChunkStreamer,
+    player_id: u64,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let .Some(state) = st.players.get_view(player_id) else {
+        return false
+    }
+    in_chebyshev_square(state.center, state.view_distance, pos)
+        && !state.loaded.contains(pos.pack_long())
+}
+
+/// Appends every player who currently tracks `pos` (either `loaded` or `pending_send`).
+pub fn ChunkStreamer.collect_trackers_of_chunk(
+    st: ChunkStreamer,
+    pos: xb_math.ChunkPos,
+    mut out_players: Vec<u64>,
+) {
+    let ckey = pos.pack_long()
+    let keys = st.players.keys_view()
+    for i in 0..keys.len() {
+        let pid = keys[i]
+        if st.players.get_view(pid) is .Some(state) {
+            if state.loaded.contains(ckey)
+                || in_chebyshev_square(state.center, state.view_distance, pos)
+            {
+                out_players.push(pid)
+            }
+        }
+    }
+}
+
+priv fn in_radius_square(center: xb_math.ChunkPos, radius: i32, pos: xb_math.ChunkPos) -> bool {
+    if radius < 0i32 {
+        return false
+    }
+    let r = radius.to_i64()
+    let dx = abs_i64(pos.x.to_i64() - center.x.to_i64())
+    let dz = abs_i64(pos.z.to_i64() - center.z.to_i64())
+    dx <= r && dz <= r
+}
+
+priv fn chunk_is_ready(
+    pos: xb_math.ChunkPos,
+    world: xb_world_core.WorldMap,
+    use_radius: bool,
+    center: xb_math.ChunkPos,
+    radius: i32,
+) -> bool {
+    if use_radius && !in_radius_square(center, radius, pos) {
+        return false
+    }
+    world.contains_chunk(pos)
+}
+
+priv fn ChunkStreamer.pop_ready_filtered(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    world: xb_world_core.WorldMap,
+    use_radius: bool,
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_to_send: Vec<xb_math.ChunkPos>,
+) {
+    let limit = std.num.min(max_chunks, 64u64)
+    if limit == 0u64 || max_scan == 0u64 {
+        return
+    }
+    if use_radius && radius < 0i32 {
+        return
+    }
+    let prefix_ready: u64 = 0u64
+    let extra_found = false
+    let last_taken_off: u64 = 0u64
+    {
+        let .Some(p_view) = st.players.get_view(player_id) else {
+            return
+        }
+        let plen = p_view.pending_send.len()
+        if plen == 0u64 {
+            return
+        }
+        let scan_len = std.num.min(max_scan, plen)
+        let prefix_limit = std.num.min(limit, scan_len)
+        while prefix_ready < prefix_limit {
+            let pos = p_view.pending_send[plen - 1u64 - prefix_ready]
+            if !chunk_is_ready(pos, world, use_radius, center, radius) {
+                break
+            }
+            prefix_ready += 1u64
+        }
+        if prefix_ready > 0u64 {
+            last_taken_off = prefix_ready - 1u64
+        }
+        if prefix_ready < limit && prefix_ready + 1u64 < scan_len {
+            let selected = prefix_ready
+            let off = prefix_ready + 1u64
+            while off < scan_len && selected < limit {
+                let pos = p_view.pending_send[plen - 1u64 - off]
+                if chunk_is_ready(pos, world, use_radius, center, radius) {
+                    extra_found = true
+                    last_taken_off = off
+                    selected += 1u64
+                }
+                off += 1u64
+            }
+        }
+        if prefix_ready == 0u64 && !extra_found {
+            return
+        }
+    }
+
+    let .Some(state) = st.players.remove(player_id) else {
+        return
+    }
+    if !extra_found {
+        // Fast path: contiguous closest-first prefix is ready.
+        for _ in 0..prefix_ready {
+            let pos = state.pending_send.pop() catch { NotFound => break }
+            let _ = state.loaded.insert(pos.pack_long())
+            out_to_send.push(pos)
+        }
+        st.players.insert(player_id, move state)
+        return
+    }
+
+    // Non-contiguous path: emit ready chunks closest-first, then compact only
+    // the scanned suffix `[base .. plen)` in-place preserving reversed order.
+    let plen = state.pending_send.len()
+    let suffix_len = last_taken_off + 1u64
+    let base = plen - suffix_len
+    let taken: u64 = 0u64
+    for off in 0u64..suffix_len {
+        if taken >= limit {
+            break
+        }
+        let pos = state.pending_send[plen - 1u64 - off]
+        if chunk_is_ready(pos, world, use_radius, center, radius) {
+            if state.loaded.insert(pos.pack_long()) {
+                out_to_send.push(pos)
+                taken += 1u64
+            }
+        }
+    }
+    let write = base
+    for read in base..plen {
+        let pos = state.pending_send[read]
+        if !state.loaded.contains(pos.pack_long()) {
+            if write != read {
+                state.pending_send[write] = pos
+            }
+            write += 1u64
+        }
+    }
+    state.pending_send.truncate(write)
+    st.players.insert(player_id, move state)
+}
+
+/// Pops up to `min(max_chunks, 64)` closest-first resident chunks from `pending_send`,
+/// scanning at most `min(max_scan, plen)` closest entries from the end.
+/// Contiguous ready prefixes pop in O(1) per chunk with zero extra allocations;
+/// missing head chunks never block later resident chunks in the scan window.
+pub fn ChunkStreamer.pop_ready_send_batch(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    world: xb_world_core.WorldMap,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_to_send: Vec<xb_math.ChunkPos>,
+) {
+    st.pop_ready_filtered(
+        player_id,
+        world,
+        false,
+        xb_math.ChunkPos.new(0, 0),
+        0i32,
+        max_chunks,
+        max_scan,
+        mut out_to_send,
+    )
+}
+
+/// Same non-blocking closest-first pop as `pop_ready_send_batch`, restricted to
+/// resident chunks within Chebyshev `radius` of `center`.
+pub fn ChunkStreamer.pop_ready_in_radius(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    world: xb_world_core.WorldMap,
+    center: xb_math.ChunkPos,
+    radius: i32,
+    max_chunks: u64,
+    max_scan: u64,
+    mut out_to_send: Vec<xb_math.ChunkPos>,
+) {
+    st.pop_ready_filtered(
+        player_id,
+        world,
+        true,
+        center,
+        radius,
+        max_chunks,
+        max_scan,
+        mut out_to_send,
+    )
+}
+
 /// Appends every player who currently has `pos` loaded (for diff-before-send
 /// `SectionBlocksUpdate` and `LightUpdate` routing).
 pub fn ChunkStreamer.collect_viewers_of_chunk(
