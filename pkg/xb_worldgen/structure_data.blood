@@ -1787,7 +1787,7 @@ priv fn split_orientation(orient: str) -> (str, str) {
     ("north", "up")
 }
 
-priv fn nbt_tag_to_prop_str(tag: xb_nbt.NbtTag) -> str {
+priv fn nbt_tag_view_to_prop_str(tag: view xb_nbt.NbtTag) -> str {
     match tag {
         .String(s) => s.clone(),
         .Byte(b) => if b != 0i8 { "true" } else { "false" },
@@ -1798,10 +1798,10 @@ priv fn nbt_tag_to_prop_str(tag: xb_nbt.NbtTag) -> str {
     }
 }
 
-priv fn parse_nbt_palette(list: xb_nbt.NbtList, resolver: BlockStateResolver) -> Vec<TemplatePaletteEntry> {
+priv fn parse_nbt_palette(list: view xb_nbt.NbtList, resolver: BlockStateResolver) -> Vec<TemplatePaletteEntry> {
     let out = Vec.with_capacity<TemplatePaletteEntry>(list.len())
     for i in 0..list.len() {
-        if list.get_compound(i) is .Some(comp) {
+        if list.get_view(i) is .Some(.Compound(comp)) {
             // MC 26.3/26.4.1 uses lowercase `id` / `properties`; legacy templates used `Name` / `Properties`.
             let name = match comp.get_str("id") {
                 .Some(s) => normalize_mc_id(s),
@@ -1811,16 +1811,19 @@ priv fn parse_nbt_palette(list: xb_nbt.NbtList, resolver: BlockStateResolver) ->
                 },
             }
             let props: Map<str, str> = Map.new()
-            let pcomp_opt: Option<xb_nbt.NbtCompound> = match comp.get_compound("properties") {
-                .Some(pc) => .Some(pc),
-                .None => comp.get_compound("Properties"),
+            let pcomp_opt: Option<view xb_nbt.NbtCompound> = match comp.get_view("properties") {
+                .Some(.Compound(pc)) => .Some(pc),
+                _ => match comp.get_view("Properties") {
+                    .Some(.Compound(pc)) => .Some(pc),
+                    _ => .None,
+                },
             }
             if pcomp_opt is .Some(pcomp) {
                 let keys = pcomp.keys_view()
                 for ki in 0..keys.len() {
                     let k = keys[ki]
-                    if pcomp.get_cloned(k) is .Some(val_tag) {
-                        let vs = nbt_tag_to_prop_str(val_tag)
+                    if pcomp.get_view(k) is .Some(val_tag) {
+                        let vs = nbt_tag_view_to_prop_str(val_tag)
                         if vs.len() > 0 {
                             props.insert(k.clone(), vs)
                         }
@@ -1838,7 +1841,7 @@ priv fn parse_nbt_palette(list: xb_nbt.NbtList, resolver: BlockStateResolver) ->
     out
 }
 
-priv fn nbt_tag_as_i32(tag_opt: Option<xb_nbt.NbtTag>) -> i32 {
+priv fn nbt_tag_view_as_i32(tag_opt: Option<view xb_nbt.NbtTag>) -> i32 {
     match tag_opt {
         .Some(.Int(v)) => v,
         .Some(.Short(v)) => v.to_i32(),
@@ -1850,24 +1853,24 @@ priv fn nbt_tag_as_i32(tag_opt: Option<xb_nbt.NbtTag>) -> i32 {
     }
 }
 
-priv fn read_nbt_int3(comp: xb_nbt.NbtCompound, key: str) -> (i32, i32, i32) {
-    if comp.get_list(key) is .Some(l) {
+priv fn read_nbt_int3_view(comp: view xb_nbt.NbtCompound, key: str) -> (i32, i32, i32) {
+    if comp.get_view(key) is .Some(.List(l)) {
         if l.len() >= 3 {
-            let x = nbt_tag_as_i32(l.get_cloned(0))
-            let y = nbt_tag_as_i32(l.get_cloned(1))
-            let z = nbt_tag_as_i32(l.get_cloned(2))
+            let x = nbt_tag_view_as_i32(l.get_view(0))
+            let y = nbt_tag_view_as_i32(l.get_view(1))
+            let z = nbt_tag_view_as_i32(l.get_view(2))
             return (x, y, z)
         }
     }
     (0, 0, 0)
 }
 
-priv fn read_nbt_double3(comp: xb_nbt.NbtCompound, key: str) -> (f64, f64, f64) {
-    if comp.get_list(key) is .Some(l) {
+priv fn read_nbt_double3_view(comp: view xb_nbt.NbtCompound, key: str) -> (f64, f64, f64) {
+    if comp.get_view(key) is .Some(.List(l)) {
         if l.len() >= 3 {
-            let x = match l.get_cloned(0) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
-            let y = match l.get_cloned(1) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
-            let z = match l.get_cloned(2) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
+            let x = match l.get_view(0) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
+            let y = match l.get_view(1) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
+            let z = match l.get_view(2) { .Some(.Double(v)) => v, .Some(.Float(v)) => v.to_f64(), _ => 0.0 }
             return (x, y, z)
         }
     }
@@ -1890,14 +1893,24 @@ priv fn st_is_full_collision_block(resolver: BlockStateResolver, state_id: u32) 
     false
 }
 
-priv fn st_block_pos_lt(a: TemplateBlockInfo, b: TemplateBlockInfo) -> bool {
+/// Lightweight staging record during `decode_template_nbt` sort so `name`/`props`
+/// are never duplicated per block and `nbt` is moved once instead of cloned twice.
+priv struct RawTemplateBlock {
+    x: i32,
+    y: i32,
+    z: i32,
+    pal_idx: u32,
+    nbt: Option<xb_nbt.NbtCompound>,
+}
+
+priv fn st_block_pos_lt(a: RawTemplateBlock, b: RawTemplateBlock) -> bool {
     if a.y != b.y { return a.y < b.y }
     if a.x != b.x { return a.x < b.x }
     a.z < b.z
 }
 
 priv fn st_sort_indices_yxz(
-    blocks: [TemplateBlockInfo],
+    blocks: [RawTemplateBlock],
     mut idxs: Vec<u64>,
     mut scratch: Vec<u64>,
     lo: u64,
@@ -1939,7 +1952,9 @@ priv fn st_sort_indices_yxz(
 
 priv fn st_push_sorted_blocks(
     mut out: Vec<TemplateBlockInfo>,
-    mut src: Vec<TemplateBlockInfo>,
+    mut src: Vec<RawTemplateBlock>,
+    palette: [TemplatePaletteEntry],
+    air_state: u32,
     move group_idxs: Vec<u64>,
 ) {
     let n = group_idxs.len()
@@ -1954,24 +1969,36 @@ priv fn st_push_sorted_blocks(
         }
         st_sort_indices_yxz(src.view_of(), mut sorted, mut scratch, 0u64, n)
     }
+    let pal_len = palette.len()
     for i in 0u64..n {
         let si = sorted[i]
+        let pal_idx = src[si].pal_idx
+        let pidx_u = pal_idx.to_u64()
+        let bname: str = "minecraft:air"
+        let bprops: Map<str, str> = Map.new()
+        let state_id = air_state
+        if pidx_u < pal_len {
+            let pe = palette[pidx_u]
+            bname = pe.name.clone()
+            if pe.props.len() > 0u64 {
+                bprops = pe.props.clone()
+            }
+            state_id = pe.state_id
+        }
         let sl = src.items.slice_mut(si, si + 1u64)
-        let b = std.mem.replace(
-            mut sl[0],
-            TemplateBlockInfo {
-                x: 0,
-                y: 0,
-                z: 0,
-                palette_index: 0u32,
-                name: "",
-                props: Map.new(),
-                state_id: 0u32,
-                has_nbt: false,
-                nbt: .None,
-            },
-        )
-        out.push(move b)
+        let nbt = std.mem.replace(mut sl[0].nbt, .None)
+        let has_nbt = nbt.is_some()
+        out.push(TemplateBlockInfo {
+            x: sl[0].x,
+            y: sl[0].y,
+            z: sl[0].z,
+            palette_index: pal_idx,
+            name: bname,
+            props: bprops,
+            state_id,
+            has_nbt,
+            nbt: move nbt,
+        })
     }
 }
 
@@ -1986,15 +2013,15 @@ pub fn decode_template_nbt(
         e => { fail xb_worldgen_noise.WorldgenDataError.Parse("failed to decode template NBT $id") },
     }
     let root = named.root
-    let (sx, sy, sz) = read_nbt_int3(root, "size")
+    let (sx, sy, sz) = read_nbt_int3_view(root, "size")
 
     let primary_palette: Vec<TemplatePaletteEntry> = []
     let extra_palettes: Vec<Vec<TemplatePaletteEntry>> = []
-    if root.get_list("palette") is .Some(pl) {
+    if root.get_view("palette") is .Some(.List(pl)) {
         primary_palette = parse_nbt_palette(pl, resolver)
-    } else if root.get_list("palettes") is .Some(pls) {
+    } else if root.get_view("palettes") is .Some(.List(pls)) {
         for pi in 0u64..pls.len() {
-            if pls.get_cloned(pi) is .Some(.List(sub_l)) {
+            if pls.get_view(pi) is .Some(.List(sub_l)) {
                 let decoded = parse_nbt_palette(sub_l, resolver)
                 if pi == 0u64 {
                     primary_palette = decoded
@@ -2005,47 +2032,42 @@ pub fn decode_template_nbt(
         }
     }
 
-    let raw_blocks: Vec<TemplateBlockInfo> = []
+    let raw_blocks: Vec<RawTemplateBlock> = []
     let full_idxs: Vec<u64> = []
     let other_idxs: Vec<u64> = []
     let be_idxs: Vec<u64> = []
-    if root.get_list("blocks") is .Some(bl) {
-        raw_blocks = Vec.with_capacity<TemplateBlockInfo>(bl.len())
-        for bi in 0..bl.len() {
-            if bl.get_compound(bi) is .Some(bc) {
-                let (bx, by, bz) = read_nbt_int3(bc, "pos")
+    let pal_len = primary_palette.len()
+    let air_state = resolver.blocks.air
+    if root.get_view("blocks") is .Some(.List(bl)) {
+        let bl_len = bl.len()
+        raw_blocks = Vec.with_capacity<RawTemplateBlock>(bl_len)
+        for bi in 0..bl_len {
+            if bl.get_view(bi) is .Some(.Compound(bc)) {
+                let (bx, by, bz) = read_nbt_int3_view(bc, "pos")
                 let pal_idx = match bc.get_int("state") {
                     .Some(v) if v >= 0 => v.to_u32(),
                     _ => 0u32,
                 }
-                let bname: str = "minecraft:air"
-                let bprops: Map<str, str> = Map.new()
-                let bstate: u32 = resolver.blocks.air
                 let pidx_u = pal_idx.to_u64()
-                if pidx_u < primary_palette.len() {
-                    let pe = primary_palette[pidx_u]
-                    bname = pe.name.clone()
-                    if pe.props.len() > 0u64 {
-                        bprops = pe.props.clone()
-                    }
-                    bstate = pe.state_id
+                let bstate: u32 = if pidx_u < pal_len {
+                    primary_palette[pidx_u].state_id
+                } else {
+                    air_state
                 }
-                let nbt_opt = bc.get_compound("nbt")
+                let nbt_opt: Option<xb_nbt.NbtCompound> = match bc.get_view("nbt") {
+                    .Some(.Compound(nc)) => .Some(xb_nbt.clone_compound(nc)),
+                    _ => .None,
+                }
                 let has_nbt = nbt_opt is .Some(_)
                 let idx = raw_blocks.len()
-                raw_blocks.push(TemplateBlockInfo {
+                raw_blocks.push(RawTemplateBlock {
                     x: bx,
                     y: by,
                     z: bz,
-                    palette_index: pal_idx,
-                    name: bname,
-                    props: bprops,
-                    state_id: bstate,
-                    has_nbt,
+                    pal_idx,
                     nbt: nbt_opt,
                 })
-                // Match Vanilla `StructureTemplate.loadPalette`: block entities,
-                // full-collision-shape blocks, then other blocks.
+                // Classify once; append full blocks, other blocks, then block entities.
                 if has_nbt {
                     be_idxs.push(idx)
                 } else if st_is_full_collision_block(resolver, bstate) {
@@ -2058,9 +2080,9 @@ pub fn decode_template_nbt(
     }
 
     let blocks = Vec.with_capacity<TemplateBlockInfo>(raw_blocks.len())
-    st_push_sorted_blocks(mut blocks, mut raw_blocks, move full_idxs)
-    st_push_sorted_blocks(mut blocks, mut raw_blocks, move other_idxs)
-    st_push_sorted_blocks(mut blocks, mut raw_blocks, move be_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, primary_palette.view_of(), air_state, move full_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, primary_palette.view_of(), air_state, move other_idxs)
+    st_push_sorted_blocks(mut blocks, mut raw_blocks, primary_palette.view_of(), air_state, move be_idxs)
 
     let jigsaws: Vec<JigsawBlockInfo> = []
     for bi in 0u64..blocks.len() {
@@ -2112,12 +2134,15 @@ pub fn decode_template_nbt(
     }
 
     let entities: Vec<TemplateEntityInfo> = []
-    if root.get_list("entities") is .Some(el) {
+    if root.get_view("entities") is .Some(.List(el)) {
         for ei in 0..el.len() {
-            if el.get_compound(ei) is .Some(ec) {
-                let (ex, ey, ez) = read_nbt_double3(ec, "pos")
-                let (ebx, eby, ebz) = read_nbt_int3(ec, "blockPos")
-                let ent_nbt = ec.get_compound("nbt")
+            if el.get_view(ei) is .Some(.Compound(ec)) {
+                let (ex, ey, ez) = read_nbt_double3_view(ec, "pos")
+                let (ebx, eby, ebz) = read_nbt_int3_view(ec, "blockPos")
+                let ent_nbt: Option<xb_nbt.NbtCompound> = match ec.get_view("nbt") {
+                    .Some(.Compound(nc)) => .Some(xb_nbt.clone_compound(nc)),
+                    _ => .None,
+                }
                 let eid = match ent_nbt {
                     .Some(nc) => match nc.get_str("id") { .Some(s) => s, .None => "" },
                     .None => "",
