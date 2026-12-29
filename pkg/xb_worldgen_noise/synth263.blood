@@ -26,6 +26,7 @@ const GRADIENT_263_Z: [f32; 16] = [
 ]
 
 const WRAP_263_PERIOD: f64 = 3.3554432e7
+const WRAP_263_INV_PERIOD: f64 = 2.98023223876953125e-8
 const WRAP_263_HALF_ROUND_OFF: f64 = 16777215.999999998
 const NORMAL_263_INPUT_FACTOR: f64 = 1.0181268882175227
 const PERLIN_263_STD_DEV: f64 = 0.2702247831245211
@@ -81,7 +82,7 @@ pub fn wrap_263(x: f64) -> f64 {
     if x >= -WRAP_263_HALF_ROUND_OFF && x < WRAP_263_HALF_ROUND_OFF {
         x
     } else {
-        x - std.f64.floor(x / WRAP_263_PERIOD + 0.5) * WRAP_263_PERIOD
+        x - std.f64.floor(x * WRAP_263_INV_PERIOD + 0.5) * WRAP_263_PERIOD
     }
 }
 
@@ -190,7 +191,6 @@ pub fn grad_dot_f64_263(idx: u64, x: f64, y: f64, z: f64) -> f64 {
 
 /// Shared 256-entry permutation table and coordinate offsets for MC 26.4.1 gradient noises.
 pub struct GradientNoise263 {
-    pub perms: [u8; 256],
     pub perms2: [u8; 512],
     pub offset_x: f64,
     pub offset_y: f64,
@@ -198,12 +198,9 @@ pub struct GradientNoise263 {
 }
 
 pub fn GradientNoise263.clone_noise(g: GradientNoise263) -> GradientNoise263 {
-    let perms: [u8; 256] = [0u8; 256]
-    for i in 0u64..256u64 { perms[i] = g.perms[i] }
     let perms2: [u8; 512] = [0u8; 512]
     for i in 0u64..512u64 { perms2[i] = g.perms2[i] }
     GradientNoise263 {
-        perms,
         perms2,
         offset_x: g.offset_x,
         offset_y: g.offset_y,
@@ -215,29 +212,26 @@ pub fn GradientNoise263.new(mut random: xb_rng.RandomSource, noise_offset_scale:
     let offset_x = random.next_double() * noise_offset_scale
     let offset_y = random.next_double() * noise_offset_scale
     let offset_z = random.next_double() * noise_offset_scale
-    let perms: [u8; 256] = [0u8; 256]
+    let perms2: [u8; 512] = [0u8; 512]
     for i in 0u64..256u64 {
-        perms[i] = i.to_u8()
+        perms2[i] = i.to_u8()
     }
     for i in 0u64..256u64 {
         let offset = random.next_int_bounded((256u64 - i).to_i32()).to_u64()
         let j = offset + i
-        let tmp = perms[i]
-        perms[i] = perms[j]
-        perms[j] = tmp
+        let tmp = perms2[i]
+        perms2[i] = perms2[j]
+        perms2[j] = tmp
     }
-    let perms2: [u8; 512] = [0u8; 512]
     for i in 0u64..256u64 {
-        let v = perms[i]
-        perms2[i] = v
-        perms2[i + 256] = v
+        perms2[i + 256] = perms2[i]
     }
-    GradientNoise263 { perms, perms2, offset_x, offset_y, offset_z }
+    GradientNoise263 { perms2, offset_x, offset_y, offset_z }
 }
 
 @inline(always)
 pub fn GradientNoise263.permute(g: GradientNoise263, x: i32) -> i32 {
-    g.perms[(x.cast_unsigned() & 0xFFu32).to_u64()].to_i32()
+    g.perms2[(x.cast_unsigned() & 0xFFu32).to_u64()].to_i32()
 }
 
 @inline(always)
@@ -247,11 +241,16 @@ pub fn GradientNoise263.permute_to_grad_idx(g: GradientNoise263, x: i32) -> u64 
 
 @inline(always)
 priv fn grad_dot_263_f32(h: u64, x: f32, y: f32, z: f32) -> f32 {
-    let u = if h < 8u64 { x } else { y }
-    let v = if h < 4u64 { y } else if h == 12u64 || h == 14u64 { x } else { z }
-    let su = if (h & 1u64) == 0u64 { u } else { -u }
-    let sv = if (h & 2u64) == 0u64 { v } else { -v }
-    su + sv
+    let hi = (h & 15u64).to_i32()
+    let first_y = ((GRAD_FIRST_Y_MASK >> hi) & 1) != 0
+    let second_y = ((GRAD_SECOND_Y_MASK >> hi) & 1) != 0
+    let first_neg = ((GRAD_FIRST_NEG_MASK >> hi) & 1) != 0
+    let second_neg = ((GRAD_SECOND_NEG_MASK >> hi) & 1) != 0
+    let a = if first_y { y } else { x }
+    let b = if second_y { y } else { z }
+    let sa = if first_neg { -a } else { a }
+    let sb = if second_neg { -b } else { b }
+    sa + sb
 }
 
 @inline(always)
@@ -292,16 +291,37 @@ pub fn PerlinColumn263.empty() -> PerlinColumn263 {
 }
 
 /// Exact MC 26.4.1 `f32` Perlin gradient noise.
+/// Precomputes the `y == 0.0` terms (`wrap_263(0.0) == 0.0`) so 2D noises skip Y wrap/floor/smoothstep.
 pub struct PerlinNoise263 {
     pub base: GradientNoise263,
+    pub y0_yi: u64,
+    pub y0_ry: f32,
+    pub y0_ry1: f32,
+    pub y0_alpha: f32,
 }
 
 pub fn PerlinNoise263.clone_noise(p: PerlinNoise263) -> PerlinNoise263 {
-    PerlinNoise263 { base: GradientNoise263.clone_noise(p.base) }
+    PerlinNoise263 {
+        base: GradientNoise263.clone_noise(p.base),
+        y0_yi: p.y0_yi,
+        y0_ry: p.y0_ry,
+        y0_ry1: p.y0_ry1,
+        y0_alpha: p.y0_alpha,
+    }
 }
 
 pub fn PerlinNoise263.new(mut random: xb_rng.RandomSource) -> PerlinNoise263 {
-    PerlinNoise263 { base: GradientNoise263.new(mut random, 256.0) }
+    let base = GradientNoise263.new(mut random, 256.0)
+    let wy = base.offset_y
+    let fy = floor_263_i32(wy)
+    let ry = (wy - fy.to_f64()).to_f32()
+    PerlinNoise263 {
+        base,
+        y0_yi: (fy.cast_unsigned() & 0xFFu32).to_u64(),
+        y0_ry: ry,
+        y0_ry1: ry - 1.0f32,
+        y0_alpha: smoothstep_f32(ry),
+    }
 }
 
 @inline(always)
@@ -368,6 +388,47 @@ pub fn PerlinNoise263.sample_and_lerp(
     sample_corners_263(p.base, x0, x1, y, z, relative_x, relative_y, relative_z, x_alpha, y_alpha, z_alpha)
 }
 
+/// Exact `y == 0.0` fast path reusing precomputed `y0_*` terms (bit-identical to `p.get(x, 0.0, z)`).
+@inline(always)
+@overflow(wrap)
+pub fn PerlinNoise263.get_y0(p: PerlinNoise263, x: f64, z: f64) -> f32 {
+    let wx = wrap_263(x) + p.base.offset_x
+    let wz = wrap_263(z) + p.base.offset_z
+    let floor_x = floor_263_i32(wx)
+    let floor_z = floor_263_i32(wz)
+    let rx = (wx - floor_x.to_f64()).to_f32()
+    let rz = (wz - floor_z.to_f64()).to_f32()
+    let x0u = p.base.perms2[(floor_x.cast_unsigned() & 0xFFu32).to_u64()].to_u64()
+    let x1u = p.base.perms2[((floor_x + 1).cast_unsigned() & 0xFFu32).to_u64()].to_u64()
+    let yi = p.y0_yi
+    let zi = (floor_z.cast_unsigned() & 0xFFu32).to_u64()
+    let xy00 = p.base.perms2[(x0u + yi) & 511u64].to_u64()
+    let xy01 = p.base.perms2[(x0u + yi + 1u64) & 511u64].to_u64()
+    let xy10 = p.base.perms2[(x1u + yi) & 511u64].to_u64()
+    let xy11 = p.base.perms2[(x1u + yi + 1u64) & 511u64].to_u64()
+    let rx1 = rx - 1.0f32
+    let ry = p.y0_ry
+    let ry1 = p.y0_ry1
+    let rz1 = rz - 1.0f32
+    let g000 = (p.base.perms2[(xy00 + zi) & 511u64] & 15u8).to_u64()
+    let g100 = (p.base.perms2[(xy10 + zi) & 511u64] & 15u8).to_u64()
+    let g010 = (p.base.perms2[(xy01 + zi) & 511u64] & 15u8).to_u64()
+    let g110 = (p.base.perms2[(xy11 + zi) & 511u64] & 15u8).to_u64()
+    let g001 = (p.base.perms2[(xy00 + zi + 1u64) & 511u64] & 15u8).to_u64()
+    let g101 = (p.base.perms2[(xy10 + zi + 1u64) & 511u64] & 15u8).to_u64()
+    let g011 = (p.base.perms2[(xy01 + zi + 1u64) & 511u64] & 15u8).to_u64()
+    let g111 = (p.base.perms2[(xy11 + zi + 1u64) & 511u64] & 15u8).to_u64()
+    let d000 = grad_dot_263_f32(g000, rx, ry, rz)
+    let d100 = grad_dot_263_f32(g100, rx1, ry, rz)
+    let d010 = grad_dot_263_f32(g010, rx, ry1, rz)
+    let d110 = grad_dot_263_f32(g110, rx1, ry1, rz)
+    let d001 = grad_dot_263_f32(g001, rx, ry, rz1)
+    let d101 = grad_dot_263_f32(g101, rx1, ry, rz1)
+    let d011 = grad_dot_263_f32(g011, rx, ry1, rz1)
+    let d111 = grad_dot_263_f32(g111, rx1, ry1, rz1)
+    lerp3_f32_263(smoothstep_f32(rx), p.y0_alpha, smoothstep_f32(rz), d000, d100, d010, d110, d001, d101, d011, d111)
+}
+
 @overflow(wrap)
 pub fn PerlinNoise263.get(p: PerlinNoise263, x: f64, y: f64, z: f64) -> f32 {
     let wx = wrap_263(x) + p.base.offset_x
@@ -384,7 +445,7 @@ pub fn PerlinNoise263.get(p: PerlinNoise263, x: f64, y: f64, z: f64) -> f32 {
 
 @overflow(wrap)
 pub fn PerlinNoise263.get_2d(p: PerlinNoise263, x: f64, y: f64) -> f32 {
-    p.get(wrap_263(x), 0.0, wrap_263(y))
+    p.get_y0(wrap_263(x), wrap_263(y))
 }
 
 /// Exact volume-path Perlin sample (`dotXz + gradY * relativeY` accumulation order).
@@ -868,6 +929,43 @@ pub fn NoiseStack263.get_2d(s: NoiseStack263, x: f64, y: f64) -> f32 {
             s.smeared[idx].get(x * f, 0.0, y * f)
         } else {
             s.simplex[idx].get_2d(x * f, y * f)
+        }
+        value += sl.amplitude * sample
+    }
+    value
+}
+
+/// Exact `y == 0.0` fast path for `NoiseStack263.get(x, 0.0, z)` (used by `y_scale == 0.0` and `ShiftA`).
+@overflow(wrap)
+pub fn NoiseStack263.get_y0(s: NoiseStack263, x: f64, z: f64) -> f32 {
+    let value: f32 = 0.0f32
+    let n = s.slots.len()
+    if s.all_perlin {
+        for i in 0..n {
+            let sl = s.slots[i]
+            let f = sl.frequency
+            value += sl.amplitude * s.perlin[i].get_y0(x * f, z * f)
+        }
+        return value
+    }
+    if s.all_smeared {
+        for i in 0..n {
+            let sl = s.slots[i]
+            let f = sl.frequency
+            value += sl.amplitude * s.smeared[i].get(x * f, 0.0, z * f)
+        }
+        return value
+    }
+    for i in 0..n {
+        let sl = s.slots[i]
+        let f = sl.frequency
+        let idx = sl.idx.to_u64()
+        let sample = if sl.kind == NOISE_KIND_PERLIN {
+            s.perlin[idx].get_y0(x * f, z * f)
+        } else if sl.kind == NOISE_KIND_SMEARED {
+            s.smeared[idx].get(x * f, 0.0, z * f)
+        } else {
+            s.simplex[idx].get_3d(x * f, 0.0, z * f)
         }
         value += sl.amplitude * sample
     }
