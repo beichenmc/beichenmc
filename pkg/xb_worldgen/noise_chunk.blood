@@ -1149,7 +1149,7 @@ priv fn da_ensure_corner(
 
 /// Fast cached `ore_veinifier_block` using pre-resolved `CompiledDensity264` views,
 /// pre-computed `toggle` (when available from the shared 4x8x4 cell grid),
-/// and dedicated `DfEvalCache264` instances (zero `Map<str>` lookups and 64-slot `Interpolated`
+/// and dedicated `DfEvalCache264` instances (zero `Map<str>` lookups and 128-slot `Interpolated`
 /// corner cache across `copper_density`/`mask`, `iron_density`/`mask`, and `richness`).
 priv fn da_ore_veinifier_with_toggle(
     rs: xb_worldgen_noise.RandomState264,
@@ -1377,6 +1377,78 @@ pub fn init_chunk_aquifer_264(
     picker
 }
 
+@inline(always)
+priv fn da_interp_484(dx: u64, dy: u64, dz: u64, c: [f32; 8]) -> f32 {
+    if dx == 0u64 && dy == 0u64 && dz == 0u64 {
+        return c[0]
+    }
+    xb_worldgen_noise.lerp3_f32_263(
+        dx.to_f32() * 0.25f32,
+        dy.to_f32() * 0.125f32,
+        dz.to_f32() * 0.25f32,
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+    )
+}
+
+priv struct NoodleCell {
+    have_toggle: bool,
+    have_body: bool,
+    toggle: [f32; 8],
+    thick: [f32; 8],
+    ridge_a: [f32; 8],
+    ridge_b: [f32; 8],
+}
+
+/// Visit both Y endpoints together to reuse the noise column, but store
+/// them in the X, Y, Z bit order expected by lerp3_f32_263.
+@inline(always)
+priv fn da_noodle_corner(n: u64, base: u64, row: u64, ny: u64) -> (u64, u64, i32, i32, i32) {
+    let x = (n >> 1) & 1u64
+    let y = n & 1u64
+    let z = n >> 2
+    (x + 2u64 * y + 4u64 * z, base + x * row + y + z * ny, x.to_i32() * 4, y.to_i32() * 8, z.to_i32() * 4)
+}
+
+@inline(always)
+priv fn da_noodle_484(
+    df: view xb_worldgen_noise.CompiledDensity264,
+    plan: xb_worldgen_noise.NoodleCellPlan264,
+    x0: i32, y0: i32, z0: i32,
+    base: u64, row: u64, ny: u64,
+    dx: u64, dy: u64, dz: u64,
+    mut cell: NoodleCell,
+    mut sc: NoiseChunkScratch,
+) -> f32 {
+    if !cell.have_toggle {
+        for n in 0u64..8u64 {
+            let (i, k, x, y, z) = da_noodle_corner(n, base, row, ny)
+            cell.toggle[i] = da_ensure_corner(df, plan.toggle_inner, x0 + x, y0 + y, z0 + z, k,
+                mut sc.noodle_corners, mut sc.noodle_valid, mut sc.df_cache)
+        }
+        cell.have_toggle = true
+    }
+    let toggle = da_interp_484(dx, dy, dz, cell.toggle)
+    if toggle >= plan.min_inc && toggle < plan.max_exc {
+        return plan.in_range_const
+    }
+    if !cell.have_body {
+        for n in 0u64..8u64 {
+            let (i, _, x, y, z) = da_noodle_corner(n, base, row, ny)
+            cell.thick[i] = df.eval_at_node_cached(plan.thick_inner, x0 + x, y0 + y, z0 + z, 0.0f32, mut sc.df_cache)
+            cell.ridge_a[i] = df.eval_at_node_cached(plan.ridge_a_inner, x0 + x, y0 + y, z0 + z, 0.0f32, mut sc.df_cache)
+            cell.ridge_b[i] = df.eval_at_node_cached(plan.ridge_b_inner, x0 + x, y0 + y, z0 + z, 0.0f32, mut sc.df_cache)
+        }
+        cell.have_body = true
+    }
+    let thick = da_interp_484(dx, dy, dz, cell.thick)
+    let a = std.f32.abs(da_interp_484(dx, dy, dz, cell.ridge_a))
+    let b = std.f32.abs(da_interp_484(dx, dy, dz, cell.ridge_b))
+    let ridge = xb_worldgen_noise.f32_max_263(a, b)
+    let left = if plan.ridge_mul_left { plan.ridge_mul } else { ridge }
+    let right = if plan.ridge_mul_left { ridge } else { plan.ridge_mul }
+    thick + (if left == 0.0f32 { 0.0f32 } else { left * right })
+}
+
 /// Fills a `ChunkColumn` using Vanilla MC 26.4.1 `NoiseChunk264` + `NoiseAquifer` + `OreVeinifier`.
 /// Uses mathematically bit-exact convex trilinear 4x8x4 cell skipping for:
 /// - dry air cells (`all corners <= 0` above sea level & aquifer skip Y)
@@ -1384,7 +1456,8 @@ pub fn init_chunk_aquifer_264(
 /// - `ore_vein` toggle cells (`all 8 toggle corners in (-0.4, +0.4)` -> guaranteed `.None`)
 /// - uniform solid cells (`all corners > 1e-6`, `noodle` skipped, `ore_vein` skipped -> single `fill_cell_4x8x4`)
 /// plus direct `view CompiledDensity264` handles (zero `Map<str>` lookups in the block loop),
-/// cached `find_top_surface` / `exclusion` aquifer evaluation, and 64-slot `Interpolated` cache.
+/// cached `find_top_surface` / `exclusion` aquifer evaluation, and 128-slot `Interpolated` cache.
+
 @overflow(wrap)
 pub fn fill_chunk_vanilla_264(
     rs: xb_worldgen_noise.RandomState264,
@@ -1420,6 +1493,17 @@ pub fn fill_chunk_vanilla_264(
     let noodle_skip: Option<xb_worldgen_noise.RangeUpscaleSkip264> = if use_split {
         match opt_final_df {
             .Some(fdf) => fdf.match_range_upscale_skip(noodle_node),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let noodle_plan: Option<xb_worldgen_noise.NoodleCellPlan264> = if use_split
+        && nc.cell_width == 4 && nc.cell_height == 8
+        && (nc.min_bx & 3) == 0 && (rs.min_y & 7) == 0 && (nc.min_bz & 3) == 0
+    {
+        match opt_final_df {
+            .Some(fdf) => fdf.match_noodle_cell_plan(noodle_node),
             .None => .None,
         }
     } else {
@@ -1661,6 +1745,11 @@ pub fn fill_chunk_vanilla_264(
                 if has_vein_grid {
                     fill_density_cell(mut sc.vein_cell, cw, ch, v000, v100, v010, v110, v001, v101, v011, v111)
                 }
+                let noodle_cell = NoodleCell {
+                    have_toggle: false, have_body: false,
+                    toggle: [0.0f32; 8], thick: [0.0f32; 8],
+                    ridge_a: [0.0f32; 8], ridge_b: [0.0f32; 8],
+                }
                 // Match Rust `noise_chunk.rs` inner iteration order: Y descending, X ascending, Z ascending.
                 loop (dy_i: u64 = ch) {
                     if dy_i == 0u64 { break }
@@ -1695,7 +1784,11 @@ pub fn fill_chunk_vanilla_264(
                                     if cell_has_beard { sq + beard_v } else { sq }
                                 } else if !(sq + beard_v <= 0.0f32) || need_aq_pressure {
                                     let noodle = match opt_final_df {
-                                        .Some(fdf) => fdf.eval_at_node_cached(noodle_node, wx, wy, wz, 0.0f32, mut sc.df_cache),
+                                        .Some(fdf) => match noodle_plan {
+                                            .Some(plan) => da_noodle_484(fdf, plan, wx0, base_wy, wz0, base, row, ny,
+                                                dx, dy, dz, mut noodle_cell, mut sc),
+                                            .None => fdf.eval_at_node_cached(noodle_node, wx, wy, wz, 0.0f32, mut sc.df_cache),
+                                        },
                                         .None => 64.0f32,
                                     }
                                     xb_worldgen_noise.f32_min_263(sq, noodle) + beard_v
