@@ -185,9 +185,11 @@ Source checkouts include all **27** built-in MIT plugins below. Linux `tools/sta
 - **Priority release shipped (`14`, `--plugin-set priority`):** `xb_perms`, `xb_cmdhide`, `xb_vanish`, `xb_invwatch`, `xb_invrollback`, `xb_blocklog`, `xb_builder`, `xb_voice`, `xb_chat`, `xb_chatcolor`, `xb_anvilcolors`, `xb_startcommands`, `xb_feather`, `xb_sit`.
 - **Deferred in priority release (`13`, not shipped with `--plugin-set priority`):** `xb_basics`, `xb_teams`, `xb_tab`, `xb_worlds`, `xb_npcs`, `xb_menus`, `xb_customcmd`, `xb_combattag`, `xb_regions`, `xb_claims`, `xb_holograms`, `xb_graves`, `xb_discordbridge`.
 
-The server bundles each plugin from its own repository. For a single plugin, use the links below to download a matching native release or report a problem. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
+The links below point to the standalone projects. The server may include newer changes, so use the plugin binaries built for your server release. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
 
-The SDK is `pkg/xb_api` and `pkg/xb_math` at the matching server tag. Source checkouts include pinned plugin snapshots so building a bundle needs no extra GitHub downloads. To refresh one after an upstream change, run `python3 tools/plugin_sources.py update xb_sit <full-commit-sha>`, review the package and `tools/plugin-sources.json` together, and run the plugin tests. CI runs `python3 tools/plugin_sources.py verify` offline.
+The SDK is `pkg/xb_api` and `pkg/xb_math` at the matching server tag. `tools/plugin-sources.json` records each standalone repository, commit and tree. For a plugin updated in the server, `bundled_from` identifies the server commit containing the reviewed package. `python3 tools/plugin_sources.py verify` checks the package and its standalone origin offline using a full Git checkout.
+
+To import an upstream change, run `python3 tools/plugin_sources.py update xb_sit <full-commit-sha>`. If the package has server-side changes, review the differences first and use `--replace-integrated` only if the upstream version should replace them. Review the package and lock together and run the plugin tests.
 
 | Plugin | Description |
 |---|---|
