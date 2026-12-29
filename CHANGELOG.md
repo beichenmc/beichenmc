@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.0.0-alpha.6] — Linux Java playtest
+
+- Faster chunk generation and structure template loading. Seeded terrain stays byte-identical in the three-seed comparison.
+- Biome searches now return matching block positions in the Nether.
+- Move world persistence work off the tick loop and use keyed maps for network input.
+- Linux x86_64 playtest with 14 bundled native plugins. Use a disposable world and back up existing saves.
+
 ## [v1.0.0-alpha.5] — Linux Java playtest
 
 - Creative flight no longer crouches when you press sneak to descend. The server checks newly intersected block shapes, including fences under low ceilings, and sends a correction for invalid movement.
