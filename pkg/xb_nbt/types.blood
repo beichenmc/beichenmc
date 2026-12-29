@@ -103,12 +103,30 @@ pub struct NbtList {
     pub items: Vec<NbtTag>,
 }
 
-/// A `TAG_Compound` payload preserving insertion order via `std.Map`.
+/// Flat insertion-ordered compound entries used when cloning a `Secure` compound
+/// or performing a non-last order-preserving `remove` on one, preserving exact
+/// entry order without ever falling back to unseeded `std.Map`.
+pub struct NbtOrderedEntries {
+    pub keys: Vec<str>,
+    pub values: Vec<NbtTag>,
+}
+
+/// Single-owner storage for `NbtCompound` entries.
 ///
-/// Uses `std.Map` (unseeded deterministic hash) because `xb_nbt` is a pure
-/// `caps: []` codec; untrusted network inputs are bounded by `Accounter`.
+/// Ordinary internal, disk, and SNBT compounds use deterministic `Plain(Map)`.
+/// Keyed network decodes use `Secure(std.SecureMap)` initialized via a
+/// caller-supplied `SipKey`. `Ordered` preserves order when a `Secure` compound
+/// is cloned or has a non-last entry removed via order-preserving `remove`.
+pub enum NbtEntries {
+    Plain(Map<str, NbtTag>),
+    Secure(std.SecureMap<str, NbtTag>),
+    Ordered(NbtOrderedEntries),
+}
+
+/// A `TAG_Compound` payload preserving insertion order across plain, keyed
+/// (`std.SecureMap`), and flat ordered storage.
 pub struct NbtCompound {
-    pub entries: Map<str, NbtTag>,
+    pub entries: NbtEntries,
 }
 
 /// A named root compound (Anvil / disk format).
@@ -183,12 +201,91 @@ pub fn NbtList.get_str(l: NbtList, index: u64) -> Option<str> {
     }
 }
 
+priv fn empty_ordered_entries() -> NbtOrderedEntries {
+    NbtOrderedEntries { keys: Vec.new<str>(), values: Vec.new<NbtTag>() }
+}
+
+priv fn find_key_index(keys: [str], key: str) -> Option<u64> {
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn new_keyed_compound(key: std.crypto.SipKey) -> NbtCompound {
+    NbtCompound { entries: .Secure(std.SecureMap.with_key<str, NbtTag>(key)) }
+}
+
+pub fn NbtEntries.len(e: NbtEntries) -> u64 {
+    match e {
+        .Plain(m) => m.len(),
+        .Secure(m) => m.len(),
+        .Ordered(o) => o.keys.len(),
+    }
+}
+
+pub fn NbtEntries.is_empty(e: NbtEntries) -> bool {
+    match e {
+        .Plain(m) => m.is_empty(),
+        .Secure(m) => m.is_empty(),
+        .Ordered(o) => o.keys.is_empty(),
+    }
+}
+
+pub fn NbtEntries.contains_str(e: NbtEntries, key: str) -> bool {
+    match e {
+        .Plain(m) => m.contains_str(key),
+        .Secure(m) => m.contains_str(key),
+        .Ordered(o) => find_key_index(o.keys.view_of(), key) is .Some(_),
+    }
+}
+
+pub fn NbtEntries.get_view_str(e: NbtEntries, key: str) -> Option<view NbtTag> {
+    match e {
+        .Plain(m) => m.get_view_str(key),
+        .Secure(m) => m.get_view_str(key),
+        .Ordered(o) => {
+            match find_key_index(o.keys.view_of(), key) {
+                .Some(idx) => o.values.get_view(idx),
+                .None => .None,
+            }
+        },
+    }
+}
+
+pub fn NbtEntries.get_view(e: NbtEntries, key: str) -> Option<view NbtTag> {
+    e.get_view_str(key)
+}
+
+pub fn NbtEntries.keys_view(e: NbtEntries) -> [str] {
+    match e {
+        .Plain(m) => m.keys_view(),
+        .Secure(m) => m.keys_view(),
+        .Ordered(o) => o.keys.view_of(),
+    }
+}
+
+pub fn NbtEntries.values_view(e: NbtEntries) -> [NbtTag] {
+    match e {
+        .Plain(m) => m.values_view(),
+        .Secure(m) => m.values_view(),
+        .Ordered(o) => o.values.view_of(),
+    }
+}
+
 pub fn NbtCompound.new() -> NbtCompound {
-    NbtCompound { entries: Map.new<str, NbtTag>() }
+    NbtCompound { entries: .Plain(Map.new<str, NbtTag>()) }
 }
 
 pub fn NbtCompound.with_capacity(cap: u64) -> NbtCompound {
-    NbtCompound { entries: Map.with_capacity<str, NbtTag>(cap) }
+    NbtCompound { entries: .Plain(Map.with_capacity<str, NbtTag>(cap)) }
+}
+
+/// Returns `true` iff this compound is backed by `std.SecureMap`.
+pub fn NbtCompound.is_keyed(c: NbtCompound) -> bool {
+    c.entries is .Secure(_)
 }
 
 pub fn NbtCompound.len(c: NbtCompound) -> u64 {
@@ -204,21 +301,197 @@ pub fn NbtCompound.contains(c: NbtCompound, key: str) -> bool {
 }
 
 pub fn NbtCompound.insert(mut c: NbtCompound, move key: str, move value: NbtTag) {
-    c.entries.insert(move key, move value)
+    let holder = std.mem.replace(mut c.entries, .Ordered(empty_ordered_entries()))
+    match move holder {
+        .Plain(m) => {
+            m.insert(move key, move value)
+            c.entries = .Plain(move m)
+        },
+        .Secure(m) => {
+            m.insert(move key, move value)
+            c.entries = .Secure(move m)
+        },
+        .Ordered(o) => {
+            let found = find_key_index(o.keys.view_of(), key)
+            match found {
+                .Some(idx) => {
+                    let _ = std.mem.replace(mut o.values[idx], move value)
+                },
+                .None => {
+                    o.keys.push(move key)
+                    o.values.push(move value)
+                },
+            }
+            c.entries = .Ordered(move o)
+        },
+    }
 }
 
 pub fn NbtCompound.replace(mut c: NbtCompound, move key: str, move value: NbtTag) -> Option<NbtTag> {
-    c.entries.replace(move key, move value)
+    let holder = std.mem.replace(mut c.entries, .Ordered(empty_ordered_entries()))
+    match move holder {
+        .Plain(m) => {
+            let out = m.replace(move key, move value)
+            c.entries = .Plain(move m)
+            move out
+        },
+        .Secure(m) => {
+            let found = m.index_of_str_opt(key)
+            let out: Option<NbtTag> = match found {
+                .Some(idx) => {
+                    let prev = {
+                        let vals = m.values_view_mut()
+                        std.mem.replace(mut vals[idx], move value)
+                    }
+                    .Some(move prev)
+                },
+                .None => {
+                    m.insert(move key, move value)
+                    .None
+                },
+            }
+            c.entries = .Secure(move m)
+            move out
+        },
+        .Ordered(o) => {
+            let found = find_key_index(o.keys.view_of(), key)
+            let out: Option<NbtTag> = match found {
+                .Some(idx) => {
+                    let prev = std.mem.replace(mut o.values[idx], move value)
+                    .Some(move prev)
+                },
+                .None => {
+                    o.keys.push(move key)
+                    o.values.push(move value)
+                    .None
+                },
+            }
+            c.entries = .Ordered(move o)
+            move out
+        },
+    }
 }
 
 /// Removes `key` while preserving the insertion order of remaining entries.
+/// Removing the last key of a `Secure` compound stays `Secure` in O(1);
+/// removing a non-last key lowers it to flat `Ordered` storage without ever
+/// falling back to unseeded `std.Map`.
 pub fn NbtCompound.remove(mut c: NbtCompound, key: str) -> Option<NbtTag> {
-    c.entries.shift_remove(key)
+    let holder = std.mem.replace(mut c.entries, .Ordered(empty_ordered_entries()))
+    match move holder {
+        .Plain(m) => {
+            let out = m.shift_remove(key)
+            c.entries = .Plain(move m)
+            move out
+        },
+        .Secure(m) => {
+            let found = m.index_of_str_opt(key)
+            let n = m.len()
+            match found {
+                .None => {
+                    c.entries = .Secure(move m)
+                    .None
+                },
+                .Some(idx) => {
+                    if idx + 1u64 == n {
+                        let out = m.remove(key)
+                        c.entries = .Secure(move m)
+                        move out
+                    } else {
+                        // SecureMap has no shift_remove and does not expose its SipKey:
+                        // lower to flat Ordered storage to preserve exact insertion order
+                        // without ever falling back to unseeded Map.
+                        let rem_count = n - 1u64
+                        let keys_out = Vec.with_capacity<str>(rem_count)
+                        let vals_out = Vec.with_capacity<NbtTag>(rem_count)
+                        {
+                            let kv = m.keys_view()
+                            for i in 0u64..n {
+                                if i != idx {
+                                    keys_out.push(kv[i].clone())
+                                }
+                            }
+                        }
+                        let removed = m.remove(key)
+                        for i in 0u64..keys_out.len() {
+                            let opt = m.remove(keys_out[i])
+                            match move opt {
+                                .Some(v) => { vals_out.push(move v) },
+                                .None => {},
+                            }
+                        }
+                        c.entries = .Ordered(NbtOrderedEntries { keys: move keys_out, values: move vals_out })
+                        move removed
+                    }
+                },
+            }
+        },
+        .Ordered(o) => {
+            let found = find_key_index(o.keys.view_of(), key)
+            match found {
+                .None => {
+                    c.entries = .Ordered(move o)
+                    .None
+                },
+                .Some(idx) => {
+                    let n = o.keys.len()
+                    let removed = std.mem.replace(mut o.values[idx], .End)
+                    let _ = std.mem.replace(mut o.keys[idx], "")
+                    for j in (idx + 1u64)..n {
+                        let k = std.mem.replace(mut o.keys[j], "")
+                        o.keys[j - 1u64] = move k
+                        let v = std.mem.replace(mut o.values[j], .End)
+                        o.values[j - 1u64] = move v
+                    }
+                    o.keys.truncate(n - 1u64)
+                    o.values.truncate(n - 1u64)
+                    c.entries = .Ordered(move o)
+                    .Some(move removed)
+                },
+            }
+        },
+    }
 }
 
 /// O(1) removal that does not preserve entry order.
 pub fn NbtCompound.swap_remove(mut c: NbtCompound, key: str) -> Option<NbtTag> {
-    c.entries.remove(key)
+    let holder = std.mem.replace(mut c.entries, .Ordered(empty_ordered_entries()))
+    match move holder {
+        .Plain(m) => {
+            let out = m.remove(key)
+            c.entries = .Plain(move m)
+            move out
+        },
+        .Secure(m) => {
+            let out = m.remove(key)
+            c.entries = .Secure(move m)
+            move out
+        },
+        .Ordered(o) => {
+            let found = find_key_index(o.keys.view_of(), key)
+            match found {
+                .None => {
+                    c.entries = .Ordered(move o)
+                    .None
+                },
+                .Some(idx) => {
+                    let last = o.keys.len() - 1u64
+                    let removed = if idx == last {
+                        std.mem.replace(mut o.values[idx], .End)
+                    } else {
+                        let last_k = std.mem.replace(mut o.keys[last], "")
+                        let last_v = std.mem.replace(mut o.values[last], .End)
+                        let _ = std.mem.replace(mut o.keys[idx], move last_k)
+                        std.mem.replace(mut o.values[idx], move last_v)
+                    }
+                    o.keys.truncate(last)
+                    o.values.truncate(last)
+                    c.entries = .Ordered(move o)
+                    .Some(move removed)
+                },
+            }
+        },
+    }
 }
 
 pub fn NbtCompound.get_view(c: NbtCompound, key: str) -> Option<view NbtTag> {
@@ -491,14 +764,28 @@ pub fn clone_list(l: NbtList) -> NbtList {
 }
 
 /// Deep clone of an `NbtCompound` preserving entry order.
+/// Plain compounds clone into `Plain(Map)`; `Secure` and `Ordered` compounds
+/// clone into flat `Ordered` storage so they never fall back to unseeded `Map`.
 pub fn clone_compound(c: NbtCompound) -> NbtCompound {
+    let plain = c.entries is .Plain(_)
     let keys = c.entries.keys_view()
     let vals = c.entries.values_view()
-    let out = Map.with_capacity<str, NbtTag>(keys.len())
-    for i in 0..keys.len() {
-        out.insert(keys[i].clone(), clone_tag(vals[i]))
+    let n = keys.len()
+    if plain {
+        let out = Map.with_capacity<str, NbtTag>(n)
+        for i in 0..n {
+            out.insert(keys[i].clone(), clone_tag(vals[i]))
+        }
+        NbtCompound { entries: .Plain(move out) }
+    } else {
+        let keys_out = Vec.with_capacity<str>(n)
+        let vals_out = Vec.with_capacity<NbtTag>(n)
+        for i in 0..n {
+            keys_out.push(keys[i].clone())
+            vals_out.push(clone_tag(vals[i]))
+        }
+        NbtCompound { entries: .Ordered(NbtOrderedEntries { keys: move keys_out, values: move vals_out }) }
     }
-    NbtCompound { entries: move out }
 }
 
 /// Deep clone of an `NbtTag`.

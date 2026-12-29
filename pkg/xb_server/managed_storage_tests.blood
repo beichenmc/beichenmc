@@ -318,3 +318,79 @@ test "stage9 refuses queued generation and streaming when custom dimension is ac
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+test "managed_storage cache invalidation clears target missing-region caches without aliasing other dims" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/ms_cache_inv_world"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { err => { let _ = err; assert(false); return } })
+        assert(ms_insert_managed_level(mut srv, 3u8, "inv_a", "normal", "void", 11i64))
+        assert(ms_insert_managed_level(mut srv, 4u8, "inv_b", "normal", "void", 22i64))
+
+        let rkey_a = xb_math.ChunkPos.new(0, 0).pack_long()
+        let rkey_b = xb_math.ChunkPos.new(1, 0).pack_long()
+        let blk_a = ml_new_blocks(srv, 3u8, "normal", 11i64)
+        let _ = blk_a.entities_missing_regions.insert(rkey_a)
+        let _ = blk_a.poi_missing_regions.insert(rkey_a)
+        if srv.stage10.managed.remove(3u8) is .Some(ml_a) {
+            ml_a.blocks = .Some(move blk_a)
+            srv.stage10.managed.insert(3u8, move ml_a)
+        }
+        let blk_b = ml_new_blocks(srv, 4u8, "normal", 22i64)
+        let _ = blk_b.entities_missing_regions.insert(rkey_b)
+        let _ = blk_b.poi_missing_regions.insert(rkey_b)
+        if srv.stage10.managed.remove(4u8) is .Some(ml_b) {
+            ml_b.blocks = .Some(move blk_b)
+            srv.stage10.managed.insert(4u8, move ml_b)
+        }
+        srv.chunk_cache.insert(rkey_a, [])
+        srv.anvil_region_cache.insert(rkey_a, [1u64])
+        let _ = srv.stage6.entities_missing_regions.insert(rkey_a)
+
+        // Saving zero entities must not clear missing-region markers unnecessarily.
+        assert(ms_save_entities_all(mut srv).is_ok())
+        assert(srv.stage6.entities_missing_regions.contains(rkey_a))
+        if srv.stage10.managed.get_view(3u8) is .Some(ml_a_chk) {
+            if ml_a_chk.blocks is .Some(ba) {
+                assert(ba.entities_missing_regions.contains(rkey_a))
+                assert(ba.poi_missing_regions.contains(rkey_a))
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+
+        // Invalidating inv_a clears shared caches and inv_a's missing-region sets, leaving inv_b intact.
+        ms_invalidate_custom_world_caches(mut srv, "minecraft:inv_a")
+        assert(srv.chunk_cache.is_empty())
+        assert(srv.anvil_region_cache.is_empty())
+        assert(srv.stage6.entities_missing_regions.is_empty())
+        if srv.stage10.managed.get_view(3u8) is .Some(ml_a_after) {
+            if ml_a_after.blocks is .Some(ba) {
+                assert(ba.entities_missing_regions.is_empty())
+                assert(ba.poi_missing_regions.is_empty())
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if srv.stage10.managed.get_view(4u8) is .Some(ml_b_after) {
+            if ml_b_after.blocks is .Some(bb) {
+                assert(bb.entities_missing_regions.contains(rkey_b))
+                assert(bb.poi_missing_regions.contains(rkey_b))
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -169,6 +169,9 @@ priv fn asc_drive_gen_and_flush(
             .Overworld { incarnation, prep } => {
                 let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
             },
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                let _ = s9_accept_ow_disk_result(mut srv, incarnation, pos, move outcome)
+            },
             .Dim(dprep) => {
                 let _ = dim_async_try_accept_result(mut srv, move dprep)
             },
@@ -848,6 +851,349 @@ test "sync fallback and region-only Absent semantics preserved without active Ge
         assert release_owned_stage_ticket(mut srv_v, "alpha", "van_sync") == 1u64
         assert release_owned_stage_ticket(mut srv_v, "alpha", "direct_sync") == 1u64
         assert srv_v.tickets.total_tickets() == 0u64
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn asc_setup_disk_vanilla_server(
+    dir: str,
+    view_distance: u8,
+    seed: i64,
+) -> (bool, ServerState) needs { std.sys.Fs } {
+    let cfg = csa_make_vanilla_cfg(view_distance, seed)
+    cfg.world_dir = .Some(dir.clone())
+    cfg.work_dir = "${dir}_work"
+    cfg.plugin_dir = .Some("${dir}_plugins")
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.spawn_radius = 0
+    srv.stage7.gamerules.do_mob_spawning = false
+    let store_opt: Option<xb_anvil.AnvilWorldStore> = try {
+        .Some(xb_anvil.AnvilWorldStore.open(dir)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(store) = store_opt else {
+        return (false, move srv)
+    }
+    srv.anvil = .Some(move store)
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("${dir}_plugins/alpha")?
+        std.sys.Fs.make_dir_all("${dir}_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn asc_write_edited_ow_chunk(
+    srv: ServerState,
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+    inhabited: i64,
+    block_light_byte: u8,
+    with_fluid_tick: bool,
+) -> bool needs { std.sys.Fs } {
+    let region_dir = match srv.anvil {
+        .Some(store) => store.region_dir.clone(),
+        .None => return false,
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24u64, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    let light = xb_world_core.ChunkLightData.full_bright_sky(26u64)
+    let blk: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+    for _ in 0u64..xb_world_core.LIGHT_LAYER_BYTES {
+        blk.push(block_light_byte)
+    }
+    light.block[9u64] = .Some(move blk)
+    let root = xb_anvil.encode_chunk_nbt(
+        col,
+        .Some(light),
+        inhabited,
+        42i64,
+        xb_anvil.DEFAULT_CHUNK_STATUS,
+        [],
+        .None,
+        [],
+    )
+    if with_fluid_tick {
+        let ft = xb_nbt.NbtList.new()
+        let entry = xb_nbt.NbtCompound.new()
+        entry.put_str("i", "minecraft:water")
+        entry.put_int("x", (pos.x << 4) + 4i32)
+        entry.put_int("y", 64i32)
+        entry.put_int("z", (pos.z << 4) + 4i32)
+        entry.put_int("t", 12i32)
+        entry.put_int("p", 0i32)
+        ft.push(.Compound(move entry))
+        root.put_list("fluid_ticks", move ft)
+    }
+    match pb_write_region_nbt_batch(region_dir, [(pos, move root)], 10u32) {
+        .Ok(n) => n == 1u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn asc_make_preloaded_ow_chunk(
+    pos: xb_math.ChunkPos,
+    state_id: u32,
+    inhabited: i64,
+) -> PreloadedOwDiskChunk {
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24u64, 0u32)
+    let _ = col.set_block(4u64, 64, 4u64, state_id)
+    let light = xb_world_core.ChunkLightData.full_bright_sky(26u64)
+    PreloadedOwDiskChunk {
+        rec: xb_anvil.LoadedChunkRecord {
+            chunk: move col,
+            light: .Some(move light),
+            inhabited_time: inhabited,
+            last_update: 10i64,
+            status: xb_anvil.DEFAULT_CHUNK_STATUS,
+            block_entities: [],
+            extra_root: xb_nbt.NbtCompound.new(),
+        },
+        block_ticks_nbt: .None,
+        fluid_ticks_nbt: .None,
+    }
+}
+
+test "async stage_chunks cold-reloads persisted Overworld chunks via GenPool disk load with exact data and tickets" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_disk_vanilla_server("/asc_disk_ow", 2u8, 4800i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        let c0 = xb_math.ChunkPos.new(10, 0)
+        let c1 = xb_math.ChunkPos.new(11, 0)
+        let c2 = xb_math.ChunkPos.new(12, 0)
+        let c3 = xb_math.ChunkPos.new(13, 0)
+        assert asc_write_edited_ow_chunk(srv, c0, 2u32, 1234i64, 0x44u8, true)
+        assert asc_write_edited_ow_chunk(srv, c1, 9u32, 1235i64, 0x33u8, false)
+        assert asc_write_edited_ow_chunk(srv, c2, 10u32, 1236i64, 0x22u8, false)
+        assert asc_write_edited_ow_chunk(srv, c3, 89u32, 1237i64, 0x55u8, false)
+
+        // Direct worker-helper checks on persisted, missing, and corrupt region files.
+        let dim_cfg = DimWorkerConfig.from_server(srv)
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let region_dir = match srv.anvil {
+            .Some(store) => store.region_dir.clone(),
+            .None => "",
+        }
+        let r_hit = s9_run_ow_disk_load(dim_cfg, mut scratch, 1u64, c0, region_dir)
+        match move r_hit {
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                assert incarnation == 1u64 && pos == c0
+                match move outcome {
+                    .Loaded(pre) => {
+                        assert pre.rec.inhabited_time == 1234i64
+                        assert pre.rec.chunk.get_block(4u64, 64, 4u64) == 2u32
+                        assert pre.block_ticks_nbt.is_none()
+                        assert pre.fluid_ticks_nbt.is_some()
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let absent = xb_math.ChunkPos.new(14, 0)
+        let r_miss = s9_run_ow_disk_load(dim_cfg, mut scratch, 1u64, absent, region_dir)
+        match move r_miss {
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                assert incarnation == 1u64 && pos == absent
+                match move outcome {
+                    .Miss => {},
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let bad_dir = "/asc_disk_bad/region"
+        let bad_ok = try {
+            std.sys.Fs.make_dir_all(bad_dir)?
+            std.sys.Fs.write("$bad_dir/r.0.0.mca", std.bytes.of_str("bad"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert bad_ok
+        let r_err = s9_run_ow_disk_load(dim_cfg, mut scratch, 1u64, c0, bad_dir)
+        match move r_err {
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                assert incarnation == 1u64 && pos == c0
+                match move outcome {
+                    .Error(_) => {},
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        // Full async GenPool + pump_gen + world_edit_flush cold reload.
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+                srv.pending_plugin_events.clear()
+                asc_queue_stage(mut srv, "alpha", 1u64, "world", "disk4|10,0;11,0;12,0;13,0")
+                world_edit_flush(mut srv)
+                assert acs_has_pending_work(srv)
+                assert !srv.world.contains_chunk(c0)
+                assert srv.tickets.total_tickets() == 0u64
+
+                let steps: u64 = 0u64
+                while steps < 64u64 && acs_has_pending_work(srv) {
+                    asc_drive_gen_and_flush(mut srv, gen_pool)
+                    steps += 1u64
+                }
+                assert !acs_has_pending_work(srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("ok:resident=4/4,failed=0")
+                assert srv.tickets.total_tickets() == 4u64
+                assert srv.world.get_block(xb_math.BlockPos.new(164, 64, 4)) == 2u32
+                assert srv.world.get_block(xb_math.BlockPos.new(180, 64, 4)) == 9u32
+                assert srv.world.get_block(xb_math.BlockPos.new(196, 64, 4)) == 10u32
+                assert srv.world.get_block(xb_math.BlockPos.new(212, 64, 4)) == 89u32
+                if srv.world.chunks.get_view(c0.pack_long()) is .Some(col0) {
+                    assert !col0.dirty
+                } else {
+                    assert false
+                }
+                if srv.chunk_meta.get_view(c0.pack_long()) is .Some(meta0) {
+                    assert meta0.inhabited_time == 1234i64
+                } else {
+                    assert false
+                }
+                if srv.light.get_chunk_light(c0) is .Some(ld0) {
+                    match ld0.block[9u64] {
+                        .Some(layer) => assert layer[0u64] == 0x44u8,
+                        .None => assert false,
+                    }
+                } else {
+                    assert false
+                }
+                assert srv.stage6.fluids.pending_ticks() == 1u64
+                assert srv.stage6.tick_chunks_on_disk.contains(c0.pack_long())
+
+                asc_queue_release(mut srv, "alpha", 2u64, "world", "disk4")
+                world_edit_flush(mut srv)
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("ok:released=4")
+                assert srv.tickets.total_tickets() == 0u64
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async Overworld disk load rejects stale outcomes, handles Miss/Error, and bounds per-tick commits" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.AscMock(st_lay) } {
+        let (ok, srv) = asc_setup_disk_vanilla_server("/asc_disk_bound", 2u8, 4900i64)
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+        let ow_inc = srv.dim_async.incarnation_of(0u8)
+
+        // 1. Bounded commit delivery: 18 ready disk results commit 16 then 2 without faking readiness.
+        let spec: str = ""
+        for i in 0i32..18i32 {
+            if i > 0i32 {
+                spec.push(";")
+            }
+            spec.push("${20i32 + i},0")
+        }
+        asc_queue_stage(mut srv, "alpha", 1u64, "world", "bnd18|$spec")
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        for i in 0i32..18i32 {
+            let pos = xb_math.ChunkPos.new(20i32 + i, 0)
+            let pre = asc_make_preloaded_ow_chunk(pos, 2u32, 100i64 + i.to_i64())
+            assert s9_accept_ow_disk_result(mut srv, ow_inc, pos, .Loaded(move pre))
+        }
+        assert srv.stage9.ready_disk_results.len() == 18u64
+        assert srv.stage9.ready_gen_queue.len() == 18u64
+        assert s9_commit_ready_ow(mut srv, CS_COMMIT_MAX_PER_TICK) == CS_COMMIT_MAX_PER_TICK
+        assert srv.stage9.ready_gen_queue.len() == 2u64
+        assert srv.stage9.ready_disk_results.len() == 2u64
+        world_edit_flush(mut srv)
+        assert acs_has_pending_work(srv)
+        assert srv.tickets.total_tickets() == 0u64
+        assert s9_commit_ready_ow(mut srv, CS_COMMIT_MAX_PER_TICK) == 2u64
+        assert srv.stage9.ready_gen_queue.len() == 0u64
+        assert srv.stage9.ready_disk_results.is_empty()
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("ok:resident=18/18,failed=0")
+        assert srv.tickets.total_tickets() == 18u64
+        asc_queue_release(mut srv, "alpha", 2u64, "world", "bnd18")
+        world_edit_flush(mut srv)
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 2. Late disk result after cancel is discarded without inserting chunk or leaking tickets.
+        let p_cancel = xb_math.ChunkPos.new(40, 0)
+        asc_queue_stage(mut srv, "alpha", 3u64, "world", "dcancel|40,0")
+        world_edit_flush(mut srv)
+        let _ = srv.stage9.in_flight_gen_set.insert(p_cancel.pack_long())
+        srv.stage9.in_flight_ow_inc.insert(p_cancel.pack_long(), ow_inc)
+        asc_queue_release(mut srv, "alpha", 4u64, "world", "dcancel")
+        world_edit_flush(mut srv)
+        let disc_before = srv.dim_async.stale_discarded_count
+        let late_pre = asc_make_preloaded_ow_chunk(p_cancel, 2u32, 5i64)
+        assert !s9_accept_ow_disk_result(mut srv, ow_inc, p_cancel, .Loaded(move late_pre))
+        assert srv.dim_async.stale_discarded_count == disc_before + 1u64
+        assert !srv.stage9.in_flight_gen_set.contains(p_cancel.pack_long())
+        assert srv.stage9.in_flight_ow_inc.lookup(p_cancel.pack_long()).is_none()
+        assert !srv.world.contains_chunk(p_cancel)
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 3. Miss outcome falls back cleanly, clears absent marker on load, and releases exact ticket.
+        let p_miss = xb_math.ChunkPos.new(42, 0)
+        asc_queue_stage(mut srv, "alpha", 5u64, "world", "dmiss|42,0")
+        world_edit_flush(mut srv)
+        assert s9_accept_ow_disk_result(mut srv, ow_inc, p_miss, .Miss)
+        assert s9_commit_ready_ow(mut srv, CS_COMMIT_MAX_PER_TICK) == 1u64
+        assert !srv.stage9.disk_checked_absent.contains(p_miss.pack_long())
+        assert srv.world.contains_chunk(p_miss)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.5.result") == .Some("ok:resident=1/1,failed=0")
+        assert release_owned_stage_ticket(mut srv, "alpha", "dmiss") == 1u64
+        assert srv.tickets.total_tickets() == 0u64
+
+        // 4. Error outcome drains cleanly with zero stuck pins or leaked tickets.
+        let p_err = xb_math.ChunkPos.new(44, 0)
+        asc_queue_stage(mut srv, "alpha", 6u64, "world", "derr|44,0")
+        world_edit_flush(mut srv)
+        assert s9_accept_ow_disk_result(mut srv, ow_inc, p_err, .Error("corrupt test region"))
+        let _ = s9_commit_ready_ow(mut srv, CS_COMMIT_MAX_PER_TICK)
+        world_edit_flush(mut srv)
+        assert !acs_has_pending_work(srv)
+        assert srv.stage9.ready_disk_results.is_empty()
+        assert srv.stage9.in_flight_gen_set.is_empty()
+        if srv.world.contains_chunk(p_err) {
+            assert release_owned_stage_ticket(mut srv, "alpha", "derr") == 1u64
+        }
+        assert srv.tickets.total_tickets() == 0u64
     }
     std.sync.Shared.release_mutex(move st_lay)
     std.sync.Shared.release_mutex(move st)

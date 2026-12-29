@@ -258,7 +258,13 @@ pub fn validate_network_tag(bytes: [u8], at: u64, max_depth: u32) -> u64 fails {
 
 // ---- Binary decoder ----
 
-fn read_payload(bytes: [u8], at: u64, tag_id: u8, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+priv fn read_payload(
+    bytes: [u8],
+    at: u64,
+    tag_id: u8,
+    mut acc: Accounter,
+    sip_key: Option<view std.crypto.SipKey>,
+) -> (NbtTag, u64) fails { NbtError } {
     if tag_id == TAG_BYTE {
         acc.account(9u64)?
         let (b, p1) = read_u8(bytes, at)?
@@ -305,9 +311,9 @@ fn read_payload(bytes: [u8], at: u64, tag_id: u8, mut acc: Accounter) -> (NbtTag
         acc.account_each(2u64, utf16_len(s))?
         (.String(move s), p1)
     } else if tag_id == TAG_LIST {
-        read_list(bytes, at, mut acc)?
+        read_list(bytes, at, mut acc, sip_key)?
     } else if tag_id == TAG_COMPOUND {
-        read_compound(bytes, at, mut acc)?
+        read_compound(bytes, at, mut acc, sip_key)?
     } else if tag_id == TAG_INT_ARRAY {
         acc.account(24u64)?
         let (len, p1) = read_i32_be(bytes, at)?
@@ -353,7 +359,12 @@ fn read_payload(bytes: [u8], at: u64, tag_id: u8, mut acc: Accounter) -> (NbtTag
     }
 }
 
-fn read_list(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+priv fn read_list(
+    bytes: [u8],
+    at: u64,
+    mut acc: Accounter,
+    sip_key: Option<view std.crypto.SipKey>,
+) -> (NbtTag, u64) fails { NbtError } {
     acc.push_depth()?
     defer { acc.pop_depth() }
     acc.account(36u64)?
@@ -376,7 +387,7 @@ fn read_list(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { 
         if i >= count {
             break (.List(NbtList.from_vec(move items)), pos)
         }
-        let (tag, np) = read_payload(bytes, pos, elem_id, mut acc)?
+        let (tag, np) = read_payload(bytes, pos, elem_id, mut acc, sip_key)?
         // Unwrap MC 1.21.5+/26.4 heterogeneous list wrapper `{"": <value>}`.
         let unwrapped = match tag {
             .Compound(c) => {
@@ -396,11 +407,19 @@ fn read_list(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { 
     }
 }
 
-fn read_compound(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+priv fn read_compound(
+    bytes: [u8],
+    at: u64,
+    mut acc: Accounter,
+    sip_key: Option<view std.crypto.SipKey>,
+) -> (NbtTag, u64) fails { NbtError } {
     acc.push_depth()?
     defer { acc.pop_depth() }
     acc.account(48u64)?
-    let map = NbtCompound.new()
+    let map = match sip_key {
+        .Some(k) => new_keyed_compound(k),
+        .None => NbtCompound.new(),
+    }
     loop (pos: u64 = at) {
         let (entry_id, p1) = read_u8(bytes, pos)?
         if entry_id == TAG_END {
@@ -412,7 +431,7 @@ fn read_compound(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fail
         let (key, p2) = read_utf(bytes, p1)?
         acc.account(28u64)?
         acc.account_each(2u64, utf16_len(key))?
-        let (val, p3) = read_payload(bytes, p2, entry_id, mut acc)?
+        let (val, p3) = read_payload(bytes, p2, entry_id, mut acc, sip_key)?
         let existed = map.contains(key)
         map.insert(move key, move val)
         if (!existed) {
@@ -437,7 +456,7 @@ pub fn decode_named_with(bytes: [u8], at: u64, mut acc: Accounter) -> (NamedNbt,
         fail .RootNotCompound
     }
     let (name, p2) = read_utf(bytes, p1)?
-    let (tag, p3) = read_payload(bytes, p2, TAG_COMPOUND, mut acc)?
+    let (tag, p3) = read_payload(bytes, p2, TAG_COMPOUND, mut acc, .None)?
     match tag {
         .Compound(root) => (NamedNbt { name: move name, root: move root }, p3),
         _ => { fail .RootNotCompound },
@@ -467,7 +486,43 @@ pub fn decode_network_tag(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, 
     if tag_id == TAG_END {
         return (.End, p1)
     }
-    read_payload(bytes, p1, tag_id, mut acc)?
+    read_payload(bytes, p1, tag_id, mut acc, .None)?
+}
+
+/// Decodes a rootless network NBT compound starting at `at` using a caller-supplied
+/// `SipKey` so the root and every nested compound use `std.SecureMap.with_key`.
+/// Returns `(NbtCompound, next_offset)`.
+pub fn decode_network_with_key(
+    bytes: [u8],
+    at: u64,
+    mut acc: Accounter,
+    key: std.crypto.SipKey,
+) -> (NbtCompound, u64) fails { NbtError } {
+    let (tag, next) = decode_network_tag_with_key(bytes, at, mut acc, key)?
+    match tag {
+        .Compound(root) => (move root, next),
+        _ => { fail .RootNotCompound },
+    }
+}
+
+priv fn some_sip_key_view(k: view std.crypto.SipKey) -> Option<view std.crypto.SipKey> {
+    .Some(k)
+}
+
+/// Decodes any rootless network NBT tag starting at `at` using a caller-supplied
+/// `SipKey` so every decoded compound uses `std.SecureMap.with_key`.
+/// A lone `0x00` yields `NbtTag.End`.
+pub fn decode_network_tag_with_key(
+    bytes: [u8],
+    at: u64,
+    mut acc: Accounter,
+    key: std.crypto.SipKey,
+) -> (NbtTag, u64) fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id == TAG_END {
+        return (.End, p1)
+    }
+    read_payload(bytes, p1, tag_id, mut acc, some_sip_key_view(key))?
 }
 
 // ---- Binary encoder ----

@@ -2198,3 +2198,144 @@ test "consumable_wire_protocol_779_reference_fixtures" {
     }
     assert !bad_ok
 }
+
+priv fn pr_some_sip_key_view(k: view std.crypto.SipKey) -> Option<view std.crypto.SipKey> {
+    .Some(k)
+}
+
+test "PacketReader keyed vs unkeyed NBT decode and subreader propagation" {
+    let key_a = std.crypto.SipKey.from_bytes([
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8,
+    ])
+    let key_b = std.crypto.SipKey.from_bytes([
+        0xf0u8, 0xe1u8, 0xd2u8, 0xc3u8, 0xb4u8, 0xa5u8, 0x96u8, 0x87u8,
+        0x78u8, 0x69u8, 0x5au8, 0x4bu8, 0x3cu8, 0x2du8, 0x1eu8, 0x0fu8,
+    ])
+
+    // Raw rootless network compound with duplicate key "alpha" and a nested compound "nested".
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(xb_nbt.TAG_COMPOUND)
+    // alpha = 1i32 (first insertion establishes order slot 0)
+    wire.push_byte(xb_nbt.TAG_INT)
+    wire.push_u16_be(5u16)
+    wire.push_str("alpha")
+    wire.push_u32_be(1u32)
+    // nested = { k: "v" }
+    wire.push_byte(xb_nbt.TAG_COMPOUND)
+    wire.push_u16_be(6u16)
+    wire.push_str("nested")
+    wire.push_byte(xb_nbt.TAG_STRING)
+    wire.push_u16_be(1u16)
+    wire.push_str("k")
+    wire.push_u16_be(1u16)
+    wire.push_str("v")
+    wire.push_byte(xb_nbt.TAG_END)
+    // duplicate alpha = 7i32 (must update in place without moving slot 0)
+    wire.push_byte(xb_nbt.TAG_INT)
+    wire.push_u16_be(5u16)
+    wire.push_str("alpha")
+    wire.push_u32_be(7u32)
+    wire.push_byte(xb_nbt.TAG_END)
+
+    let r_plain = PacketReader.new(wire.view_of())
+    let c_plain = r_plain.read_nbt_network()?
+    assert r_plain.is_empty()
+    assert !c_plain.is_keyed()
+
+    let r_a = PacketReader.new_keyed(wire.view_of(), key_a)
+    let c_a = r_a.read_nbt_network()?
+    assert r_a.is_empty()
+    assert c_a.is_keyed()
+    let nested_a_keyed = match c_a.get_view("nested") {
+        .Some(.Compound(nc)) => nc.is_keyed() && nc.get_str("k") == .Some("v"),
+        _ => false,
+    }
+    assert nested_a_keyed
+
+    let r_b = PacketReader.new_with_nbt_key(wire.view_of(), pr_some_sip_key_view(key_b))
+    let tag_b = r_b.read_nbt_network_tag()?
+    assert r_b.is_empty()
+    let c_b = match move tag_b {
+        .Compound(c) => move c,
+        _ => {
+            assert false
+            xb_nbt.NbtCompound.new()
+        },
+    }
+    assert c_b.is_keyed()
+    assert c_a.get_int("alpha") == .Some(7i32)
+    assert c_b.get_int("alpha") == .Some(7i32)
+    assert xb_nbt.compounds_equal_exact(c_plain, c_a)
+    assert xb_nbt.compounds_equal_exact(c_a, c_b)
+
+    let enc_plain = std.bytes.Bytes.new()
+    xb_nbt.encode_network(c_plain, mut enc_plain)?
+    let enc_a = std.bytes.Bytes.new()
+    xb_nbt.encode_network(c_a, mut enc_a)?
+    let enc_b = std.bytes.Bytes.new()
+    xb_nbt.encode_network(c_b, mut enc_b)?
+    assert_bytes_eq(enc_plain.view_of(), enc_a.view_of())
+    assert_bytes_eq(enc_a.view_of(), enc_b.view_of())
+
+    // read_subreader propagates scoped SipKey and advances parent cursor cleanly.
+    let framed = PacketWriter.new()
+    framed.write_varint(wire.len().to_i32())
+    framed.write_bytes(wire.view_of())
+    framed.write_u8(0x5Au8)
+    let r_outer = PacketReader.new_keyed(framed.view_of(), key_a)
+    let sub_len = r_outer.read_varint()?
+    let r_sub = r_outer.read_subreader(sub_len.to_u64())?
+    let c_sub = r_sub.read_nbt_network()?
+    assert r_sub.is_empty()
+    assert c_sub.is_keyed()
+    assert xb_nbt.compounds_equal_exact(c_sub, c_plain)
+    assert r_outer.read_u8()? == 0x5Au8
+    assert r_outer.is_empty()
+
+    // Truncated subreader fails cleanly with UnexpectedEof.
+    let r_short = PacketReader.new_keyed(wire.view_of(), key_a)
+    let sub_ok: bool = try {
+        let _ = r_short.read_subreader(wire.len() + 1u64)?
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    assert !sub_ok
+
+    // Delimited wire component patch propagates SipKey through component_wire's subreader.
+    let patch_w = PacketWriter.new()
+    patch_w.write_varint(1) // added_n = 1
+    patch_w.write_varint(0) // removed_n = 0
+    patch_w.write_varint(COMP_CUSTOM_DATA)
+    patch_w.write_varint(wire.len().to_i32())
+    patch_w.write_bytes(wire.view_of())
+
+    let no_items: Option<view xb_data.ItemRegistry> = .None
+    let no_blocks: Option<view xb_data.BlockRegistry> = .None
+    let no_synced: Option<view xb_synced_reg.SyncedRegistries> = .None
+
+    let r_patch_k = PacketReader.new_keyed(patch_w.view_of(), key_a)
+    let patch_k = decode_wire_patch_compound(true, no_items, no_blocks, no_synced, mut r_patch_k)?
+    assert r_patch_k.is_empty()
+    let custom_keyed = match patch_k.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => {
+            let inner_ok = match cd.get_view("nested") {
+                .Some(.Compound(nc)) => nc.is_keyed() && nc.get_str("k") == .Some("v"),
+                _ => false,
+            }
+            cd.is_keyed() && inner_ok && cd.get_int("alpha") == .Some(7i32)
+        },
+        _ => false,
+    }
+    assert custom_keyed
+
+    let r_patch_u = PacketReader.new(patch_w.view_of())
+    let patch_u = decode_wire_patch_compound(true, no_items, no_blocks, no_synced, mut r_patch_u)?
+    assert r_patch_u.is_empty()
+    let custom_unkeyed = match patch_u.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => !cd.is_keyed() && cd.get_int("alpha") == .Some(7i32),
+        _ => false,
+    }
+    assert custom_unkeyed
+}

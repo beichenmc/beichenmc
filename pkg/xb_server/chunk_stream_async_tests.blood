@@ -144,6 +144,9 @@ priv fn csa_step_async_tick(
             .Overworld { incarnation, prep } => {
                 let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
             },
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                let _ = s9_accept_ow_disk_result(mut srv, incarnation, pos, move outcome)
+            },
             .Dim(dprep) => {
                 let _ = dim_async_try_accept_result(mut srv, move dprep)
             },
@@ -242,6 +245,7 @@ test "four simultaneous players warm OW<->Custom transfers deliver 3x3 within 2 
     std.sync.Shared.release_mutex(move hub)
 }
 
+
 test "cold cross-dim transfer defers generation to async GenPool and delivers full 3x3 ring" {
     let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 777i64))
     assert managed_create(mut srv, "arena_cold", "normal", "flat", 303i64)
@@ -322,6 +326,7 @@ test "cold cross-dim transfer defers generation to async GenPool and delivers fu
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
 
 test "two clients deduplicate shared chunks, rotate fairly, and isolate same coords across dimensions" {
     let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 1234i64))
@@ -407,6 +412,7 @@ test "two clients deduplicate shared chunks, rotate fairly, and isolate same coo
     std.sync.Shared.release_mutex(move hub)
 }
 
+
 test "delayed acknowledgments enforce protocol backpressure without starving ACKing peer or bypassing move safeguard" {
     let cfg = csa_make_vanilla_cfg(2u8, 8080i64)
     cfg.prevent_unloaded_moves = true
@@ -482,6 +488,7 @@ test "delayed acknowledgments enforce protocol backpressure without starving ACK
     std.sync.Shared.release_mutex(move hub)
 }
 
+
 test "resident chunks stream closest-first past unloaded head without sync generation stall" {
     let srv = ServerState.minimal(csa_make_vanilla_cfg(3u8, 5150i64))
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
@@ -530,6 +537,7 @@ test "resident chunks stream closest-first past unloaded head without sync gener
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
 
 test "saturated queues stay strictly bounded under burst load and drain cleanly" {
     let srv = csa_make_live_vanilla(9u8, 9001i64)
@@ -586,6 +594,7 @@ test "saturated queues stay strictly bounded under burst load and drain cleanly"
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
 
 test "stale worker results are discarded after transfer, disconnect, unload, and world replacement" {
     let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 31337i64))
@@ -694,6 +703,7 @@ test "stale worker results are discarded after transfer, disconnect, unload, and
     std.sync.Shared.release_mutex(move hub)
 }
 
+
 test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Overworld and Nether" {
     let srv = csa_make_live_vanilla(9u8, 260426i64)
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
@@ -764,6 +774,66 @@ test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Ov
             }
             GenPool.release(move gen_pool)
         }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stale Overworld disk-load results are discarded after disconnect and incarnation bump and capped" {
+    let srv = ServerState.minimal(csa_make_vanilla_cfg(2u8, 6161i64))
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.dim_async.active = true
+        srv.stage9.async_gen_active = true
+        let bob = csa_join_and_ack(mut srv, hub, "DiskBob", 16.0f32)
+        let p_disc = xb_math.ChunkPos.new(82, 82)
+        assert managed_transfer(mut srv, bob.raw, .Overworld, 1320.5, 80.0, 1320.5, 0.0f32, 0.0f32)
+        assert !srv.world.contains_chunk(p_disc)
+        let inc1 = srv.dim_async.incarnation_of(0u8)
+        let _ = srv.stage9.in_flight_gen_set.insert(p_disc.pack_long())
+        srv.stage9.in_flight_ow_inc.insert(p_disc.pack_long(), inc1)
+        remove_session(mut srv, bob.raw)
+        assert srv.tickets.ticket_count(p_disc) == 0u64
+        let disc_before = srv.dim_async.stale_discarded_count
+        let pre_disc = asc_make_preloaded_ow_chunk(p_disc, 2u32, 7i64)
+        assert !s9_accept_ow_disk_result(mut srv, inc1, p_disc, .Loaded(move pre_disc))
+        assert srv.dim_async.stale_discarded_count == disc_before + 1u64
+        assert srv.stage9.in_flight_gen_set.is_empty()
+        assert srv.stage9.in_flight_ow_inc.lookup(p_disc.pack_long()).is_none()
+        assert !srv.world.contains_chunk(p_disc)
+
+        // Old incarnation disk result discarded cleanly after bump.
+        let p_inc = xb_math.ChunkPos.new(90, 90)
+        let _ = srv.tickets.add_ticket(p_inc, .Forced, .None)
+        let _ = server_bump_world_incarnation(mut srv, 0u8)
+        let disc_inc = srv.dim_async.stale_discarded_count
+        let pre_inc = asc_make_preloaded_ow_chunk(p_inc, 2u32, 9i64)
+        assert !s9_accept_ow_disk_result(mut srv, inc1, p_inc, .Loaded(move pre_inc))
+        assert srv.dim_async.stale_discarded_count == disc_inc + 1u64
+        assert srv.stage9.ready_disk_results.is_empty()
+        assert srv.tickets.remove_ticket(p_inc, .Forced)
+
+        // Ready queue strictly caps at S9_PIPELINE_MAX_CHUNKS without leaking tickets or entries.
+        let inc2 = srv.dim_async.incarnation_of(0u8)
+        let total = S9_PIPELINE_MAX_CHUNKS + 2u64
+        for i in 0u64..total {
+            let pos = xb_math.ChunkPos.new(120i32 + i.to_i32(), 0)
+            let _ = srv.tickets.add_ticket(pos, .Forced, .None)
+            let pre = asc_make_preloaded_ow_chunk(pos, 2u32, i.to_i64())
+            let ok = s9_accept_ow_disk_result(mut srv, inc2, pos, .Loaded(move pre))
+            assert ok == (i < S9_PIPELINE_MAX_CHUNKS)
+        }
+        assert srv.stage9.ready_gen_queue.len() == S9_PIPELINE_MAX_CHUNKS
+        assert srv.stage9.ready_disk_results.len() == S9_PIPELINE_MAX_CHUNKS
+        let _ = server_bump_world_incarnation(mut srv, 0u8)
+        assert srv.stage9.ready_gen_queue.len() == 0u64
+        assert srv.stage9.ready_disk_results.is_empty()
+        for i in 0u64..total {
+            let pos = xb_math.ChunkPos.new(120i32 + i.to_i32(), 0)
+            assert srv.tickets.remove_ticket(pos, .Forced)
+        }
+        assert srv.tickets.total_tickets() == 0u64
     }
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)

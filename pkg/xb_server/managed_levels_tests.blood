@@ -419,3 +419,83 @@ test "managed dimension stage ticket pins chunk against unload until released" {
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+test "ml_load_region_chunk restores stored light and keeps persisted chunks clean" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        ml_test_saved_light()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn ml_test_saved_light() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+        let dir = "/ml_light_reload_world"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(move cfg)
+        let store_opt: Option<xb_anvil.AnvilWorldStore> = try {
+            .Some(xb_anvil.AnvilWorldStore.open(dir.clone())?)
+        } catch {
+            err => {
+                let _ = err
+                assert(false)
+                .None
+            },
+        }
+        let .Some(store) = store_opt else {
+            return
+        }
+        srv.anvil = .Some(move store)
+        assert(managed_create(mut srv, "light_arena", "normal", "region", 55i64))
+        let .Some(dd) = ms_custom_dim_dirs(srv, dir, 3u8) else {
+            assert(false)
+            return
+        }
+        xb_anvil.ensure_dir_all(dd.region_dir) catch {
+            err => {
+                let _ = err
+                assert(false)
+                return
+            },
+        }
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        let col = xb_world_core.ChunkColumn.empty(cpos, -64, 24u64, 0u32)
+        let _ = col.set_block(4u64, 64, 4u64, 2u32)
+        let light = xb_world_core.ChunkLightData.full_bright_sky(26u64)
+        let blk: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+        for _ in 0u64..xb_world_core.LIGHT_LAYER_BYTES {
+            blk.push(0x44u8)
+        }
+        light.block[9u64] = .Some(move blk)
+        let root = xb_anvil.encode_chunk_nbt(
+            col,
+            .Some(light),
+            777i64,
+            10i64,
+            xb_anvil.DEFAULT_CHUNK_STATUS,
+            [],
+            .None,
+            [],
+        )
+        assert(pb_write_region_nbt_batch(dd.region_dir, [(cpos, move root)], 1u32).is_ok())
+
+        assert(ml_load_region_chunk(mut srv, 3u8, "light_arena", cpos) == ML_REGION_LOADED)
+        assert(dim_enter(mut srv, .Custom(3u8)))
+        assert(srv.world.get_block(xb_math.BlockPos.new(4, 64, 4)) == 2u32)
+        if srv.world.chunks.get_view(cpos.pack_long()) is .Some(loaded_col) {
+            assert(!loaded_col.dirty)
+        } else {
+            assert(false)
+        }
+        if srv.light.get_chunk_light(cpos) is .Some(ld) {
+            match ld.block[9u64] {
+                .Some(layer) => assert(layer[0u64] == 0x44u8),
+                .None => assert(false),
+            }
+        } else {
+            assert(false)
+        }
+        dim_leave(mut srv)
+}

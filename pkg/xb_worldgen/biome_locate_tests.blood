@@ -129,3 +129,384 @@ test "pure locate rejects empty and unsupported biome filters immediately" {
     let _ = beach.insert("minecraft:beach")
     assert locate_biome_pure(332303982i64, .Overworld, 0, 96, 0, -64, 320, beach).is_none()
 }
+
+priv fn blt_chunk_biome_name(chunk: xb_world_core.ChunkColumn, wx: i32, wy: i32, wz: i32) -> str {
+    let max_y = chunk.min_y + chunk.sections.len().to_i32() * 16i32 - 1i32
+    let clamped_y = if wy < chunk.min_y { chunk.min_y } else if wy > max_y { max_y } else { wy }
+    let rel_y = (clamped_y - chunk.min_y).to_u64()
+    let si = rel_y >> 4
+    let lqx = ((wx & 15i32) >> 2).to_u64()
+    let lqy = (rel_y & 15u64) >> 2
+    let lqz = ((wz & 15i32) >> 2).to_u64()
+    biome_name_from_id(chunk.sections[si].get_biome(lqx, lqy, lqz))
+}
+
+priv fn blt_make_nether_surface_rule() -> RuleSource {
+    let conds: Vec<CondNode> = [
+        CondNode.Biome([BIOME_CRIMSON_FOREST]),
+        CondNode.Biome([BIOME_WARPED_FOREST]),
+        CondNode.Biome([BIOME_SOUL_SAND_VALLEY]),
+        CondNode.Biome([BIOME_BASALT_DELTAS]),
+        CondNode.Biome([BIOME_NETHER_WASTES]),
+    ]
+    let rules: Vec<RuleNode> = [
+        RuleNode.Block { name: "minecraft:crimson_nylium", props: Map.new() },
+        RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        RuleNode.Block { name: "minecraft:warped_nylium", props: Map.new() },
+        RuleNode.Condition { if_true: 1u32, then_run: 2u32 },
+        RuleNode.Block { name: "minecraft:soul_sand", props: Map.new() },
+        RuleNode.Condition { if_true: 2u32, then_run: 4u32 },
+        RuleNode.Block { name: "minecraft:basalt", props: Map.new() },
+        RuleNode.Condition { if_true: 3u32, then_run: 6u32 },
+        RuleNode.Block { name: "minecraft:netherrack", props: Map.new() },
+        RuleNode.Condition { if_true: 4u32, then_run: 8u32 },
+        RuleNode.Sequence { children: [1u32, 3u32, 5u32, 7u32, 9u32] },
+    ]
+    RuleSource { rules, conds, root: 10u32 }
+}
+
+priv fn blt_nether_char_blocks(b: WorldgenBlocks, target: str) -> (u32, u32) {
+    if target == "minecraft:crimson_forest" {
+        (b.crimson_nylium, b.crimson_nylium)
+    } else if target == "minecraft:warped_forest" {
+        (b.warped_nylium, b.warped_nylium)
+    } else if target == "minecraft:soul_sand_valley" {
+        (b.soul_sand, b.soul_soil)
+    } else if target == "minecraft:basalt_deltas" {
+        (b.basalt, b.blackstone)
+    } else {
+        (b.netherrack, b.netherrack)
+    }
+}
+
+priv fn blt_quart_has_block(
+    chunk: xb_world_core.ChunkColumn,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    want_a: u32,
+    want_b: u32,
+) -> bool {
+    let max_y = chunk.min_y + chunk.sections.len().to_i32() * 16i32 - 1i32
+    let clamped_y = if wy < chunk.min_y { chunk.min_y } else if wy > max_y { max_y } else { wy }
+    let base_lx = ((wx & 15i32) >> 2).to_u64() * 4u64
+    let base_lz = ((wz & 15i32) >> 2).to_u64() * 4u64
+    for dz in 0u64..4u64 {
+        for dx in 0u64..4u64 {
+            let st = chunk.get_block(base_lx + dx, clamped_y, base_lz + dz)
+            if st == want_a || st == want_b {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn blt_chunk_has_block_pair(chunk: xb_world_core.ChunkColumn, want_a: u32, want_b: u32) -> bool {
+    for si in 0u64..chunk.sections.len() {
+        let sec = chunk.sections[si]
+        for ly in 0u64..16u64 {
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    let st = sec.get_block(lx, ly, lz)
+                    if st == want_a || st == want_b {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn blt_make_nether_pipeline_data(
+    seed: i64,
+    move rs: xb_worldgen_noise.RandomState264,
+    with_biome_surface: bool,
+) -> VanillaPipelineData {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let surface_sys = SurfaceSystem264.new(seed, DimensionKind.Nether, resolver, false)
+    let rule_sys = SurfaceSystem264.new(seed, DimensionKind.Nether, resolver, false)
+    let rule_noises = rule_sys.noises
+    let rule_src = if with_biome_surface {
+        blt_make_nether_surface_rule()
+    } else {
+        RuleSource {
+            rules: [RuleNode.Sequence { children: [] }],
+            conds: [],
+            root: 0u32,
+        }
+    }
+    let compiled_rule = CompiledSurfaceRule.compile(
+        rule_src,
+        resolver,
+        rule_noises,
+        0,
+        128,
+        32,
+        seed,
+        false,
+    )
+    let pack = StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+    let structure_state = StructureState264.create(seed, pack)
+    let vein_blocks = OreVeinBlocks.from_worldgen(blocks)
+    let default_block = blocks.netherrack
+    let default_fluid = blocks.lava
+    VanillaPipelineData {
+        rs,
+        biome_source: xb_worldgen_noise.BiomeSource264.nether(),
+        compiled_rule,
+        surface_sys,
+        carver_pack: CarverConfigPack.defaults(),
+        feature_pack: FeatureDataPack.empty(resolver),
+        structure_pack: move pack,
+        structure_state,
+        resolver,
+        blocks,
+        vein_blocks,
+        default_block,
+        default_fluid,
+        settings_id: "minecraft:nether",
+    }
+}
+
+priv fn blt_make_nether_gradient_rs(seed: i64) -> Option<xb_worldgen_noise.RandomState264> {
+    let settings_json = "{\"legacy_random_source\":false,\"sea_level\":32,\"default_fluid\":\"minecraft:lava\",\"noise\":{\"min_y\":0,\"height\":128},\"noise_router\":{\"final_density\":1.0,\"chunk_surface_level\":32.0,\"temperature\":{\"type\":\"minecraft:gradient\",\"axis\":\"x\",\"from_coordinate\":-64,\"to_coordinate\":64,\"from_value\":-0.5,\"to_value\":0.5},\"vegetation\":{\"type\":\"minecraft:gradient\",\"axis\":\"z\",\"from_coordinate\":-64,\"to_coordinate\":64,\"from_value\":-0.5,\"to_value\":0.5}}}"
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:nether", settings_json)
+    let pack = xb_worldgen_noise.NoisePack264 {
+        noises: Map.new(),
+        densities: Map.new(),
+        settings,
+    }
+    try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:nether", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+}
+
+priv fn blt_make_nether_legacy_noise_pack() -> xb_worldgen_noise.NoisePack264 {
+    let settings_json = "{\"legacy_random_source\":false,\"sea_level\":32,\"default_fluid\":\"minecraft:lava\",\"noise\":{\"min_y\":0,\"height\":128},\"noise_router\":{\"final_density\":1.0,\"chunk_surface_level\":32.0,\"temperature\":{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:nether/temperature\",\"xz_scale\":0.25,\"y_scale\":0.0},\"vegetation\":{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:nether/vegetation\",\"xz_scale\":0.25,\"y_scale\":0.0}}}"
+    let noises: Map<str, xb_worldgen_noise.NoiseParameters263> = Map.new()
+    noises.insert(
+        "minecraft:nether/temperature",
+        xb_worldgen_noise.NoiseParameters263 {
+            base_amplitude: 2.0,
+            base_octave: -5,
+            octave_count: 2,
+            normalize: xb_worldgen_noise.Normalization263.Legacy,
+            amplitude_modifiers: [1.0, 1.0],
+        },
+    )
+    noises.insert(
+        "minecraft:nether/vegetation",
+        xb_worldgen_noise.NoiseParameters263 {
+            base_amplitude: 2.0,
+            base_octave: -5,
+            octave_count: 2,
+            normalize: xb_worldgen_noise.Normalization263.Legacy,
+            amplitude_modifiers: [1.0, 1.0],
+        },
+    )
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:nether", settings_json)
+    xb_worldgen_noise.NoisePack264 {
+        noises,
+        densities: Map.new(),
+        settings,
+    }
+}
+
+test "pure locate Nether hits match generated Nether chunk biome palettes" {
+    let seed: i64 = 1337i64
+    let min_y = DimensionKind.Nether.min_y()
+    let max_y_excl = min_y + DimensionKind.Nether.height()
+    let gen = WorldGenerator.new(seed, .Nether, move WorldgenBlocks.default_fallback())
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    let origins: [(i32, i32, i32); 2] = [(0i32, 64i32, 0i32), (-37i32, 64i32, -19i32)]
+    for oi in 0u64..2u64 {
+        let (ox, oy, oz) = origins[oi]
+        for bi in 0u64..5u64 {
+            let target = biomes[bi]
+            let found = locate_biome_pure(seed, .Nether, ox, oy, oz, min_y, max_y_excl, blt_allowed(target))
+            let .Some(hit) = found else { assert false; return }
+            assert hit.biome == target
+            assert hit.y >= min_y + 1i32 && hit.y <= max_y_excl
+            let gc = generate_chunk(gen, hit.x >> 4, hit.z >> 4)
+            let actual = blt_chunk_biome_name(gc.chunk, hit.x, hit.y, hit.z)
+            assert actual == target
+        }
+    }
+    assert locate_biome_pure(seed, .Nether, 0, 64, 0, 64, 64, blt_allowed("minecraft:nether_wastes")).is_none()
+    assert locate_biome_pure(seed, .Nether, 0, 64, 0, 64, 32, blt_allowed("minecraft:nether_wastes")).is_none()
+}
+
+test "vanilla locate Nether matches generated chunks across all five biomes and bounds" {
+    let seed: i64 = 1337i64
+    let .Some(rs) = blt_make_nether_gradient_rs(seed) else { assert false; return }
+    let data = blt_make_nether_pipeline_data(seed, move rs, true)
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    let origins: [(i32, i32, i32, i32); 3] = [
+        (0i32, 64i32, 0i32, 128i32),
+        (0i32, 200i32, 0i32, 256i32),
+        (-13i32, 64i32, -9i32, 128i32),
+    ]
+    for oi in 0u64..3u64 {
+        let (ox, oy, oz, max_y_excl) = origins[oi]
+        for bi in 0u64..5u64 {
+            let target = biomes[bi]
+            let found = locate_biome_in_vanilla_data(data, ox, oy, oz, 0i32, max_y_excl, blt_allowed(target))
+            let .Some(hit) = found else { assert false; return }
+            assert hit.biome == target
+            assert hit.y >= 1i32 && hit.y <= max_y_excl
+            let gc = generate_chunk_vanilla(data, seed, .Nether, WorldgenConfig.vanilla(), hit.x >> 4, hit.z >> 4)
+            let actual = blt_chunk_biome_name(gc.chunk, hit.x, hit.y, hit.z)
+            assert actual == target
+            let (want_a, want_b) = blt_nether_char_blocks(data.blocks, target)
+            assert blt_quart_has_block(gc.chunk, hit.x, hit.y, hit.z, want_a, want_b)
+        }
+    }
+    let empty: Set<str> = Set.new()
+    assert locate_biome_in_vanilla_data(data, 0, 64, 0, 0, 128, empty).is_none()
+    assert locate_biome_in_vanilla_data(data, 0, 64, 0, 0, 128, blt_allowed("minecraft:plains")).is_none()
+    assert locate_biome_in_vanilla_data(data, 0, 64, 0, 64, 64, blt_allowed("minecraft:nether_wastes")).is_none()
+    assert locate_biome_in_vanilla_data(data, 0, 64, 0, 64, 32, blt_allowed("minecraft:nether_wastes")).is_none()
+}
+
+test "vanilla biome locator matches full pipeline data and generated legacy-noise Nether chunks" {
+    let seed: i64 = 1337i64
+    let pack = blt_make_nether_legacy_noise_pack()
+    let rs_res: Option<xb_worldgen_noise.RandomState264> = try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:nether", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+    let .Some(rs) = rs_res else { assert false; return }
+    let loc_res: Option<VanillaBiomeLocator> = try {
+        .Some(VanillaBiomeLocator.from_noise_pack(pack, seed, .Nether, WorldgenConfig.vanilla())?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+    let .Some(loc) = loc_res else { assert false; return }
+    assert loc.seed == seed
+    assert loc.dim is .Nether
+    assert loc.settings_id == "minecraft:nether"
+
+    let data = blt_make_nether_pipeline_data(seed, move rs, true)
+    let pure_router = xb_worldgen_noise.NoiseRouter.nether(seed)
+    let pure_sampler = xb_worldgen_noise.MultiNoiseSampler.nether()
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    let origins: [(i32, i32, i32); 2] = [(0i32, 64i32, 0i32), (-21i32, 64i32, -13i32)]
+    let matched_distinct: Set<str> = Set.new()
+    let diverged_from_pure = false
+    for oi in 0u64..2u64 {
+        let (ox, oy, oz) = origins[oi]
+        for bi in 0u64..5u64 {
+            let target = biomes[bi]
+            let found_loc = locate_biome_in_vanilla_locator(loc, ox, oy, oz, 0i32, 128i32, blt_allowed(target))
+            let found_data = locate_biome_in_vanilla_data(data, ox, oy, oz, 0i32, 128i32, blt_allowed(target))
+            let .Some(hit_loc) = found_loc else { assert false; return }
+            let .Some(hit_data) = found_data else { assert false; return }
+            assert hit_loc.x == hit_data.x && hit_loc.y == hit_data.y && hit_loc.z == hit_data.z
+            assert hit_loc.biome == target && hit_data.biome == target
+            if xb_worldgen_noise.sample_biome(pure_sampler, pure_router, hit_loc.x >> 2, hit_loc.y >> 2, hit_loc.z >> 2) != target {
+                diverged_from_pure = true
+            }
+            let gc = generate_chunk_vanilla(data, seed, .Nether, WorldgenConfig.vanilla(), hit_loc.x >> 4, hit_loc.z >> 4)
+            let actual = blt_chunk_biome_name(gc.chunk, hit_loc.x, hit_loc.y, hit_loc.z)
+            assert actual == target
+            let (want_a, want_b) = blt_nether_char_blocks(data.blocks, target)
+            assert blt_quart_has_block(gc.chunk, hit_loc.x, hit_loc.y, hit_loc.z, want_a, want_b)
+            let _ = matched_distinct.insert(target.clone())
+        }
+    }
+    assert matched_distinct.len() == 5u64
+    assert diverged_from_pure
+    assert locate_biome_in_vanilla_locator(loc, 0, 64, 0, 0, 128, blt_allowed("minecraft:plains")).is_none()
+}
+
+@tag("vanilla")
+test "vanilla biome locator load matches pipeline data and generated Nether chunks" {
+    let seed: i64 = 1337i64
+    let loaded = provide { std.sys.SystemFs } { try xb_data.BlockRegistry.load("vanilla-data") }
+    let .Ok(reg) = loaded else { assert false; return }
+    let resolver = BlockStateResolver.from_registry(move reg)
+    let data_res = provide { std.sys.SystemFs } {
+        try VanillaPipelineData.load(
+            "vanilla-data",
+            seed,
+            DimensionKind.Nether,
+            WorldgenConfig.vanilla(),
+            move resolver,
+        )
+    }
+    let .Ok(data) = data_res else { assert false; return }
+    let loc_res = provide { std.sys.SystemFs } {
+        try VanillaBiomeLocator.load(
+            "vanilla-data",
+            seed,
+            DimensionKind.Nether,
+            WorldgenConfig.vanilla(),
+        )
+    }
+    let .Ok(loc) = loc_res else { assert false; return }
+    assert loc.seed == seed
+    assert loc.dim is .Nether
+    assert loc.settings_id == "minecraft:nether"
+
+    let min_y = data.rs.min_y
+    let max_y_excl = min_y + data.rs.height
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    for bi in 0u64..5u64 {
+        let target = biomes[bi]
+        let found_loc = locate_biome_in_vanilla_locator(loc, 0i32, 64i32, 0i32, min_y, max_y_excl, blt_allowed(target))
+        let found_data = locate_biome_in_vanilla_data(data, 0i32, 64i32, 0i32, min_y, max_y_excl, blt_allowed(target))
+        let .Some(hit_loc) = found_loc else { assert false; return }
+        let .Some(hit_data) = found_data else { assert false; return }
+        assert hit_loc.x == hit_data.x && hit_loc.y == hit_data.y && hit_loc.z == hit_data.z
+        assert hit_loc.biome == target && hit_data.biome == target
+        let gc = generate_chunk_vanilla(data, seed, .Nether, WorldgenConfig.vanilla(), hit_loc.x >> 4, hit_loc.z >> 4)
+        let actual = blt_chunk_biome_name(gc.chunk, hit_loc.x, hit_loc.y, hit_loc.z)
+        assert actual == target
+        let (want_a, want_b) = blt_nether_char_blocks(data.blocks, target)
+        assert blt_chunk_has_block_pair(gc.chunk, want_a, want_b)
+    }
+    assert locate_biome_in_vanilla_locator(loc, 0, 64, 0, min_y, max_y_excl, blt_allowed("minecraft:plains")).is_none()
+}

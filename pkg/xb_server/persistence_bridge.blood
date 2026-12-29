@@ -1277,6 +1277,28 @@ pub fn persistence_on_chunk_loaded(
     dim: xb_survival.SurvivalDim,
     pos: xb_math.ChunkPos,
 ) needs { std.sys.Fs } {
+    persistence_on_chunk_loaded_inner(mut srv, dim, pos, false, .None, .None)
+}
+
+/// Restores stashed ticks, worker-preloaded Overworld disk ticks (skipping a second
+/// region read/inflate/decode), POI records, and chunk entities.
+priv fn persistence_on_chunk_loaded_preloaded_ow(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    block_ticks: Option<xb_nbt.NbtList>,
+    fluid_ticks: Option<xb_nbt.NbtList>,
+) needs { std.sys.Fs } {
+    persistence_on_chunk_loaded_inner(mut srv, .Overworld, pos, true, block_ticks, fluid_ticks)
+}
+
+priv fn persistence_on_chunk_loaded_inner(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+    has_preloaded_ow_ticks: bool,
+    preloaded_block_ticks: Option<xb_nbt.NbtList>,
+    preloaded_fluid_ticks: Option<xb_nbt.NbtList>,
+) needs { std.sys.Fs } {
     let dcode = pb_dim_code(dim)
     let key = pos.pack_long()
     let fresh = srv.stage9.fresh_rows.remove(DimChunkKey { dim_code: dcode, pos_key: key })
@@ -1320,26 +1342,23 @@ pub fn persistence_on_chunk_loaded(
         return
     }
     if dim == .Overworld {
-        let layout = xb_anvil.WorldLayout.resolve(root) catch {
-            err => {
-                srv.log_line("entity chunk load error: cannot resolve world layout: ${std.text.show(err)}")
-                return
-            },
+        if has_preloaded_ow_ticks {
+            pl_restore_preloaded_overworld_chunk_ticks(
+                mut srv,
+                pos,
+                preloaded_block_ticks,
+                preloaded_fluid_ticks,
+            )
+        } else {
+            let entered_ow = dim_enter(mut srv, .Overworld)
+            pl_load_overworld_chunk_ticks(mut srv, dd.region_dir, pos)
+            if entered_ow {
+                dim_leave(mut srv)
+            }
         }
-        let entered_ow = dim_enter(mut srv, .Overworld)
-        pl_load_overworld_chunk_ticks(mut srv, layout, pos)
-        if entered_ow {
-            dim_leave(mut srv)
-        }
-        pl_poi_load_chunk(mut srv, layout, dcode, pos)
+        pl_poi_load_chunk_in_dir(mut srv, dd.poi_dir, dcode, pos)
     } else if dcode < 3u8 {
-        let layout = xb_anvil.WorldLayout.resolve(root) catch {
-            err => {
-                srv.log_line("poi chunk load error: cannot resolve world layout: ${std.text.show(err)}")
-                return
-            },
-        }
-        pl_poi_load_chunk(mut srv, layout, dcode, pos)
+        pl_poi_load_chunk_in_dir(mut srv, dd.poi_dir, dcode, pos)
     } else {
         ms_poi_load_chunk(mut srv, dd, dcode, pos)
     }
@@ -1352,17 +1371,45 @@ pub fn persistence_on_chunk_loaded(
         }
         return
     }
-    if dcode >= 3u8 {
-        let ent_dir_exists = xb_anvil.file_exists(dd.entities_dir) catch {
-            err => {
-                let _ = err
-                false
-            },
+    let (erx, erz) = xb_anvil.region_coords(pos)
+    let erkey = xb_math.ChunkPos.new(erx, erz).pack_long()
+    let ent_missing_cached = false
+    {
+        let entered_ent = dim_enter(mut srv, dim)
+        if entered_ent || srv.active_dim == dcode {
+            ent_missing_cached = srv.stage6.entities_missing_regions.contains(erkey)
+            if entered_ent {
+                dim_leave(mut srv)
+            }
         }
-        if !ent_dir_exists {
-            if fresh is .Some(rows) { let _ = initial_pack_install(mut srv, dcode, pos, move rows) }
-            return
+    }
+    if ent_missing_cached {
+        if fresh is .Some(rows) { let _ = initial_pack_install(mut srv, dcode, pos, move rows) }
+        return
+    }
+    let ent_reg_path = std.path.join(dd.entities_dir, "r.${erx}.${erz}.mca")
+    let ent_file_state: Option<bool> = try {
+        .Some(xb_anvil.file_exists(ent_reg_path)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let ent_absent = match ent_file_state {
+        .Some(exists) => !exists,
+        .None => false,
+    }
+    if ent_absent {
+        let entered_ent = dim_enter(mut srv, dim)
+        if entered_ent || srv.active_dim == dcode {
+            let _ = srv.stage6.entities_missing_regions.insert(erkey)
+            if entered_ent {
+                dim_leave(mut srv)
+            }
         }
+        if fresh is .Some(rows) { let _ = initial_pack_install(mut srv, dcode, pos, move rows) }
+        return
     }
     let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.entities_dir, pos) catch {
         err => {

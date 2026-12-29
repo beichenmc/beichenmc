@@ -1010,17 +1010,19 @@ priv fn start_live_or_standby(
     move cfg_in: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
+    move nbt_ingress_key: std.crypto.SipKey,
 ) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
     let cfg = cfg_in
     if hot_standby_fd >= 0 {
         // hot_restart_bridge.rebind_rcon uses srv.config.bind_ip; the inherited game listener
         // is already bound (adopt_handoff does not bind bind_ip).
         cfg.bind_ip = cfg.rcon_bind_ip
-        return xb_server.run_hot_standby(hot_standby_fd, move cfg, move synced, move vdata)
+        return xb_server.run_hot_standby(hot_standby_fd, move cfg, move synced, move vdata, move nbt_ingress_key)
     }
 
     // 4. Strictly load and validate startup/directory plugins BEFORE binding game or RCON sockets.
     let srv = xb_server.ServerState.new_live(move cfg, move synced, move vdata)
+    srv.set_nbt_ingress_key(move nbt_ingress_key)
     xb_server.sample_server_clocks(mut srv)
     let plugin_dir_opt: Option<str> = match srv.config.plugin_dir {
         .Some(d) => .Some(d.clone()),
@@ -1193,6 +1195,7 @@ priv fn run_with_service_driver(
     move cfg: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
+    move nbt_ingress_key: std.crypto.SipKey,
 ) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
     scope {
         let relay_task = fork { relay.run() }
@@ -1205,6 +1208,7 @@ priv fn run_with_service_driver(
                 move cfg,
                 move synced,
                 move vdata,
+                move nbt_ingress_key,
             )
         }
         svc_relay.close()
@@ -1225,6 +1229,7 @@ priv fn run_with_drivers(
     move cfg: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
+    move nbt_ingress_key: std.crypto.SipKey,
 ) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
     match move service_driver {
         .None => {
@@ -1238,6 +1243,7 @@ priv fn run_with_drivers(
                         move cfg,
                         move synced,
                         move vdata,
+                        move nbt_ingress_key,
                     )
                 }
                 relay.close()
@@ -1258,6 +1264,7 @@ priv fn run_with_drivers(
                 move cfg,
                 move synced,
                 move vdata,
+                move nbt_ingress_key,
             )
             xb_http_tls.ServiceRelay.release(move svc_relay, skey)
             rc
@@ -1322,7 +1329,7 @@ Environment:
 """
 }
 
-pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
     if xb_compat.cli_version(args, "xbeichen") is .Some(line) {
         write_out_str(line)
         return 0u8
@@ -1550,6 +1557,20 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         },
     }
 
+    // Draw process-wide host CSPRNG SipHash key for untrusted network NBT ingress
+    // before attaching network relays or entering the live server loop.
+    let nbt_key_opt: Option<std.crypto.SipKey> = try {
+        .Some(std.crypto.SipKey.random()?)
+    } catch {
+        std.os.Errno { .. } => {
+            write_err("error: failed to draw host CSPRNG entropy for NBT ingress key")
+            .None
+        },
+    }
+    let .Some(nbt_ingress_key) = move nbt_key_opt else {
+        return 1u8
+    }
+
     cfg.http_live = true
     let key = xb_net.new_peer_table()
     cfg.peer_key = key
@@ -1595,6 +1616,7 @@ pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_h
         move cfg,
         move synced,
         move vdata,
+        move nbt_ingress_key,
     )
     xb_http_tls.PostRelay.release(move relay, rkey)
     xb_net.drop_peer_table(key)

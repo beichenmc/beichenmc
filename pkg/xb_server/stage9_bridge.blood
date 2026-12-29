@@ -64,7 +64,10 @@ pub struct Stage9State {
     priv origin_spawn_y: Option<i32>,
     priv live_cache: Option<xb_worldgen.LiveTerrainCache>,
     priv builtin_levels: Map<u8, BuiltinTerrain>,
+    priv builtin_biome_locators: Map<u8, xb_worldgen.VanillaBiomeLocator>,
     priv fresh_rows: Map<DimChunkKey, Vec<xb_nbt.NbtCompound>>,
+    priv ready_disk_results: Map<i64, OwDiskLoadOutcome>,
+    priv disk_checked_absent: Set<i64>,
 }
 
 /// Canonical MC 26.4 dimension registry key for `dim`.
@@ -130,7 +133,10 @@ pub fn Stage9State.new(
         origin_spawn_y: .None,
         live_cache: .None,
         builtin_levels: Map.new(),
+        builtin_biome_locators: Map.new(),
         fresh_rows: Map.new(),
+        ready_disk_results: Map.new(),
+        disk_checked_absent: Set.new(),
     }
 }
 
@@ -537,10 +543,10 @@ priv struct GenWorkerCountCell {
 }
 
 /// Linear persistent work-stealing worker pool owning bounded per-chunk job/result
-/// channels plus immutable worker state for both Overworld and non-Overworld
-/// dimensions (Nether, End, managed Custom). Each worker allocates ONE
-/// `VanillaChunkScratch` (when vanilla Overworld is enabled) and ONE bounded
-/// `DimWorkerCache` for its entire lifetime (zero batch barriers).
+/// channels plus immutable worker state for Overworld (generation and Anvil disk load)
+/// and non-Overworld dimensions (Nether, End, managed Custom). Each worker allocates
+/// ONE `VanillaChunkScratch` (when vanilla Overworld is enabled), ONE `InflateScratch`,
+/// and ONE bounded `DimWorkerCache` for its entire lifetime (zero batch barriers).
 pub struct GenPool {
     priv jobs: std.sync.Channel<GenPoolJob>,
     priv results: std.sync.Channel<GenPoolResult>,
@@ -598,7 +604,7 @@ pub fn GenPool.new(srv: ServerState) -> GenPool {
     }
 }
 
-/// Stops accepting new generation jobs and wakes any blocked senders on `results`.
+/// Stops accepting new generation/disk-load jobs and wakes any blocked senders on `results`.
 pub fn GenPool.close(pool: GenPool) {
     std.sync.Channel.close(pool.jobs)
     std.sync.Channel.close(pool.results)
@@ -632,6 +638,68 @@ pub fn GenPool.release(move pool: GenPool) {
     }
 }
 
+priv fn s9_extract_non_empty_nbt_list(root: xb_nbt.NbtCompound, key: str) -> Option<xb_nbt.NbtList> {
+    if root.get_view(key) is .Some(xb_nbt.NbtTag.List(vlist)) {
+        if !vlist.is_empty() {
+            return root.get_list(key)
+        }
+    }
+    .None
+}
+
+priv fn s9_run_ow_disk_load(
+    dim_cfg: DimWorkerConfig,
+    mut inflate_scratch: std.compress.deflate.InflateScratch,
+    incarnation: u64,
+    pos: xb_math.ChunkPos,
+    region_dir: str,
+) -> GenPoolResult needs { std.sys.Fs } {
+    let nbt_res: Result<Option<xb_nbt.NamedNbt>, str> = try {
+        .Ok(xb_anvil.read_region_chunk_nbt_with_scratch(region_dir, pos, mut inflate_scratch)?)
+    } catch {
+        err => .Err(std.text.show(err)),
+    }
+    let named_opt = match move nbt_res {
+        .Ok(opt) => move opt,
+        .Err(msg) => {
+            return .OverworldDiskResult { incarnation, pos, outcome: .Error(move msg) }
+        },
+    }
+    let .Some(named) = named_opt else {
+        return .OverworldDiskResult { incarnation, pos, outcome: .Miss }
+    }
+    let biome_names = dim_cfg.biome_names.view_of()
+    let rec_res: Result<xb_anvil.LoadedChunkRecord, str> = match dim_cfg.blocks {
+        .Some(reg) => try {
+            .Ok(xb_anvil.decode_chunk_nbt(named.root, .Some(reg), biome_names)?)
+        } catch {
+            err => .Err(std.text.show(err)),
+        },
+        .None => try {
+            .Ok(xb_anvil.decode_chunk_nbt(named.root, .None, biome_names)?)
+        } catch {
+            err => .Err(std.text.show(err)),
+        },
+    }
+    let rec = match move rec_res {
+        .Ok(r) => move r,
+        .Err(msg) => {
+            return .OverworldDiskResult { incarnation, pos, outcome: .Error(move msg) }
+        },
+    }
+    let block_ticks_nbt = s9_extract_non_empty_nbt_list(named.root, "block_ticks")
+    let fluid_ticks_nbt = s9_extract_non_empty_nbt_list(named.root, "fluid_ticks")
+    .OverworldDiskResult {
+        incarnation,
+        pos,
+        outcome: .Loaded(PreloadedOwDiskChunk {
+            rec: move rec,
+            block_ticks_nbt: move block_ticks_nbt,
+            fluid_ticks_nbt: move fluid_ticks_nbt,
+        }),
+    }
+}
+
 priv fn s9_run_vanilla_worker(
     jobs: std.sync.Channel<GenPoolJob>,
     results: std.sync.Channel<GenPoolResult>,
@@ -643,6 +711,7 @@ priv fn s9_run_vanilla_worker(
 ) needs { std.sys.Fs } {
     std.sync.Shared.with(vg_arc) { vgen =>
         let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+        let inflate_scratch = std.compress.deflate.InflateScratch.new()
         let jigsaw_state = LiveJigsawWorkerState.new()
         let dim_cache = DimWorkerCache.new()
         loop {
@@ -672,6 +741,9 @@ priv fn s9_run_vanilla_worker(
                     let prep = s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true)
                     .Overworld { incarnation, prep: move prep }
                 },
+                .OverworldDiskLoad { incarnation, pos, region_dir } => {
+                    s9_run_ow_disk_load(dim_cfg, mut inflate_scratch, incarnation, pos, region_dir)
+                },
                 .Dim(djob) => {
                     dim_worker_result(dim_cfg, mut dim_cache, djob)
                 },
@@ -695,6 +767,7 @@ priv fn s9_run_fallback_worker(
     biome_ids: [u32],
     dim_cfg: DimWorkerConfig,
 ) needs { std.sys.Fs } {
+    let inflate_scratch = std.compress.deflate.InflateScratch.new()
     let dim_cache = DimWorkerCache.new()
     loop {
         let job = jobs.recv() ?? { break }
@@ -703,6 +776,9 @@ priv fn s9_run_fallback_worker(
                 let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
                 let prep = s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true)
                 .Overworld { incarnation, prep: move prep }
+            },
+            .OverworldDiskLoad { incarnation, pos, region_dir } => {
+                s9_run_ow_disk_load(dim_cfg, mut inflate_scratch, incarnation, pos, region_dir)
             },
             .Dim(djob) => {
                 dim_worker_result(dim_cfg, mut dim_cache, djob)
@@ -723,12 +799,23 @@ priv fn s9_run_dim_only_worker(
     results: std.sync.Channel<GenPoolResult>,
     dim_cfg: DimWorkerConfig,
 ) needs { std.sys.Fs } {
+    let inflate_scratch = std.compress.deflate.InflateScratch.new()
     let dim_cache = DimWorkerCache.new()
     loop {
         let job = jobs.recv() ?? { break }
         match job {
             .Dim(djob) => {
                 let result = dim_worker_result(dim_cfg, mut dim_cache, djob)
+                let sent = match results.send(move result) {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                if !sent {
+                    break
+                }
+            },
+            .OverworldDiskLoad { incarnation, pos, region_dir } => {
+                let result = s9_run_ow_disk_load(dim_cfg, mut inflate_scratch, incarnation, pos, region_dir)
                 let sent = match results.send(move result) {
                     .Ok(()) => true,
                     .Err(_) => false,
@@ -869,7 +956,7 @@ priv fn s9_preindex_chunk_tracking(mut srv: ServerState, pos: xb_math.ChunkPos) 
                         rt_live_mask = rt_live_mask | (1u64 << si)
                     }
                 }
-                if (tf & (S6_TF_ANALOG | S6_TF_RAIL)) != 0u8 {
+                if (tf & (S6_TF_ANALOG | S6_TF_RAIL | S6_TF_DETECTOR)) != 0u8 {
                     s6_needs_full = true
                 }
             }
@@ -1245,24 +1332,110 @@ priv fn s9_builtin_chunk(
     .Ok(dim_math_chunk(mut srv, code, pos, seed))
 }
 
-priv fn s9_load_vanilla_generator(mut srv: ServerState) needs { std.sys.Fs } {
-    if srv.stage9.vanilla_gen.is_some() {
-        return
+priv fn s9_builtin_locator_ready(
+    srv: ServerState,
+    code: u8,
+    dim: xb_worldgen.DimensionKind,
+    seed: i64,
+) -> bool {
+    if srv.stage9.vanilla_gen is .Some(vgen) && vgen.dim == dim && vgen.seed == seed {
+        return true
     }
-    let .Some(vdir) = srv.config.vanilla_data_dir else {
-        return
+    if srv.stage9.builtin_levels.get_view(code) is .Some(level)
+        && level.gen.dim == dim
+        && level.gen.seed == seed
+    {
+        return true
     }
-    let seed = srv.stage9.seed
-    let dim = srv.stage9.dim
-    match s9_read_vanilla_generator(vdir, seed, dim) {
-        .Ok(vgen) => {
-            srv.stage9.vanilla_gen = .Some(move vgen)
-            srv.log_line("Vanilla 26.4.1 worldgen loaded (dim=${s9_dim_key(dim)}, seed=$seed)")
+    if srv.stage9.builtin_biome_locators.get_view(code) is .Some(loc)
+        && loc.dim == dim
+        && loc.seed == seed
+    {
+        return true
+    }
+    false
+}
+
+priv fn s9_store_builtin_biome_locator(
+    mut srv: ServerState,
+    code: u8,
+    dim: xb_worldgen.DimensionKind,
+    seed: i64,
+    vdir: str,
+    pack: xb_worldgen_noise.NoisePack264,
+) {
+    let loc_res: Result<xb_worldgen.VanillaBiomeLocator, str> = try {
+        .Ok(xb_worldgen.VanillaBiomeLocator.from_noise_pack(
+            pack,
+            seed,
+            dim,
+            xb_worldgen.WorldgenConfig.vanilla(),
+        )?)
+    } catch {
+        err => .Err("failed to build Vanilla biome locator (${s9_dim_key(dim)}) from $vdir: ${std.text.show(err)}"),
+    }
+    match move loc_res {
+        .Ok(loc) => {
+            srv.stage9.builtin_biome_locators.insert(code, move loc)
         },
         .Err(msg) => {
-            srv.log_line("Warning: $msg (falling back to pure-math router)")
+            let _ = srv.stage9.builtin_biome_locators.remove(code)
+            srv.log_line("Warning: $msg")
         },
     }
+}
+
+priv fn s9_load_builtin_biome_locators(mut srv: ServerState) needs { std.sys.Fs } {
+    if !srv.stage9.enabled {
+        return
+    }
+    let vdir = match srv.config.vanilla_data_dir {
+        .Some(d) => d.clone(),
+        .None => { return },
+    }
+    let seed = srv.level_dat.seed
+    let need_nether = !s9_builtin_locator_ready(srv, 1u8, .Nether, seed)
+    let need_end = !s9_builtin_locator_ready(srv, 2u8, .TheEnd, seed)
+    if !need_nether && !need_end {
+        return
+    }
+    let pack_res: Result<xb_worldgen_noise.NoisePack264, str> = try {
+        .Ok(xb_worldgen_noise.NoisePack264.load_from_vanilla_data(vdir)?)
+    } catch {
+        err => .Err("failed to load Vanilla noise pack from $vdir: ${std.text.show(err)}"),
+    }
+    let pack = match move pack_res {
+        .Ok(p) => move p,
+        .Err(msg) => {
+            srv.log_line("Warning: $msg")
+            return
+        },
+    }
+    if need_nether {
+        s9_store_builtin_biome_locator(mut srv, 1u8, .Nether, seed, vdir, pack)
+    }
+    if need_end {
+        s9_store_builtin_biome_locator(mut srv, 2u8, .TheEnd, seed, vdir, pack)
+    }
+}
+
+priv fn s9_load_vanilla_generator(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.stage9.vanilla_gen.is_none() {
+        if srv.config.vanilla_data_dir is .Some(vdir) {
+            let seed = srv.stage9.seed
+            let dim = srv.stage9.dim
+            match s9_read_vanilla_generator(vdir, seed, dim) {
+                .Ok(vgen) => {
+                    srv.stage9.vanilla_gen = .Some(move vgen)
+                    srv.log_line("Vanilla 26.4.1 worldgen loaded (dim=${s9_dim_key(dim)}, seed=$seed)")
+                },
+                .Err(msg) => {
+                    srv.log_line("Warning: $msg (falling back to pure-math router)")
+                },
+            }
+        }
+    }
+    s9_load_builtin_biome_locators(mut srv)
 }
 
 pub fn s9_prepare_boot(mut srv: ServerState) needs { std.tasks.Tasks, std.sys.Fs } {
@@ -1394,12 +1567,17 @@ pub fn server_bump_world_incarnation(mut srv: ServerState, dim_code: u8) -> u64 
             for i in 0u64..drop_keys.len() {
                 let k = drop_keys[i]
                 let _ = srv.stage9.ready_ow_inc.remove(k)
+                if srv.stage9.ready_disk_results.remove(k).is_some() {
+                    srv.dim_async.stale_discarded_count += 1u64
+                }
                 if srv.stage9.boot_results.remove(k).is_some() {
                     srv.dim_async.stale_discarded_count += 1u64
                 }
                 let _ = srv.stage9.prepared_light.remove(k)
             }
         }
+        srv.stage9.ready_disk_results.clear()
+        srv.stage9.disk_checked_absent.clear()
         let ready_cap = if srv.stage9.enabled { S9_PIPELINE_MAX_CHUNKS } else { 0u64 }
         srv.stage9.ready_gen_queue = std.VecDeque.with_capacity(ready_cap)
         srv.stage9.in_flight_gen_set = Set.new()
@@ -1454,6 +1632,69 @@ priv fn s9_promote_acs_boot_results(mut srv: ServerState) {
     }
 }
 
+priv fn s9_mark_disk_checked_absent(mut s9: Stage9State, key: i64) {
+    if s9.disk_checked_absent.len() >= 4096u64 {
+        s9.disk_checked_absent.clear()
+    }
+    let _ = s9.disk_checked_absent.insert(key)
+}
+
+/// Accepts one completed Overworld Anvil disk-load outcome on the host tick boundary,
+/// clearing in-flight dedup state when incarnation matches and discarding stale results
+/// after unload, transfer, disconnect, or world epoch bump.
+priv fn s9_accept_ow_disk_result(
+    mut srv: ServerState,
+    incarnation: u64,
+    pos: xb_math.ChunkPos,
+    move outcome: OwDiskLoadOutcome,
+) -> bool {
+    let key = pos.pack_long()
+    let cur_inc = srv.dim_async.incarnation_of(0u8)
+    match srv.stage9.in_flight_ow_inc.lookup(key) {
+        .Some(exp_inc) => {
+            if exp_inc == incarnation {
+                let _ = srv.stage9.in_flight_ow_inc.remove(key)
+                let _ = srv.stage9.in_flight_gen_set.remove(key)
+            }
+        },
+        .None => {
+            if cur_inc == incarnation {
+                let _ = srv.stage9.in_flight_gen_set.remove(key)
+            }
+        },
+    }
+    if incarnation != cur_inc {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    if srv.world.contains_chunk(pos) {
+        acs_on_chunk_committed(mut srv, 0u8, cur_inc, pos)
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    let still_wanted = srv.tickets.ticket_count(pos) > 0u64
+        || tpw_is_chunk_pinned(srv.transfer_prewarm, 0u8, key, srv.tick, cur_inc)
+        || acs_is_chunk_pinned(srv.async_stage, 0u8, key, srv.tick, cur_inc)
+    if !still_wanted {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    if srv.stage9.ready_gen_queue.len() >= S9_PIPELINE_MAX_CHUNKS
+        || (!srv.stage9.ready_disk_results.is_empty() && srv.stage9.ready_disk_results.contains(key))
+    {
+        srv.dim_async.stale_discarded_count += 1u64
+        return false
+    }
+    srv.stage9.ready_disk_results.insert(key, move outcome)
+    if !srv.stage9.ready_ow_inc.contains(key) {
+        srv.stage9.ready_ow_inc.insert(key, incarnation)
+        srv.stage9.ready_gen_queue.push_back(key)
+    } else {
+        srv.stage9.ready_ow_inc.insert(key, incarnation)
+    }
+    true
+}
+
 /// Accepts one completed Overworld worker result on the host tick boundary,
 /// unconditionally clearing its in-flight dedup state (when incarnation matches)
 /// and discarding stale results after unload, transfer, disconnect, or world epoch bump.
@@ -1500,6 +1741,7 @@ priv fn s9_accept_ow_result(
         return false
     }
     if srv.stage9.ready_gen_queue.len() >= S9_PIPELINE_MAX_CHUNKS
+        || (!srv.stage9.ready_disk_results.is_empty() && srv.stage9.ready_disk_results.contains(key))
         || (!srv.stage9.boot_results.is_empty() && srv.stage9.boot_results.contains(key))
     {
         srv.dim_async.stale_discarded_count += 1u64
@@ -1527,7 +1769,9 @@ priv fn s9_commit_ready_ow(
             break
         }
         let rec_inc = srv.stage9.ready_ow_inc.remove(key)
-        if srv.stage9.boot_results.is_empty() || !srv.stage9.boot_results.contains(key) {
+        let has_disk = !srv.stage9.ready_disk_results.is_empty() && srv.stage9.ready_disk_results.contains(key)
+        let has_gen = !srv.stage9.boot_results.is_empty() && srv.stage9.boot_results.contains(key)
+        if !has_disk && !has_gen {
             continue
         }
         let pos = xb_math.ChunkPos.unpack_long(key)
@@ -1540,22 +1784,69 @@ priv fn s9_commit_ready_ow(
             || acs_is_chunk_pinned(srv.async_stage, 0u8, key, srv.tick, cur_inc)
         let already_loaded = srv.world.contains_chunk(pos)
         if !inc_ok || already_loaded || !still_wanted {
-            let _ = srv.stage9.boot_results.remove(key)
+            if has_disk {
+                let _ = srv.stage9.ready_disk_results.remove(key)
+            }
+            if has_gen {
+                let _ = srv.stage9.boot_results.remove(key)
+            }
             if inc_ok && already_loaded {
                 acs_on_chunk_committed(mut srv, 0u8, cur_inc, pos)
             }
             srv.dim_async.stale_discarded_count += 1u64
             continue
         }
-        ensure_chunk_loaded(mut srv, pos)
-        // Disk-first load may have won; drop any unused prepared data.
-        if !srv.stage9.boot_results.is_empty() {
-            let _ = srv.stage9.boot_results.remove(key)
-        }
-        if !srv.stage9.prepared_light.is_empty() {
-            let _ = srv.stage9.prepared_light.remove(key)
+        if has_disk {
+            let .Some(disk_outcome) = srv.stage9.ready_disk_results.remove(key) else {
+                continue
+            }
+            if has_gen {
+                let _ = srv.stage9.boot_results.remove(key)
+            }
+            if !srv.stage9.prepared_light.is_empty() {
+                let _ = srv.stage9.prepared_light.remove(key)
+            }
+            match move disk_outcome {
+                .Loaded(preloaded) => {
+                    if xb_anvil.status_has_blocks(preloaded.rec.status) {
+                        commit_preloaded_ow_disk_chunk(mut srv, pos, move preloaded)
+                    } else {
+                        if preloaded.rec.extra_root.get_cloned("structures") is .Some(tag) {
+                            let er = xb_nbt.NbtCompound.new()
+                            er.insert("structures", move tag)
+                            srv.chunk_meta.insert(key, PersistedChunkMeta {
+                                block_entities: Vec.new<xb_nbt.NbtCompound>(),
+                                extra_root: move er,
+                                inhabited_time: 0i64,
+                            })
+                        }
+                        s9_mark_disk_checked_absent(mut srv.stage9, key)
+                        ensure_chunk_loaded(mut srv, pos)
+                    }
+                },
+                .Error(err_text) => {
+                    s9_mark_disk_checked_absent(mut srv.stage9, key)
+                    commit_ow_disk_load_error(mut srv, pos, err_text)
+                },
+                .Miss => {
+                    s9_mark_disk_checked_absent(mut srv.stage9, key)
+                    ensure_chunk_loaded(mut srv, pos)
+                },
+            }
+        } else {
+            ensure_chunk_loaded(mut srv, pos)
+            // Disk-first load may have won; drop any unused prepared data.
+            if !srv.stage9.boot_results.is_empty() {
+                let _ = srv.stage9.boot_results.remove(key)
+            }
+            if !srv.stage9.prepared_light.is_empty() {
+                let _ = srv.stage9.prepared_light.remove(key)
+            }
         }
         if srv.world.contains_chunk(pos) {
+            if !srv.stage9.disk_checked_absent.is_empty() {
+                let _ = srv.stage9.disk_checked_absent.remove(key)
+            }
             acs_on_chunk_committed(mut srv, 0u8, cur_inc, pos)
             srv.dim_async.committed_count += 1u64
             committed += 1u64
@@ -1585,6 +1876,9 @@ priv fn s9_drain_gen_results(
             .Failed { job, reason } => dim_failed_job(mut srv, job, reason),
             .Overworld { incarnation, prep } => {
                 let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
+            },
+            .OverworldDiskResult { incarnation, pos, outcome } => {
+                let _ = s9_accept_ow_disk_result(mut srv, incarnation, pos, move outcome)
             },
             .Dim(dprep) => {
                 let _ = dim_async_try_accept_result(mut srv, move dprep)
@@ -1643,7 +1937,8 @@ priv fn s9_pick_gen_candidate(
         let pos = pv.pending_send[plen - 1u64 - off]
         let key = pos.pack_long()
         if srv.stage9.in_flight_gen_set.contains(key) || srv.world.contains_chunk(pos)
-            || srv.stage9.boot_results.contains(key) {
+            || srv.stage9.boot_results.contains(key)
+            || srv.stage9.ready_ow_inc.contains(key) {
             continue
         }
         let count = srv.tickets.ticket_count(pos)
@@ -1740,6 +2035,14 @@ priv fn s9_schedule_gen_batch(
         cs_collect_fair_gen_batch(mut srv, max_submit - to_submit.len(), already, mut to_submit)
     }
 
+    let disk_region_dir: str = if !to_submit.is_empty() {
+        match srv.anvil {
+            .Some(store) => store.region_dir.clone(),
+            .None => "",
+        }
+    } else {
+        ""
+    }
     for i in 0u64..to_submit.len() {
         let (dim_code, pos) = to_submit[i]
         if dim_has_chunk(srv, dim_code, pos) || dim_async_is_pending_work(srv, dim_code, pos) {
@@ -1750,9 +2053,6 @@ priv fn s9_schedule_gen_batch(
             continue
         }
         if dim_code == 0u8 {
-            if !srv.stage9.enabled {
-                continue
-            }
             if ow_inflight + ow_ready >= S9_PIPELINE_MAX_CHUNKS {
                 continue
             }
@@ -1761,6 +2061,42 @@ priv fn s9_schedule_gen_batch(
                 continue
             }
             let inc = srv.dim_async.incarnation_of(0u8)
+            if !disk_region_dir.is_empty()
+                && !srv.stage9.disk_checked_absent.contains(key)
+                && !persistence_is_unreadable(srv, .Overworld, pos)
+            {
+                let disk_present = anvil_region_cache_has_chunk(
+                    mut srv.anvil_region_cache,
+                    disk_region_dir,
+                    pos,
+                ) catch {
+                    err => {
+                        let _ = err
+                        true
+                    },
+                }
+                if disk_present {
+                    let sent_disk = match gen_pool.jobs.try_send(.OverworldDiskLoad {
+                        incarnation: inc,
+                        pos,
+                        region_dir: disk_region_dir.clone(),
+                    }) {
+                        .Ok(()) => true,
+                        .Err(_) => false,
+                    }
+                    if !sent_disk {
+                        break
+                    }
+                    let _ = srv.stage9.in_flight_gen_set.insert(key)
+                    srv.stage9.in_flight_ow_inc.insert(key, inc)
+                    srv.stage9.gen_in_flight = true
+                    ow_inflight += 1u64
+                    continue
+                }
+            }
+            if !srv.stage9.enabled {
+                continue
+            }
             let sent = match gen_pool.jobs.try_send(.Overworld { incarnation: inc, pos }) {
                 .Ok(()) => true,
                 .Err(_) => false,

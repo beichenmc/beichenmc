@@ -1355,14 +1355,15 @@ priv fn pl_encode_tick_lists_for_chunk(
     (bt_opt, ft_opt)
 }
 
-priv fn pl_decode_and_restore_chunk_ticks(
+priv fn pl_restore_chunk_tick_lists(
     mut srv: ServerState,
     cpos: xb_math.ChunkPos,
-    root: xb_nbt.NbtCompound,
+    block_ticks: Option<xb_nbt.NbtList>,
+    fluid_ticks: Option<xb_nbt.NbtList>,
     cur_tick: u64,
 ) -> bool {
     let any_found = false
-    if root.get_list("block_ticks") is .Some(bt_list) {
+    if block_ticks is .Some(bt_list) {
         if !bt_list.is_empty() {
             any_found = true
         }
@@ -1384,7 +1385,7 @@ priv fn pl_decode_and_restore_chunk_ticks(
             let _ = srv.stage6.redstone.scheduler.schedule_raw(pos, bid, cur_tick, delay_u, prio_i8)
         }
     }
-    if root.get_list("fluid_ticks") is .Some(ft_list) {
+    if fluid_ticks is .Some(ft_list) {
         let incoming: Vec<xb_fluids.FluidTick> = []
         if !ft_list.is_empty() {
             any_found = true
@@ -1421,9 +1422,45 @@ priv fn pl_decode_and_restore_chunk_ticks(
     any_found
 }
 
+priv fn pl_decode_and_restore_chunk_ticks(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+    root: xb_nbt.NbtCompound,
+    cur_tick: u64,
+) -> bool {
+    pl_restore_chunk_tick_lists(
+        mut srv,
+        cpos,
+        root.get_list("block_ticks"),
+        root.get_list("fluid_ticks"),
+        cur_tick,
+    )
+}
+
+priv fn pl_restore_preloaded_overworld_chunk_ticks(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+    block_ticks: Option<xb_nbt.NbtList>,
+    fluid_ticks: Option<xb_nbt.NbtList>,
+) {
+    if block_ticks.is_none() && fluid_ticks.is_none() {
+        return
+    }
+    if persistence_is_unreadable(srv, .Overworld, cpos) {
+        return
+    }
+    let entered = dim_enter(mut srv, .Overworld)
+    if pl_restore_chunk_tick_lists(mut srv, cpos, block_ticks, fluid_ticks, srv.tick) {
+        let _ = srv.stage6.tick_chunks_on_disk.insert(cpos.pack_long())
+    }
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
 priv fn pl_load_overworld_chunk_ticks(
     mut srv: ServerState,
-    layout: xb_anvil.WorldLayout,
+    region_dir: str,
     cpos: xb_math.ChunkPos,
 ) needs { std.sys.Fs } {
     let key = cpos.pack_long()
@@ -1432,7 +1469,7 @@ priv fn pl_load_overworld_chunk_ticks(
     }
     let has_chunk = anvil_region_cache_has_chunk(
         mut srv.anvil_region_cache,
-        layout.overworld.region_dir,
+        region_dir,
         cpos,
     ) catch {
         err => {
@@ -1443,7 +1480,7 @@ priv fn pl_load_overworld_chunk_ticks(
     if !has_chunk {
         return
     }
-    let nbt_opt = xb_anvil.read_region_chunk_nbt(layout.overworld.region_dir, cpos) catch {
+    let nbt_opt = xb_anvil.read_region_chunk_nbt(region_dir, cpos) catch {
         err => {
             srv.log_line("overworld tick load error at (${cpos.x},${cpos.z}): ${std.text.show(err)}")
             return
@@ -1825,23 +1862,28 @@ priv fn pl_poi_scan_chunk_if_needed(mut srv: ServerState, cpos: xb_math.ChunkPos
     let _ = srv.stage6.poi_loaded_chunks.insert(ckey)
 }
 
-priv fn pl_poi_load_chunk(
+priv fn pl_poi_load_chunk_in_dir(
     mut srv: ServerState,
-    layout: xb_anvil.WorldLayout,
+    poi_dir: str,
     dcode: u8,
     cpos: xb_math.ChunkPos,
 ) needs { std.sys.Fs } {
-    let ckey = cpos.pack_long()
-    if srv.stage6.poi_loaded_chunks.contains(ckey) {
+    let entered = dim_enter(mut srv, dim_of_code(dcode))
+    if !entered && srv.active_dim != dcode {
         return
     }
-    let entered = dim_enter(mut srv, dim_of_code(dcode))
+    let ckey = cpos.pack_long()
+    if srv.stage6.poi_loaded_chunks.contains(ckey) {
+        if entered {
+            dim_leave(mut srv)
+        }
+        return
+    }
     let (rx, rz) = xb_anvil.region_coords(cpos)
     let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
-    let dd = layout.dim_dirs(dcode)
     let read_disk = !srv.stage6.poi_missing_regions.contains(rkey)
     if read_disk {
-        let reg_path = std.path.join(dd.poi_dir, "r.${rx}.${rz}.mca")
+        let reg_path = std.path.join(poi_dir, "r.${rx}.${rz}.mca")
         let reg_exists = xb_anvil.file_exists(reg_path) catch {
             err => {
                 let _ = err
@@ -1854,7 +1896,7 @@ priv fn pl_poi_load_chunk(
         }
     }
     if read_disk {
-        let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.poi_dir, cpos) catch {
+        let nbt_opt = xb_anvil.read_region_chunk_nbt(poi_dir, cpos) catch {
             err => {
                 srv.log_line("poi chunk load error at (${cpos.x},${cpos.z}): ${std.text.show(err)}")
                 .None
@@ -1901,6 +1943,16 @@ priv fn pl_poi_load_chunk(
     if entered {
         dim_leave(mut srv)
     }
+}
+
+priv fn pl_poi_load_chunk(
+    mut srv: ServerState,
+    layout: xb_anvil.WorldLayout,
+    dcode: u8,
+    cpos: xb_math.ChunkPos,
+) needs { std.sys.Fs } {
+    let dd = layout.dim_dirs(dcode)
+    pl_poi_load_chunk_in_dir(mut srv, dd.poi_dir, dcode, cpos)
 }
 
 priv fn pl_poi_build_chunk_root(

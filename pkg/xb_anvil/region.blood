@@ -196,6 +196,19 @@ priv fn open_region_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { An
     }
 }
 
+priv fn open_region_file_opt(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { AnvilError } {
+    try {
+        .Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail .Io(std.text.show(std.sys.IoError { kind, path: ep }))
+        },
+    }
+}
+
 priv fn region_file_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { AnvilError } {
     let st = std.sys.Fs.stat_fd(fd) catch { err => fail .Io(std.text.show(err)) }
     if !(st.kind is .File) { fail .Io("expected a regular region file") }
@@ -203,20 +216,36 @@ priv fn region_file_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Anvi
 }
 
 priv fn region_read_at(fd: std.os.Fd, offset: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
-    let buf = std.bytes.Bytes.with_capacity(count)
-    if count > 0 {
-        let n = std.sys.Fs.read_at(fd, offset, count, mut buf) catch { err => fail .Io(std.text.show(err)) }
-        if n != count { fail .CorruptChunk("short region read") }
+    if count == 0 {
+        return Vec.new()
     }
-    std.bytes.Bytes.into_vec(move buf)
+    let data = std.sys.Fs.read_exact_at(fd, offset, count) catch {
+        err => fail .Io(std.text.show(err)),
+    }
+    if data.len() != count {
+        fail .CorruptChunk("short region read")
+    }
+    data
+}
+
+priv fn read_region_file_capped_fd(fd: std.os.Fd, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
+    let size = region_file_size(fd)?
+    if size > cap { fail .ChunkTooLarge(size) }
+    region_read_at(fd, 0, size)?
 }
 
 priv fn read_region_file_capped(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
     let fd = open_region_file(path)?
     defer { std.sys.Fs.close_quiet(move fd) }
-    let size = region_file_size(fd)?
-    if size > cap { fail .ChunkTooLarge(size) }
-    region_read_at(fd, 0, size)?
+    read_region_file_capped_fd(fd, cap)?
+}
+
+priv fn read_external_chunk_bytes(ext_path: str) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(fd) = open_region_file_opt(ext_path)? else {
+        fail .CorruptChunk("missing external chunk file $ext_path")
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    read_region_file_capped_fd(fd, MAX_EXTERNAL_BYTES)?
 }
 
 pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { AnvilError } {
@@ -635,6 +664,7 @@ pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilErro
         if orig_len == 0 || comp_len == 0 || orig_len > block_limit || orig_len > max_out - out.len() {
             fail .DecompressError("lz4 decompressed size limit exceeded")
         }
+        out.reserve(orig_len)
         let block_bytes = input[pos..pos + comp_len]
         pos += comp_len
         if method == LZ4_METHOD_RAW {
@@ -722,6 +752,33 @@ pub fn prepare_region_write_entry(
     PrecompressedRegionEntry { pos, payload, timestamp, codec: resolved }
 }
 
+priv fn decompress_payload_with_scratch(
+    data: [u8],
+    codec: u8,
+    max_out: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> Vec<u8> fails { AnvilError } {
+    if codec == CODEC_ZLIB {
+        let opts = std.compress.deflate.Options {
+            max_out: max_out,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+            size_hint: 0u64,
+        }
+        let est = if data.len() > 65536u64 {
+            262144u64
+        } else {
+            std.num.max(data.len() * 4u64, 4096u64)
+        }
+        let out: Vec<u8> = Vec.with_capacity(std.num.min(max_out, est))
+        let _ = std.compress.deflate.inflate_zlib_with_scratch_into(data, opts, mut scratch, mut out) catch {
+            err => { fail .DecompressError(std.text.show(err)) }
+        }
+        out
+    } else {
+        decompress_payload(data, codec, max_out)?
+    }
+}
+
 /// Decompresses Anvil chunk payload bytes using base codec `1..=4`.
 pub fn decompress_payload(data: [u8], codec: u8, max_out: u64) -> Vec<u8> fails { AnvilError } {
     if codec == CODEC_GZIP {
@@ -779,17 +836,21 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
     for _ in 0..ENTRIES_PER_REGION {
         slots.push(empty_slot())
     }
-    let exists = file_exists(region_path)?
-    if !exists {
+    let .Some(fd) = open_region_file_opt(region_path)? else {
         return slots
     }
-    let file = read_region_file_capped(region_path, MAX_REGION_BYTES)?
-    if file.len() == 0 {
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let size = region_file_size(fd)?
+    if size == 0 {
         return slots
     }
-    if file.len() < HEADER_BYTES {
+    if size > MAX_REGION_BYTES {
+        fail .ChunkTooLarge(size)
+    }
+    if size < HEADER_BYTES {
         fail .InvalidHeader("region file shorter than 8192 bytes")
     }
+    let file = region_read_at(fd, 0, size)?
     let view_bytes = file.view_of()
     let remaining = MAX_REGION_BYTES - HEADER_BYTES
     for i in 0..ENTRIES_PER_REGION {
@@ -812,7 +873,7 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
             fail .CorruptChunk("region slot $i has non-positive payload length $raw_len")
         }
         let len_u64 = raw_len.to_u64()
-        if len_u64 > sector_count * SECTOR_BYTES - 4 || len_u64 > remaining {
+        if len_u64 > sector_count * SECTOR_BYTES - 4 || len_u64 > view_bytes.len() - byte_offset - 4 || len_u64 > remaining {
             fail .CorruptChunk("region slot $i exceeds its sector allocation or compaction budget")
         }
         remaining -= len_u64
@@ -855,10 +916,9 @@ priv fn sectors_for_bytes(len: u64) -> u64 {
 pub fn list_present_slots(dir: str, rx: i32, rz: i32) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { AnvilError } {
     let path = region_file_path(dir, rx, rz)
     let out: Vec<(u64, u64)> = Vec.new()
-    if !file_exists(path)? {
+    let .Some(fd) = open_region_file_opt(path)? else {
         return out
     }
-    let fd = open_region_file(path)?
     defer { std.sys.Fs.close_quiet(move fd) }
     let size = region_file_size(fd)?
     if size == 0 { return out }
@@ -879,30 +939,36 @@ pub fn list_present_slots(dir: str, rx: i32, rz: i32) -> Vec<(u64, u64)> needs {
     out
 }
 
-/// Reads and decompresses a single chunk's raw named NBT bytes from `dir/r.<rx>.<rz>.mca`
-/// (or external `dir/c.<cx>.<cz>.mcc` when bit `0x80` is set).
-pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionChunkBytes> needs { std.sys.Fs } fails { AnvilError } {
+priv struct LoadedRegionFrame {
+    bytes: Vec<u8>,
+    payload_start: u64,
+    payload_end: u64,
+    codec: u8,
+    timestamp: u32,
+    external: bool,
+}
+
+priv fn read_region_chunk_frame(dir: str, pos: xb_math.ChunkPos) -> Option<LoadedRegionFrame> needs { std.sys.Fs } fails { AnvilError } {
     let (rx, rz) = region_coords(pos)
     let path = region_file_path(dir, rx, rz)
-    if !file_exists(path)? {
+    // Open once without a separate stat check; read slot header and chunk via the same fd.
+    let .Some(fd) = open_region_file_opt(path)? else {
         return .None
     }
-    // Read header and chunk through the same descriptor even across a region swap.
-    let fd = open_region_file(path)?
     defer { std.sys.Fs.close_quiet(move fd) }
     let size = region_file_size(fd)?
     if size == 0 { return .None }
     if size < HEADER_BYTES {
         fail .InvalidHeader("region file shorter than 8192 bytes")
     }
-    let header = region_read_at(fd, 0, HEADER_BYTES)?
-    let bytes = header.view_of()
     let idx = local_slot_index(pos)
-    let loc = read_u32_be(bytes, idx * 4)
+    let loc_bytes = region_read_at(fd, idx * 4, 4)?
+    let loc = read_u32_be(loc_bytes.view_of(), 0)
     if loc == 0u32 {
         return .None
     }
-    let ts = read_u32_be(bytes, SECTOR_BYTES + idx * 4)
+    let ts_bytes = region_read_at(fd, SECTOR_BYTES + idx * 4, 4)?
+    let ts = read_u32_be(ts_bytes.view_of(), 0)
     let sector_offset = (loc >> 8u32).to_u64()
     let sector_count = (loc & 0xFFu32).to_u64()
     if sector_offset < 2 || sector_count == 0 {
@@ -913,32 +979,50 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
         fail .CorruptChunk("sector offset past EOF for chunk (${pos.x}, ${pos.z})")
     }
     let available = std.num.min(sector_count * SECTOR_BYTES, size - byte_offset)
-    let sector = region_read_at(fd, byte_offset, available)?
-    let raw_len = read_u32_be(sector.view_of(), 0).to_u64()
+    // For allocations over 4 sectors (or external pointers), probe the 5-byte prefix first
+    // so trailing sector padding is never read into memory.
+    let read_prefix_only = available > 4 * SECTOR_BYTES
+    let head_bytes = if read_prefix_only {
+        region_read_at(fd, byte_offset, 5)?
+    } else {
+        region_read_at(fd, byte_offset, available)?
+    }
+    let raw_len = read_u32_be(head_bytes.view_of(), 0).to_u64()
     if raw_len == 0 || raw_len > available - 4 {
         fail .CorruptChunk("invalid chunk payload length for allocated sectors")
     }
-    let codec_byte = sector[4]
+    let codec_byte = head_bytes[4]
     let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
     let base_codec = codec_byte & 0x7Fu8
 
     if is_ext {
         let ext_path = external_chunk_path(dir, pos)
-        if !file_exists(ext_path)? {
-            fail .CorruptChunk("missing external chunk file $ext_path")
-        }
-        let ext_data = read_region_file_capped(ext_path, MAX_EXTERNAL_BYTES)?
-        let raw = decompress_payload(ext_data.view_of(), base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
-        .Some(RegionChunkBytes {
-            raw_nbt: move raw,
+        let ext_data = read_external_chunk_bytes(ext_path)?
+        let ext_len = ext_data.len()
+        .Some(LoadedRegionFrame {
+            bytes: move ext_data,
+            payload_start: 0,
+            payload_end: ext_len,
             codec: base_codec,
             timestamp: ts,
             external: true,
         })
+    } else if read_prefix_only {
+        let payload_len = raw_len - 1
+        let payload = region_read_at(fd, byte_offset + 5, payload_len)?
+        .Some(LoadedRegionFrame {
+            bytes: move payload,
+            payload_start: 0,
+            payload_end: payload_len,
+            codec: base_codec,
+            timestamp: ts,
+            external: false,
+        })
     } else {
-        let raw = decompress_payload(sector[5..4 + raw_len], base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
-        .Some(RegionChunkBytes {
-            raw_nbt: move raw,
+        .Some(LoadedRegionFrame {
+            bytes: move head_bytes,
+            payload_start: 5,
+            payload_end: 4 + raw_len,
             codec: base_codec,
             timestamp: ts,
             external: false,
@@ -946,9 +1030,59 @@ pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionCh
     }
 }
 
+/// Reads and decompresses a single chunk's raw named NBT bytes from `dir/r.<rx>.<rz>.mca`
+/// (or external `dir/c.<cx>.<cz>.mcc` when bit `0x80` is set).
+pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionChunkBytes> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(frame) = read_region_chunk_frame(dir, pos)? else { return .None }
+    let raw = decompress_payload(frame.bytes[frame.payload_start..frame.payload_end], frame.codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+    .Some(RegionChunkBytes {
+        raw_nbt: move raw,
+        codec: frame.codec,
+        timestamp: frame.timestamp,
+        external: frame.external,
+    })
+}
+
+/// Reads and decompresses a single chunk's raw named NBT bytes using a caller-reused
+/// deflate `InflateScratch` buffer (eliminating per-chunk scratch allocation on zlib reads).
+pub fn read_region_chunk_raw_with_scratch(
+    dir: str,
+    pos: xb_math.ChunkPos,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> Option<RegionChunkBytes> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(frame) = read_region_chunk_frame(dir, pos)? else { return .None }
+    let raw = decompress_payload_with_scratch(
+        frame.bytes[frame.payload_start..frame.payload_end],
+        frame.codec,
+        DEFAULT_MAX_DECOMPRESSED_BYTES,
+        mut scratch,
+    )?
+    .Some(RegionChunkBytes {
+        raw_nbt: move raw,
+        codec: frame.codec,
+        timestamp: frame.timestamp,
+        external: frame.external,
+    })
+}
+
 /// Reads and decodes a chunk's named NBT root compound from `dir/r.<rx>.<rz>.mca`.
 pub fn read_region_chunk_nbt(dir: str, pos: xb_math.ChunkPos) -> Option<xb_nbt.NamedNbt> needs { std.sys.Fs } fails { AnvilError } {
     let .Some(chunk_bytes) = read_region_chunk_raw(dir, pos)? else { return .None }
+    let named = xb_nbt.decode_named(chunk_bytes.raw_nbt.view_of()) catch {
+        err => { fail .Nbt(err) }
+    }
+    .Some(move named)
+}
+
+/// Reads and decodes a chunk's named NBT root compound from `dir/r.<rx>.<rz>.mca`
+/// using a caller-reused deflate `InflateScratch` buffer while preserving exact
+/// `read_region_chunk_nbt` error semantics and `Accounter.unlimited()` decoding.
+pub fn read_region_chunk_nbt_with_scratch(
+    dir: str,
+    pos: xb_math.ChunkPos,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> Option<xb_nbt.NamedNbt> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(chunk_bytes) = read_region_chunk_raw_with_scratch(dir, pos, mut scratch)? else { return .None }
     let named = xb_nbt.decode_named(chunk_bytes.raw_nbt.view_of()) catch {
         err => { fail .Nbt(err) }
     }
@@ -967,15 +1101,37 @@ pub fn write_region_batch(
         return 0
     }
     let prepared: Vec<PrecompressedRegionEntry> = Vec.with_capacity(entries.len())
+    let has_zlib = false
     for i in 0..entries.len() {
         let codec = if entries[i].codec == 0u8 { options.default_codec } else { entries[i].codec }
-        let payload = compress_payload(entries[i].raw_nbt.view_of(), codec, options.zlib_level)?
-        prepared.push(PrecompressedRegionEntry {
-            pos: entries[i].pos,
-            payload: move payload,
-            timestamp: entries[i].timestamp,
-            codec: codec,
-        })
+        if codec == CODEC_ZLIB {
+            has_zlib = true
+            break
+        }
+    }
+    if has_zlib {
+        let scratch = std.compress.deflate.CompressScratch.new()
+        for i in 0..entries.len() {
+            let codec = if entries[i].codec == 0u8 { options.default_codec } else { entries[i].codec }
+            let payload = compress_payload_with_scratch(entries[i].raw_nbt.view_of(), codec, options.zlib_level, mut scratch)?
+            prepared.push(PrecompressedRegionEntry {
+                pos: entries[i].pos,
+                payload: move payload,
+                timestamp: entries[i].timestamp,
+                codec: codec,
+            })
+        }
+    } else {
+        for i in 0..entries.len() {
+            let codec = if entries[i].codec == 0u8 { options.default_codec } else { entries[i].codec }
+            let payload = compress_payload_plain(entries[i].raw_nbt.view_of(), codec)?
+            prepared.push(PrecompressedRegionEntry {
+                pos: entries[i].pos,
+                payload: move payload,
+                timestamp: entries[i].timestamp,
+                codec: codec,
+            })
+        }
     }
     write_region_batch_precompressed(dir, rx, rz, move prepared, options)?
 }

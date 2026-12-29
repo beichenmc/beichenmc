@@ -88,28 +88,53 @@ pub struct LoginQueueState {
     pub mailboxes: Vec<LoginMailbox>
     pub in_flight: Vec<u64>
     pub mailbox_cap: u64
-    pub reserved: Set<str>
+    pub reserved: std.SecureMap<str, ()>
     pub reserve_cap: u64
     pub closing: bool
     pub dropped: u64
 }
 
-pub fn LoginQueueState.new(worker_count: u64) -> LoginQueueState {
+pub fn LoginQueueState.new(worker_count: u64) -> LoginQueueState needs { std.sys.Random } fails { std.sys.IoError } {
     let mailboxes: Vec<LoginMailbox> = Vec.with_capacity(worker_count)
     let in_flight: Vec<u64> = Vec.with_capacity(worker_count)
     for _ in 0..worker_count {
         mailboxes.push(LoginMailbox.new(LOGIN_MAILBOX_CAP))
         in_flight.push(0u64)
     }
+    let reserved: std.SecureMap<str, ()> = std.SecureMap.new()?
     LoginQueueState {
         mailboxes: move mailboxes,
         in_flight: move in_flight,
         mailbox_cap: LOGIN_MAILBOX_CAP,
-        reserved: Set.new(),
+        reserved: move reserved,
         reserve_cap: LOGIN_RESERVE_CAP,
         closing: false,
         dropped: 0u64,
     }
+}
+
+/// Unwraps a fallible `LoginQueueState` initialization result, logging a clear
+/// startup error on `std.sys.IoError` so callers fail closed without falling
+/// back to an unseeded map.
+pub fn unwrap_login_queue_init(move res: Result<LoginQueueState, std.sys.IoError>) -> Option<LoginQueueState> needs { std.sys.Stdio } {
+    match move res {
+        .Ok(qs) => .Some(move qs),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed to initialize keyed login reservation map: ${std.text.show(err)}")
+            .None
+        },
+    }
+}
+
+/// Initializes a `LoginQueueState` backed by OS entropy via `std.sys.Random`,
+/// reporting to stderr and returning `.None` if random key setup fails.
+pub fn open_login_queue_state(worker_count: u64) -> Option<LoginQueueState> needs { std.sys.Random, std.sys.Stdio } {
+    let res: Result<LoginQueueState, std.sys.IoError> = try {
+        .Ok(LoginQueueState.new(worker_count)?)
+    } catch {
+        err => .Err(err),
+    }
+    unwrap_login_queue_init(move res)
 }
 
 pub fn LoginQueueState.try_begin_submit(mut s: LoginQueueState, worker_id: u64) -> bool {
@@ -154,7 +179,11 @@ pub fn LoginQueueState.reserve_name(mut s: LoginQueueState, name: str) -> bool {
     if key.is_empty() || s.closing || s.reserved.len() >= s.reserve_cap {
         return false
     }
-    s.reserved.insert(key)
+    if s.reserved.contains_str(key) {
+        return false
+    }
+    s.reserved.insert(move key, ())
+    true
 }
 
 pub fn LoginQueueState.unreserve_name(mut s: LoginQueueState, name: str) {

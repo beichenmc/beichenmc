@@ -615,3 +615,248 @@ test "world_borders_legacy_root_and_missing_warning_time_default" {
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+test "commit_preloaded_ow_disk_chunk_skips_second_disk_read_and_error_marks_unreadable" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_ow_preload_commit"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        let store = xb_anvil.AnvilWorldStore.open(dir.clone()) catch { _ => { assert(false); return } }
+        let region_dir = store.region_dir.clone()
+        srv.anvil = .Some(move store)
+
+        let cpos = xb_math.ChunkPos.new(4, 0)
+        let col = xb_world_core.ChunkColumn.empty(cpos, -64, 24u64, 0u32)
+        let _ = col.set_block(4u64, 64, 4u64, 2u32)
+        let light = xb_world_core.ChunkLightData.full_bright_sky(26u64)
+        let blk: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+        for _ in 0u64..xb_world_core.LIGHT_LAYER_BYTES {
+            blk.push(0x55u8)
+        }
+        light.block[9u64] = .Some(move blk)
+        let root = xb_anvil.encode_chunk_nbt(
+            col,
+            .Some(light),
+            987i64,
+            42i64,
+            xb_anvil.DEFAULT_CHUNK_STATUS,
+            [],
+            .None,
+            [],
+        )
+        let ft = xb_nbt.NbtList.new()
+        let entry = xb_nbt.NbtCompound.new()
+        entry.put_str("i", "minecraft:water")
+        entry.put_int("x", (cpos.x << 4) + 4i32)
+        entry.put_int("y", 64i32)
+        entry.put_int("z", (cpos.z << 4) + 4i32)
+        entry.put_int("t", 15i32)
+        entry.put_int("p", 0i32)
+        ft.push(.Compound(move entry))
+        root.put_list("fluid_ticks", move ft)
+        assert(pb_write_region_nbt_batch(region_dir, [(cpos, move root)], 10u32).is_ok())
+
+        let dim_cfg = DimWorkerConfig.from_server(srv)
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let loaded = s9_run_ow_disk_load(dim_cfg, mut scratch, 1u64, cpos, region_dir)
+
+        // Corrupt the on-disk region file AFTER worker preload to prove commit does not re-read it.
+        let mca_path = xb_anvil.region_file_path(region_dir, 0, 0)
+        let wrote_corrupt = try {
+            std.sys.Fs.write(mca_path, std.bytes.of_str("corrupt-after-preload"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(wrote_corrupt)
+
+        match move loaded {
+            .OverworldDiskResult { outcome, .. } => {
+                match move outcome {
+                    .Loaded(pre) => commit_preloaded_ow_disk_chunk(mut srv, cpos, move pre),
+                    _ => assert(false),
+                }
+            },
+            _ => assert(false),
+        }
+
+        assert(srv.world.get_block(xb_math.BlockPos.new(68, 64, 4)) == 2u32)
+        if srv.world.chunks.get_view(cpos.pack_long()) is .Some(col_chk) {
+            assert(!col_chk.dirty)
+        } else {
+            assert(false)
+        }
+        if srv.chunk_meta.get_view(cpos.pack_long()) is .Some(meta) {
+            assert(meta.inhabited_time == 987i64)
+        } else {
+            assert(false)
+        }
+        if srv.light.get_chunk_light(cpos) is .Some(ld) {
+            match ld.block[9u64] {
+                .Some(layer) => assert(layer[0u64] == 0x55u8),
+                .None => assert(false),
+            }
+        } else {
+            assert(false)
+        }
+        assert(srv.stage6.fluids.pending_ticks() == 1u64)
+        assert(srv.stage6.tick_chunks_on_disk.contains(cpos.pack_long()))
+        assert(srv.stage6.scanned_chunks.contains(cpos.pack_long()))
+        assert(!persistence_is_unreadable(srv, .Overworld, cpos))
+        for i in 0u64..srv.logs.len() {
+            if srv.logs.get(i) is .Some(line) {
+                assert(!line.contains("overworld tick load error"))
+            }
+        }
+
+        // Error path logs once, marks unreadable, and falls back without re-reading the corrupt region.
+        let err_pos = xb_math.ChunkPos.new(5, 0)
+        commit_ow_disk_load_error(mut srv, err_pos, "simulated corrupt sector")
+        assert(persistence_is_unreadable(srv, .Overworld, err_pos))
+        assert(srv.world.contains_chunk(err_pos))
+        assert(srv.tickets.phase_of(err_pos) == .LoadedClean)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "entities_missing_regions_caches_absent_files_and_clears_on_save" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_ent_missing_cache"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        let c1 = xb_math.ChunkPos.new(1, 0)
+        let rkey = xb_math.ChunkPos.new(0, 0).pack_long()
+        persistence_on_chunk_loaded(mut srv, .Overworld, c0)
+        assert(srv.stage6.entities_missing_regions.contains(rkey))
+
+        // Spawn a real entity in c1 and save via pe_save_entities; cache clears and reload restores it.
+        srv.stage8.xp_orbs.push(S8XpOrb {
+            entity_id: 901i32,
+            dim: 0u8,
+            x: 20.5,
+            y: 64.0,
+            z: 4.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0f32,
+            value: 17i32,
+            count: 1i32,
+            age: 2u32,
+            on_ground: true,
+            following: 0i32,
+            alive: true,
+        })
+        let saved_res = pe_save_entities(mut srv)
+        if saved_res is .Ok(n) {
+            assert(n >= 1u64)
+        } else {
+            assert(false)
+        }
+        assert(!srv.stage6.entities_missing_regions.contains(rkey))
+
+        srv.stage8.xp_orbs.clear()
+        srv.stage8.dirty_entity_chunks.clear()
+        persistence_on_chunk_loaded(mut srv, .Overworld, c1)
+        assert(srv.stage8.xp_orbs.len() == 1u64)
+        assert(srv.stage8.xp_orbs[0u64].value == 17i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "clean_chunk_unload_preserves_absent_region_cache_while_sync_and_async_saves_mark_present" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_region_cache_unload"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        cfg.view_distance = 2u8
+        let srv = ServerState.minimal(cfg)
+        let store = xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } }
+        let region_dir = store.region_dir.clone()
+        srv.anvil = .Some(move store)
+
+        let c_clean = xb_math.ChunkPos.new(6, 0)
+        let init_has = anvil_region_cache_has_chunk(mut srv.anvil_region_cache, region_dir, c_clean) catch { _ => { assert(false); return } }
+        assert(!init_has)
+
+        // Generate an unedited clean chunk and let it unload: cache must stay false (never written to disk).
+        let _ = srv.world.get_or_generate_flat(c_clean, srv.flat_spec)
+        srv.tickets.mark_loaded(c_clean, false)
+        // The first ticket sweep records when this unticketed chunk became idle.
+        step_tick(mut srv, .Some(0u64))
+        assert(srv.world.contains_chunk(c_clean))
+        srv.tick += UNLOAD_GRACE_TICKS
+        step_tick(mut srv, .Some(0u64))
+        assert(!srv.world.contains_chunk(c_clean))
+        let after_unload = anvil_region_cache_has_chunk(mut srv.anvil_region_cache, region_dir, c_clean) catch { _ => { assert(false); return } }
+        assert(!after_unload)
+
+        // Sync flush marks the chunk present in anvil_region_cache and clears disk_checked_absent.
+        let c_sync = xb_math.ChunkPos.new(7, 0)
+        let _ = srv.world.get_or_generate_flat(c_sync, srv.flat_spec)
+        srv.tickets.mark_loaded(c_sync, true)
+        s9_mark_disk_checked_absent(mut srv.stage9, c_sync.pack_long())
+        assert(srv.stage9.disk_checked_absent.contains(c_sync.pack_long()))
+        let sync_list: Vec<xb_math.ChunkPos> = [c_sync]
+        let sync_res = flush_chunk_list_sync(mut srv, sync_list.view_of())
+        if sync_res is .Ok(n) {
+            assert(n == 1u64)
+        } else {
+            assert(false)
+        }
+        assert(!srv.stage9.disk_checked_absent.contains(c_sync.pack_long()))
+        let sync_has = anvil_region_cache_has_chunk(mut srv.anvil_region_cache, region_dir, c_sync) catch { _ => { assert(false); return } }
+        assert(sync_has)
+
+        // Async save commit also marks anvil_region_cache present and clears disk_checked_absent.
+        let c_async = xb_math.ChunkPos.new(8, 0)
+        let col_async = xb_world_core.ChunkColumn.empty(c_async, -64, 24u64, 0u32)
+        let raw_root = xb_anvil.encode_chunk_nbt(
+            col_async,
+            .None,
+            0i64,
+            1i64,
+            xb_anvil.DEFAULT_CHUNK_STATUS,
+            [],
+            .None,
+            [],
+        )
+        let raw_buf = std.bytes.Bytes.new()
+        xb_nbt.encode_named("", raw_root, mut raw_buf) catch { _ => { assert(false); return } }
+        let pre_entry = xb_anvil.prepare_region_write_entry(
+            c_async,
+            raw_buf.view_of(),
+            1u32,
+            xb_anvil.CODEC_ZLIB,
+            xb_anvil.RegionOptions.default(),
+        ) catch { _ => { assert(false); return } }
+        srv.world.insert_chunk(move col_async)
+        srv.tickets.mark_loaded(c_async, true)
+        assert(srv.tickets.begin_flush(c_async))
+        s9_mark_disk_checked_absent(mut srv.stage9, c_async.pack_long())
+        srv.save_work.active_seq = 1u64
+        let job_items: Vec<SaveJobResultItem> = []
+        job_items.push(SaveJobResultItem { pos: c_async, result: .Ok(move pre_entry) })
+        let job_res = SaveJobResult { seq: 1u64, items: move job_items }
+        handle_save_result(mut srv, move job_res)
+        assert(!srv.stage9.disk_checked_absent.contains(c_async.pack_long()))
+        assert(srv.tickets.phase_of(c_async) == .LoadedClean)
+        let async_has = anvil_region_cache_has_chunk(mut srv.anvil_region_cache, region_dir, c_async) catch { _ => { assert(false); return } }
+        assert(async_has)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

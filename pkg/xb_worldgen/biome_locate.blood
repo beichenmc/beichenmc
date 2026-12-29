@@ -51,6 +51,9 @@ priv fn bl_spiral_next(mut s: BlSpiral) -> Option<(i32, i32)> {
 /// Exact `Mth.outFromOrigin(origin, lower, upper, step)`: the clamped origin,
 /// then alternating above/below in `step` strides while a bound remains.
 priv fn bl_sample_ys(origin_y: i32, min_y: i32, max_y_excl: i32) -> Vec<i32> {
+    if max_y_excl <= min_y {
+        return []
+    }
     let lower = min_y + 1i32
     let upper = max_y_excl
     let step = BIOME_LOCATE_SAMPLE_V
@@ -81,6 +84,147 @@ priv fn bl_sample_ys(origin_y: i32, min_y: i32, max_y_excl: i32) -> Vec<i32> {
     out
 }
 
+priv fn bl_sample_end_biome_name(
+    rs: xb_worldgen_noise.RandomState264,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+) -> str {
+    let bx = qx << 2
+    let by = qy << 2
+    let bz = qz << 2
+    let cx = (bx >> 4).to_i64()
+    let cz = (bz >> 4).to_i64()
+    if cx * cx + cz * cz <= 4096 {
+        return "minecraft:the_end"
+    }
+    let wx = ((bx >> 4) * 2 + 1) * 8
+    let wz = ((bz >> 4) * 2 + 1) * 8
+    let h = rs.sample_end_erosion(wx, by, wz)
+    if h > 0.25f32 {
+        "minecraft:end_highlands"
+    } else if h >= -0.0625f32 {
+        "minecraft:end_midlands"
+    } else if h < -0.21875f32 {
+        "minecraft:small_end_islands"
+    } else {
+        "minecraft:end_barrens"
+    }
+}
+
+priv fn bl_vanilla_allowed_possible(
+    bsrc: xb_worldgen_noise.BiomeSource264,
+    settings_id: str,
+    allowed: Set<str>,
+) -> bool {
+    if allowed.len() == 0u64 {
+        return false
+    }
+    if bsrc.is_end {
+        return bl_pure_allowed_possible(.TheEnd, allowed)
+    }
+    if bsrc.params is .Some(p) {
+        if settings_id == "minecraft:nether" && p.len() == 5u64 {
+            return bl_pure_allowed_possible(.Nether, allowed)
+        }
+        return true
+    }
+    allowed.contains("minecraft:the_end")
+}
+
+/// Lightweight biome-only Vanilla 26.4.1 locator state for parked or active dimensions.
+/// Holds only `RandomState264` and `BiomeSource264` (no block registry, surface rules,
+/// carvers, features, or structures).
+pub struct VanillaBiomeLocator {
+    pub seed: i64,
+    pub dim: DimensionKind,
+    pub rs: xb_worldgen_noise.RandomState264,
+    pub biome_source: xb_worldgen_noise.BiomeSource264,
+    pub settings_id: str,
+}
+
+/// Builds a `VanillaBiomeLocator` from an already-loaded `NoisePack264` (pure, no I/O).
+pub fn VanillaBiomeLocator.from_noise_pack(
+    pack: xb_worldgen_noise.NoisePack264,
+    seed: i64,
+    dim: DimensionKind,
+    worldgen: WorldgenConfig,
+) -> VanillaBiomeLocator fails { xb_worldgen_noise.WorldgenDataError } {
+    let eff_seed = worldgen.effective_seed(seed)
+    let settings_id = pg_dim_settings_id(dim)
+    let dim_name = pg_dim_name(dim)
+    let rs = xb_worldgen_noise.RandomState264.create(pack, settings_id, eff_seed)?
+    let biome_source = xb_worldgen_noise.BiomeSource264.from_dimension(dim_name)
+    VanillaBiomeLocator {
+        seed,
+        dim,
+        rs,
+        biome_source,
+        settings_id,
+    }
+}
+
+/// Loads a `VanillaBiomeLocator` directly from an extracted `--vanilla-data` directory.
+pub fn VanillaBiomeLocator.load(
+    vanilla_root: str,
+    seed: i64,
+    dim: DimensionKind,
+    worldgen: WorldgenConfig,
+) -> VanillaBiomeLocator needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let pack = xb_worldgen_noise.NoisePack264.load_from_vanilla_data(vanilla_root)?
+    VanillaBiomeLocator.from_noise_pack(pack, seed, dim, worldgen)?
+}
+
+priv fn bl_locate_vanilla(
+    rs: xb_worldgen_noise.RandomState264,
+    bsrc: xb_worldgen_noise.BiomeSource264,
+    settings_id: str,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    allowed: Set<str>,
+) -> Option<BiomeLocateHit> {
+    if !bl_vanilla_allowed_possible(bsrc, settings_id, allowed) {
+        return .None
+    }
+    let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    bl_locate_vanilla_loop(
+        rs,
+        bsrc,
+        mut cache,
+        origin_x,
+        origin_y,
+        origin_z,
+        min_y,
+        max_y_excl,
+        allowed,
+    )
+}
+
+pub fn locate_biome_in_vanilla_locator(
+    loc: VanillaBiomeLocator,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    allowed: Set<str>,
+) -> Option<BiomeLocateHit> {
+    bl_locate_vanilla(
+        loc.rs,
+        loc.biome_source,
+        loc.settings_id,
+        origin_x,
+        origin_y,
+        origin_z,
+        min_y,
+        max_y_excl,
+        allowed,
+    )
+}
+
 pub fn locate_biome_in_vanilla_data(
     data: VanillaPipelineData,
     origin_x: i32,
@@ -90,12 +234,10 @@ pub fn locate_biome_in_vanilla_data(
     max_y_excl: i32,
     allowed: Set<str>,
 ) -> Option<BiomeLocateHit> {
-    let source = data.biome_source.clone()
-    let cache = xb_worldgen_noise.DfEvalCache264.new(512)
-    bl_locate_vanilla_loop(
+    bl_locate_vanilla(
         data.rs,
-        mut source,
-        mut cache,
+        data.biome_source,
+        data.settings_id,
         origin_x,
         origin_y,
         origin_z,
@@ -107,7 +249,7 @@ pub fn locate_biome_in_vanilla_data(
 
 priv fn bl_locate_vanilla_loop(
     rs: xb_worldgen_noise.RandomState264,
-    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    bsrc: xb_worldgen_noise.BiomeSource264,
     mut cache: xb_worldgen_noise.DfEvalCache264,
     origin_x: i32,
     origin_y: i32,
@@ -116,9 +258,15 @@ priv fn bl_locate_vanilla_loop(
     max_y_excl: i32,
     allowed: Set<str>,
 ) -> Option<BiomeLocateHit> {
-    if allowed.len() == 0u64 {
+    let sample_ys = bl_sample_ys(origin_y, min_y, max_y_excl)
+    if sample_ys.len() == 0u64 {
         return .None
     }
+    // Clamp evaluated quart Y into the generated column range (matching `s9_expand_dimension_column`
+    // and `upper = min_y + height`), while reporting `hit.y` in exact `Mth.outFromOrigin` order.
+    let has_gen_bounds = rs.height > 0i32
+    let gen_min_qy = rs.min_y >> 2
+    let gen_max_qy = (rs.min_y + rs.height - 1i32) >> 2
     let sample_radius = BIOME_LOCATE_RADIUS / BIOME_LOCATE_SAMPLE_H
     let legs = 4i32 * sample_radius
     let spiral = BlSpiral {
@@ -129,7 +277,6 @@ priv fn bl_locate_vanilla_loop(
         leg_index: 0i32,
         legs,
     }
-    let sample_ys = bl_sample_ys(origin_y, min_y, max_y_excl)
     let scanning = true
     while scanning {
         let next_col = bl_spiral_next(mut spiral)
@@ -138,14 +285,28 @@ priv fn bl_locate_vanilla_loop(
         let block_z = origin_z + col_z * BIOME_LOCATE_SAMPLE_H
         let qx = block_x >> 2
         let qz = block_z >> 2
+        let prev_sample_qy: i32 = 0i32
         for i in 0..sample_ys.len() {
             let block_y = sample_ys[i]
             let qy = block_y >> 2
-            let name = if bsrc.is_end {
-                bsrc.get_noise_biome_name(qx, qy, qz, rs)
+            let sample_qy = if has_gen_bounds {
+                bl_clamp_i32(qy, gen_min_qy, gen_max_qy)
             } else {
-                let target = rs.sample_climate_quarts_cached(qx, qy, qz, mut cache)
-                bsrc.get_noise_biome_name_target(target)
+                qy
+            }
+            if i > 0u64 && sample_qy == prev_sample_qy {
+                continue
+            }
+            prev_sample_qy = sample_qy
+            let name = if bsrc.is_end {
+                bl_sample_end_biome_name(rs, qx, sample_qy, qz)
+            } else {
+                let target = rs.sample_climate_quarts_cached(qx, sample_qy, qz, mut cache)
+                if bsrc.params is .Some(p) {
+                    p.find_value_cold(target)
+                } else {
+                    "minecraft:the_end"
+                }
             }
             if allowed.contains(name.clone()) {
                 return .Some(BiomeLocateHit {
@@ -196,6 +357,9 @@ pub fn locate_biome_pure(
         legs,
     }
     let sample_ys = bl_sample_ys(origin_y, min_y, max_y_excl)
+    if sample_ys.len() == 0u64 {
+        return .None
+    }
     let scanning = true
     while scanning {
         let next_col = bl_spiral_next(mut spiral)

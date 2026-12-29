@@ -60,15 +60,32 @@ pub struct DimPreparedChunk {
     pub biomes_remapped: bool,
 }
 
+/// Preloaded Overworld Anvil chunk decoded on a `GenPool` worker thread,
+/// carrying optional non-empty tick lists so host commit skips a second disk read.
+pub struct PreloadedOwDiskChunk {
+    pub rec: xb_anvil.LoadedChunkRecord,
+    pub block_ticks_nbt: Option<xb_nbt.NbtList>,
+    pub fluid_ticks_nbt: Option<xb_nbt.NbtList>,
+}
+
+/// Outcome of an asynchronous Overworld Anvil disk-load worker job.
+pub enum OwDiskLoadOutcome {
+    Loaded(PreloadedOwDiskChunk)
+    Miss
+    Error(str)
+}
+
 /// Unified job envelope carried on `GenPool`'s bounded job channel.
 pub enum GenPoolJob {
     Overworld { incarnation: u64, pos: xb_math.ChunkPos }
+    OverworldDiskLoad { incarnation: u64, pos: xb_math.ChunkPos, region_dir: str }
     Dim(DimGenJob)
 }
 
 /// Unified result envelope carried on `GenPool`'s bounded result channel.
 pub enum GenPoolResult {
     Overworld { incarnation: u64, prep: S9PreparedChunk }
+    OverworldDiskResult { incarnation: u64, pos: xb_math.ChunkPos, outcome: OwDiskLoadOutcome }
     Dim(DimPreparedChunk)
     Failed { job: DimGenJob, reason: str }
 }
@@ -76,6 +93,8 @@ pub enum GenPoolResult {
 /// Immutable per-worker configuration captured once when `GenPool` starts.
 pub struct DimWorkerConfig {
     pub has_block_registry: bool,
+    pub blocks: Option<xb_data.BlockRegistry>,
+    pub biome_names: Vec<str>,
     priv vanilla_root: Option<str>,
     pub wg_blocks: xb_worldgen.WorldgenBlocks,
     pub normal_light: xb_light.LightEngine,
@@ -138,8 +157,15 @@ pub fn DimWorkerConfig.from_server(srv: ServerState) -> DimWorkerConfig {
     for i in 0u64..srv.gen_biome_ids.len() {
         gen_biome_ids.push(srv.gen_biome_ids[i])
     }
+    let blocks: Option<xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(clone_block_registry(r)),
+        .None => .None,
+    }
+    let biome_names = clone_str_vec(srv.biome_names.view_of())
     DimWorkerConfig {
         has_block_registry,
+        blocks: move blocks,
+        biome_names: move biome_names,
         vanilla_root: if srv.stage9.enabled { srv.config.vanilla_data_dir.clone() } else { .None },
         wg_blocks: move wg_blocks,
         normal_light: move normal_light,
@@ -560,7 +586,9 @@ pub fn dim_async_is_pending_work(srv: ServerState, dim_code: u8, pos: xb_math.Ch
     }
     if dim_code == 0u8 {
         let key = pos.pack_long()
-        return srv.stage9.in_flight_gen_set.contains(key) || srv.stage9.boot_results.contains(key)
+        return srv.stage9.in_flight_gen_set.contains(key)
+            || srv.stage9.ready_ow_inc.contains(key)
+            || srv.stage9.boot_results.contains(key)
     }
     srv.dim_async.is_dim_work_pending(dim_code, pos)
 }

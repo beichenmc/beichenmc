@@ -1243,3 +1243,869 @@ test "palette deduplication parity, scheduled ticks persistence, empty list tag 
         assert file_exists(external_chunk_path("/ext_dup", epos))?
     }
 }
+
+priv fn pack_test_indices(bits: u32, values: [u32]) -> Vec<i64> {
+    let words = xb_math.packed_u64_len(bits, values.len())
+    let packed: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        packed.push(0u64)
+    }
+    let pmut = packed.items.slice_mut(0, words)
+    let _ = xb_math.pack_u64_array(bits, values, mut pmut)
+    u64_vec_to_i64_vec(packed.view_of())
+}
+
+test "read_region_chunk_raw_with_scratch and nbt_with_scratch reuse scratch across codecs, external files, and errors" {
+    provide { std.sys.MemFs() } {
+        let dir = "/scratch_region"
+        let p_z1 = xb_math.ChunkPos.new(0, 0)
+        let p_z2 = xb_math.ChunkPos.new(1, 0)
+        let p_gz = xb_math.ChunkPos.new(2, 0)
+        let p_raw = xb_math.ChunkPos.new(3, 0)
+        let p_lz4 = xb_math.ChunkPos.new(4, 0)
+
+        let r_z1 = encode_sample_raw("zlib-small", 11)
+        let r_z2 = encode_sample_raw("zlib-larger-payload-for-reset-check-0123456789abcdef", 22)
+        let r_gz = encode_sample_raw("gzip", 33)
+        let r_raw = encode_sample_raw("raw", 44)
+        let r_lz4 = encode_sample_raw("lz4-0123456789abcdef0123456789abcdef", 55)
+
+        let batch: Vec<RegionWriteEntry> = Vec.with_capacity(5)
+        batch.push(RegionWriteEntry.new(p_z1, r_z1.clone(), 101u32, CODEC_ZLIB))
+        batch.push(RegionWriteEntry.new(p_z2, r_z2.clone(), 102u32, CODEC_ZLIB))
+        batch.push(RegionWriteEntry.new(p_gz, r_gz.clone(), 103u32, CODEC_GZIP))
+        batch.push(RegionWriteEntry.new(p_raw, r_raw.clone(), 104u32, CODEC_NONE))
+        batch.push(RegionWriteEntry.new(p_lz4, r_lz4.clone(), 105u32, CODEC_LZ4))
+        let _ = write_region_batch_default(dir, 0, 0, batch.view_of())?
+
+        let scratch = std.compress.deflate.InflateScratch.new()
+        assert read_region_chunk_raw_with_scratch(dir, xb_math.ChunkPos.new(9, 9), mut scratch)?.is_none()
+        assert read_region_chunk_nbt_with_scratch(dir, xb_math.ChunkPos.new(9, 9), mut scratch)?.is_none()
+
+        let expected: [(xb_math.ChunkPos, Vec<u8>, u8, u32, str, i32); 5] = [
+            (p_z1, move r_z1, CODEC_ZLIB, 101u32, "zlib-small", 11),
+            (p_z2, move r_z2, CODEC_ZLIB, 102u32, "zlib-larger-payload-for-reset-check-0123456789abcdef", 22),
+            (p_gz, move r_gz, CODEC_GZIP, 103u32, "gzip", 33),
+            (p_raw, move r_raw, CODEC_NONE, 104u32, "raw", 44),
+            (p_lz4, move r_lz4, CODEC_LZ4, 105u32, "lz4-0123456789abcdef0123456789abcdef", 55),
+        ]
+        for i in 0..5 {
+            let (pos, exp_raw, exp_codec, exp_ts, exp_label, exp_val) = expected[i]
+            let got_raw = expect_ok_anvil(read_region_chunk_raw_with_scratch(dir, pos, mut scratch)?)?
+            assert got_raw.codec == exp_codec
+            assert got_raw.timestamp == exp_ts
+            assert !got_raw.external
+            assert got_raw.raw_nbt.len() == exp_raw.len()
+            for b in 0..exp_raw.len() {
+                assert got_raw.raw_nbt[b] == exp_raw[b]
+            }
+            let got_nbt = expect_ok_anvil(read_region_chunk_nbt_with_scratch(dir, pos, mut scratch)?)?
+            assert got_nbt.root.get_str("Label") == .Some(exp_label.clone())
+            assert got_nbt.root.get_int("Value") == .Some(exp_val)
+        }
+
+        // External .mcc chunk read with reused scratch.
+        let ext_dir = "/scratch_ext"
+        let p_ext = xb_math.ChunkPos.new(0, 0)
+        let r_ext = encode_sample_raw("external-zlib-payload-0123456789abcdef", 77)
+        let ext_batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+        ext_batch.push(RegionWriteEntry.new(p_ext, r_ext.clone(), 202u32, CODEC_ZLIB))
+        let ext_opts = RegionOptions {
+            default_codec: CODEC_ZLIB,
+            external_threshold_bytes: 16,
+            zlib_level: DEFAULT_ZLIB_LEVEL,
+        }
+        let _ = write_region_batch(ext_dir, 0, 0, ext_batch.view_of(), ext_opts)?
+        let got_ext = expect_ok_anvil(read_region_chunk_raw_with_scratch(ext_dir, p_ext, mut scratch)?)?
+        assert got_ext.external
+        assert got_ext.codec == CODEC_ZLIB
+        assert got_ext.timestamp == 202u32
+        assert got_ext.raw_nbt.len() == r_ext.len()
+        for b in 0..r_ext.len() {
+            assert got_ext.raw_nbt[b] == r_ext[b]
+        }
+
+        // Corrupt inline zlib payload fails with DecompressError without poisoning scratch.
+        let mca_path = region_file_path(dir, 0, 0)
+        let mca_bytes = read_file_bytes(mca_path)?
+        let loc0 = (mca_bytes[0].to_u64() << 16) | (mca_bytes[1].to_u64() << 8) | mca_bytes[2].to_u64()
+        let corrupt_at = loc0 * SECTOR_BYTES + 6
+        mca_bytes[corrupt_at] = mca_bytes[corrupt_at] ^ 0xFFu8
+        atomic_write_file(mca_path, move mca_bytes)?
+        let corrupt_failed = try {
+            let _ = read_region_chunk_nbt_with_scratch(dir, p_z1, mut scratch)?
+            false
+        } catch {
+            AnvilError.DecompressError(_) => true,
+            other => { dbg(other); false },
+        }
+        assert corrupt_failed
+        let after_err = expect_ok_anvil(read_region_chunk_nbt_with_scratch(dir, p_z2, mut scratch)?)?
+        assert after_err.root.get_int("Value") == .Some(22)
+
+        // Truncated header fails with InvalidHeader.
+        let short_dir = "/scratch_short"
+        ensure_dir_all(short_dir)?
+        let tiny: Vec<u8> = Vec.with_capacity(64)
+        for _ in 0..64 { tiny.push(0u8) }
+        atomic_write_file(region_file_path(short_dir, 0, 0), move tiny)?
+        let short_failed = try {
+            let _ = read_region_chunk_raw_with_scratch(short_dir, xb_math.ChunkPos.new(0, 0), mut scratch)?
+            false
+        } catch {
+            AnvilError.InvalidHeader(_) => true,
+            other => { dbg(other); false },
+        }
+        assert short_failed
+    }
+}
+
+test "decode_chunk_nbt fast paths preserve block palettes (4-bit, 5-bit, Direct, empty properties) and reject OOB" {
+    let reg = make_test_registry()?
+    let biomes: [str; 3] = ["minecraft:plains", "minecraft:forest", "minecraft:desert"]
+
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("xPos", 2)
+    root.put_int("yPos", -4)
+    root.put_int("zPos", -1)
+    let secs = xb_nbt.NbtList.with_capacity(4)
+
+    // Section Y=-4: SingleValue stone.
+    let s0 = xb_nbt.NbtCompound.new()
+    s0.put_byte("Y", -4i8)
+    let bs0 = xb_nbt.NbtCompound.new()
+    let p0 = xb_nbt.NbtList.with_capacity(1)
+    p0.push(.String("minecraft:stone"))
+    bs0.put_list("palette", move p0)
+    s0.put_compound("block_states", move bs0)
+    secs.push(.Compound(move s0))
+
+    // Section Y=-3: Indirect 4-bit mixing empty properties, absent properties, non-default stairs, and water.
+    let s1 = xb_nbt.NbtCompound.new()
+    s1.put_byte("Y", -3i8)
+    let bs1 = xb_nbt.NbtCompound.new()
+    let p1 = xb_nbt.NbtList.with_capacity(5)
+    p1.push(.String("minecraft:air"))
+    let grass_empty = xb_nbt.NbtCompound.new()
+    grass_empty.put_str("id", "minecraft:grass_block")
+    grass_empty.put_compound("properties", xb_nbt.NbtCompound.new())
+    p1.push(.Compound(move grass_empty))
+    let grass_absent = xb_nbt.NbtCompound.new()
+    grass_absent.put_str("id", "minecraft:grass_block")
+    p1.push(.Compound(move grass_absent))
+    let stairs = xb_nbt.NbtCompound.new()
+    stairs.put_str("id", "minecraft:oak_stairs")
+    let sp = xb_nbt.NbtCompound.new()
+    sp.put_str("facing", "west")
+    sp.put_str("half", "top")
+    stairs.put_compound("properties", move sp)
+    p1.push(.Compound(move stairs))
+    p1.push(.String("minecraft:water"))
+    bs1.put_list("palette", move p1)
+    let idx1: Vec<u32> = Vec.with_capacity(xb_world_core.BLOCK_SECTION_ENTRIES)
+    let exp1_ne: u16 = 0u16
+    let exp1_fl: u16 = 0u16
+    for i in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+        let pid = (i % 5).to_u32()
+        idx1.push(pid)
+        if pid != 0u32 {
+            exp1_ne += 1u16
+            if pid == 4u32 {
+                exp1_fl += 1u16
+            }
+        }
+    }
+    bs1.put_long_array("data", pack_test_indices(4u32, idx1.view_of()))
+    s1.put_compound("block_states", move bs1)
+    secs.push(.Compound(move s1))
+
+    // Section Y=-2: Indirect 5-bit (18 palette entries, vpl=12, partial trailing word).
+    let s2 = xb_nbt.NbtCompound.new()
+    s2.put_byte("Y", -2i8)
+    let bs2 = xb_nbt.NbtCompound.new()
+    let p2 = xb_nbt.NbtList.with_capacity(18)
+    p2.push(.String("minecraft:air"))
+    p2.push(.String("minecraft:stone"))
+    p2.push(.String("minecraft:water"))
+    for k in 0..15 {
+        p2.push(.String("xbeichen:state_${100 + k}"))
+    }
+    bs2.put_list("palette", move p2)
+    let idx2: Vec<u32> = Vec.with_capacity(xb_world_core.BLOCK_SECTION_ENTRIES)
+    let exp2_ne: u16 = 0u16
+    let exp2_fl: u16 = 0u16
+    for i in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+        let pid = (i % 18).to_u32()
+        idx2.push(pid)
+        if pid != 0u32 {
+            exp2_ne += 1u16
+            if pid == 2u32 {
+                exp2_fl += 1u16
+            }
+        }
+    }
+    bs2.put_long_array("data", pack_test_indices(5u32, idx2.view_of()))
+    s2.put_compound("block_states", move bs2)
+    secs.push(.Compound(move s2))
+
+    // Section Y=-1: Direct fallback (257 entries, bits=9, vpl=7, partial trailing word).
+    let s3 = xb_nbt.NbtCompound.new()
+    s3.put_byte("Y", -1i8)
+    let bs3 = xb_nbt.NbtCompound.new()
+    let p3 = xb_nbt.NbtList.with_capacity(257)
+    p3.push(.String("minecraft:air"))
+    p3.push(.String("minecraft:stone"))
+    p3.push(.String("minecraft:water"))
+    p3.push(.String("minecraft:grass_block"))
+    for k in 0..253 {
+        p3.push(.String("xbeichen:state_${200 + k}"))
+    }
+    bs3.put_list("palette", move p3)
+    let idx3: Vec<u32> = Vec.with_capacity(xb_world_core.BLOCK_SECTION_ENTRIES)
+    let exp3_ne: u16 = 0u16
+    let exp3_fl: u16 = 0u16
+    for i in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+        let pid: u32 = if i % 11 == 0 {
+            0u32
+        } else if i % 11 == 1 {
+            2u32
+        } else if i % 11 == 2 {
+            3u32
+        } else if i == 4095 {
+            256u32
+        } else {
+            1u32
+        }
+        idx3.push(pid)
+        if pid != 0u32 {
+            exp3_ne += 1u16
+            if pid == 2u32 {
+                exp3_fl += 1u16
+            }
+        }
+    }
+    bs3.put_long_array("data", pack_test_indices(9u32, idx3.view_of()))
+    s3.put_compound("block_states", move bs3)
+    secs.push(.Compound(move s3))
+
+    root.put_list("sections", move secs)
+    let rec = decode_chunk_nbt(root, .Some(reg), biomes)?
+
+    assert rec.chunk.sections[0].blocks.single_value() == .Some(2u32)
+    assert rec.chunk.sections[0].non_empty_block_count == 4096u16
+    assert rec.chunk.sections[0].fluid_count == 0u16
+
+    assert rec.chunk.sections[1].non_empty_block_count == exp1_ne
+    assert rec.chunk.sections[1].fluid_count == exp1_fl
+    assert rec.chunk.sections[1].blocks.get_at(0) == 0u32
+    assert rec.chunk.sections[1].blocks.get_at(1) == 5u32
+    assert rec.chunk.sections[1].blocks.get_at(2) == 5u32
+    assert rec.chunk.sections[1].blocks.get_at(3) == 10u32
+    assert rec.chunk.sections[1].blocks.get_at(4) == 14u32
+
+    assert rec.chunk.sections[2].non_empty_block_count == exp2_ne
+    assert rec.chunk.sections[2].fluid_count == exp2_fl
+    let check5: [u64; 7] = [0, 11, 12, 23, 24, 4094, 4095]
+    for ci in 0..7 {
+        let at = check5[ci]
+        let exp_pid = at % 18
+        let exp_sid: u32 = if exp_pid == 0 {
+            0u32
+        } else if exp_pid == 1 {
+            2u32
+        } else if exp_pid == 2 {
+            14u32
+        } else {
+            (100 + (exp_pid - 3)).to_u32()
+        }
+        assert rec.chunk.sections[2].blocks.get_at(at) == exp_sid
+    }
+
+    assert rec.chunk.sections[3].non_empty_block_count == exp3_ne
+    assert rec.chunk.sections[3].fluid_count == exp3_fl
+    assert rec.chunk.sections[3].blocks is .Direct { .. }
+    let check9: [u64; 7] = [0, 6, 7, 13, 14, 4094, 4095]
+    for ci in 0..7 {
+        let at = check9[ci]
+        let exp_sid: u32 = if at % 11 == 0 {
+            0u32
+        } else if at % 11 == 1 {
+            14u32
+        } else if at % 11 == 2 {
+            5u32
+        } else if at == 4095 {
+            452u32
+        } else {
+            2u32
+        }
+        assert rec.chunk.sections[3].blocks.get_at(at) == exp_sid
+    }
+
+    // Out-of-bounds palette index in Direct (bits=9) path must be rejected.
+    let bad_direct = xb_nbt.NbtCompound.new()
+    bad_direct.put_int("xPos", 0)
+    bad_direct.put_int("yPos", -4)
+    bad_direct.put_int("zPos", 0)
+    let bad_secs = xb_nbt.NbtList.with_capacity(1)
+    let bad_s = xb_nbt.NbtCompound.new()
+    bad_s.put_byte("Y", -4i8)
+    let bad_bs = xb_nbt.NbtCompound.new()
+    let bad_p = xb_nbt.NbtList.with_capacity(257)
+    for k in 0..257 {
+        bad_p.push(.String("xbeichen:state_$k"))
+    }
+    bad_bs.put_list("palette", move bad_p)
+    let bad_idx: Vec<u32> = Vec.with_capacity(xb_world_core.BLOCK_SECTION_ENTRIES)
+    for _ in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+        bad_idx.push(0u32)
+    }
+    bad_idx[4095] = 257u32
+    bad_bs.put_long_array("data", pack_test_indices(9u32, bad_idx.view_of()))
+    bad_s.put_compound("block_states", move bad_bs)
+    bad_secs.push(.Compound(move bad_s))
+    bad_direct.put_list("sections", move bad_secs)
+    let oob_rejected = try {
+        let _ = decode_chunk_nbt(bad_direct, .Some(reg), biomes)?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => { dbg(other); false },
+    }
+    assert oob_rejected
+}
+
+test "decode_biomes_palette handles quart, wire compaction, canonical non-quart, duplicates, unused entries, and OOB" {
+    let biomes: [str; 6] = [
+        "minecraft:plains",
+        "minecraft:forest",
+        "minecraft:desert",
+        "minecraft:taiga",
+        "minecraft:swamp",
+        "minecraft:savanna",
+    ]
+    let bview = biomes[0..6]
+
+    // Legacy quart uniform -> SingleValue.
+    let q_uni = xb_nbt.NbtCompound.new()
+    let q_uni_p = xb_nbt.NbtList.with_capacity(2)
+    q_uni_p.push(.String("minecraft:desert"))
+    q_uni_p.push(.String("minecraft:forest"))
+    q_uni.put_list("palette", move q_uni_p)
+    let q_uni_idx: Vec<u32> = Vec.with_capacity(64)
+    for _ in 0..64 { q_uni_idx.push(0u32) }
+    q_uni.put_long_array("data", pack_test_indices(1u32, q_uni_idx.view_of()))
+    let got_qu = decode_biomes_palette(q_uni, bview)?
+    assert got_qu.single_value() == .Some(2u32)
+
+    // Legacy quart 3-bit (5 biomes, vpl=21, partial trailing word).
+    let q3 = xb_nbt.NbtCompound.new()
+    let q3_p = xb_nbt.NbtList.with_capacity(5)
+    for k in 0..5 { q3_p.push(.String(biomes[k].clone())) }
+    q3.put_list("palette", move q3_p)
+    let q3_idx: Vec<u32> = Vec.with_capacity(64)
+    for qi in 0..64 { q3_idx.push((qi % 5).to_u32()) }
+    q3.put_long_array("data", pack_test_indices(3u32, q3_idx.view_of()))
+    let got_q3 = decode_biomes_palette(q3, bview)?
+    assert got_q3.is_quart()
+    for qi in 0..64 {
+        assert got_q3.get_at(qi) == (qi % 5).to_u32()
+    }
+
+    // Legacy quart with duplicate unknown names -> SingleValue(0).
+    let q_dup = xb_nbt.NbtCompound.new()
+    let q_dup_p = xb_nbt.NbtList.with_capacity(2)
+    q_dup_p.push(.String("mod:unknown_a"))
+    q_dup_p.push(.String("mod:unknown_b"))
+    q_dup.put_list("palette", move q_dup_p)
+    let q_dup_idx: Vec<u32> = Vec.with_capacity(64)
+    for qi in 0..64 { q_dup_idx.push((qi & 1).to_u32()) }
+    q_dup.put_long_array("data", pack_test_indices(1u32, q_dup_idx.view_of()))
+    let got_qdup = decode_biomes_palette(q_dup, bview)?
+    assert got_qdup.single_value() == .Some(0u32)
+
+    // Wire 4096 uniform -> SingleValue.
+    let w_uni = xb_nbt.NbtCompound.new()
+    let w_uni_p = xb_nbt.NbtList.with_capacity(2)
+    w_uni_p.push(.String("minecraft:plains"))
+    w_uni_p.push(.String("minecraft:taiga"))
+    w_uni.put_list("palette", move w_uni_p)
+    let w_uni_idx: Vec<u32> = Vec.with_capacity(4096)
+    for _ in 0..4096 { w_uni_idx.push(1u32) }
+    w_uni.put_long_array("data", pack_test_indices(1u32, w_uni_idx.view_of()))
+    let got_wu = decode_biomes_palette(w_uni, bview)?
+    assert got_wu.single_value() == .Some(3u32)
+
+    // Wire 4096 quart-uniform -> compacts to quart form.
+    let w_quart = xb_nbt.NbtCompound.new()
+    let w_quart_p = xb_nbt.NbtList.with_capacity(3)
+    w_quart_p.push(.String("minecraft:plains"))
+    w_quart_p.push(.String("minecraft:forest"))
+    w_quart_p.push(.String("minecraft:desert"))
+    w_quart.put_list("palette", move w_quart_p)
+    let w_quart_idx: Vec<u32> = Vec.with_capacity(4096)
+    for cell in 0..4096 {
+        let q = (((cell >> 10) & 3) << 4) | (((cell >> 6) & 3) << 2) | ((cell >> 2) & 3)
+        w_quart_idx.push((q % 3).to_u32())
+    }
+    w_quart.put_long_array("data", pack_test_indices(2u32, w_quart_idx.view_of()))
+    let got_wq = decode_biomes_palette(w_quart, bview)?
+    assert got_wq.is_quart()
+    for cell in 0..4096 {
+        let q = (((cell >> 10) & 3) << 4) | (((cell >> 6) & 3) << 2) | ((cell >> 2) & 3)
+        assert got_wq.get_cell(cell) == (q % 3).to_u32()
+    }
+
+    // Wire 4096 canonical non-quart 3-bit (5 distinct all-used biomes, vpl=21).
+    let w_blend = xb_nbt.NbtCompound.new()
+    let w_blend_p = xb_nbt.NbtList.with_capacity(5)
+    for k in 0..5 { w_blend_p.push(.String(biomes[k].clone())) }
+    w_blend.put_list("palette", move w_blend_p)
+    let w_blend_idx: Vec<u32> = Vec.with_capacity(4096)
+    for cell in 0..4096 { w_blend_idx.push((cell % 5).to_u32()) }
+    w_blend.put_long_array("data", pack_test_indices(3u32, w_blend_idx.view_of()))
+    let got_wb = decode_biomes_palette(w_blend, bview)?
+    assert !got_wb.is_quart()
+    assert got_wb.bits() == 3u8
+    assert got_wb.palette_len() == 5
+    for cell in 0..4096 {
+        assert got_wb.get_cell(cell) == (cell % 5).to_u32()
+    }
+
+    // Wire 4096 non-quart with unused palette entry -> compacts to 1-bit palette of 2.
+    let w_unused = xb_nbt.NbtCompound.new()
+    let w_unused_p = xb_nbt.NbtList.with_capacity(3)
+    w_unused_p.push(.String("minecraft:plains"))
+    w_unused_p.push(.String("minecraft:forest"))
+    w_unused_p.push(.String("minecraft:desert"))
+    w_unused.put_list("palette", move w_unused_p)
+    let w_unused_idx: Vec<u32> = Vec.with_capacity(4096)
+    for cell in 0..4096 { w_unused_idx.push((cell & 1).to_u32()) }
+    w_unused.put_long_array("data", pack_test_indices(2u32, w_unused_idx.view_of()))
+    let got_wunused = decode_biomes_palette(w_unused, bview)?
+    assert !got_wunused.is_quart()
+    assert got_wunused.bits() == 1u8
+    assert got_wunused.palette_len() == 2
+    assert got_wunused.get_cell(0) == 0u32
+    assert got_wunused.get_cell(1) == 1u32
+
+    // Wire 4096 non-quart with duplicate mapped IDs -> compacts to 1-bit palette of 2.
+    let w_dup = xb_nbt.NbtCompound.new()
+    let w_dup_p = xb_nbt.NbtList.with_capacity(3)
+    w_dup_p.push(.String("mod:unknown_a"))
+    w_dup_p.push(.String("mod:unknown_b"))
+    w_dup_p.push(.String("minecraft:forest"))
+    w_dup.put_list("palette", move w_dup_p)
+    let w_dup_idx: Vec<u32> = Vec.with_capacity(4096)
+    for cell in 0..4096 {
+        w_dup_idx.push(if cell % 3 == 2 { 2u32 } else { (cell % 2).to_u32() })
+    }
+    w_dup.put_long_array("data", pack_test_indices(2u32, w_dup_idx.view_of()))
+    let got_wdup = decode_biomes_palette(w_dup, bview)?
+    assert !got_wdup.is_quart()
+    assert got_wdup.bits() == 1u8
+    assert got_wdup.palette_len() == 2
+    for cell in 0..4096 {
+        let exp: u32 = if cell % 3 == 2 { 1u32 } else { 0u32 }
+        assert got_wdup.get_cell(cell) == exp
+    }
+
+    // Wire 4096 out-of-bounds palette index -> InvalidSchema.
+    let w_oob = xb_nbt.NbtCompound.new()
+    let w_oob_p = xb_nbt.NbtList.with_capacity(2)
+    w_oob_p.push(.String("minecraft:plains"))
+    w_oob_p.push(.String("minecraft:forest"))
+    w_oob.put_list("palette", move w_oob_p)
+    let w_oob_idx: Vec<u32> = Vec.with_capacity(4096)
+    for _ in 0..4096 { w_oob_idx.push(0u32) }
+    w_oob_idx[4095] = 2u32
+    w_oob.put_long_array("data", pack_test_indices(2u32, w_oob_idx.view_of()))
+    let biome_oob_rejected = try {
+        let _ = decode_biomes_palette(w_oob, bview)?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => { dbg(other); false },
+    }
+    assert biome_oob_rejected
+}
+
+test "zero-clone decode_chunk_nbt and batch save preserve light derivation, heightmaps, extra keys, BEs, and ticks" {
+    let reg = make_test_registry()?
+    let biomes: [str; 3] = ["minecraft:plains", "minecraft:forest", "minecraft:desert"]
+    let bview = biomes[0..3]
+
+    provide { std.sys.MemFs() } {
+        let store = AnvilWorldStore.open("/zero_clone_world")?
+        let batch: Vec<SaveChunkInput> = Vec.with_capacity(3)
+        for ci in 0i32..3i32 {
+            let pos = xb_math.ChunkPos.new(ci, 0)
+            let col = xb_world_core.ChunkColumn.empty(pos, -64, 4, 0u32)
+            let _ = col.sections[0].set_block(1, 2, 3, 2u32)
+            let _ = col.sections[1].set_block(4, 5, 6, 14u32)
+            col.sections[1].set_biome(1, 0, 1, 1u32)
+            col.sections[2].set_biome(0, 0, 0, 2u32)
+            let light = xb_world_core.ChunkLightData.empty(6)
+            let sky_top = xb_world_core.new_light_layer(0u8)
+            for b in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                sky_top[b] = ((b & 0x7F) + ci.to_u64()).to_u8()
+            }
+            // The empty section far above the blocks repeats the top row
+            // and is omitted on save. A None below it is a dark boundary.
+            light.sky[5] = .Some(sky_top.clone())
+            light.sky[4] = .Some(move sky_top)
+            light.block[1] = .Some(xb_world_core.new_light_layer(0u8))
+
+            let be = xb_nbt.NbtCompound.new()
+            be.put_str("id", "minecraft:chest")
+            be.put_int("x", ci * 16 + 1)
+            be.put_int("y", -62)
+            be.put_int("z", 3)
+            let bes: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(1)
+            bes.push(move be)
+
+            let extra_hm = xb_nbt.NbtCompound.new()
+            let wg: Vec<i64> = Vec.with_capacity(2)
+            wg.push(123i64)
+            wg.push(456i64)
+            extra_hm.put_long_array("WORLD_SURFACE_WG", move wg)
+            let extra_root = xb_nbt.NbtCompound.new()
+            extra_root.put_compound("Heightmaps", move extra_hm)
+            extra_root.put_str("custom_tag", "chunk_$ci")
+
+            col.block_ticks.push(xb_world_core.GeneratedTick {
+                id: "minecraft:stone",
+                x: ci * 16 + 1,
+                y: -62,
+                z: 3,
+                delay: 5 + ci,
+                priority: 0,
+                extra_nbt: .None,
+            })
+            let dp = xb_nbt.NbtCompound.new()
+            dp.put_long("dp_keep", 900i64 + ci.to_i64())
+            let dp_buf = std.bytes.Bytes.new()
+            xb_nbt.encode_network(dp, mut dp_buf) catch { _ => { assert false; return } }
+            col.fluid_ticks.push(xb_world_core.GeneratedTick {
+                id: "minecraft:water",
+                x: ci * 16 + 4,
+                y: -43,
+                z: 6,
+                delay: 2,
+                priority: -1,
+                extra_nbt: .Some(std.bytes.Bytes.into_vec(move dp_buf)),
+            })
+
+            batch.push(SaveChunkInput {
+                chunk: move col,
+                light: .Some(move light),
+                inhabited_time: 10i64 + ci.to_i64(),
+                last_update: 20i64 + ci.to_i64(),
+                status: DEFAULT_CHUNK_STATUS,
+                block_entities: move bes,
+                extra_root: move extra_root,
+                codec: CODEC_ZLIB,
+                timestamp: 0u32,
+            })
+        }
+        assert store.save_chunks_batch(batch.view_of(), .Some(reg), bview, 333u32)? == 3
+
+        let scratch = std.compress.deflate.InflateScratch.new()
+        for ci in 0i32..3i32 {
+            let pos = xb_math.ChunkPos.new(ci, 0)
+            let named = expect_ok_anvil(read_region_chunk_nbt_with_scratch(store.region_dir, pos, mut scratch)?)?
+            let rec = decode_chunk_nbt(named.root, .Some(reg), bview)?
+            assert rec.chunk.sections[0].get_block(1, 2, 3) == 2u32
+            assert rec.chunk.sections[1].get_block(4, 5, 6) == 14u32
+            assert rec.chunk.sections[1].biomes.get(1, 0, 1) == 1u32
+            assert rec.chunk.sections[2].biomes.get(0, 0, 0) == 2u32
+            assert rec.inhabited_time == 10i64 + ci.to_i64()
+            assert rec.last_update == 20i64 + ci.to_i64()
+            assert rec.extra_root.get_str("custom_tag") == .Some("chunk_$ci")
+            if rec.extra_root.get_compound("Heightmaps") is .Some(ehm) {
+                assert ehm.get_long_array("WORLD_SURFACE_WG").is_some()
+            } else {
+                assert false
+            }
+            if rec.light is .Some(ld) {
+                assert ld.sky[3] is .Some(dark) && xb_world_core.is_all_zero_light(dark.view_of())
+                if ld.sky[4] is .Some(derived) {
+                    assert derived.len() == xb_world_core.LIGHT_LAYER_BYTES
+                    assert derived[0] == ci.to_u8()
+                    assert derived[128] == ci.to_u8()
+                    assert derived[129] == (1u64 + ci.to_u64()).to_u8()
+                } else {
+                    assert false
+                }
+                assert ld.block[1].is_some()
+            } else {
+                assert false
+            }
+            assert rec.block_entities.len() == 1
+            rec.block_entities[0].put_int("mutated", 1)
+            if named.root.get_view("block_entities") is .Some(xb_nbt.NbtTag.List(orig_bes)) {
+                if orig_bes.get_view(0) is .Some(xb_nbt.NbtTag.Compound(orig_be)) {
+                    assert !orig_be.contains("mutated")
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert rec.chunk.block_ticks.len() == 1
+            assert rec.chunk.block_ticks[0].delay == 5 + ci
+            assert rec.chunk.block_ticks[0].extra_nbt.is_none()
+            assert rec.chunk.fluid_ticks.len() == 1
+            if rec.chunk.fluid_ticks[0].extra_nbt is .Some(ext_raw) {
+                let ext = xb_nbt.decode_network(ext_raw.view_of()) catch { _ => { assert false; return } }
+                assert ext.get_long("dp_keep") == .Some(900i64 + ci.to_i64())
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "targeted region reads handle missing, empty, truncated, corrupt header, large multi-sector, external, and relocate" {
+    provide { std.sys.MemFs() } {
+        let scratch = std.compress.deflate.InflateScratch.new()
+
+        // Missing region file returns None cleanly (no IO error from absent file).
+        let miss_dir = "/targeted_missing"
+        assert read_region_chunk_raw_with_scratch(miss_dir, xb_math.ChunkPos.new(0, 0), mut scratch)?.is_none()
+        assert read_region_chunk_nbt_with_scratch(miss_dir, xb_math.ChunkPos.new(0, 0), mut scratch)?.is_none()
+        assert list_present_slots(miss_dir, 0, 0)?.is_empty()
+
+        // Empty 0-byte region file returns None / empty slots.
+        let empty_dir = "/targeted_empty"
+        ensure_dir_all(empty_dir)?
+        atomic_write_file(region_file_path(empty_dir, 0, 0), Vec.new())?
+        assert read_region_chunk_raw_with_scratch(empty_dir, xb_math.ChunkPos.new(0, 0), mut scratch)?.is_none()
+        assert list_present_slots(empty_dir, 0, 0)?.is_empty()
+
+        // Truncated header fails loudly with InvalidHeader across both readers and list_present_slots.
+        let trunc_dir = "/targeted_trunc"
+        ensure_dir_all(trunc_dir)?
+        let trunc: Vec<u8> = Vec.with_capacity(128)
+        for _ in 0..128 { trunc.push(0u8) }
+        atomic_write_file(region_file_path(trunc_dir, 0, 0), move trunc)?
+        let list_trunc = try {
+            let _ = list_present_slots(trunc_dir, 0, 0)?
+            false
+        } catch {
+            AnvilError.InvalidHeader(_) => true,
+            other => { dbg(other); false },
+        }
+        assert list_trunc
+
+        // Corrupt sector headers: overlapping header (offset=1), zero sector count, offset past EOF,
+        // and zero payload length.
+        let bad_dir = "/targeted_bad"
+        ensure_dir_all(bad_dir)?
+        let bad_path = region_file_path(bad_dir, 0, 0)
+        let bad_buf: Vec<u8> = Vec.with_capacity(HEADER_BYTES + SECTOR_BYTES)
+        for _ in 0..(HEADER_BYTES + SECTOR_BYTES) { bad_buf.push(0u8) }
+        // Slot 0: offset=1, count=1 (overlaps header).
+        bad_buf[2] = 1u8
+        bad_buf[3] = 1u8
+        // Slot 1: offset=2, count=0 (invalid zero count).
+        bad_buf[6] = 2u8
+        bad_buf[7] = 0u8
+        // Slot 2: offset=50, count=1 (past EOF).
+        bad_buf[10] = 50u8
+        bad_buf[11] = 1u8
+        // Slot 3: offset=2, count=1, raw_len=0.
+        bad_buf[14] = 2u8
+        bad_buf[15] = 1u8
+        atomic_write_file(bad_path, move bad_buf)?
+        for bad_x in 0i32..4i32 {
+            let rejected = try {
+                let _ = read_region_chunk_raw_with_scratch(bad_dir, xb_math.ChunkPos.new(bad_x, 0), mut scratch)?
+                false
+            } catch {
+                AnvilError.CorruptChunk(_) => true,
+                other => { dbg(other); false },
+            }
+            assert rejected
+        }
+
+        // Large (>4-sector) inline raw chunk exercises the 5-byte prefix probe path,
+        // and grow/shrink compaction relocates sibling chunk coherently.
+        let rw_dir = "/targeted_rw"
+        let pos_a = xb_math.ChunkPos.new(0, 0)
+        let pos_b = xb_math.ChunkPos.new(1, 0)
+        let small_a = encode_sample_raw("a-small", 1)
+        let small_b = encode_sample_raw("b-stable", 2)
+        let init_batch: Vec<RegionWriteEntry> = Vec.with_capacity(2)
+        init_batch.push(RegionWriteEntry.new(pos_a, small_a.clone(), 10u32, CODEC_NONE))
+        init_batch.push(RegionWriteEntry.new(pos_b, small_b.clone(), 11u32, CODEC_NONE))
+        let _ = write_region_batch_default(rw_dir, 0, 0, init_batch.view_of())?
+        let size_small = read_file_bytes(region_file_path(rw_dir, 0, 0))?.len()
+        assert size_small == HEADER_BYTES + 2 * SECTOR_BYTES
+
+        // Grow chunk A past 4 sectors (~20 KiB incompressible bytes wrapped in NBT).
+        let big_comp = xb_nbt.NbtCompound.new()
+        big_comp.put_str("Label", "a-large")
+        let rnd = make_pseudo_random_bytes(20000)
+        let rnd_i8: Vec<i8> = Vec.with_capacity(rnd.len())
+        for i in 0..rnd.len() { rnd_i8.push(rnd[i].to_i8()) }
+        big_comp.put_byte_array("Blob", move rnd_i8)
+        let big_bytes = std.bytes.Bytes.new()
+        xb_nbt.encode_named("", big_comp, mut big_bytes) catch { _ => { assert false; return } }
+        let big_a = std.bytes.Bytes.into_vec(move big_bytes)
+        assert big_a.len() > 4 * SECTOR_BYTES
+        let grow_batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+        grow_batch.push(RegionWriteEntry.new(pos_a, big_a.clone(), 20u32, CODEC_NONE))
+        let _ = write_region_batch_default(rw_dir, 0, 0, grow_batch.view_of())?
+        let size_grown = read_file_bytes(region_file_path(rw_dir, 0, 0))?.len()
+        assert size_grown > HEADER_BYTES + 5 * SECTOR_BYTES
+
+        let got_big_a = expect_ok_anvil(read_region_chunk_raw_with_scratch(rw_dir, pos_a, mut scratch)?)?
+        assert got_big_a.timestamp == 20u32
+        assert got_big_a.codec == CODEC_NONE
+        assert got_big_a.raw_nbt.len() == big_a.len()
+        for i in 0..big_a.len() { assert got_big_a.raw_nbt[i] == big_a[i] }
+        let got_b_after_grow = expect_ok_anvil(read_region_chunk_nbt_with_scratch(rw_dir, pos_b, mut scratch)?)?
+        assert got_b_after_grow.root.get_str("Label") == .Some("b-stable")
+        assert got_b_after_grow.root.get_int("Value") == .Some(2)
+
+        // Shrink chunk A back down; region compacts back to 2 sectors and B stays intact.
+        let shrink_batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+        shrink_batch.push(RegionWriteEntry.new(pos_a, small_a.clone(), 30u32, CODEC_NONE))
+        let _ = write_region_batch_default(rw_dir, 0, 0, shrink_batch.view_of())?
+        let size_shrunk = read_file_bytes(region_file_path(rw_dir, 0, 0))?.len()
+        assert size_shrunk == HEADER_BYTES + 2 * SECTOR_BYTES
+        let got_a_shrunk = expect_ok_anvil(read_region_chunk_nbt_with_scratch(rw_dir, pos_a, mut scratch)?)?
+        assert got_a_shrunk.root.get_str("Label") == .Some("a-small")
+        let got_b_shrunk = expect_ok_anvil(read_region_chunk_nbt_with_scratch(rw_dir, pos_b, mut scratch)?)?
+        assert got_b_shrunk.root.get_str("Label") == .Some("b-stable")
+        assert list_present_slots(rw_dir, 0, 0)?.len() == 2
+
+        // External chunk flagged with >4-sector allocation reads from .mcc; removing .mcc fails loudly.
+        let ext_dir = "/targeted_ext_large"
+        ensure_dir_all(ext_dir)?
+        let ext_pos = xb_math.ChunkPos.new(0, 0)
+        let ext_nbt = encode_sample_raw("ext-large", 77)
+        let ext_comp = compress_payload(ext_nbt.view_of(), CODEC_ZLIB, DEFAULT_ZLIB_LEVEL)?
+        atomic_write_file(external_chunk_path(ext_dir, ext_pos), move ext_comp)?
+        let ext_mca: Vec<u8> = Vec.with_capacity(HEADER_BYTES + 6 * SECTOR_BYTES)
+        for _ in 0..(HEADER_BYTES + 6 * SECTOR_BYTES) { ext_mca.push(0u8) }
+        ext_mca[2] = 2u8
+        ext_mca[3] = 6u8
+        ext_mca[HEADER_BYTES + 3] = 1u8
+        ext_mca[HEADER_BYTES + 4] = CODEC_ZLIB | CODEC_EXTERNAL_FLAG
+        atomic_write_file(region_file_path(ext_dir, 0, 0), move ext_mca)?
+        let got_ext = expect_ok_anvil(read_region_chunk_nbt_with_scratch(ext_dir, ext_pos, mut scratch)?)?
+        assert got_ext.root.get_str("Label") == .Some("ext-large")
+        assert got_ext.root.get_int("Value") == .Some(77)
+        remove_file_if_exists(external_chunk_path(ext_dir, ext_pos))?
+        let ext_missing = try {
+            let _ = read_region_chunk_raw_with_scratch(ext_dir, ext_pos, mut scratch)?
+            false
+        } catch {
+            AnvilError.CorruptChunk(_) => true,
+            other => { dbg(other); false },
+        }
+        assert ext_missing
+
+        // Truncated external slot length exceeding EOF must fail on rewrite (load_existing_slots parity).
+        let trunc_ext_dir = "/targeted_trunc_ext"
+        ensure_dir_all(trunc_ext_dir)?
+        let te_mca: Vec<u8> = Vec.with_capacity(HEADER_BYTES + 5)
+        for _ in 0..(HEADER_BYTES + 5) { te_mca.push(0u8) }
+        te_mca[2] = 2u8
+        te_mca[3] = 2u8
+        te_mca[HEADER_BYTES + 2] = 0x10u8
+        te_mca[HEADER_BYTES + 3] = 0u8
+        te_mca[HEADER_BYTES + 4] = CODEC_ZLIB | CODEC_EXTERNAL_FLAG
+        atomic_write_file(region_file_path(trunc_ext_dir, 0, 0), move te_mca)?
+        let te_root = xb_nbt.NbtCompound.new()
+        te_root.put_int("xPos", 1)
+        let te_rejected = try {
+            write_region_chunk_nbt(trunc_ext_dir, xb_math.ChunkPos.new(1, 0), "", te_root, 1u32, CODEC_ZLIB)?
+            false
+        } catch {
+            AnvilError.CorruptChunk(_) => true,
+            other => { dbg(other); false },
+        }
+        assert te_rejected
+    }
+}
+
+test "generated tick corrupt extra_nbt parity and cached biome lookup (>8 biomes, duplicates, fallback)" {
+    // 1. Corrupt extra_nbt starting with TAG_COMPOUND and ending with TAG_END must be skipped
+    // identically by both DOM encode_chunk_nbt and streaming encode_save_chunk_bytes.
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 2, 0u32)
+    let bad_extra: Vec<u8> = [xb_nbt.TAG_COMPOUND, 0x05u8, xb_nbt.TAG_END]
+    col.block_ticks.push(xb_world_core.GeneratedTick {
+        id: "minecraft:stone",
+        x: 1,
+        y: -60,
+        z: 2,
+        delay: 4,
+        priority: 0,
+        extra_nbt: .Some(move bad_extra),
+    })
+    let ref_root = encode_chunk_nbt(col, .None, 0i64, 0i64, DEFAULT_CHUNK_STATUS, [], .None, [])
+    let ref_buf = std.bytes.Bytes.new()
+    xb_nbt.encode_named("", ref_root, mut ref_buf) catch { _ => { assert false; return } }
+    let fast_bytes = encode_save_chunk_bytes(SaveChunkInput {
+        chunk: move col,
+        light: .None,
+        inhabited_time: 0i64,
+        last_update: 0i64,
+        status: DEFAULT_CHUNK_STATUS,
+        block_entities: Vec.new(),
+        extra_root: xb_nbt.NbtCompound.new(),
+        codec: CODEC_NONE,
+        timestamp: 1u32,
+    }, .None, [])?
+    let ref_view = ref_buf.view_of()
+    assert fast_bytes.len() == ref_view.len()
+    for i in 0..fast_bytes.len() {
+        assert fast_bytes[i] == ref_view[i]
+    }
+    let dec_named = xb_nbt.decode_named(fast_bytes.view_of()) catch { _ => { assert false; return } }
+    let dec = decode_chunk_nbt(dec_named.root, .None, [])?
+    assert dec.chunk.block_ticks.len() == 1
+    assert dec.chunk.block_ticks[0].id == "minecraft:stone"
+    assert dec.chunk.block_ticks[0].extra_nbt.is_none()
+
+    // 2. Cached biome lookup (>8 biomes) preserves first index on duplicates, high indices,
+    // unknown -> 0, and xbeichen:biome_N fallback across multiple sections.
+    let many_biomes: [str; 12] = [
+        "minecraft:plains",
+        "minecraft:forest",
+        "minecraft:desert",
+        "minecraft:taiga",
+        "minecraft:swamp",
+        "minecraft:savanna",
+        "minecraft:jungle",
+        "minecraft:birch_forest",
+        "minecraft:dark_forest",
+        "minecraft:forest",
+        "minecraft:badlands",
+        "minecraft:cherry_grove",
+    ]
+    let bm_root = xb_nbt.NbtCompound.new()
+    bm_root.put_int("xPos", 0)
+    bm_root.put_int("yPos", -4)
+    bm_root.put_int("zPos", 0)
+    let secs = xb_nbt.NbtList.with_capacity(4)
+    let wanted_names: [str; 4] = ["minecraft:cherry_grove", "minecraft:forest", "mod:unknown", "xbeichen:biome_99"]
+    for si in 0..4 {
+        let sc = xb_nbt.NbtCompound.new()
+        sc.put_byte("Y", (-4 + si.to_i32()).to_i8())
+        let bm = xb_nbt.NbtCompound.new()
+        let pal = xb_nbt.NbtList.with_capacity(1)
+        pal.push(.String(wanted_names[si].clone()))
+        bm.put_list("palette", move pal)
+        sc.put_compound("biomes", move bm)
+        secs.push(.Compound(move sc))
+    }
+    bm_root.put_list("sections", move secs)
+    let bm_rec = decode_chunk_nbt(bm_root, .None, many_biomes[0..12])?
+    assert bm_rec.chunk.sections[0].biomes.single_value() == .Some(11u32)
+    assert bm_rec.chunk.sections[1].biomes.single_value() == .Some(1u32)
+    assert bm_rec.chunk.sections[2].biomes.single_value() == .Some(0u32)
+    assert bm_rec.chunk.sections[3].biomes.single_value() == .Some(99u32)
+}

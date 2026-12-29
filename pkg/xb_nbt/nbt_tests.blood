@@ -783,3 +783,481 @@ test "display SNBT matches what vanilla commands print" {
     let tag = parse_snbt("{b:[I;1,2],\"a c\":'x\"y',C:{z:1b,A:[]},l:[1L,2L],bb:[B;1b,2b]}") catch { _ => { assert false; return } }
     assert to_snbt_display(tag) == "{C: {A: [], z: 1b}, \"a c\": 'x\"y', b: [I; 1, 2], bb: [B; 1b, 2b], l: [1L, 2L]}"
 }
+
+// ---- Keyed SecureMap network decode tests ----
+
+priv fn test_sip_key_a() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn test_sip_key_b() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn assert_bytes_eq(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    for i in 0u64..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn assert_keys_eq(actual: [str], expected: [str]) {
+    assert actual.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+test "keyed decode marks root and nested compounds while unkeyed stays plain" {
+    let fresh = NbtCompound.new()
+    assert !fresh.is_keyed()
+
+    let sample = build_rich_sample()
+    let named_buf = std.bytes.Bytes.new()
+    encode_named("root", sample, mut named_buf)?
+    let named = decode_named(named_buf.view_of())?
+    assert !named.root.is_keyed()
+    assert named.root.get_view("pos") is .Some(NbtTag.Compound(np)) && !np.is_keyed()
+    assert named.root.get_view("empty_cmp") is .Some(NbtTag.Compound(ne)) && !ne.is_keyed()
+
+    let net_buf = std.bytes.Bytes.new()
+    encode_network(sample, mut net_buf)?
+    let plain = decode_network(net_buf.view_of())?
+    assert !plain.is_keyed()
+    assert plain.get_view("pos") is .Some(NbtTag.Compound(pp)) && !pp.is_keyed()
+    assert plain.get_view("empty_cmp") is .Some(NbtTag.Compound(pe)) && !pe.is_keyed()
+    if plain.get_view("hetero") is .Some(NbtTag.List(pl)) {
+        assert pl.get_view(3u64) is .Some(NbtTag.Compound(pw)) && !pw.is_keyed()
+        assert pl.get_view(4u64) is .Some(NbtTag.Compound(pn)) && !pn.is_keyed()
+    } else {
+        assert false
+    }
+
+    let key = test_sip_key_a()
+    let acc = Accounter.default_quota()
+    let (keyed, used) = decode_network_with_key(net_buf.view_of(), 0u64, mut acc, key)?
+    assert used == net_buf.len()
+    assert keyed.is_keyed()
+    assert keyed.get_view("pos") is .Some(NbtTag.Compound(kp)) && kp.is_keyed()
+    assert keyed.get_view("empty_cmp") is .Some(NbtTag.Compound(ke)) && ke.is_keyed()
+    if keyed.get_view("hetero") is .Some(NbtTag.List(kl)) {
+        assert kl.get_view(3u64) is .Some(NbtTag.Compound(kw)) && kw.is_keyed()
+        assert kl.get_view(4u64) is .Some(NbtTag.Compound(kn)) && kn.is_keyed()
+    } else {
+        assert false
+    }
+
+    // decode_network_tag_with_key on a TAG_Compound and a TAG_List of compounds
+    let tag_acc = Accounter.default_quota()
+    let (ktag, tag_used) = decode_network_tag_with_key(net_buf.view_of(), 0u64, mut tag_acc, key)?
+    assert tag_used == net_buf.len()
+    assert ktag is .Compound(ktc) && ktc.is_keyed()
+
+    let list_tag = NbtList.new()
+    let item0 = NbtCompound.new()
+    item0.put_int("n", 1i32)
+    list_tag.push(.Compound(move item0))
+    let list_buf = std.bytes.Bytes.new()
+    encode_network_tag(.List(move list_tag), mut list_buf)?
+    let list_acc = Accounter.default_quota()
+    let (dlist, lused) = decode_network_tag_with_key(list_buf.view_of(), 0u64, mut list_acc, key)?
+    assert lused == list_buf.len()
+    if dlist is .List(dl) {
+        assert dl.get_view(0u64) is .Some(NbtTag.Compound(lc)) && lc.is_keyed()
+    } else {
+        assert false
+    }
+}
+
+test "keyed decode matches plain and distinct SipKeys byte-for-byte in binary and SNBT" {
+    let sample = build_rich_sample()
+    let wire = std.bytes.Bytes.new()
+    encode_network(sample, mut wire)?
+    let named_ref = std.bytes.Bytes.new()
+    encode_named("lvl", sample, mut named_ref)?
+
+    let plain = decode_network(wire.view_of())?
+    let acc_a = Accounter.default_quota()
+    let (sec_a, _) = decode_network_with_key(wire.view_of(), 0u64, mut acc_a, test_sip_key_a())?
+    let acc_b = Accounter.default_quota()
+    let (sec_b, _) = decode_network_with_key(wire.view_of(), 0u64, mut acc_b, test_sip_key_b())?
+    let ord_a = clone_compound(sec_a)
+
+    assert !plain.is_keyed()
+    assert sec_a.is_keyed()
+    assert sec_b.is_keyed()
+    assert !ord_a.is_keyed()
+
+    assert compounds_equal_exact(plain, sec_a)
+    assert compounds_equal_exact(sec_a, sec_b)
+    assert compounds_equal_exact(sec_b, ord_a)
+    assert compounds_equal_unordered(plain, sec_a)
+    assert compounds_equal_unordered(sec_a, sec_b)
+    assert compounds_equal_unordered(sec_b, ord_a)
+
+    let net_a = std.bytes.Bytes.new()
+    let net_b = std.bytes.Bytes.new()
+    let net_o = std.bytes.Bytes.new()
+    encode_network(sec_a, mut net_a)?
+    encode_network(sec_b, mut net_b)?
+    encode_network(ord_a, mut net_o)?
+    assert_bytes_eq(wire.view_of(), net_a.view_of())
+    assert_bytes_eq(wire.view_of(), net_b.view_of())
+    assert_bytes_eq(wire.view_of(), net_o.view_of())
+
+    let named_a = std.bytes.Bytes.new()
+    let named_b = std.bytes.Bytes.new()
+    let named_o = std.bytes.Bytes.new()
+    encode_named("lvl", sec_a, mut named_a)?
+    encode_named("lvl", sec_b, mut named_b)?
+    encode_named("lvl", ord_a, mut named_o)?
+    assert_bytes_eq(named_ref.view_of(), named_a.view_of())
+    assert_bytes_eq(named_ref.view_of(), named_b.view_of())
+    assert_bytes_eq(named_ref.view_of(), named_o.view_of())
+
+    let snbt_p = to_snbt(NbtTag.Compound(clone_compound(plain)))
+    let snbt_a = to_snbt(NbtTag.Compound(clone_compound(sec_a)))
+    let snbt_b = to_snbt(NbtTag.Compound(clone_compound(sec_b)))
+    let snbt_o = to_snbt(NbtTag.Compound(clone_compound(ord_a)))
+    assert snbt_p == snbt_a
+    assert snbt_a == snbt_b
+    assert snbt_b == snbt_o
+
+    let sorted_p = to_snbt_sorted(NbtTag.Compound(clone_compound(plain)))
+    let sorted_a = to_snbt_sorted(NbtTag.Compound(clone_compound(sec_a)))
+    let sorted_b = to_snbt_sorted(NbtTag.Compound(clone_compound(sec_b)))
+    let sorted_o = to_snbt_sorted(NbtTag.Compound(clone_compound(ord_a)))
+    assert sorted_p == sorted_a
+    assert sorted_a == sorted_b
+    assert sorted_b == sorted_o
+
+    let probe = parse_snbt("{pos:{x:10},tags:['two']}")?
+    assert compare_nbt(probe, .Some(NbtTag.Compound(clone_compound(sec_a))))
+    assert compare_nbt(probe, .Some(NbtTag.Compound(clone_compound(ord_a))))
+}
+
+test "keyed decode duplicate keys preserve first position and quota accounting" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(TAG_COMPOUND)
+    // "a": 1
+    raw.push_byte(TAG_INT)
+    raw.push_u16_be(1u16)
+    raw.push_byte('a')
+    raw.push_u32_be(1u32)
+    // "b": 2
+    raw.push_byte(TAG_INT)
+    raw.push_u16_be(1u16)
+    raw.push_byte('b')
+    raw.push_u32_be(2u32)
+    // duplicate "a": 99
+    raw.push_byte(TAG_INT)
+    raw.push_u16_be(1u16)
+    raw.push_byte('a')
+    raw.push_u32_be(99u32)
+    // "c": 3
+    raw.push_byte(TAG_INT)
+    raw.push_u16_be(1u16)
+    raw.push_byte('c')
+    raw.push_u32_be(3u32)
+    raw.push_byte(TAG_END)
+
+    let acc_plain = Accounter.default_quota()
+    let (plain, used_plain) = decode_network_with(raw.view_of(), 0u64, mut acc_plain)?
+    let acc_keyed = Accounter.default_quota()
+    let (keyed, used_keyed) = decode_network_with_key(raw.view_of(), 0u64, mut acc_keyed, test_sip_key_a())?
+
+    assert used_plain == used_keyed
+    assert acc_plain.usage == acc_keyed.usage
+    assert keyed.is_keyed()
+    assert compounds_equal_exact(plain, keyed)
+    assert_keys_eq(keyed.keys_view(), ["a", "b", "c"])
+    assert keyed.get_int("a") == .Some(99i32)
+    assert keyed.get_int("b") == .Some(2i32)
+    assert keyed.get_int("c") == .Some(3i32)
+}
+
+test "keyed compound remove, swap_remove, replace, insert, and clone preserve semantics" {
+    let base = NbtCompound.new()
+    base.put_int("a", 1i32)
+    base.put_int("b", 2i32)
+    base.put_int("c", 3i32)
+    base.put_int("d", 4i32)
+    let wire = std.bytes.Bytes.new()
+    encode_network(base, mut wire)?
+
+    let key = test_sip_key_a()
+    let acc = Accounter.default_quota()
+    let (c, _) = decode_network_with_key(wire.view_of(), 0u64, mut acc, key)?
+    assert c.is_keyed()
+
+    // Missing remove keeps Secure and order intact
+    assert c.remove("z") is .None
+    assert c.is_keyed()
+    assert_keys_eq(c.keys_view(), ["a", "b", "c", "d"])
+
+    // replace existing and absent keys keeps Secure and preserves order
+    assert c.replace("b", .Int(20i32)) is .Some(NbtTag.Int(2i32))
+    assert c.is_keyed()
+    assert c.get_int("b") == .Some(20i32)
+    assert c.replace("e", .Int(5i32)) is .None
+    assert c.is_keyed()
+    assert_keys_eq(c.keys_view(), ["a", "b", "c", "d", "e"])
+
+    // Removing the LAST key keeps Secure in O(1)
+    assert c.remove("e") is .Some(NbtTag.Int(5i32))
+    assert c.is_keyed()
+    assert_keys_eq(c.keys_view(), ["a", "b", "c", "d"])
+
+    // Removing a non-last key lowers to Ordered while preserving exact order
+    assert c.remove("b") is .Some(NbtTag.Int(20i32))
+    assert !c.is_keyed()
+    assert_keys_eq(c.keys_view(), ["a", "c", "d"])
+
+    // insert / replace after lowering to Ordered
+    c.insert("c", .Int(30i32))
+    c.insert("f", .Int(6i32))
+    assert c.replace("a", .Int(10i32)) is .Some(NbtTag.Int(1i32))
+    assert c.replace("g", .Int(7i32)) is .None
+    assert_keys_eq(c.keys_view(), ["a", "c", "d", "f", "g"])
+    assert c.get_int("a") == .Some(10i32)
+    assert c.get_int("c") == .Some(30i32)
+    assert c.get_int("d") == .Some(4i32)
+    assert c.get_int("f") == .Some(6i32)
+    assert c.get_int("g") == .Some(7i32)
+
+    // First, last, and missing removals on Ordered
+    assert c.remove("a") is .Some(NbtTag.Int(10i32))
+    assert_keys_eq(c.keys_view(), ["c", "d", "f", "g"])
+    assert c.remove("g") is .Some(NbtTag.Int(7i32))
+    assert_keys_eq(c.keys_view(), ["c", "d", "f"])
+    assert c.remove("missing") is .None
+    assert_keys_eq(c.keys_view(), ["c", "d", "f"])
+
+    // swap_remove on Ordered (non-last, missing, last)
+    assert c.swap_remove("c") is .Some(NbtTag.Int(30i32))
+    assert_keys_eq(c.keys_view(), ["f", "d"])
+    assert c.swap_remove("missing") is .None
+    assert c.swap_remove("d") is .Some(NbtTag.Int(4i32))
+    assert_keys_eq(c.keys_view(), ["f"])
+
+    // Single-entry Secure remove stays Secure
+    let single = NbtCompound.new()
+    single.put_int("only", 42i32)
+    let single_wire = std.bytes.Bytes.new()
+    encode_network(single, mut single_wire)?
+    let sacc = Accounter.default_quota()
+    let (ksingle, _) = decode_network_with_key(single_wire.view_of(), 0u64, mut sacc, key)?
+    assert ksingle.remove("only") is .Some(NbtTag.Int(42i32))
+    assert ksingle.is_empty()
+    assert ksingle.is_keyed()
+
+    // swap_remove on Secure stays Secure
+    let sbuf = std.bytes.Bytes.new()
+    let sw = NbtCompound.new()
+    sw.put_int("x", 1i32)
+    sw.put_int("y", 2i32)
+    sw.put_int("z", 3i32)
+    encode_network(sw, mut sbuf)?
+    let sw_acc = Accounter.default_quota()
+    let (ksw, _) = decode_network_with_key(sbuf.view_of(), 0u64, mut sw_acc, key)?
+    assert ksw.swap_remove("x") is .Some(NbtTag.Int(1i32))
+    assert ksw.is_keyed()
+    assert ksw.len() == 2u64
+    assert !ksw.contains("x")
+    assert ksw.contains("y")
+    assert ksw.contains("z")
+
+    // clone_compound deep independence without mutating original
+    let nest_src = NbtCompound.new()
+    let sub = NbtCompound.new()
+    sub.put_int("k", 1i32)
+    nest_src.put_compound("sub", move sub)
+    nest_src.put_int("n", 2i32)
+    let nest_wire = std.bytes.Bytes.new()
+    encode_network(nest_src, mut nest_wire)?
+    let nacc = Accounter.default_quota()
+    let (orig, _) = decode_network_with_key(nest_wire.view_of(), 0u64, mut nacc, key)?
+    let cl = clone_compound(orig)
+    assert orig.is_keyed()
+    assert !cl.is_keyed()
+    assert orig.get_view("sub") is .Some(NbtTag.Compound(osub)) && osub.is_keyed()
+    assert cl.get_view("sub") is .Some(NbtTag.Compound(csub)) && !csub.is_keyed()
+    cl.put_int("n", 99i32)
+    cl.put_int("extra", 5i32)
+    let _ = cl.remove("sub")
+    assert orig.is_keyed()
+    assert orig.get_int("n") == .Some(2i32)
+    assert !orig.contains("extra")
+    assert orig.get_view("sub") is .Some(NbtTag.Compound(osub2)) && osub2.get_int("k") == .Some(1i32)
+}
+
+test "keyed decode heterogeneous list wrapper unwrap and double-wrap roundtrip" {
+    let root = NbtCompound.new()
+    let hlist = NbtList.new()
+    hlist.push(.Int(7i32))
+    hlist.push(.String("x"))
+    let wrap_val = NbtCompound.new()
+    wrap_val.put_int("", 99i32)
+    hlist.push(.Compound(move wrap_val))
+    let wrap_inner = NbtCompound.new()
+    wrap_inner.put_int("inner", 1i32)
+    let wrap_nested = NbtCompound.new()
+    wrap_nested.put_compound("", move wrap_inner)
+    hlist.push(.Compound(move wrap_nested))
+    let regular = NbtCompound.new()
+    regular.put_str("k", "v")
+    hlist.push(.Compound(move regular))
+    root.put_list("h", move hlist)
+
+    let wire = std.bytes.Bytes.new()
+    encode_network(root, mut wire)?
+    let acc = Accounter.default_quota()
+    let (decoded, used) = decode_network_with_key(wire.view_of(), 0u64, mut acc, test_sip_key_b())?
+    assert used == wire.len()
+    assert decoded.is_keyed()
+    assert compounds_equal_exact(root, decoded)
+
+    let reencoded = std.bytes.Bytes.new()
+    encode_network(decoded, mut reencoded)?
+    assert_bytes_eq(wire.view_of(), reencoded.view_of())
+
+    if decoded.get_view("h") is .Some(NbtTag.List(dl)) {
+        assert dl.get_view(0u64) is .Some(NbtTag.Int(7i32))
+        assert dl.get_view(1u64) is .Some(NbtTag.String("x"))
+        assert dl.get_view(2u64) is .Some(NbtTag.Compound(c2)) && c2.is_keyed() && c2.get_int("") == .Some(99i32)
+        if dl.get_view(3u64) is .Some(NbtTag.Compound(c3)) {
+            assert c3.is_keyed()
+            assert c3.get_view("") is .Some(NbtTag.Compound(ci)) && ci.is_keyed() && ci.get_int("inner") == .Some(1i32)
+        } else {
+            assert false
+        }
+        assert dl.get_view(4u64) is .Some(NbtTag.Compound(c4)) && c4.is_keyed()
+    } else {
+        assert false
+    }
+}
+
+test "keyed decode edge cases: empty, lone End, non-compound root, quota, depth 512 and 513" {
+    let key = test_sip_key_a()
+
+    // Empty compound
+    let empty_bytes = [TAG_COMPOUND, TAG_END]
+    let eacc = Accounter.default_quota()
+    let (empty_c, eused) = decode_network_with_key(empty_bytes, 0u64, mut eacc, key)?
+    assert eused == 2u64
+    assert empty_c.is_keyed()
+    assert empty_c.is_empty()
+
+    // Lone TAG_End
+    let end_bytes = [TAG_END]
+    let end_acc = Accounter.default_quota()
+    let (end_tag, end_used) = decode_network_tag_with_key(end_bytes, 0u64, mut end_acc, key)?
+    assert end_used == 1u64
+    assert end_tag.id() == TAG_END
+
+    let end_root_err: Option<NbtError> = try {
+        let a = Accounter.default_quota()
+        let _ = decode_network_with_key(end_bytes, 0u64, mut a, key)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert end_root_err is .Some(NbtError.RootNotCompound)
+
+    // Non-compound root rejected in decode_network_with_key
+    let int_root = [TAG_INT, 0u8, 0u8, 0u8, 1u8]
+    let root_err: Option<NbtError> = try {
+        let a = Accounter.default_quota()
+        let _ = decode_network_with_key(int_root, 0u64, mut a, key)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert root_err is .Some(NbtError.RootNotCompound)
+
+    // QuotaExceeded
+    let sample = build_rich_sample()
+    let net_buf = std.bytes.Bytes.new()
+    encode_network(sample, mut net_buf)?
+    let quota_err: Option<NbtError> = try {
+        let small = Accounter.new(64u64)
+        let _ = decode_network_with_key(net_buf.view_of(), 0u64, mut small, key)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert quota_err is .Some(NbtError.QuotaExceeded { .. })
+
+    // Depth 512 pass / 513 DepthExceeded
+    let ok_buf = std.bytes.Bytes.new()
+    build_deep_binary_compound(512u32, false, mut ok_buf)
+    let ok_acc = Accounter.default_quota()
+    let (ok_root, _) = decode_network_with_key(ok_buf.view_of(), 0u64, mut ok_acc, key)?
+    assert ok_root.is_keyed()
+
+    let too_deep = std.bytes.Bytes.new()
+    build_deep_binary_compound(513u32, false, mut too_deep)
+    let depth_err: Option<NbtError> = try {
+        let dacc = Accounter.default_quota()
+        let _ = decode_network_with_key(too_deep.view_of(), 0u64, mut dacc, key)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert depth_err is .Some(NbtError.DepthExceeded(512u32))
+}
+
+test "NbtEntries direct compatibility methods work on Plain, Secure, and Ordered" {
+    let plain = NbtCompound.new()
+    plain.put_int("a", 1i32)
+    plain.put_int("b", 2i32)
+    plain.put_int("c", 3i32)
+
+    let wire = std.bytes.Bytes.new()
+    encode_network(plain, mut wire)?
+    let acc = Accounter.default_quota()
+    let (sec, _) = decode_network_with_key(wire.view_of(), 0u64, mut acc, test_sip_key_a())?
+    let ord = clone_compound(sec)
+
+    assert !plain.is_keyed()
+    assert sec.is_keyed()
+    assert !ord.is_keyed()
+
+    // Plain
+    assert plain.entries.len() == 3u64
+    assert !plain.entries.is_empty()
+    assert plain.entries.contains_str("c")
+    assert_keys_eq(plain.entries.keys_view(), ["a", "b", "c"])
+    assert plain.entries.values_view().len() == 3u64
+    assert plain.entries.get_view("b") is .Some(NbtTag.Int(2i32))
+    assert plain.entries.get_view("missing") is .None
+    assert plain.entries.get_view_str("a") is .Some(NbtTag.Int(1i32))
+
+    // Secure
+    assert sec.entries.len() == 3u64
+    assert !sec.entries.is_empty()
+    assert sec.entries.contains_str("c")
+    assert_keys_eq(sec.entries.keys_view(), ["a", "b", "c"])
+    assert sec.entries.values_view().len() == 3u64
+    assert sec.entries.get_view("b") is .Some(NbtTag.Int(2i32))
+    assert sec.entries.get_view("missing") is .None
+    assert sec.entries.get_view_str("a") is .Some(NbtTag.Int(1i32))
+
+    // Ordered
+    assert ord.entries.len() == 3u64
+    assert !ord.entries.is_empty()
+    assert ord.entries.contains_str("c")
+    assert_keys_eq(ord.entries.keys_view(), ["a", "b", "c"])
+    assert ord.entries.values_view().len() == 3u64
+    assert ord.entries.get_view("b") is .Some(NbtTag.Int(2i32))
+    assert ord.entries.get_view("missing") is .None
+    assert ord.entries.get_view_str("a") is .Some(NbtTag.Int(1i32))
+}

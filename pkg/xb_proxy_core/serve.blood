@@ -55,7 +55,7 @@ priv fn flush_shared_moderation_store(
     }
 }
 
-pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
+pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Random, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
     let watcher = open_reload_signal_watcher()
     let rc = serve_with_reload_signal(cfg, watcher)
     close_reload_signal_watcher(move watcher)
@@ -65,7 +65,7 @@ pub fn serve(cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// Runs the proxy reactor using a caller-owned primary-thread
 /// `SIGHUP`/`SIGINT`/`SIGTERM` watcher. Worker 0 always runs on the calling
 /// thread so `std.sys.Signals` stays outside forked worker tasks.
-pub fn serve_with_reload_signal(cfg: Config, watcher_opt: Option<std.sys.SignalWatcher>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
+pub fn serve_with_reload_signal(cfg: Config, watcher_opt: Option<std.sys.SignalWatcher>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Random, std.tasks.Tasks, xb_ossl.Ossl, std.os.Libc } {
     let .Some(probe_addr) = resolve_addr(cfg.bind.clone()) else {
         std.sys.Stdio.eprintln("error: invalid bind address `${cfg.bind}` (expected host:port)")
         return 1
@@ -110,9 +110,16 @@ pub fn serve_with_reload_signal(cfg: Config, watcher_opt: Option<std.sys.SignalW
             std.sync.Shared.release_atomic(move bus_version)
             return rc
         }
+        let .Some(lq_init) = open_login_queue_state(1u64) else {
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_mutex(move mod_store)
+            std.sync.Shared.release_mutex(move hub)
+            std.sync.Shared.release_atomic(move bus_version)
+            return 1u8
+        }
         let job_ch = std.sync.Channel.new<LoginWork>(LOGIN_JOB_CAP)
         let job_sink = std.sync.Channel.sink(job_ch)
-        let login_state = std.sync.Shared.new_mutex(LoginQueueState.new(1u64))
+        let login_state = std.sync.Shared.new_mutex(move lq_init)
         let rc: u8 = scope {
             let auth_task = fork {
                 let stop_ref = stop.share()
@@ -203,9 +210,16 @@ pub fn serve_with_reload_signal(cfg: Config, watcher_opt: Option<std.sys.SignalW
         std.sync.Shared.release_atomic(move bus_version)
         return code
     }
+    let .Some(lq_init) = open_login_queue_state(use_workers) else {
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move mod_store)
+        std.sync.Shared.release_mutex(move hub)
+        std.sync.Shared.release_atomic(move bus_version)
+        return 1u8
+    }
     let job_ch = std.sync.Channel.new<LoginWork>(LOGIN_JOB_CAP)
     let job_sink = std.sync.Channel.sink(job_ch)
-    let login_state = std.sync.Shared.new_mutex(LoginQueueState.new(use_workers))
+    let login_state = std.sync.Shared.new_mutex(move lq_init)
     let code: u8 = scope {
         let auth_task = fork {
             let stop_ref = stop.share()

@@ -847,7 +847,10 @@ pub fn send_hot_dialog(
     let _ = send_hot_dialog_for_owner(mut srv, "", target, json)
 }
 
-priv fn dialog_decode_payload_nbt(payload: [u8]) -> Result<Option<xb_nbt.NbtTag>, str> {
+priv fn dialog_decode_payload_nbt(
+    payload: [u8],
+    nbt_key: Option<view std.crypto.SipKey>,
+) -> Result<Option<xb_nbt.NbtTag>, str> {
     if payload.len() > DIALOG_MAX_JSON_BYTES {
         return .Err("dialog payload too large")
     }
@@ -856,7 +859,10 @@ priv fn dialog_decode_payload_nbt(payload: [u8]) -> Result<Option<xb_nbt.NbtTag>
     }
     let dec: Result<(xb_nbt.NbtTag, u64), str> = try {
         let acc = xb_nbt.Accounter.with_depth(xb_nbt.DEFAULT_QUOTA, DIALOG_MAX_DEPTH)
-        .Ok(xb_nbt.decode_network_tag(payload, 0u64, mut acc)?)
+        match nbt_key {
+            .Some(k) => .Ok(xb_nbt.decode_network_tag_with_key(payload, 0u64, mut acc, k)?),
+            .None => .Ok(xb_nbt.decode_network_tag(payload, 0u64, mut acc)?),
+        }
     } catch {
         err => {
             let _ = err
@@ -879,8 +885,9 @@ priv fn dialog_sanitize_click_payload(
     input_keys: Set<str>,
     allowed_keys: Set<str>,
     raw_payload: [u8],
+    nbt_key: Option<view std.crypto.SipKey>,
 ) -> Result<str, str> {
-    let tag_opt = dialog_decode_payload_nbt(raw_payload)?
+    let tag_opt = dialog_decode_payload_nbt(raw_payload, nbt_key)?
     if !is_dynamic {
         let .Some(got) = tag_opt else {
             return .Ok(xb_api.own_str(static_payload))
@@ -928,6 +935,10 @@ pub fn handle_hot_dialog_click(
     id: str,
     payload: [u8],
 ) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.config.http_live && !srv.has_nbt_ingress_key() {
+        srv.log_line("dialog click rejected for actor=$conn_raw: live server missing NBT ingress SipKey")
+        return false
+    }
     if conn_raw == 0u64 || !srv.play_conns.contains(conn_raw) || !srv.sessions.contains(conn_raw) {
         return false
     }
@@ -989,12 +1000,14 @@ pub fn handle_hot_dialog_click(
         return false
     }
 
+    let nbt_key_v = srv.nbt_ingress_key_view()
     let clean_payload = match dialog_sanitize_click_payload(
         is_dynamic,
         static_payload,
         input_keys,
         allowed_keys,
         payload,
+        nbt_key_v,
     ) {
         .Ok(p) => move p,
         .Err(reason) => {

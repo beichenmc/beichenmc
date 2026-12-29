@@ -1,0 +1,221 @@
+/// Focused behavioral regression tests for process-wide CSPRNG `SipKey` NBT
+/// ingress wiring (`ServerState.set_nbt_ingress_key`, `item_stack_from_wire`,
+/// `dispatch_frame`, and `plugin_dialog` click payload decoding/sanitization).
+namespace xb_server
+
+priv fn nik_test_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:nik_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn nik_custom_data_wire() -> Vec<u8> {
+    // Rootless network compound with duplicate key "a" and nested compound "inner".
+    let w = std.bytes.Bytes.new()
+    w.push_byte(xb_nbt.TAG_COMPOUND)
+    w.push_byte(xb_nbt.TAG_INT)
+    w.push_u16_be(1u16)
+    w.push_str("a")
+    w.push_u32_be(1u32)
+    w.push_byte(xb_nbt.TAG_COMPOUND)
+    w.push_u16_be(5u16)
+    w.push_str("inner")
+    w.push_byte(xb_nbt.TAG_STRING)
+    w.push_u16_be(1u16)
+    w.push_str("k")
+    w.push_u16_be(1u16)
+    w.push_str("v")
+    w.push_byte(xb_nbt.TAG_END)
+    w.push_byte(xb_nbt.TAG_INT)
+    w.push_u16_be(1u16)
+    w.push_str("a")
+    w.push_u32_be(9u32)
+    w.push_byte(xb_nbt.TAG_END)
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn nik_attach_play_conn(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    addr: str,
+    name: str,
+    eid: i32,
+) -> xb_net.ConnId {
+    let conn = xb_net.client_connect(hub, addr)
+    let s = Session.new(conn, addr)
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = name.clone()
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.vitals.gamemode = .Creative
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+    conn
+}
+
+test "server nbt ingress key from Host random keys item_stack_from_wire and preserves order" {
+    let key = provide { std.sys.Host } {
+        std.crypto.SipKey.random()?
+    }
+    let (ok, srv) = nik_test_server()
+    assert ok
+    assert !srv.has_nbt_ingress_key()
+
+    let wire = xb_proto.WireItemStack.plain(3, 1)
+    wire.add_payload(xb_proto.COMP_CUSTOM_DATA, nik_custom_data_wire())
+
+    // Non-live server without a key keeps ordinary unkeyed NBT decode.
+    let st_plain = item_stack_from_wire(srv, wire)
+    assert !xb_menu.is_empty(st_plain)
+    assert st_plain.count == 3u8
+    let plain_ok = match st_plain.components.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => !cd.is_keyed() && cd.get_int("a") == .Some(9i32),
+        _ => false,
+    }
+    assert plain_ok
+
+    // Installing a live random SipKey switches wire decode to keyed SecureMap storage.
+    srv.set_nbt_ingress_key(move key)
+    assert srv.has_nbt_ingress_key()
+
+    let st_keyed = item_stack_from_wire(srv, wire)
+    assert !xb_menu.is_empty(st_keyed)
+    assert st_keyed.count == 3u8
+    let keyed_ok = match st_keyed.components.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => {
+            let ks = cd.keys_view()
+            let inner_keyed = match cd.get_view("inner") {
+                .Some(.Compound(ic)) => ic.is_keyed() && ic.get_str("k") == .Some("v"),
+                _ => false,
+            }
+            cd.is_keyed()
+                && inner_keyed
+                && ks.len() == 2u64
+                && ks[0] == "a"
+                && ks[1] == "inner"
+                && cd.get_int("a") == .Some(9i32)
+        },
+        _ => false,
+    }
+    assert keyed_ok
+
+    // Decoded NBT content and key order match identically across keyed and unkeyed paths.
+    let exact_match = match (
+        st_plain.components.get_view("minecraft:custom_data"),
+        st_keyed.components.get_view("minecraft:custom_data"),
+    ) {
+        (.Some(.Compound(a)), .Some(.Compound(b))) => xb_nbt.compounds_equal_exact(a, b),
+        _ => false,
+    }
+    assert exact_match
+}
+
+test "live server fails closed on missing nbt ingress key for wire frames items and dialogs" {
+    let live_key = provide { std.sys.Host } {
+        std.crypto.SipKey.random()?
+    }
+    let (ok, srv) = nik_test_server()
+    assert ok
+    srv.config.http_live = true
+    assert !srv.has_nbt_ingress_key()
+
+    // item_stack_from_wire fails closed when live server lacks an ingress SipKey.
+    let wire = xb_proto.WireItemStack.plain(2, 1)
+    wire.add_payload(xb_proto.COMP_CUSTOM_DATA, nik_custom_data_wire())
+    let refused_stack = item_stack_from_wire(srv, wire)
+    assert xb_menu.is_empty(refused_stack)
+
+    // handle_frame and handle_hot_dialog_click fail closed when live server lacks a key.
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let chat_ack = xb_proto.PacketWriter.new()
+    chat_ack.write_varint(xb_proto.PLAY_SB_CHAT_ACK)
+
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let conn1 = nik_attach_play_conn(mut srv, hub, "127.0.0.1:45101", "UnkeyedLive", 11)
+        assert !handle_hot_dialog_click(mut srv, conn1.raw, "alpha:ui/test", [])
+        handle_frame(mut srv, conn1, chat_ack.view_of())
+        assert !srv.sessions.contains(conn1.raw)
+        assert !srv.play_conns.contains(conn1.raw)
+
+        // Once the live SipKey is installed, frames and item wire decode succeed.
+        srv.set_nbt_ingress_key(move live_key)
+        let conn2 = nik_attach_play_conn(mut srv, hub, "127.0.0.1:45102", "KeyedLive", 12)
+        handle_frame(mut srv, conn2, chat_ack.view_of())
+        assert srv.sessions.contains(conn2.raw)
+        assert srv.play_conns.contains(conn2.raw)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+
+    let ok_stack = item_stack_from_wire(srv, wire)
+    assert !xb_menu.is_empty(ok_stack)
+    let ok_keyed = match ok_stack.components.get_view("minecraft:custom_data") {
+        .Some(.Compound(cd)) => cd.is_keyed() && cd.get_int("a") == .Some(9i32),
+        _ => false,
+    }
+    assert ok_keyed
+}
+
+test "dialog payload nbt decode and sanitize use keyed SecureMap with identical output" {
+    let key = provide { std.sys.Host } {
+        std.crypto.SipKey.random()?
+    }
+    let (ok, srv) = nik_test_server()
+    assert ok
+    srv.set_nbt_ingress_key(move key)
+
+    let payload = std.bytes.Bytes.new()
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("msg", "hello")
+    c.put_int("count", 4i32)
+    xb_nbt.encode_network(c, mut payload)?
+
+    let dec_keyed = dialog_decode_payload_nbt(payload.view_of(), srv.nbt_ingress_key_view())
+    let is_keyed_ok = match dec_keyed {
+        .Ok(.Some(.Compound(dc))) => dc.is_keyed() && dc.get_str("msg") == .Some("hello"),
+        _ => false,
+    }
+    assert is_keyed_ok
+
+    let dec_plain = dialog_decode_payload_nbt(payload.view_of(), .None)
+    let is_plain_ok = match dec_plain {
+        .Ok(.Some(.Compound(dc))) => !dc.is_keyed() && dc.get_str("msg") == .Some("hello"),
+        _ => false,
+    }
+    assert is_plain_ok
+
+    let inputs: Set<str> = Set.new()
+    let _ = inputs.insert("msg")
+    let allowed: Set<str> = Set.new()
+    let _ = allowed.insert("count")
+
+    let san_keyed = dialog_sanitize_click_payload(true, "", inputs, allowed, payload.view_of(), srv.nbt_ingress_key_view())
+    let san_plain = dialog_sanitize_click_payload(true, "", inputs, allowed, payload.view_of(), .None)
+    assert san_keyed == san_plain
+    assert san_keyed == .Ok("{count:4,msg:\"hello\"}")
+
+    // Unexpected key is rejected under keyed decode.
+    let bad_c = xb_nbt.NbtCompound.new()
+    bad_c.put_str("evil", "nope")
+    let bad_buf = std.bytes.Bytes.new()
+    xb_nbt.encode_network(bad_c, mut bad_buf)?
+    assert dialog_sanitize_click_payload(true, "", inputs, allowed, bad_buf.view_of(), srv.nbt_ingress_key_view()) is .Err(_)
+
+    // Trailing bytes are rejected under keyed decode.
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(payload.view_of())
+    trailing.push_byte(0xFFu8)
+    assert dialog_decode_payload_nbt(trailing.view_of(), srv.nbt_ingress_key_view()) is .Err(_)
+}

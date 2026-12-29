@@ -34,6 +34,22 @@ priv fn send_light_update_to_viewers(
     srv.viewers_buf = move viewers
 }
 
+priv fn broadcast_chunk_dirty_lights(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    dirty_lights: [xb_light.DirtyLightChunk],
+) needs { xb_net.NetTransport } {
+    for i in 0..dirty_lights.len() {
+        let dl = dirty_lights[i]
+        if dl.pos != pos {
+            srv.tickets.mark_dirty(dl.pos)
+            set_world_chunk_dirty(mut srv.world, dl.pos, true)
+            let _ = srv.chunk_cache.remove(dl.pos.pack_long())
+            send_light_update_to_viewers(mut srv, dl)
+        }
+    }
+}
+
 priv fn ensure_chunk_loaded_internal(
     mut srv: ServerState,
     pos: xb_math.ChunkPos,
@@ -53,7 +69,10 @@ priv fn ensure_chunk_loaded_internal(
             .None => .None,
         }
         let rec_opt: Option<xb_anvil.LoadedChunkRecord> = try {
-            if !anvil_region_cache_has_chunk(mut srv.anvil_region_cache, store.region_dir, pos)? {
+            if persistence_is_unreadable(srv, .Overworld, pos)
+                || srv.stage9.disk_checked_absent.contains(pos.pack_long())
+                || !anvil_region_cache_has_chunk(mut srv.anvil_region_cache, store.region_dir, pos)?
+            {
                 .None
             } else {
                 store.load_chunk(pos, block_reg_view, srv.biome_names.view_of())?
@@ -94,6 +113,7 @@ priv fn ensure_chunk_loaded_internal(
                         })
                     }
                 }
+                s9_preindex_chunk_tracking(mut srv, pos)
                 loaded_from_disk = true
             }
         }
@@ -102,6 +122,7 @@ priv fn ensure_chunk_loaded_internal(
     if !loaded_from_disk {
         let (restored, restored_light) = persistence_restore_chunk_memory(mut srv, .Overworld, pos)
         if restored {
+            s9_preindex_chunk_tracking(mut srv, pos)
             loaded_from_disk = true
             if restored_light {
                 loaded_has_light = true
@@ -130,6 +151,80 @@ priv fn ensure_chunk_loaded_internal(
     srv.light.take_dirty_chunks()
 }
 
+/// Commits one worker-decoded Overworld Anvil chunk on the host tick boundary,
+/// preserving exact `ensure_chunk_loaded` semantics while skipping a redundant
+/// second region read/inflate/decode for Overworld scheduled ticks.
+priv fn commit_preloaded_ow_disk_chunk(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    move preloaded: PreloadedOwDiskChunk,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.active_dim != 0u8 {
+        return
+    }
+    if srv.world.contains_chunk(pos) {
+        if srv.tickets.phase_of(pos) == .Unloaded {
+            srv.tickets.mark_loaded(pos, false)
+        }
+        return
+    }
+    let rec = move preloaded.rec
+    let block_ticks_nbt = move preloaded.block_ticks_nbt
+    let fluid_ticks_nbt = move preloaded.fluid_ticks_nbt
+    rec.chunk.dirty = false
+    srv.world.insert_chunk(move rec.chunk)
+    let loaded_has_light = false
+    if rec.light is .Some(ld) {
+        srv.light.insert_stored_light(pos, move ld)
+        loaded_has_light = true
+    }
+    if !rec.block_entities.is_empty() || !rec.extra_root.is_empty() || rec.inhabited_time != 0i64 {
+        let unknown_be = stage6_import_chunk_block_entities(mut srv, .Overworld, pos, rec.block_entities.view_of())
+        if !unknown_be.is_empty() || !rec.extra_root.is_empty() || rec.inhabited_time != 0i64 {
+            srv.chunk_meta.insert(pos.pack_long(), PersistedChunkMeta {
+                block_entities: move unknown_be,
+                extra_root: move rec.extra_root,
+                inhabited_time: rec.inhabited_time,
+            })
+        }
+    }
+    if !loaded_has_light {
+        s9_init_light(mut srv, pos)
+    }
+    s9_preindex_chunk_tracking(mut srv, pos)
+    srv.block_mutation_epoch += 1u64
+    srv.tickets.mark_loaded(pos, false)
+    let _ = srv.chunk_cache.remove(pos.pack_long())
+    game_event_index_chunk(mut srv, pos)
+    persistence_on_chunk_loaded_preloaded_ow(mut srv, pos, block_ticks_nbt, fluid_ticks_nbt)
+    let dirty_lights = srv.light.take_dirty_chunks()
+    broadcast_chunk_dirty_lights(mut srv, pos, dirty_lights.view_of())
+}
+
+/// Handles an Overworld async Anvil disk-load error on the host tick boundary:
+/// logs once, marks the column unreadable so disk isn't re-read or overwritten,
+/// and falls back cleanly through `ensure_chunk_loaded`.
+priv fn commit_ow_disk_load_error(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    err_text: str,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.active_dim != 0u8 {
+        return
+    }
+    if srv.world.contains_chunk(pos) {
+        if srv.tickets.phase_of(pos) == .Unloaded {
+            srv.tickets.mark_loaded(pos, false)
+        }
+        return
+    }
+    if !persistence_is_unreadable(srv, .Overworld, pos) {
+        srv.log_line("anvil load error at (${pos.x},${pos.z}): $err_text")
+        persistence_mark_unreadable(mut srv, .Overworld, pos)
+    }
+    ensure_chunk_loaded(mut srv, pos)
+}
+
 priv fn ensure_chunk_loaded(
     mut srv: ServerState,
     pos: xb_math.ChunkPos,
@@ -140,15 +235,7 @@ priv fn ensure_chunk_loaded(
         return
     }
     let dirty_lights = ensure_chunk_loaded_internal(mut srv, pos)
-    for i in 0..dirty_lights.len() {
-        let dl = dirty_lights[i]
-        if dl.pos != pos {
-            srv.tickets.mark_dirty(dl.pos)
-            set_world_chunk_dirty(mut srv.world, dl.pos, true)
-            let _ = srv.chunk_cache.remove(dl.pos.pack_long())
-            send_light_update_to_viewers(mut srv, dl)
-        }
-    }
+    broadcast_chunk_dirty_lights(mut srv, pos, dirty_lights.view_of())
 }
 
 priv fn chunk_batch_effective_desired(raw: f32) -> f32 {
@@ -789,6 +876,9 @@ priv fn flush_chunk_list_sync(
         srv.tickets.finish_flush(pos, ok)
         if ok {
             anvil_region_cache_mark_present(mut srv.anvil_region_cache, pos)
+            if !srv.stage9.disk_checked_absent.is_empty() {
+                let _ = srv.stage9.disk_checked_absent.remove(pos.pack_long())
+            }
         }
     }
     srv.anvil = .Some(move store)
@@ -1382,7 +1472,6 @@ pub fn step_tick(
     if !ready_to_unload.is_empty() {
         let unloaded = std.mem.replace(mut srv.unloaded_buf, [])
         unloaded.clear()
-        let has_anvil = srv.anvil.is_some()
         for i in 0..ready_to_unload.len() {
             let upos = ready_to_unload[i]
             if s10_dim_chunk_ticketed(srv, .Overworld, upos.pack_long())
@@ -1392,9 +1481,6 @@ pub fn step_tick(
             }
             if srv.tickets.complete_unload(upos) {
                 unloaded.push(upos.pack_long())
-                if has_anvil {
-                    anvil_region_cache_mark_present(mut srv.anvil_region_cache, upos)
-                }
                 persistence_stash_chunk_memory(mut srv, .Overworld, upos)
                 let _ = srv.world.unload_chunk(upos)
                 srv.light.unload_chunk(upos)

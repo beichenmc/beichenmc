@@ -147,3 +147,572 @@ test "locate biome dispatcher gates permissions and preserves structure handling
     std.sync.Shared.release_mutex(move lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+priv fn lbt_nether_synced_reg() -> xb_synced_reg.SyncedRegistries {
+    let sr = xb_synced_reg.SyncedRegistries.minimal_overworld_fallback()
+    let snbt = "{attributes:{\"minecraft:visual/sky_color\":\"#000000\"},downfall:0.0f,effects:{water_color:\"#3f76e4\"},has_precipitation:0b,temperature:2.0f}"
+    let extras: [str; 4] = [
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    for i in 0u64..4u64 {
+        try {
+            let _ = xb_synced_reg.SyncedRegistries.register_mod_biome(mut sr, extras[i], snbt)?
+        } catch {
+            _ => {},
+        }
+    }
+    sr
+}
+
+priv fn lbt_make_minimal_block_reg() -> Option<xb_data.BlockRegistry> {
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:netherrack","id":1,"item":"minecraft:netherrack","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.4,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],0.4,0.4,0,15,true,true,true,false,false,false,false,1]]}
+    """
+    try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:lbt_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+}
+
+priv fn lbt_make_nether_server(seed: i64, stage9_enabled: bool) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = if stage9_enabled { .Vanilla } else { .Flat }
+    cfg.world_seed = seed
+    cfg.dimension = .Overworld
+    let srv = ServerState.new_live(move cfg, lbt_nether_synced_reg(), .None)
+    srv.active_dim = 1u8
+    srv
+}
+
+priv fn lbt_parse_located_xyz(out: str) -> Option<(i32, i32, i32)> {
+    try {
+        let lb = out.find("[")?
+        let rb = out.find("]")?
+        if rb <= lb + 1u64 {
+            return .None
+        }
+        let inner = out[(lb + 1u64)..rb].clone()
+        let parts = inner.split(",")
+        if parts.len() != 3u64 {
+            return .None
+        }
+        let x = std.num.parse_i64(parts[0].trim())?.to_i32()
+        let y = std.num.parse_i64(parts[1].trim())?.to_i32()
+        let z = std.num.parse_i64(parts[2].trim())?.to_i32()
+        .Some((x, y, z))
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn lbt_col_biome_id(col: xb_world_core.ChunkColumn, wx: i32, wy: i32, wz: i32) -> u32 {
+    let max_y = col.min_y + col.sections.len().to_i32() * 16 - 1
+    let cy = if wy < col.min_y { col.min_y } else if wy > max_y { max_y } else { wy }
+    let rel_y = (cy - col.min_y).to_u64()
+    let si = rel_y >> 4
+    let lqx = ((wx & 15) >> 2).to_u64()
+    let lqy = (rel_y & 15u64) >> 2
+    let lqz = ((wz & 15) >> 2).to_u64()
+    col.sections[si].get_biome(lqx, lqy, lqz)
+}
+
+priv fn lbt_make_nether_legacy_pack() -> xb_worldgen_noise.NoisePack264 {
+    let settings_json = "{\"legacy_random_source\":false,\"sea_level\":32,\"default_fluid\":\"minecraft:lava\",\"noise\":{\"min_y\":0,\"height\":128},\"noise_router\":{\"final_density\":1.0,\"chunk_surface_level\":32.0,\"temperature\":{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:nether/temperature\",\"xz_scale\":0.25,\"y_scale\":0.0},\"vegetation\":{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:nether/vegetation\",\"xz_scale\":0.25,\"y_scale\":0.0}}}"
+    let noises: Map<str, xb_worldgen_noise.NoiseParameters263> = Map.new()
+    noises.insert(
+        "minecraft:nether/temperature",
+        xb_worldgen_noise.NoiseParameters263 {
+            base_amplitude: 2.0,
+            base_octave: -5,
+            octave_count: 2,
+            normalize: xb_worldgen_noise.Normalization263.Legacy,
+            amplitude_modifiers: [1.0, 1.0],
+        },
+    )
+    noises.insert(
+        "minecraft:nether/vegetation",
+        xb_worldgen_noise.NoiseParameters263 {
+            base_amplitude: 2.0,
+            base_octave: -5,
+            octave_count: 2,
+            normalize: xb_worldgen_noise.Normalization263.Legacy,
+            amplitude_modifiers: [1.0, 1.0],
+        },
+    )
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:nether", settings_json)
+    xb_worldgen_noise.NoisePack264 {
+        noises,
+        densities: Map.new(),
+        settings,
+    }
+}
+
+priv fn lbt_make_nether_surface_rule() -> xb_worldgen.RuleSource {
+    let conds: Vec<xb_worldgen.CondNode> = [
+        xb_worldgen.CondNode.Biome([xb_worldgen.BIOME_CRIMSON_FOREST]),
+        xb_worldgen.CondNode.Biome([xb_worldgen.BIOME_WARPED_FOREST]),
+        xb_worldgen.CondNode.Biome([xb_worldgen.BIOME_SOUL_SAND_VALLEY]),
+        xb_worldgen.CondNode.Biome([xb_worldgen.BIOME_BASALT_DELTAS]),
+        xb_worldgen.CondNode.Biome([xb_worldgen.BIOME_NETHER_WASTES]),
+    ]
+    let rules: Vec<xb_worldgen.RuleNode> = [
+        xb_worldgen.RuleNode.Block { name: "minecraft:crimson_nylium", props: Map.new() },
+        xb_worldgen.RuleNode.Block { name: "minecraft:warped_nylium", props: Map.new() },
+        xb_worldgen.RuleNode.Block { name: "minecraft:soul_sand", props: Map.new() },
+        xb_worldgen.RuleNode.Block { name: "minecraft:basalt", props: Map.new() },
+        xb_worldgen.RuleNode.Block { name: "minecraft:netherrack", props: Map.new() },
+        xb_worldgen.RuleNode.Condition { if_true: 0u32, then_run: 0u32 },
+        xb_worldgen.RuleNode.Condition { if_true: 1u32, then_run: 1u32 },
+        xb_worldgen.RuleNode.Condition { if_true: 2u32, then_run: 2u32 },
+        xb_worldgen.RuleNode.Condition { if_true: 3u32, then_run: 3u32 },
+        xb_worldgen.RuleNode.Condition { if_true: 4u32, then_run: 4u32 },
+        xb_worldgen.RuleNode.Sequence { children: [5u32, 6u32, 7u32, 8u32, 9u32] },
+    ]
+    xb_worldgen.RuleSource { rules, conds, root: 10u32 }
+}
+
+priv fn lbt_make_nether_pipeline_data(
+    seed: i64,
+    pack: xb_worldgen_noise.NoisePack264,
+) -> Option<xb_worldgen.VanillaPipelineData> {
+    let rs_opt: Option<xb_worldgen_noise.RandomState264> = try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:nether", seed)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(rs) = move rs_opt else { return .None }
+    let resolver = xb_worldgen.BlockStateResolver.from_fallback(move xb_worldgen.WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let surface_sys = xb_worldgen.SurfaceSystem264.new(seed, xb_worldgen.DimensionKind.Nether, resolver, false)
+    let rule_sys = xb_worldgen.SurfaceSystem264.new(seed, xb_worldgen.DimensionKind.Nether, resolver, false)
+    let rule_noises = rule_sys.noises
+    let compiled_rule = xb_worldgen.CompiledSurfaceRule.compile(
+        lbt_make_nether_surface_rule(),
+        resolver,
+        rule_noises,
+        0,
+        128,
+        32,
+        seed,
+        false,
+    )
+    let spack = xb_worldgen.StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+    let structure_state = xb_worldgen.StructureState264.create(seed, spack)
+    let vein_blocks = xb_worldgen.OreVeinBlocks.from_worldgen(blocks)
+    let default_block = blocks.netherrack
+    let default_fluid = blocks.lava
+    .Some(xb_worldgen.VanillaPipelineData {
+        rs,
+        biome_source: xb_worldgen_noise.BiomeSource264.nether(),
+        compiled_rule,
+        surface_sys,
+        carver_pack: xb_worldgen.CarverConfigPack.defaults(),
+        feature_pack: xb_worldgen.FeatureDataPack.empty(resolver),
+        structure_pack: move spack,
+        structure_state,
+        resolver,
+        blocks,
+        vein_blocks,
+        default_block,
+        default_fluid,
+        settings_id: "minecraft:nether",
+    })
+}
+
+priv fn lbt_quart_has_block(
+    col: xb_world_core.ChunkColumn,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    want_block: u32,
+) -> bool {
+    let sample_y = if wy <= 0 || wy >= 127 { 64 } else { wy }
+    let base_lx = ((wx & 15) >> 2).to_u64() * 4u64
+    let base_lz = ((wz & 15) >> 2).to_u64() * 4u64
+    for dz in 0u64..4u64 {
+        for dx in 0u64..4u64 {
+            if col.get_block(base_lx + dx, sample_y, base_lz + dz) == want_block {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lbt_expected_nether_block(blocks: xb_worldgen.WorldgenBlocks, biome_name: str) -> u32 {
+    match biome_name {
+        "minecraft:crimson_forest" => blocks.crimson_nylium,
+        "minecraft:warped_forest" => blocks.warped_nylium,
+        "minecraft:soul_sand_valley" => blocks.soul_sand,
+        "minecraft:basalt_deltas" => blocks.basalt,
+        _ => blocks.netherrack,
+    }
+}
+
+priv fn lbt_vanilla_chunk_has_biome_block(
+    col: xb_world_core.ChunkColumn,
+    reg: xb_data.BlockRegistry,
+    target_rid: u32,
+    biome_name: str,
+) -> bool {
+    let names: Vec<str> = match biome_name {
+        "minecraft:crimson_forest" => [
+            "minecraft:crimson_nylium",
+            "minecraft:crimson_stem",
+            "minecraft:nether_wart_block",
+            "minecraft:weeping_vines",
+            "minecraft:shroomlight",
+        ],
+        "minecraft:warped_forest" => [
+            "minecraft:warped_nylium",
+            "minecraft:warped_stem",
+            "minecraft:warped_wart_block",
+            "minecraft:twisting_vines",
+            "minecraft:shroomlight",
+        ],
+        "minecraft:soul_sand_valley" => [
+            "minecraft:soul_sand",
+            "minecraft:soul_soil",
+            "minecraft:bone_block",
+        ],
+        "minecraft:basalt_deltas" => [
+            "minecraft:basalt",
+            "minecraft:blackstone",
+            "minecraft:magma_block",
+        ],
+        _ => [
+            "minecraft:netherrack",
+            "minecraft:nether_quartz_ore",
+            "minecraft:nether_gold_ore",
+            "minecraft:glowstone",
+            "minecraft:gravel",
+        ],
+    }
+    let block_ids: Set<u32> = Set.new()
+    for i in 0u64..names.len() {
+        if reg.block_id_by_name(names[i]) is .Some(bid) {
+            let _ = block_ids.insert(bid)
+        }
+    }
+    let max_sec = std.num.min(8u64, col.sections.len())
+    for si in 0u64..max_sec {
+        let sec = col.sections[si]
+        for ly in 0u64..16u64 {
+            let qy = ly >> 2
+            for lz in 0u64..16u64 {
+                let qz = lz >> 2
+                for lx in 0u64..16u64 {
+                    if sec.get_biome(lx >> 2, qy, qz) != target_rid {
+                        continue
+                    }
+                    let st = sec.get_block(lx, ly, lz)
+                    if st != 0u32 {
+                        if reg.state_by_id(st) is .Some(rec) && block_ids.contains(rec.block_id) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test "locate biome Nether matches parked, initialized, vanilla_gen, and stage10 vanilla backends" {
+    let seed: i64 = 1337i64
+    let pack = lbt_make_nether_legacy_pack()
+    let loc_opt: Option<xb_worldgen.VanillaBiomeLocator> = try {
+        .Some(xb_worldgen.VanillaBiomeLocator.from_noise_pack(
+            pack,
+            seed,
+            .Nether,
+            xb_worldgen.WorldgenConfig.vanilla(),
+        )?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(loc) = move loc_opt else { assert false; return }
+    let .Some(data_gen) = lbt_make_nether_pipeline_data(seed, pack) else { assert false; return }
+    let .Some(data_init) = lbt_make_nether_pipeline_data(seed, pack) else { assert false; return }
+    let .Some(data_vgen) = lbt_make_nether_pipeline_data(seed, pack) else { assert false; return }
+    let .Some(data_s10) = lbt_make_nether_pipeline_data(seed, pack) else { assert false; return }
+
+    let srv = lbt_make_nether_server(seed, true)
+    srv.stage9.builtin_biome_locators.insert(1u8, move loc)
+    assert !srv.stage9.builtin_levels.contains(1u8)
+    assert srv.stage10.nether_gen.is_none()
+
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    let parked_outs: Vec<str> = []
+    let diverged_from_pure = false
+    for bi in 0u64..5u64 {
+        let target = biomes[bi]
+        let .Some(target_rid) = srv.synced_registries.entry_index("minecraft:worldgen/biome", target) else {
+            assert false
+            return
+        }
+        let out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, target)
+        assert out.contains("The nearest $target is at [")
+        let .Some((hx, hy, hz)) = lbt_parse_located_xyz(out) else { assert false; return }
+        let pure_set: Set<str> = Set.new()
+        let _ = pure_set.insert(target.clone())
+        if xb_worldgen.locate_biome_pure(seed, .Nether, 0, 64, 0, 0, 256, pure_set) is .Some(ph) {
+            if ph.x != hx || ph.z != hz {
+                diverged_from_pure = true
+            }
+        }
+        let gc = xb_worldgen.generate_chunk_vanilla(data_gen, seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), hx >> 4, hz >> 4)
+        use_registry_biomes(mut gc.chunk, srv.gen_biome_ids.view_of())
+        assert lbt_col_biome_id(gc.chunk, hx, hy, hz) == target_rid
+        let want_block = lbt_expected_nether_block(data_gen.blocks, target)
+        assert lbt_quart_has_block(gc.chunk, hx, hy, hz, want_block)
+
+        let neg_out = extra_locate_biome(srv, 0u64, -21.0, 64.0, -13.0, target)
+        let .Some((nx, ny, nz)) = lbt_parse_located_xyz(neg_out) else { assert false; return }
+        let neg_gc = xb_worldgen.generate_chunk_vanilla(data_gen, seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), nx >> 4, nz >> 4)
+        use_registry_biomes(mut neg_gc.chunk, srv.gen_biome_ids.view_of())
+        assert lbt_col_biome_id(neg_gc.chunk, nx, ny, nz) == target_rid
+        assert lbt_quart_has_block(neg_gc.chunk, nx, ny, nz, want_block)
+        parked_outs.push(move out)
+    }
+    assert diverged_from_pure
+
+    // Initialized builtin_levels overrides parked locator with identical output.
+    let vgen_init = xb_worldgen.VanillaWorldGenerator.new(seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), move data_init)
+    srv.stage9.builtin_levels.insert(1u8, BuiltinTerrain { gen: move vgen_init, cache: xb_worldgen.LiveTerrainCache.default() })
+    let _ = srv.stage9.builtin_biome_locators.remove(1u8)
+    for bi in 0u64..5u64 {
+        assert extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, biomes[bi]) == parked_outs[bi]
+    }
+
+    // stage9.vanilla_gen(.Nether) also produces identical output.
+    let _ = srv.stage9.builtin_levels.remove(1u8)
+    srv.stage9.vanilla_gen = .Some(xb_worldgen.VanillaWorldGenerator.new(seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), move data_vgen))
+    for bi in 0u64..5u64 {
+        assert extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, biomes[bi]) == parked_outs[bi]
+    }
+
+    // stage10.nether_gen carrying `.vanilla` is honored even when stage9.enabled is false.
+    srv.stage9.enabled = false
+    srv.stage9.vanilla_gen = .None
+    let vgen_s10 = xb_worldgen.VanillaWorldGenerator.new(seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), move data_s10)
+    srv.stage10.nether_gen = .Some(xb_worldgen.WorldGenerator.from_vanilla(move vgen_s10))
+    for bi in 0u64..5u64 {
+        assert extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, biomes[bi]) == parked_outs[bi]
+    }
+}
+
+test "locate biome Nether rejects stale vanilla seeds and preserves pure and managed Nether" {
+    let seed: i64 = 1337i64
+    let stale_seed: i64 = 999i64
+    let pack = lbt_make_nether_legacy_pack()
+    let stale_loc_opt: Option<xb_worldgen.VanillaBiomeLocator> = try {
+        .Some(xb_worldgen.VanillaBiomeLocator.from_noise_pack(
+            pack,
+            stale_seed,
+            .Nether,
+            xb_worldgen.WorldgenConfig.vanilla(),
+        )?)
+    } catch {
+        _ => .None,
+    }
+    let fresh_loc_opt: Option<xb_worldgen.VanillaBiomeLocator> = try {
+        .Some(xb_worldgen.VanillaBiomeLocator.from_noise_pack(
+            pack,
+            seed,
+            .Nether,
+            xb_worldgen.WorldgenConfig.vanilla(),
+        )?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(stale_loc) = move stale_loc_opt else { assert false; return }
+    let .Some(fresh_loc) = move fresh_loc_opt else { assert false; return }
+    let .Some(stale_data) = lbt_make_nether_pipeline_data(stale_seed, pack) else { assert false; return }
+
+    let srv = lbt_make_nether_server(seed, true)
+    srv.stage9.builtin_levels.insert(
+        1u8,
+        BuiltinTerrain {
+            gen: xb_worldgen.VanillaWorldGenerator.new(stale_seed, .Nether, xb_worldgen.WorldgenConfig.vanilla(), move stale_data),
+            cache: xb_worldgen.LiveTerrainCache.default(),
+        },
+    )
+    srv.stage9.builtin_biome_locators.insert(1u8, move stale_loc)
+
+    let biomes: [str; 5] = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    // Both stale builtin_levels and stale builtin_biome_locators are skipped -> pure fallback matches dim_math_chunk.
+    for bi in 0u64..5u64 {
+        let target = biomes[bi]
+        let .Some(target_rid) = srv.synced_registries.entry_index("minecraft:worldgen/biome", target) else {
+            assert false
+            return
+        }
+        let pure_set: Set<str> = Set.new()
+        let _ = pure_set.insert(target.clone())
+        let .Some(expected) = xb_worldgen.locate_biome_pure(seed, .Nether, 0, 64, 0, 0, 256, pure_set) else {
+            assert false
+            return
+        }
+        let out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, target)
+        let .Some((hx, hy, hz)) = lbt_parse_located_xyz(out) else { assert false; return }
+        assert hx == expected.x && hy == expected.y && hz == expected.z
+        let gc = dim_math_chunk(mut srv, 1u8, xb_math.ChunkPos.new(hx >> 4, hz >> 4), seed)
+        use_registry_biomes(mut gc.chunk, srv.gen_biome_ids.view_of())
+        assert lbt_col_biome_id(gc.chunk, hx, hy, hz) == target_rid
+    }
+
+    // Stale builtin_levels still skips to a matching builtin_biome_locators entry.
+    srv.stage9.builtin_biome_locators.insert(1u8, move fresh_loc)
+    let matched_set: Set<str> = Set.new()
+    let _ = matched_set.insert("minecraft:crimson_forest")
+    let want_opt: Option<xb_worldgen.BiomeLocateHit> = {
+        match srv.stage9.builtin_biome_locators.get_view(1u8) {
+            .Some(loc_ref) => xb_worldgen.locate_biome_in_vanilla_locator(loc_ref, 0, 64, 0, 0, 128, matched_set),
+            .None => .None,
+        }
+    }
+    let .Some(want) = want_opt else {
+        assert false
+        return
+    }
+    let got_out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, "minecraft:crimson_forest")
+    let .Some((gx, gy, gz)) = lbt_parse_located_xyz(got_out) else { assert false; return }
+    assert gx == want.x && gy == want.y && gz == want.z
+
+    // Custom managed Nether (generator="normal") always uses pure ml.seed, not builtin Vanilla locator.
+    let .Some(breg) = lbt_make_minimal_block_reg() else { assert false; return }
+    srv.block_registry = .Some(move breg)
+    let ml_seed: i64 = 4242i64
+    assert managed_create(mut srv, "custom_nether", "nether", "normal", ml_seed)
+    let custom_code = srv.stage10.managed_names.lookup("custom_nether") ?? 0u8
+    assert custom_code >= 3u8
+    srv.active_dim = custom_code
+    for bi in 0u64..5u64 {
+        let target = biomes[bi]
+        let .Some(target_rid) = srv.synced_registries.entry_index("minecraft:worldgen/biome", target) else {
+            assert false
+            return
+        }
+        let ml_set: Set<str> = Set.new()
+        let _ = ml_set.insert(target.clone())
+        let .Some(expected) = xb_worldgen.locate_biome_pure(ml_seed, .Nether, 0, 64, 0, 0, 256, ml_set) else {
+            assert false
+            return
+        }
+        let out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, target)
+        let .Some((cx, cy, cz)) = lbt_parse_located_xyz(out) else { assert false; return }
+        assert cx == expected.x && cy == expected.y && cz == expected.z
+        let ml_gen = xb_worldgen.WorldGenerator.new(ml_seed, .Nether, move xb_worldgen.WorldgenBlocks.default_fallback())
+        let gc = xb_worldgen.generate_chunk(ml_gen, cx >> 4, cz >> 4)
+        use_registry_biomes(mut gc.chunk, srv.gen_biome_ids.view_of())
+        assert lbt_col_biome_id(gc.chunk, cx, cy, cz) == target_rid
+    }
+}
+
+@tag("vanilla")
+test "locate biome Nether end-to-end matches real vanilla chunks while parked and initialized" {
+    provide { std.sys.SystemFs } {
+        let seed: i64 = 1337i64
+        let sr_res: Result<xb_synced_reg.SyncedRegistries, str> = try {
+            .Ok(xb_synced_reg.SyncedRegistries.load("vanilla-data")?)
+        } catch {
+            err => .Err(std.text.show(err)),
+        }
+        let .Ok(sr) = move sr_res else { assert false; return }
+        let vd_res: Result<xb_data.VanillaData, str> = try {
+            .Ok(xb_data.VanillaData.load("vanilla-data")?)
+        } catch {
+            err => .Err(std.text.show(err)),
+        }
+        let .Ok(vd) = move vd_res else { assert false; return }
+
+        let cfg = ServerConfig.default()
+        cfg.generator_mode = .Vanilla
+        cfg.world_seed = seed
+        cfg.dimension = .Overworld
+        cfg.vanilla_data_dir = .Some("vanilla-data")
+        let srv = ServerState.new_live(move cfg, move sr, .Some(move vd))
+        s9_load_vanilla_generator(mut srv)
+
+        assert srv.stage9.enabled
+        assert !srv.stage9.builtin_levels.contains(1u8)
+        assert srv.stage10.nether_gen.is_none()
+        assert srv.stage9.builtin_biome_locators.contains(1u8)
+
+        srv.active_dim = 1u8
+        let biomes: [str; 5] = [
+            "minecraft:crimson_forest",
+            "minecraft:warped_forest",
+            "minecraft:soul_sand_valley",
+            "minecraft:basalt_deltas",
+            "minecraft:nether_wastes",
+        ]
+        let parked_outs: Vec<str> = []
+        let hits: Vec<(i32, i32, i32)> = []
+        for bi in 0u64..5u64 {
+            let target = biomes[bi]
+            let out = extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, target)
+            assert out.contains("The nearest $target is at [")
+            let .Some(xyz) = lbt_parse_located_xyz(out) else { assert false; return }
+            parked_outs.push(move out)
+            hits.push(xyz)
+        }
+        for bi in 0u64..5u64 {
+            let target = biomes[bi]
+            let (hx, hy, hz) = hits[bi]
+            let .Some(target_rid) = srv.synced_registries.entry_index("minecraft:worldgen/biome", target) else {
+                assert false
+                return
+            }
+            let cp = xb_math.ChunkPos.new(hx >> 4, hz >> 4)
+            let gc = match s9_builtin_chunk(mut srv, 1u8, cp, seed) {
+                .Ok(g) => move g,
+                .Err(reason) => { srv.log_line(reason); assert false; return },
+            }
+            use_registry_biomes(mut gc.chunk, srv.gen_biome_ids.view_of())
+            assert lbt_col_biome_id(gc.chunk, hx, hy, hz) == target_rid
+            let lx = (hx & 15).to_u64()
+            let lz = (hz & 15).to_u64()
+            assert gc.chunk.get_block(lx, 0, lz) == srv.stage10.bedrock_state_id
+            assert gc.chunk.get_block(lx, 127, lz) == srv.stage10.bedrock_state_id
+            let has_block = match srv.block_registry {
+                .Some(reg) => lbt_vanilla_chunk_has_biome_block(gc.chunk, reg, target_rid, target),
+                .None => false,
+            }
+            assert has_block
+        }
+        assert srv.stage9.builtin_levels.contains(1u8)
+        for bi in 0u64..5u64 {
+            assert extra_locate_biome(srv, 0u64, 0.0, 64.0, 0.0, biomes[bi]) == parked_outs[bi]
+        }
+    }
+}

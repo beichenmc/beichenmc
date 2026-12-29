@@ -122,111 +122,198 @@ test "login mailbox preserves FIFO order across wraparound and guards bad bounds
 }
 
 test "login queue state bounds inflight plus buffered replies and counts drops" {
-    let qs = LoginQueueState.new(2u64)
-    qs.mailbox_cap = 2u64
-    let _ = std.mem.replace(mut qs.mailboxes[0], LoginMailbox.new(2u64))
-    let _ = std.mem.replace(mut qs.mailboxes[1], LoginMailbox.new(1u64))
+    provide { std.sys.Host } {
+        let .Some(qs) = open_login_queue_state(2u64) else {
+            assert false
+            return
+        }
+        qs.mailbox_cap = 2u64
+        let _ = std.mem.replace(mut qs.mailboxes[0], LoginMailbox.new(2u64))
+        let _ = std.mem.replace(mut qs.mailboxes[1], LoginMailbox.new(1u64))
 
-    assert qs.try_begin_submit(0u64)
-    assert qs.try_begin_submit(0u64)
-    assert !qs.try_begin_submit(0u64)
-    assert !qs.try_begin_submit(2u64)
+        assert qs.try_begin_submit(0u64)
+        assert qs.try_begin_submit(0u64)
+        assert !qs.try_begin_submit(0u64)
+        assert !qs.try_begin_submit(2u64)
 
-    // Smaller per-worker mailbox cap tightens admission even when mailbox_cap is larger.
-    assert qs.try_begin_submit(1u64)
-    assert !qs.try_begin_submit(1u64)
-    qs.cancel_inflight(1u64)
-    qs.cancel_inflight(1u64)
-    assert qs.in_flight[1] == 0u64
+        // Smaller per-worker mailbox cap tightens admission even when mailbox_cap is larger.
+        assert qs.try_begin_submit(1u64)
+        assert !qs.try_begin_submit(1u64)
+        qs.cancel_inflight(1u64)
+        qs.cancel_inflight(1u64)
+        assert qs.in_flight[1] == 0u64
 
-    qs.deliver(0u64, lq_make_answer(0u64, 101u64, "allow", "First"))
-    assert qs.in_flight[0] == 1u64 && qs.mailboxes[0].len == 1u64
-    assert !qs.try_begin_submit(0u64)
+        qs.deliver(0u64, lq_make_answer(0u64, 101u64, "allow", "First"))
+        assert qs.in_flight[0] == 1u64 && qs.mailboxes[0].len == 1u64
+        assert !qs.try_begin_submit(0u64)
 
-    qs.cancel_inflight(0u64)
-    qs.deliver(0u64, lq_make_answer(0u64, 102u64, "retry", "Second"))
-    qs.deliver(0u64, lq_make_answer(0u64, 103u64, "reject", "Overflow"))
-    qs.deliver(5u64, lq_make_answer(5u64, 104u64, "reject", "BadWorker"))
-    assert qs.dropped == 2u64
+        qs.cancel_inflight(0u64)
+        qs.deliver(0u64, lq_make_answer(0u64, 102u64, "retry", "Second"))
+        qs.deliver(0u64, lq_make_answer(0u64, 103u64, "reject", "Overflow"))
+        qs.deliver(5u64, lq_make_answer(5u64, 104u64, "reject", "BadWorker"))
+        assert qs.dropped == 2u64
 
-    let w0 = qs.drain_worker(0u64)
-    assert w0.len() == 2u64
-    assert w0[0].token == 101u64 && w0[1].token == 102u64
-    assert qs.drain_worker(1u64).len() == 0u64
-    assert qs.drain_worker(5u64).len() == 0u64
-    assert qs.try_begin_submit(0u64)
+        let w0 = qs.drain_worker(0u64)
+        assert w0.len() == 2u64
+        assert w0[0].token == 101u64 && w0[1].token == 102u64
+        assert qs.drain_worker(1u64).len() == 0u64
+        assert qs.drain_worker(5u64).len() == 0u64
+        assert qs.try_begin_submit(0u64)
+    }
 }
 
 test "login queue state normalizes reservations and enforces cap and closing" {
-    let qs = LoginQueueState.new(1u64)
-    qs.reserve_cap = 2u64
+    provide { std.sys.Host } {
+        let .Some(qs) = open_login_queue_state(1u64) else {
+            assert false
+            return
+        }
+        qs.reserve_cap = 2u64
 
-    assert !qs.reserve_name("   ")
-    assert qs.reserve_name("Alice")
-    assert !qs.reserve_name("  alice ")
-    assert qs.reserve_name("Bob")
-    assert !qs.reserve_name("Carol")
+        assert !qs.reserve_name("   ")
+        assert qs.reserve_name("Alice")
+        assert !qs.reserve_name("  alice ")
+        assert qs.reserve_name("Bob")
+        assert !qs.reserve_name("Carol")
 
-    qs.unreserve_name("   ")
-    qs.unreserve_name("missing")
-    qs.unreserve_name("ALICE")
-    assert qs.reserve_name("Carol")
-    assert !qs.reserve_name("alice")
+        qs.unreserve_name("   ")
+        qs.unreserve_name("missing")
+        qs.unreserve_name("ALICE")
+        assert qs.reserve_name("Carol")
+        assert !qs.reserve_name("alice")
+        assert qs.reserved.contains_str("carol")
+        assert !qs.reserved.contains_str("alice")
 
-    qs.deliver(0u64, lq_make_answer(0u64, 7u64, "allow", "Bob"))
-    qs.closing = true
-    assert !qs.reserve_name("Dave")
-    assert !qs.try_begin_submit(0u64)
-    // Unreserve and drain remain safe after closing begins.
-    qs.unreserve_name("bob")
-    assert qs.reserved.len() == 1u64
-    let drained = qs.drain_worker(0u64)
-    assert drained.len() == 1u64 && drained[0].token == 7u64
+        qs.deliver(0u64, lq_make_answer(0u64, 7u64, "allow", "Bob"))
+        qs.closing = true
+        assert !qs.reserve_name("Dave")
+        assert !qs.try_begin_submit(0u64)
+        // Unreserve and drain remain safe after closing begins.
+        qs.unreserve_name("bob")
+        assert qs.reserved.len() == 1u64
+        let drained = qs.drain_worker(0u64)
+        assert drained.len() == 1u64 && drained[0].token == 7u64
+    }
+}
+
+test "login queue keyed reservation map handles duplicate, remove, and re-insert" {
+    provide { std.sys.Host } {
+        let qs_res: Result<LoginQueueState, std.sys.IoError> = try {
+            .Ok(LoginQueueState.new(1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(qs) = move qs_res else {
+            assert false
+            return
+        }
+        qs.reserve_cap = 2u64
+
+        assert qs.reserve_name("MixedCase")
+        assert qs.reserved.len() == 1u64
+        assert qs.reserved.contains_str("mixedcase")
+        assert !qs.reserve_name("  mixedcase\t")
+        assert qs.reserved.len() == 1u64
+
+        // Removing and re-inserting the same normalized key keeps count exact.
+        qs.unreserve_name("MIXEDCASE")
+        assert qs.reserved.len() == 0u64
+        assert !qs.reserved.contains_str("mixedcase")
+        // Repeated removal is a safe no-op.
+        qs.unreserve_name("mixedcase")
+        assert qs.reserved.len() == 0u64
+
+        assert qs.reserve_name("  mIxEdCaSe ")
+        assert qs.reserved.len() == 1u64
+        assert qs.reserve_name("Second")
+        assert qs.reserved.len() == 2u64
+        assert !qs.reserve_name("Third")
+    }
+}
+
+test "unwrap_login_queue_init fails closed on IoError and preserves Ok state" {
+    let err_opt: Option<std.sys.IoError> = provide { std.sys.MemFs } {
+        try {
+            let _ = std.sys.Fs.read("missing-entropy-sentinel")?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+    }
+    let .Some(io_err) = err_opt else {
+        assert false
+        return
+    }
+    let failed: Result<LoginQueueState, std.sys.IoError> = .Err(move io_err)
+    provide { std.sys.Stdio.Null } {
+        assert unwrap_login_queue_init(move failed) is .None
+    }
+
+    provide { std.sys.Host } {
+        let .Some(qs) = open_login_queue_state(1u64) else {
+            assert false
+            return
+        }
+        assert qs.reserve_name("Alice")
+        let ok_res: Result<LoginQueueState, std.sys.IoError> = .Ok(move qs)
+        let .Some(got) = unwrap_login_queue_init(move ok_res) else {
+            assert false
+            return
+        }
+        assert got.reserved.len() == 1u64
+        assert got.reserved.contains_str("alice")
+        assert !got.reserve_name("ALICE")
+    }
 }
 
 test "shared runtime login helpers fail closed when disabled and isolate workers" {
-    let rt_off = lq_make_rt(0u64, 1u64, .None)
-    assert !login_reserve(rt_off, "Alice")
-    login_unreserve(rt_off, "Alice")
-    assert login_take(rt_off).len() == 0u64
-    assert !login_submit(rt_off, lq_make_job(0u64, 1u64, "start", "Alice"))
-    SharedRuntime.release(move rt_off)
+    provide { std.sys.Host } {
+        let rt_off = lq_make_rt(0u64, 1u64, .None)
+        assert !login_reserve(rt_off, "Alice")
+        login_unreserve(rt_off, "Alice")
+        assert login_take(rt_off).len() == 0u64
+        assert !login_submit(rt_off, lq_make_job(0u64, 1u64, "start", "Alice"))
+        SharedRuntime.release(move rt_off)
 
-    let qs = LoginQueueState.new(2u64)
-    let ls0 = std.sync.Shared.new_mutex(move qs)
-    let ls1 = ls0.share()
-    let rt0 = lq_make_rt(0u64, 2u64, .Some(move ls0))
-    let rt1 = SharedRuntime {
-        mod_store: rt0.mod_store.share(),
-        hub: rt0.hub.share(),
-        bus_version: rt0.bus_version.share(),
-        login_jobs: .None,
-        login_state: .Some(move ls1),
-        worker_id: 1u64,
-        worker_count: 2u64,
-        punishments_path: "",
+        let .Some(qs) = open_login_queue_state(2u64) else {
+            assert false
+            return
+        }
+        let ls0 = std.sync.Shared.new_mutex(move qs)
+        let ls1 = ls0.share()
+        let rt0 = lq_make_rt(0u64, 2u64, .Some(move ls0))
+        let rt1 = SharedRuntime {
+            mod_store: rt0.mod_store.share(),
+            hub: rt0.hub.share(),
+            bus_version: rt0.bus_version.share(),
+            login_jobs: .None,
+            login_state: .Some(move ls1),
+            worker_id: 1u64,
+            worker_count: 2u64,
+            punishments_path: "",
+        }
+
+        assert login_reserve(rt0, "PlayerOne")
+        assert !login_reserve(rt1, "playerone")
+        login_unreserve(rt1, "PLAYERONE")
+        assert login_reserve(rt1, "PlayerOne")
+
+        assert !login_submit(rt0, lq_make_job(0u64, 2u64, "start", "PlayerOne"))
+        assert lq_inflight(rt0, 0u64) == 0u64
+
+        lq_deliver_to(rt0, 0u64, lq_make_answer(0u64, 21u64, "allow", "W0"))
+        lq_deliver_to(rt1, 1u64, lq_make_answer(1u64, 22u64, "password", "W1"))
+
+        lq_mark_closing(rt0)
+        assert !login_reserve(rt1, "Another")
+        login_unreserve(rt0, "playerone")
+
+        let a0 = login_take(rt0)
+        let a1 = login_take(rt1)
+        assert a0.len() == 1u64 && a0[0].token == 21u64 && a0[0].worker == 0u64
+        assert a1.len() == 1u64 && a1[0].token == 22u64 && a1[0].worker == 1u64
+
+        SharedRuntime.release(move rt1)
+        SharedRuntime.release(move rt0)
     }
-
-    assert login_reserve(rt0, "PlayerOne")
-    assert !login_reserve(rt1, "playerone")
-    login_unreserve(rt1, "PLAYERONE")
-    assert login_reserve(rt1, "PlayerOne")
-
-    assert !login_submit(rt0, lq_make_job(0u64, 2u64, "start", "PlayerOne"))
-    assert lq_inflight(rt0, 0u64) == 0u64
-
-    lq_deliver_to(rt0, 0u64, lq_make_answer(0u64, 21u64, "allow", "W0"))
-    lq_deliver_to(rt1, 1u64, lq_make_answer(1u64, 22u64, "password", "W1"))
-
-    lq_mark_closing(rt0)
-    assert !login_reserve(rt1, "Another")
-    login_unreserve(rt0, "playerone")
-
-    let a0 = login_take(rt0)
-    let a1 = login_take(rt1)
-    assert a0.len() == 1u64 && a0[0].token == 21u64 && a0[0].worker == 0u64
-    assert a1.len() == 1u64 && a1[0].token == 22u64 && a1[0].worker == 1u64
-
-    SharedRuntime.release(move rt1)
-    SharedRuntime.release(move rt0)
 }
