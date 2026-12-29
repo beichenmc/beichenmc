@@ -23,6 +23,8 @@
 #   default for `xbeichen.main`; pregen mode always omits it, and `--no-export-rt`
 #   omits it explicitly.
 set -euo pipefail
+export BLOOD_JOBS="${BLOOD_JOBS:-4}"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-40}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

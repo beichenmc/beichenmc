@@ -1,0 +1,851 @@
+/// Lifecycle regression tests for `WorldEditOp.HeadProfile` and
+/// `WorldEditOp.PrimeMarkedChest` (memory-only container token privacy and one-shot semantics).
+namespace xb_server
+
+priv fn wem_setup_plugin_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:player_head","id":3,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:player_wall_head","id":4,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true},{"name":"minecraft:skull","id":5,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":true},{"name":"minecraft:skeleton_skull","id":6,"item":"minecraft:skeleton_skull","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":6,"state_max":6,"default_state":6,"has_block_entity":true},{"name":"minecraft:piston_head","id":7,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":7,"state_max":7,"default_state":7,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,3],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,4],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,5],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,6],[[],1.5,1.5,0,0,false,false,true,false,false,false,false,7]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:chest","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:player_head","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":5,"name":"minecraft:skeleton_skull","class":"BlockItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:wem_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:wem_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.config.work_dir = "/wem_work"
+    srv.config.plugin_dir = .Some("/wem_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/wem_plugins/alpha")?
+        std.sys.Fs.make_dir_all("/wem_plugins/beta")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn wem_assert_enriched_profile(
+    comp: xb_nbt.NbtCompound,
+    expected_name: str,
+    expected_val: str,
+    expected_sig: Option<str>,
+) {
+    let .Some(prof) = comp.get_compound("profile") else {
+        assert false
+        return
+    }
+    assert prof.get_str("name") is .Some(actual) && actual == expected_name
+    assert prof.get_cloned("id") is .Some(.IntArray(_))
+    let .Some(pl) = prof.get_list("properties") else {
+        assert false
+        return
+    }
+    assert pl.len() == 1u64
+    let .Some(p0) = pl.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert p0.get_str("name") == .Some("textures")
+    assert p0.get_str("value") is .Some(actual) && actual == expected_val
+    match expected_sig {
+        .Some(sig) => assert p0.get_str("signature") is .Some(actual) && actual == sig,
+        .None => assert !p0.contains("signature"),
+    }
+}
+
+priv fn wem_assert_partial_profile(comp: xb_nbt.NbtCompound, expected_name: str) {
+    let .Some(prof) = comp.get_compound("profile") else {
+        assert false
+        return
+    }
+    assert prof.get_str("name") is .Some(actual) && actual == expected_name
+    assert !prof.contains("id")
+    assert !prof.contains("properties")
+}
+
+priv fn wem_assert_nbt_no_chest_meta(comp: xb_nbt.NbtCompound) {
+    assert !comp.contains("runtime_token")
+    assert !comp.contains("marker")
+    assert !comp.contains("owner")
+    assert !comp.contains("owner_epoch")
+    assert !comp.contains("CustomName")
+    assert !comp.contains("lock")
+}
+
+priv fn wem_assert_container_private(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.BlockPos,
+) {
+    let entered = if ml_dim_code(dim) != srv.active_dim { dim_enter(mut srv, dim) } else { false }
+    if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c)) {
+        assert c.custom_name.is_empty()
+        assert c.lock.is_empty()
+        assert c.extra.is_empty()
+    } else {
+        assert false
+    }
+    let items_v = items_reg_view(srv)
+    if srv.stage6.block_entities.get_view(pos) is .Some(be_view) {
+        let anvil = xb_block_entities.encode_block_entity_nbt(pos, be_view, items_v)
+        wem_assert_nbt_no_chest_meta(anvil)
+    } else {
+        assert false
+    }
+    let exported = srv.stage6.block_entities.export_chunk_nbt(pos.chunk_pos(), items_v)
+    let saw_pos = false
+    for i in 0u64..exported.len() {
+        if exported[i].get_int("x") == .Some(pos.x) && exported[i].get_int("y") == .Some(pos.y) && exported[i].get_int("z") == .Some(pos.z) {
+            saw_pos = true
+            wem_assert_nbt_no_chest_meta(exported[i])
+        }
+    }
+    assert saw_pos
+    let comp = s7_data_block_compound(srv, dim, pos)
+    wem_assert_nbt_no_chest_meta(comp)
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
+priv fn wem_arm_chest(
+    mut srv: ServerState,
+    target: u64,
+    pos: xb_math.BlockPos,
+    marker: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let items: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(3u32, 1u8, 64u8)]
+    wem_seed_pending_death(mut srv, target, 0u8, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, move items)
+    apply_plugin_actions_owned(mut srv, [
+        .TransferMarkedDeathLoot {
+            owner: "alpha",
+            target,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            marker: marker.clone(),
+        },
+    ], "alpha")
+    assert s6_block_name_for_state(srv, srv.world.get_block(pos)) == "minecraft:chest"
+}
+
+priv fn wem_seed_pending_death(
+    mut srv: ServerState,
+    target: u64,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    move items: Vec<xb_menu.ItemStack>,
+) {
+    srv.pending_death_items.insert(target, PendingDeathLoot { items: move items, x, y, z, dim })
+}
+
+priv fn wem_count_tnt(srv: ServerState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].kind == S8_EXTRA_TNT {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn wem_make_65_byte_name() -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+priv fn wem_make_81_byte_marker() -> str {
+    "111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+}
+
+test "HeadProfile runs FIFO after Batch in Overworld and Nether with enrichment masking stale-clear and metadata preservation" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wem_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/wem_plugins/alpha.so", 1u64, 0u64).is_ok()
+        defer { srv.hot_plugins.close_all() }
+
+        let ada = join_offline_player(mut srv, hub, "Ada")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let ada_uuid = xb_proto.Uuid.new(0x0102030405060708u64, 0x1112131415161718u64)
+        let ada_props: Vec<xb_proto.ProfileProperty> = [xb_proto.ProfileProperty {
+            name: "textures",
+            value: "eyJ0ZXh0dXJlcyI6e319",
+            signature: .Some("sig-ada"),
+        }]
+        ph_set_session_profile(mut srv, ada.raw, ada_uuid, move ada_props)
+        let _ = drain_s2c(hub, viewer)
+
+        // Overworld FIFO Batch -> HeadProfile creates SkullBe and enriches Ada.
+        let ow_pos = xb_math.BlockPos.new(2, 65, 3)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, ow_pos.chunk_pos())
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [xb_api.WorldEditBlock { x: 2, y: 65, z: 3, block: "minecraft:player_head" }],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 3,
+            name: "Ada",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        assert srv.stage6.block_entities.get_view(ow_pos) is .Some(.Skull(_))
+        wem_assert_enriched_profile(
+            s7_data_block_compound(srv, .Overworld, ow_pos),
+            "Ada",
+            "eyJ0ZXh0dXJlcyI6e319",
+            .Some("sig-ada"),
+        )
+        stage6_flush_be_broadcasts(mut srv)
+        let ow_pkts = ph_decode_be_packets(drain_s2c(hub, viewer).view_of())
+        assert ow_pkts.len() == 1u64
+        assert ow_pkts[0].0 == ow_pos
+        wem_assert_enriched_profile(ow_pkts[0].2, "Ada", "eyJ0ZXh0dXJlcyI6e319", .Some("sig-ada"))
+
+        // Preserve existing custom_name and note_block_sound while replacing Ada with textureless Bob;
+        // Ada's old id/properties must NOT remain blended into Bob's profile.
+        let meta_patch = xb_nbt.NbtCompound.new()
+        meta_patch.put_str("custom_name", "Altar")
+        meta_patch.put_str("note_block_sound", "minecraft:block.note_block.harp")
+        assert s7_merge_block_entity_nbt(mut srv, .Overworld, ow_pos, meta_patch)
+        stage6_flush_be_broadcasts(mut srv)
+        let _ = drain_s2c(hub, viewer)
+
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 3,
+            name: "Bob",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        let bob_comp = s7_data_block_compound(srv, .Overworld, ow_pos)
+        wem_assert_partial_profile(bob_comp, "Bob")
+        assert bob_comp.get_str("custom_name") == .Some("Altar")
+        assert bob_comp.get_str("note_block_sound") == .Some("minecraft:block.note_block.harp")
+        stage6_flush_be_broadcasts(mut srv)
+        let _ = drain_s2c(hub, viewer)
+
+        // Identical repeat is a clean no-op with zero redundant BE packet.
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 3,
+            name: "Bob",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        stage6_flush_be_broadcasts(mut srv)
+        assert ph_decode_be_packets(drain_s2c(hub, viewer).view_of()).is_empty()
+
+        // Offline profile leaves only name.
+        let off_pos = xb_math.BlockPos.new(5, 65, 3)
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [xb_api.WorldEditBlock { x: 5, y: 65, z: 3, block: "minecraft:player_head" }],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 5,
+            y: 65,
+            z: 3,
+            name: "OfflinePal",
+        })
+        world_edit_flush(mut srv)
+        wem_assert_partial_profile(s7_data_block_compound(srv, .Overworld, off_pos), "OfflinePal")
+
+        // Masked online owner never leaks id or textures; updating an already-enriched head
+        // after masking strips its prior id/properties.
+        let masked_pos = xb_math.BlockPos.new(4, 65, 3)
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [xb_api.WorldEditBlock { x: 4, y: 65, z: 3, block: "minecraft:player_head" }],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 4,
+            y: 65,
+            z: 3,
+            name: "Ada",
+        })
+        world_edit_flush(mut srv)
+        wem_assert_enriched_profile(
+            s7_data_block_compound(srv, .Overworld, masked_pos),
+            "Ada",
+            "eyJ0ZXh0dXJlcyI6e319",
+            .Some("sig-ada"),
+        )
+        let norm_uuid = normalize_uuid_key(ada_uuid.to_dashed_str())
+        let vmap: Map<str, xb_plugins.HostViewerProfileMask> = Map.new()
+        vmap.insert(xb_api.own_str(norm_uuid), xb_plugins.HostViewerProfileMask {
+            viewer: viewer.raw,
+            target_uuid: xb_api.own_str(norm_uuid),
+            display_name: xb_api.own_str("Hidden"),
+            skin_value: "",
+            skin_signature: "",
+        })
+        srv.hot_plugins.viewer_profile_masks.insert(viewer.raw, move vmap)
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 4,
+            y: 65,
+            z: 3,
+            name: "Ada",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        wem_assert_partial_profile(s7_data_block_compound(srv, .Overworld, masked_pos), "Ada")
+
+        // Nether player_wall_head after Batch delivers enriched BE packet only to Nether viewer.
+        srv.hot_plugins.viewer_profile_masks = Map.new()
+        let nether_cpos = xb_math.ChunkPos.new(0, 0)
+        let col = xb_world_core.ChunkColumn.empty(nether_cpos, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, 0u32)
+        srv.stage10.nether_world.insert_chunk(move col)
+        let nviewer = join_offline_player(mut srv, hub, "NetherViewer")
+        srv.stage10.player_dims.insert(nviewer.raw, .Nether)
+        s10_send_dim_chunks(mut srv, nviewer, .Nether, 0.5, 0.5)
+        let _ = drain_s2c(hub, viewer)
+        let _ = drain_s2c(hub, nviewer)
+
+        let npos = xb_math.BlockPos.new(1, 65, 2)
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "minecraft:the_nether",
+            blocks: [xb_api.WorldEditBlock { x: 1, y: 65, z: 2, block: "minecraft:player_wall_head" }],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "minecraft:the_nether",
+            x: 1,
+            y: 65,
+            z: 2,
+            name: "Ada",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.minecraft:the_nether.result") == .Some("ok:1")
+        let n_pkts = ph_decode_be_packets(drain_s2c(hub, nviewer).view_of())
+        // Placement in a secondary dimension can notify the viewer before
+        // the profile update. The final visible head must be fully enriched.
+        assert !n_pkts.is_empty()
+        for i in 0u64..n_pkts.len() {
+            assert n_pkts[i].0 == npos
+        }
+        wem_assert_enriched_profile(n_pkts[n_pkts.len() - 1u64].2, "Ada", "eyJ0ZXh0dXJlcyI6e319", .Some("sig-ada"))
+        assert ph_decode_be_packets(drain_s2c(hub, viewer).view_of()).is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HeadProfile rejects non-head blocks invalid names unloaded chunks bounds unknown worlds and stale owners" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wem_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/wem_plugins/alpha.so", 1u64, 0u64).is_ok()
+        defer { srv.hot_plugins.close_all() }
+
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, cpos)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, 65, 0), 1u32)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(1, 65, 0), 7u32)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(2, 65, 0), 6u32)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(3, 65, 0), 0u32)
+
+        // Reject stone, piston_head, skeleton_skull, and air.
+        for bx in 0i32..4i32 {
+            let before = srv.world_edits.failed_ops
+            world_edit_queue(mut srv, "alpha", .HeadProfile {
+                world: "world",
+                x: bx,
+                y: 65,
+                z: 0,
+                name: "Ada",
+            })
+            world_edit_flush(mut srv)
+            assert srv.world_edits.failed_ops == before + 1u64
+            assert srv.stage6.block_entities.get_view(xb_math.BlockPos.new(bx, 65, 0)).is_none()
+        }
+
+        // Valid head target for name/bounds checks.
+        let hpos = xb_math.BlockPos.new(4, 65, 0)
+        let _ = srv.world.set_block(hpos, 3u32)
+        let bad_names: Vec<str> = [
+            "",
+            wem_make_65_byte_name(),
+            " Ada",
+            "Ada ",
+            "Ada\n",
+        ]
+        for i in 0u64..bad_names.len() {
+            let before = srv.world_edits.failed_ops
+            world_edit_queue(mut srv, "alpha", .HeadProfile {
+                world: "world",
+                x: 4,
+                y: 65,
+                z: 0,
+                name: bad_names[i].clone(),
+            })
+            world_edit_flush(mut srv)
+            assert srv.world_edits.failed_ops == before + 1u64
+        }
+        assert srv.stage6.block_entities.get_view(hpos).is_none()
+
+        // Unloaded chunk is rejected without loading/generating it.
+        let far_pos = xb_math.BlockPos.new(1000, 65, 1000)
+        assert !srv.world.contains_chunk(far_pos.chunk_pos())
+        let before_unloaded = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 1000,
+            y: 65,
+            z: 1000,
+            name: "Ada",
+        })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == before_unloaded + 1u64
+        assert !srv.world.contains_chunk(far_pos.chunk_pos())
+
+        // Out-of-bounds, out-of-height, and unknown world.
+        let before_oob = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .HeadProfile { world: "world", x: MAX_WORLD_COORD + 1, y: 65, z: 0, name: "Ada" })
+        world_edit_queue(mut srv, "alpha", .HeadProfile { world: "world", x: 4, y: srv.light.max_y(), z: 0, name: "Ada" })
+        world_edit_queue(mut srv, "alpha", .HeadProfile { world: "world", x: 4, y: srv.light.min_y() - 1, z: 0, name: "Ada" })
+        world_edit_queue(mut srv, "alpha", .HeadProfile { world: "no_such_world", x: 4, y: 65, z: 0, name: "Ada" })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == before_oob + 4u64
+
+        // Unloaded owner rejected on enqueue; stale owner dropped after reload.
+        let before_owner = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "ghost", .HeadProfile { world: "world", x: 4, y: 65, z: 0, name: "Ada" })
+        assert srv.world_edits.failed_ops == before_owner + 1u64
+
+        world_edit_queue(mut srv, "alpha", .HeadProfile { world: "world", x: 4, y: 65, z: 0, name: "Ada" })
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("error:stale")
+        assert srv.stage6.block_entities.get_view(hpos).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "PrimeMarkedChest with TransferMarkedDeathLoot enforces privacy dim isolation auth one-shot and tnt_explodes" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wem_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/wem_plugins/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/wem_plugins/beta.so", 1u64, 0u64).is_ok()
+        defer { srv.hot_plugins.close_all() }
+
+        let p = join_offline_player(mut srv, hub, "Victim")
+        let ow_pos = xb_math.BlockPos.new(2, 65, 2)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, ow_pos.chunk_pos())
+
+        let items: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(3u32, 7u8, 64u8)]
+        wem_seed_pending_death(mut srv, p.raw, 0u8, 2.5, 65.0, 2.5, move items)
+        apply_plugin_actions_owned(mut srv, [
+            .TransferMarkedDeathLoot {
+                owner: "alpha",
+                target: p.raw,
+                x: 2,
+                y: 65,
+                z: 2,
+                marker: "12345-67890",
+            },
+        ], "alpha")
+
+        assert s6_block_name_for_state(srv, srv.world.get_block(ow_pos)) == "minecraft:chest"
+        if srv.stage6.block_entities.get_view(ow_pos) is .Some(.Chest(c)) {
+            assert c.total_items() == 7u64
+        } else {
+            assert false
+        }
+        wem_assert_container_private(mut srv, .Overworld, ow_pos)
+
+        // Wrong owner cannot prime and must NOT erase alpha's mark.
+        world_edit_queue(mut srv, "beta", .PrimeMarkedChest {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "12345-67890",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "beta", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 0u64
+
+        // Wrong marker and invalid markers cannot prime and must NOT erase alpha's mark.
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "99999-00000",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+
+        let bad_markers: Vec<str> = [
+            "",
+            wem_make_81_byte_marker(),
+            "{marker:\"123\"}",
+            "12 34",
+            "12a",
+        ]
+        for i in 0u64..bad_markers.len() {
+            let before = srv.world_edits.failed_ops
+            world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+                world: "world",
+                x: 2,
+                y: 65,
+                z: 2,
+                marker: bad_markers[i].clone(),
+            })
+            world_edit_flush(mut srv)
+            assert srv.world_edits.failed_ops == before + 1u64
+        }
+        assert wem_count_tnt(srv) == 0u64
+
+        // Wrong dimension cannot prime Overworld chest from Nether.
+        let npos = xb_math.BlockPos.new(2, 65, 2)
+        let ncol = xb_world_core.ChunkColumn.empty(npos.chunk_pos(), S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, 0u32)
+        srv.stage10.nether_world.insert_chunk(move ncol)
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "minecraft:the_nether",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "12345-67890",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.minecraft:the_nether.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 0u64
+
+        // Legitimate chest access (reading/modifying slots in place) works normally
+        // without stripping the armed state before expiry and preserves privacy.
+        if srv.stage6.block_entities.remove(ow_pos) is .Some(owned) {
+            match move owned {
+                .Chest(c) => {
+                    assert c.slots[0].item_id == 3u32 && c.slots[0].count == 7u8
+                    c.slots[1] = xb_menu.ItemStack.new(1u32, 2u8, 64u8)
+                    srv.stage6.block_entities.insert(ow_pos, xb_block_entities.BlockEntity.Chest(move c))
+                },
+                _ => { assert false },
+            }
+        } else {
+            assert false
+        }
+        if srv.stage6.block_entities.get_view(ow_pos) is .Some(.Chest(c)) {
+            assert c.slots[0].item_id == 3u32 && c.slots[0].count == 7u8
+            assert c.slots[1].item_id == 1u32 && c.slots[1].count == 2u8
+        } else {
+            assert false
+        }
+        wem_assert_container_private(mut srv, .Overworld, ow_pos)
+
+        // Valid prime spawns one fuse-1 TNT in Overworld and consumes the mark strictly once.
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "12345-67890",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        assert wem_count_tnt(srv) == 1u64
+        assert srv.stage8.extras[0].dim == 0u8
+        assert srv.stage8.extras[0].fuse == 1
+
+        // Second prime is a strict no-op.
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "12345-67890",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // Nether TransferMarkedDeathLoot -> PrimeMarkedChest spawns TNT in dim 1, blocked from Overworld.
+        let nitems: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(3u32, 3u8, 64u8)]
+        wem_seed_pending_death(mut srv, p.raw, 1u8, 2.5, 65.0, 2.5, move nitems)
+        apply_plugin_actions_owned(mut srv, [
+            .TransferMarkedDeathLoot {
+                owner: "alpha",
+                target: p.raw,
+                x: 2,
+                y: 65,
+                z: 2,
+                marker: "555-777",
+            },
+        ], "alpha")
+        wem_assert_container_private(mut srv, .Nether, npos)
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "555-777",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "minecraft:the_nether",
+            x: 2,
+            y: 65,
+            z: 2,
+            marker: "555-777",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.minecraft:the_nether.result") == .Some("ok:1")
+        assert wem_count_tnt(srv) == 2u64
+        let ntnt = srv.stage8.extras[1]
+        assert ntnt.dim == 1u8 && ntnt.fuse == 1
+        assert srv.stage8.entity_dims.lookup(ntnt.entity_id) == .Some(1u8)
+
+        // When tnt_explodes is false, mark is consumed without spawning TNT or firing later.
+        let rule_pos = xb_math.BlockPos.new(4, 65, 2)
+        let ritems: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(3u32, 1u8, 64u8)]
+        wem_seed_pending_death(mut srv, p.raw, 0u8, 4.5, 65.0, 2.5, move ritems)
+        apply_plugin_actions_owned(mut srv, [
+            .TransferMarkedDeathLoot {
+                owner: "alpha",
+                target: p.raw,
+                x: 4,
+                y: 65,
+                z: 2,
+                marker: "888-999",
+            },
+        ], "alpha")
+        srv.stage7.gamerules.tnt_explodes = false
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 4,
+            y: 65,
+            z: 2,
+            marker: "888-999",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 2u64
+        srv.stage7.gamerules.tnt_explodes = true
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest {
+            world: "world",
+            x: 4,
+            y: 65,
+            z: 2,
+            marker: "888-999",
+        })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 2u64
+        assert s6_block_name_for_state(srv, srv.world.get_block(rule_pos)) == "minecraft:chest"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "PrimeMarkedChest handles empty death loot pre-existing chests edits unloaded chunks and owner unload reload" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = wem_setup_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/wem_plugins/alpha.so", 1u64, 0u64).is_ok()
+        defer { srv.hot_plugins.close_all() }
+
+        let p = join_offline_player(mut srv, hub, "Victim")
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+
+        // 1. Empty-inventory TransferMarkedDeathLoot creates & marks chest and primes once.
+        let epos = xb_math.BlockPos.new(1, 65, 1)
+        wem_seed_pending_death(mut srv, p.raw, 0u8, 1.5, 65.0, 1.5, [])
+        apply_plugin_actions_owned(mut srv, [
+            .TransferMarkedDeathLoot {
+                owner: "alpha",
+                target: p.raw,
+                x: 1,
+                y: 65,
+                z: 1,
+                marker: "1001",
+            },
+        ], "alpha")
+        assert s6_block_name_for_state(srv, srv.world.get_block(epos)) == "minecraft:chest"
+        wem_assert_container_private(mut srv, .Overworld, epos)
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 1, y: 65, z: 1, marker: "1001" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:1")
+        assert wem_count_tnt(srv) == 1u64
+
+        // 2. Pre-existing chest is neither overwritten nor armed.
+        let pre_pos = xb_math.BlockPos.new(2, 65, 1)
+        let _ = srv.world.set_block(pre_pos, 2u32)
+        let pre_be = xb_block_entities.ContainerBe.new()
+        pre_be.slots[0] = xb_menu.ItemStack.new(1u32, 4u8, 64u8)
+        srv.stage6.block_entities.insert(pre_pos, xb_block_entities.BlockEntity.Chest(move pre_be))
+        let drop_items: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(3u32, 2u8, 64u8)]
+        wem_seed_pending_death(mut srv, p.raw, 0u8, 2.5, 65.0, 1.5, move drop_items)
+        apply_plugin_actions_owned(mut srv, [
+            .TransferMarkedDeathLoot {
+                owner: "alpha",
+                target: p.raw,
+                x: 2,
+                y: 65,
+                z: 1,
+                marker: "1002",
+            },
+        ], "alpha")
+        if srv.stage6.block_entities.get_view(pre_pos) is .Some(.Chest(c)) {
+            assert c.slots[0].item_id == 1u32 && c.slots[0].count == 4u8
+        } else {
+            assert false
+        }
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 2, y: 65, z: 1, marker: "1002" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // 3. Mined chest (air), Fill/Batch-replaced chests, direct BE replacement,
+        // and same-tick mine+re-place (without callbacks or sweeps) never prime.
+        let mine_pos = xb_math.BlockPos.new(3, 65, 1)
+        wem_arm_chest(mut srv, p.raw, mine_pos, "1003")
+        let _ = srv.world.set_block(mine_pos, 0u32)
+        let _ = srv.stage6.block_entities.remove(mine_pos)
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 3, y: 65, z: 1, marker: "1003" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        let fill_pos = xb_math.BlockPos.new(4, 65, 1)
+        wem_arm_chest(mut srv, p.raw, fill_pos, "1004")
+        world_edit_queue(mut srv, "alpha", .Fill { world: "world", x1: 4, y1: 65, z1: 1, x2: 4, y2: 65, z2: 1, block: "minecraft:stone" })
+        world_edit_queue(mut srv, "alpha", .Fill { world: "world", x1: 4, y1: 65, z1: 1, x2: 4, y2: 65, z2: 1, block: "minecraft:chest" })
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 4, y: 65, z: 1, marker: "1004" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // Two separate Batch ops genuinely destroy and replace the BE (a single Batch
+        // with [stone, chest] at the same pos coalesces orig_old == final_new as a no-op).
+        let batch_pos = xb_math.BlockPos.new(5, 65, 1)
+        wem_arm_chest(mut srv, p.raw, batch_pos, "1005")
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [xb_api.WorldEditBlock { x: 5, y: 65, z: 1, block: "minecraft:stone" }],
+        })
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [xb_api.WorldEditBlock { x: 5, y: 65, z: 1, block: "minecraft:chest" }],
+        })
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 5, y: 65, z: 1, marker: "1005" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // Direct BE replacement without callbacks or sweeps loses the mark in the same tick.
+        let direct_pos = xb_math.BlockPos.new(8, 65, 1)
+        wem_arm_chest(mut srv, p.raw, direct_pos, "1009")
+        srv.stage6.block_entities.insert(direct_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 8, y: 65, z: 1, marker: "1009" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // Same-tick mine + re-place without callbacks loses the mark immediately.
+        let replace_pos = xb_math.BlockPos.new(9, 65, 1)
+        wem_arm_chest(mut srv, p.raw, replace_pos, "1010")
+        let _ = srv.world.set_block(replace_pos, 0u32)
+        let _ = srv.stage6.block_entities.remove(replace_pos)
+        let _ = srv.world.set_block(replace_pos, 2u32)
+        srv.stage6.block_entities.insert(replace_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 9, y: 65, z: 1, marker: "1010" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // 4. Unloaded chunk: PrimeMarkedChest fails without loading or spawning TNT.
+        let far_cpos = xb_math.ChunkPos.new(20, 20)
+        let far_pos = xb_math.BlockPos.new(320, 65, 320)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, far_cpos)
+        wem_arm_chest(mut srv, p.raw, far_pos, "1006")
+        let _ = srv.world.chunks.remove(far_cpos.pack_long())
+        assert !srv.world.contains_chunk(far_cpos)
+        let before_far = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 320, y: 65, z: 320, marker: "1006" })
+        world_edit_flush(mut srv)
+        assert srv.world_edits.failed_ops == before_far + 1u64
+        assert !srv.world.contains_chunk(far_cpos)
+        assert wem_count_tnt(srv) == 1u64
+
+        // 5. Plugin reload invalidates prior marked chests.
+        let rel_pos = xb_math.BlockPos.new(6, 65, 1)
+        wem_arm_chest(mut srv, p.raw, rel_pos, "1007")
+        assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
+        world_edit_flush(mut srv)
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 6, y: 65, z: 1, marker: "1007" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+
+        // 6. Unload + immediate re-load of same plugin name (even without intermediate flush) invalidates prior marks.
+        let unl_pos = xb_math.BlockPos.new(7, 65, 1)
+        wem_arm_chest(mut srv, p.raw, unl_pos, "1008")
+        assert srv.hot_plugins.unload_plugin("alpha", 3u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("alpha", "/wem_plugins/alpha.so", 4u64, 0u64).is_ok()
+        world_edit_queue(mut srv, "alpha", .PrimeMarkedChest { world: "world", x: 7, y: 65, z: 1, marker: "1008" })
+        world_edit_flush(mut srv)
+        assert wet_kv_get(mut srv, st, "alpha", "host.edit.world.result") == .Some("ok:0")
+        assert wem_count_tnt(srv) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

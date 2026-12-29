@@ -147,6 +147,150 @@ pub fn vp_vis_unregister(mut srv: ServerState, eid: i32, dim: u8) {
     let _ = srv.virtual_players.dirty_dims.insert(dim)
 }
 
+/// Moves a virtual player across dimension buckets, removes it from all old watchers
+/// (sending `RemoveEntities`, plus `PlayerInfoRemove` for non-listed bots), and marks
+/// both dimensions dirty. Call `vp_vis_track_eid_in_dim` after re-inserting `vp`.
+pub fn vp_vis_teleport_dim(
+    mut srv: ServerState,
+    mut vp: VirtualPlayerEntry,
+    old_dim: u8,
+    new_dim: u8,
+    x: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let eid = vp.entity_id
+    if srv.virtual_players.vp_chunk_key.remove(eid) is .Some(old_key) {
+        vp_bucket_remove(mut srv, old_dim, old_key, eid)
+    }
+    if srv.virtual_players.dim_counts.lookup(old_dim) is .Some(cnt) {
+        if cnt <= 1u64 {
+            let _ = srv.virtual_players.dim_counts.remove(old_dim)
+        } else {
+            srv.virtual_players.dim_counts.insert(old_dim, cnt - 1u64)
+        }
+    }
+    let new_key = vp_chunk_key(x, z)
+    vp_bucket_insert(mut srv, new_dim, new_key, eid)
+    srv.virtual_players.vp_chunk_key.insert(eid, new_key)
+    srv.virtual_players.vp_dims.insert(eid, new_dim)
+    let prev = srv.virtual_players.dim_counts.lookup(new_dim) ?? 0u64
+    srv.virtual_players.dim_counts.insert(new_dim, prev + 1u64)
+
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    if srv.virtual_players.vp_watchers.remove(eid) is .Some(ws) {
+        let viewers = ws.items_view()
+        for i in 0..viewers.len() {
+            conns.push(viewers[i])
+        }
+    }
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.virtual_players.conn_watched.remove(cid) is .Some(cw) {
+            let _ = cw.remove(eid)
+            if !cw.is_empty() {
+                srv.virtual_players.conn_watched.insert(cid, move cw)
+            }
+        }
+        if srv.play_conns.contains(cid) {
+            vp_send_remove_entity_to(mut srv, cid, eid)
+            if !vp.listed {
+                vp_send_player_info_remove_to(mut srv, mut vp, cid)
+            }
+        } else {
+            let _ = vp.profile_sent_to.remove(cid)
+        }
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+
+    let _ = srv.virtual_players.dirty_dims.insert(old_dim)
+    let _ = srv.virtual_players.dirty_dims.insert(new_dim)
+}
+
+/// Immediately pairs eligible viewers in `dim` (same dimension, within range, chunk sent)
+/// with virtual player `eid`. Must be called with `eid` resident in `entries`.
+pub fn vp_vis_track_eid_in_dim(
+    mut srv: ServerState,
+    eid: i32,
+    dim: u8,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let vx = 0.0
+    let vz = 0.0
+    if srv.virtual_players.entries.get_view(eid) is .Some(vp) {
+        if vp.dim != dim {
+            return
+        }
+        vx = vp.x
+        vz = vp.z
+    } else {
+        return
+    }
+    let eff = vp_effective_range_blocks(srv)
+    if eff <= 0.0 {
+        return
+    }
+    let cpos = vp_chunk_pos(vx, vz)
+    let conns = std.mem.replace(mut srv.virtual_players.conn_buf, [])
+    conns.clear()
+    {
+        let pv = srv.play_conns.items_view()
+        for i in 0..pv.len() {
+            conns.push(pv[i])
+        }
+    }
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if !srv.play_conns.contains(cid) || vp_is_watched_by(srv, cid, eid) {
+            continue
+        }
+        let eligible = false
+        let mark_pending = false
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+            if pdim == dim {
+                let vdb = player_view_distance(srv, s).to_f64() * 16.0
+                let lim = if eff < vdb { eff } else { vdb }
+                if lim > 0.0 {
+                    let lim_sq = lim * lim
+                    let dx = vx - s.x
+                    let dz = vz - s.z
+                    if dx * dx + dz * dz <= lim_sq {
+                        if tr_chunk_sent(srv, cid, dim, cpos) {
+                            eligible = true
+                        } else {
+                            mark_pending = true
+                        }
+                    } else if vp_cells_within_range(s.x, s.z, vx, vz, lim_sq) {
+                        mark_pending = true
+                    }
+                }
+            }
+        }
+        if mark_pending {
+            let _ = srv.virtual_players.pending_chunk_conns.insert(cid)
+        }
+        if eligible {
+            if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+                let sent = vp_send_spawn_bundle_to(mut srv, cid, mut vp)
+                srv.virtual_players.entries.insert(eid, move vp)
+                if sent {
+                    vp_pair_insert(mut srv, cid, eid)
+                } else {
+                    let _ = srv.virtual_players.pending_chunk_conns.insert(cid)
+                }
+            } else {
+                break
+            }
+        }
+    }
+    conns.clear()
+    srv.virtual_players.conn_buf = move conns
+}
+
 priv fn vp_forget_viewer(mut srv: ServerState, conn_raw: u64) {
     let _ = srv.virtual_players.known_conns.remove(conn_raw)
     let _ = srv.virtual_players.profile_conns.remove(conn_raw)

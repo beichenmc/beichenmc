@@ -32,8 +32,10 @@ typedef int32_t (*xb_hot_on_event_fn)(uint64_t ctx_handle);
  * - Pack HTTP server handle: bit 62 = 1, bit 63 = 0, bits 61..48 = 0,
  *   bits 47..32 = bound port, bits 31..8 = non-zero 24-bit generation,
  *   bits 7..0 = 1-based slot id (1..XB_PACK_HTTP_MAX_SLOTS).
- * - Dynamic library handle: bit 61 = 1, bit 62 = 0, bit 63 = 0,
- *   bits 60..16 = non-zero 45-bit generation, bits 15..0 = 1-based slot id.
+ * - Dynamic library handle: bit 61 = 1, bit 63 = 0, bit 62 = 0, bit 60 = 0,
+ *   bits 59..16 = non-zero 44-bit generation, bits 15..0 = 1-based slot id.
+ * - Resolved callable handle (on_event): bit 60 = 1, bits 63..61 = 0,
+ *   bits 59..16 = owning library 44-bit generation, bits 15..0 = 1-based slot id.
  */
 #define XB_PACK_HTTP_HANDLE_TAG     (1ULL << 62)
 #define XB_PACK_SLOT_MASK           0xFFULL
@@ -44,10 +46,13 @@ typedef int32_t (*xb_hot_on_event_fn)(uint64_t ctx_handle);
 #define XB_PACK_RESERVED_MASK       ((1ULL << 63) | (0x3FFFULL << 48))
 
 #define XB_LIB_HANDLE_TAG           (1ULL << 61)
+#define XB_FN_HANDLE_TAG            (1ULL << 60)
 #define XB_LIB_SLOT_MASK            0xFFFFULL
 #define XB_LIB_GEN_SHIFT            16u
-#define XB_LIB_GEN_MASK             0x1FFFFFFFFFFFULL
-#define XB_LIB_RESERVED_MASK        ((1ULL << 63) | XB_PACK_HTTP_HANDLE_TAG)
+#define XB_LIB_GEN_MASK             0x0FFFFFFFFFFFULL
+#define XB_LIB_RESERVED_MASK        ((1ULL << 63) | XB_PACK_HTTP_HANDLE_TAG | XB_FN_HANDLE_TAG)
+#define XB_FN_RESERVED_MASK         ((1ULL << 63) | XB_PACK_HTTP_HANDLE_TAG | XB_LIB_HANDLE_TAG)
+#define XB_ANY_HANDLE_TAG_MASK      ((1ULL << 63) | XB_PACK_HTTP_HANDLE_TAG | XB_LIB_HANDLE_TAG | XB_FN_HANDLE_TAG)
 #define XB_LIB_INITIAL_CAP          32u
 #define XB_LIB_MAX_SLOTS            65535u
 
@@ -427,12 +432,12 @@ static int xb_hot_call_abi_guarded(xb_hot_abi_fn fn, uint32_t *out_ver) {
 typedef struct {
     int active;
     int closing;
-    int final_closing;
     uint32_t open_refs;
     uint32_t in_flight;
     uint64_t generation;
     uint64_t handle;
     void *raw;
+    xb_hot_on_event_fn on_event_fn;
 } xb_lib_slot_t;
 
 #ifdef _WIN32
@@ -449,21 +454,48 @@ static xb_lib_slot_t *g_lib_slots = NULL;
 static size_t g_lib_cap = 0;
 static uint64_t g_lib_next_gen = 1ULL;
 
-static int xb_hot_dlclose_raw(void *raw, int set_err) {
+/* Some runtime images register thread-exit callbacks. A successful OS open
+ * pins its image until process exit, even for a rejected ABI probe. Reserve
+ * before dlopen/LoadLibrary, without holding the registry lock across it. */
+#define XB_HOT_RESIDENT_LIMIT 1024u
+static size_t g_resident_opens;
+
+static void *xb_hot_dlopen_raw(const char *path, char *err_buf, size_t err_cap) {
 #ifdef _WIN32
-    char tmp_err[512];
-    tmp_err[0] = '\0';
-    return (int)xb_w32_dlclose(
-        raw,
-        set_err ? g_xb_hot_last_error : tmp_err,
-        set_err ? sizeof(g_xb_hot_last_error) : sizeof(tmp_err));
+    return xb_w32_dlopen(path, err_buf, err_cap);
 #else
     dlerror();
-    int rc = dlclose(raw);
-    if (rc != 0 && set_err) {
-        xb_hot_set_error(dlerror());
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *err = dlerror();
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "%s",
+                     (err && err[0] != '\0') ? err : "dlopen failed");
+        }
     }
-    return rc;
+    return h;
+#endif
+}
+
+static void *xb_hot_dlsym_raw(void *raw, const char *symbol, char *err_buf, size_t err_cap) {
+#ifdef _WIN32
+    return xb_w32_dlsym(raw, symbol, err_buf, err_cap);
+#else
+    dlerror();
+    void *sym = dlsym(raw, symbol);
+    const char *err = dlerror();
+    if (!sym || err != NULL) {
+        if (err_buf && err_cap > 0) {
+            if (err && err[0] != '\0') {
+                snprintf(err_buf, err_cap, "%s", err);
+            } else {
+                snprintf(err_buf, err_cap, "missing symbol %s",
+                         (symbol && symbol[0] != '\0') ? symbol : "(null)");
+            }
+        }
+        return NULL;
+    }
+    return sym;
 #endif
 }
 
@@ -485,6 +517,14 @@ static uint64_t xb_lib_register_raw(void *raw) {
             xb_lib_unlock();
             return existing;
         }
+    }
+
+    /* Fail closed on exhausted generation space before growing the slot table
+     * so failed opens never allocate needlessly or wrap back to generation 1. */
+    if (g_lib_next_gen == 0 || g_lib_next_gen > XB_LIB_GEN_MASK) {
+        xb_lib_unlock();
+        xb_hot_set_error("library handle generation space exhausted");
+        return 0;
     }
 
     size_t idx = g_lib_cap;
@@ -516,7 +556,7 @@ static uint64_t xb_lib_register_raw(void *raw) {
     }
 
     uint64_t gen = g_lib_next_gen;
-    g_lib_next_gen = (gen >= XB_LIB_GEN_MASK) ? 1ULL : (gen + 1ULL);
+    g_lib_next_gen = gen + 1ULL;
     uint32_t slot_id = (uint32_t)(idx + 1u);
     uint64_t handle = XB_LIB_HANDLE_TAG | (gen << XB_LIB_GEN_SHIFT) | (uint64_t)slot_id;
 
@@ -541,6 +581,10 @@ static int xb_lib_parse_handle(uint64_t handle, size_t *out_idx, uint64_t *out_g
         xb_hot_set_error("pack HTTP server handle is not a library handle");
         return -1;
     }
+    if ((handle & XB_FN_HANDLE_TAG) != 0) {
+        xb_hot_set_error("callable function handle is not a library handle");
+        return -1;
+    }
     if ((handle & XB_LIB_RESERVED_MASK) != 0 || (handle & XB_LIB_HANDLE_TAG) == 0) {
         xb_hot_set_error("invalid library handle kind");
         return -1;
@@ -549,6 +593,34 @@ static int xb_lib_parse_handle(uint64_t handle, size_t *out_idx, uint64_t *out_g
     uint64_t gen = (handle >> XB_LIB_GEN_SHIFT) & XB_LIB_GEN_MASK;
     if (slot_id == 0 || slot_id > XB_LIB_MAX_SLOTS || gen == 0) {
         xb_hot_set_error("invalid library handle");
+        return -1;
+    }
+    *out_idx = (size_t)(slot_id - 1u);
+    *out_gen = gen;
+    return 0;
+}
+
+static int xb_fn_parse_handle(uint64_t handle, size_t *out_idx, uint64_t *out_gen) {
+    if (handle == 0) {
+        xb_hot_set_error("null plugin function handle");
+        return -1;
+    }
+    if ((handle & XB_PACK_HTTP_HANDLE_TAG) != 0) {
+        xb_hot_set_error("pack HTTP server handle is not a callable function handle");
+        return -1;
+    }
+    if ((handle & XB_LIB_HANDLE_TAG) != 0) {
+        xb_hot_set_error("library handle is not a callable function handle");
+        return -1;
+    }
+    if ((handle & XB_FN_RESERVED_MASK) != 0 || (handle & XB_FN_HANDLE_TAG) == 0) {
+        xb_hot_set_error("invalid callable function handle kind");
+        return -1;
+    }
+    uint32_t slot_id = (uint32_t)(handle & XB_LIB_SLOT_MASK);
+    uint64_t gen = (handle >> XB_LIB_GEN_SHIFT) & XB_LIB_GEN_MASK;
+    if (slot_id == 0 || slot_id > XB_LIB_MAX_SLOTS || gen == 0) {
+        xb_hot_set_error("invalid callable function handle");
         return -1;
     }
     *out_idx = (size_t)(slot_id - 1u);
@@ -569,8 +641,12 @@ static int xb_lib_acquire(uint64_t handle, size_t *out_idx, void **out_raw) {
         return -1;
     }
     xb_lib_slot_t *slot = &g_lib_slots[idx];
-    if (!slot->active || slot->closing || slot->generation != gen ||
-        slot->handle != handle || !slot->raw) {
+    if (!slot->active || slot->generation != gen || slot->handle != handle || !slot->raw) {
+        xb_lib_unlock();
+        xb_hot_set_error("stale or closed library handle");
+        return -1;
+    }
+    if (slot->closing) {
         xb_lib_unlock();
         xb_hot_set_error("stale or closed library handle");
         return -1;
@@ -587,31 +663,53 @@ static int xb_lib_acquire(uint64_t handle, size_t *out_idx, void **out_raw) {
     return 0;
 }
 
-static void xb_lib_release(size_t idx, uint64_t handle, int preserve_err) {
-    void *to_close = NULL;
+static int xb_lib_acquire_fn(
+    uint64_t fn_handle,
+    size_t *out_idx,
+    xb_hot_on_event_fn *out_fn
+) {
+    size_t idx = 0;
+    uint64_t gen = 0;
+    if (xb_fn_parse_handle(fn_handle, &idx, &gen) != 0) {
+        return -1;
+    }
     xb_lib_lock();
-    if (idx < g_lib_cap) {
-        xb_lib_slot_t *slot = &g_lib_slots[idx];
-        if (slot->active && slot->handle == handle && slot->in_flight > 0) {
-            slot->in_flight--;
-            if (slot->closing && slot->open_refs == 0 &&
-                slot->in_flight == 0 && !slot->final_closing) {
-                slot->final_closing = 1;
-                to_close = slot->raw;
-            }
-        }
+    if (idx >= g_lib_cap) {
+        xb_lib_unlock();
+        xb_hot_set_error("unknown callable function handle");
+        return -1;
+    }
+    xb_lib_slot_t *slot = &g_lib_slots[idx];
+    if (!slot->active || slot->generation != gen || !slot->raw) {
+        xb_lib_unlock();
+        xb_hot_set_error("stale or closed callable function handle");
+        return -1;
+    }
+    if (slot->closing || slot->on_event_fn == NULL) {
+        xb_lib_unlock();
+        xb_hot_set_error("stale or closed callable function handle");
+        return -1;
+    }
+    if (slot->in_flight == UINT32_MAX) {
+        xb_lib_unlock();
+        xb_hot_set_error("library handle in-flight reference overflow");
+        return -1;
+    }
+    slot->in_flight++;
+    *out_idx = idx;
+    *out_fn = slot->on_event_fn;
+    xb_lib_unlock();
+    return 0;
+}
+
+static void xb_lib_release(size_t idx) {
+    xb_lib_lock();
+    /* The acquire pin prevents slot reuse until the final call returns. */
+    xb_lib_slot_t *slot = &g_lib_slots[idx];
+    if (--slot->in_flight == 0 && slot->closing) {
+        memset(slot, 0, sizeof(*slot));
     }
     xb_lib_unlock();
-
-    if (to_close) {
-        int set_err = (!preserve_err || g_xb_hot_last_error[0] == '\0');
-        (void)xb_hot_dlclose_raw(to_close, set_err);
-        xb_lib_lock();
-        if (idx < g_lib_cap && g_lib_slots[idx].active && g_lib_slots[idx].handle == handle) {
-            memset(&g_lib_slots[idx], 0, sizeof(g_lib_slots[idx]));
-        }
-        xb_lib_unlock();
-    }
 }
 
 uint64_t xb_hot_open(const char *path) {
@@ -620,25 +718,25 @@ uint64_t xb_hot_open(const char *path) {
         xb_hot_set_error("empty plugin path");
         return 0;
     }
-#ifdef _WIN32
-    void *h = xb_w32_dlopen(path, g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
+    xb_lib_lock();
+    if (g_resident_opens >= XB_HOT_RESIDENT_LIMIT) {
+        xb_lib_unlock();
+        xb_hot_set_error("resident plugin budget reached; restart required");
+        return 0;
+    }
+    ++g_resident_opens;
+    xb_lib_unlock();
+    void *h = xb_hot_dlopen_raw(path, g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
     if (!h) {
+        xb_lib_lock();
+        --g_resident_opens;
+        xb_lib_unlock();
+        if (g_xb_hot_last_error[0] == '\0') {
+            xb_hot_set_error("dlopen failed");
+        }
         return 0;
     }
-#else
-    dlerror();
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        xb_hot_set_error(dlerror());
-        return 0;
-    }
-#endif
-    uint64_t handle = xb_lib_register_raw(h);
-    if (handle == 0) {
-        (void)xb_hot_dlclose_raw(h, 0);
-        return 0;
-    }
-    return handle;
+    return xb_lib_register_raw(h);
 }
 
 uint32_t xb_hot_abi_version(uint64_t lib_handle) {
@@ -650,11 +748,9 @@ uint32_t xb_hot_abi_version(uint64_t lib_handle) {
     }
 
     uint32_t result = 0;
-    void *ev_sym = NULL;
-#ifdef _WIN32
     char sym_err[512];
     sym_err[0] = '\0';
-    void *sym = xb_w32_dlsym(raw, "xb_plugin_abi_version", sym_err, sizeof(sym_err));
+    void *sym = xb_hot_dlsym_raw(raw, "xb_plugin_abi_version", sym_err, sizeof(sym_err));
     if (sym) {
         xb_hot_abi_fn fn = (xb_hot_abi_fn)(uintptr_t)sym;
         uint32_t ver = 0;
@@ -664,47 +760,20 @@ uint32_t xb_hot_abi_version(uint64_t lib_handle) {
             }
             result = ver;
         }
-        xb_lib_release(slot_idx, lib_handle, 1);
+        xb_lib_release(slot_idx);
         return result;
     }
     /* Blood --emit dylib roots a single @export entry: probe via ctx_handle == 0
        which must return HOT_ABI_VERSION (0x58420002) or HOT_ABI_VERSION_SCHEMA (0x58420102). */
-    ev_sym = xb_w32_dlsym(raw, "xb_plugin_on_event",
-                          g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
+    void *ev_sym = xb_hot_dlsym_raw(
+        raw, "xb_plugin_on_event", g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
     if (!ev_sym) {
         if (g_xb_hot_last_error[0] == '\0') {
             xb_hot_set_error("missing symbol xb_plugin_on_event");
         }
-        xb_lib_release(slot_idx, lib_handle, 1);
+        xb_lib_release(slot_idx);
         return 0;
     }
-#else
-    dlerror();
-    void *sym = dlsym(raw, "xb_plugin_abi_version");
-    const char *err = dlerror();
-    if (sym && err == NULL) {
-        xb_hot_abi_fn fn = (xb_hot_abi_fn)(uintptr_t)sym;
-        uint32_t ver = 0;
-        if (xb_hot_call_abi_guarded(fn, &ver) == 0) {
-            if (ver == 0) {
-                xb_hot_set_error("xb_plugin_abi_version returned 0");
-            }
-            result = ver;
-        }
-        xb_lib_release(slot_idx, lib_handle, 1);
-        return result;
-    }
-    /* Blood --emit dylib roots a single @export entry: probe via ctx_handle == 0
-       which must return HOT_ABI_VERSION (0x58420002) or HOT_ABI_VERSION_SCHEMA (0x58420102). */
-    dlerror();
-    ev_sym = dlsym(raw, "xb_plugin_on_event");
-    const char *ev_err = dlerror();
-    if (!ev_sym || ev_err != NULL) {
-        xb_hot_set_error(ev_err ? ev_err : "missing symbol xb_plugin_on_event");
-        xb_lib_release(slot_idx, lib_handle, 1);
-        return 0;
-    }
-#endif
     xb_hot_on_event_fn ev_fn = (xb_hot_on_event_fn)(uintptr_t)ev_sym;
     int32_t probed = xb_hot_call_guarded(ev_fn, 0);
     if (probed <= -100) {
@@ -716,7 +785,7 @@ uint32_t xb_hot_abi_version(uint64_t lib_handle) {
     } else {
         result = (uint32_t)probed;
     }
-    xb_lib_release(slot_idx, lib_handle, 1);
+    xb_lib_release(slot_idx);
     return result;
 }
 
@@ -727,29 +796,34 @@ uint64_t xb_hot_resolve_on_event(uint64_t lib_handle) {
     if (xb_lib_acquire(lib_handle, &slot_idx, &raw) != 0) {
         return 0;
     }
-    uint64_t resolved = 0;
-#ifdef _WIN32
-    void *sym = xb_w32_dlsym(raw, "xb_plugin_on_event",
-                             g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
+    void *sym = xb_hot_dlsym_raw(
+        raw, "xb_plugin_on_event", g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
     if (!sym) {
         if (g_xb_hot_last_error[0] == '\0') {
             xb_hot_set_error("missing symbol xb_plugin_on_event");
         }
-    } else {
-        resolved = (uint64_t)(uintptr_t)sym;
+        xb_lib_release(slot_idx);
+        return 0;
     }
-#else
-    dlerror();
-    void *sym = dlsym(raw, "xb_plugin_on_event");
-    const char *err = dlerror();
-    if (!sym || err != NULL) {
-        xb_hot_set_error(err ? err : "missing symbol xb_plugin_on_event");
-    } else {
-        resolved = (uint64_t)(uintptr_t)sym;
+
+    uint64_t fn_handle = 0;
+    xb_lib_lock();
+    if (slot_idx < g_lib_cap) {
+        xb_lib_slot_t *slot = &g_lib_slots[slot_idx];
+        if (slot->active && !slot->closing && slot->handle == lib_handle) {
+            slot->on_event_fn = (xb_hot_on_event_fn)(uintptr_t)sym;
+            fn_handle = XB_FN_HANDLE_TAG |
+                (slot->generation << XB_LIB_GEN_SHIFT) |
+                (uint64_t)(slot_idx + 1u);
+        }
     }
-#endif
-    xb_lib_release(slot_idx, lib_handle, 1);
-    return resolved;
+    xb_lib_unlock();
+
+    if (fn_handle == 0) {
+        xb_hot_set_error("stale or closed library handle");
+    }
+    xb_lib_release(slot_idx);
+    return fn_handle;
 }
 
 int32_t xb_hot_invoke_on_event(uint64_t fn_ptr, uint64_t ctx_handle) {
@@ -758,8 +832,14 @@ int32_t xb_hot_invoke_on_event(uint64_t fn_ptr, uint64_t ctx_handle) {
         xb_hot_set_error(!fn_ptr ? "null plugin function pointer" : "null context handle");
         return -1;
     }
-    xb_hot_on_event_fn fn = (xb_hot_on_event_fn)(uintptr_t)fn_ptr;
-    return xb_hot_call_guarded(fn, ctx_handle);
+    size_t slot_idx = 0;
+    xb_hot_on_event_fn fn = NULL;
+    if (xb_lib_acquire_fn(fn_ptr, &slot_idx, &fn) != 0) {
+        return -1;
+    }
+    int32_t rc = xb_hot_call_guarded(fn, ctx_handle);
+    xb_lib_release(slot_idx);
+    return rc;
 }
 
 /* Direct unguarded invocation for trusted in-process native trampolines
@@ -769,6 +849,20 @@ int32_t xb_hot_invoke_unguarded(uint64_t fn_ptr, uint64_t ctx_handle) {
     xb_hot_clear_error();
     if (!fn_ptr || !ctx_handle) {
         xb_hot_set_error(!fn_ptr ? "null native function pointer" : "null context handle");
+        return -1;
+    }
+    if ((fn_ptr & XB_FN_HANDLE_TAG) != 0) {
+        size_t slot_idx = 0;
+        xb_hot_on_event_fn fn = NULL;
+        if (xb_lib_acquire_fn(fn_ptr, &slot_idx, &fn) != 0) {
+            return -1;
+        }
+        int32_t rc = fn(ctx_handle);
+        xb_lib_release(slot_idx);
+        return rc;
+    }
+    if ((fn_ptr & XB_ANY_HANDLE_TAG_MASK) != 0) {
+        xb_hot_set_error("invalid tagged handle passed to invoke_unguarded");
         return -1;
     }
     xb_hot_on_event_fn fn = (xb_hot_on_event_fn)(uintptr_t)fn_ptr;
@@ -793,50 +887,26 @@ int32_t xb_hot_close(uint64_t lib_handle) {
         return -1;
     }
     xb_lib_slot_t *slot = &g_lib_slots[idx];
-    if (!slot->active || slot->closing || slot->generation != gen ||
-        slot->handle != lib_handle || slot->open_refs == 0) {
+    if (!slot->active || slot->generation != gen || slot->handle != lib_handle) {
+        xb_lib_unlock();
+        xb_hot_set_error("stale or closed library handle");
+        return -1;
+    }
+    if (slot->closing || slot->open_refs == 0) {
         xb_lib_unlock();
         xb_hot_set_error("stale or closed library handle");
         return -1;
     }
 
-    void *raw = slot->raw;
-    if (slot->open_refs > 1u) {
-        if (slot->in_flight == UINT32_MAX) {
-            xb_lib_unlock();
-            xb_hot_set_error("library handle in-flight reference overflow");
-            return -1;
+    if (--slot->open_refs == 0) {
+        if (slot->in_flight == 0) {
+            memset(slot, 0, sizeof(*slot));
+        } else {
+            slot->closing = 1;
         }
-        /* Keep an in-flight pin across the extra dlclose so another thread
-         * dropping open_refs to 0 cannot finalize/unmap while this runs. */
-        slot->open_refs--;
-        slot->in_flight++;
-        xb_lib_unlock();
-
-        int rc = xb_hot_dlclose_raw(raw, 1);
-        xb_lib_release(idx, lib_handle, 1);
-        return (int32_t)rc;
-    }
-
-    slot->open_refs = 0;
-    slot->closing = 1;
-    if (slot->in_flight > 0) {
-        /* Defer final dlclose until the last in-flight call unwinds (avoids
-         * both use-after-dlclose and deadlock on reentrant close). */
-        xb_lib_unlock();
-        return 0;
-    }
-
-    slot->final_closing = 1;
-    xb_lib_unlock();
-
-    int rc = xb_hot_dlclose_raw(raw, 1);
-    xb_lib_lock();
-    if (idx < g_lib_cap && g_lib_slots[idx].active && g_lib_slots[idx].handle == lib_handle) {
-        memset(&g_lib_slots[idx], 0, sizeof(g_lib_slots[idx]));
     }
     xb_lib_unlock();
-    return (int32_t)rc;
+    return 0;
 }
 
 uint64_t xb_hot_last_error(uint8_t *out, size_t out_len) {
@@ -1771,8 +1841,21 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
         return 0;
     }
 
+    /* Fail closed on exhausted generation space without wrapping back to 1. */
+    if (g_pack_http_next_gen == 0u || g_pack_http_next_gen > (uint32_t)XB_PACK_GEN_MASK) {
+        xb_pack_unlock();
+#ifndef _WIN32
+        close(wake_fds[0]);
+        close(wake_fds[1]);
+#endif
+        xb_close_sock(lfd);
+        free(pack_bytes);
+        free(manifest_bytes);
+        xb_hot_set_error("pack_http_start: handle generation space exhausted");
+        return 0;
+    }
+
     uint32_t gen = g_pack_http_next_gen;
-    g_pack_http_next_gen = (gen >= (uint32_t)XB_PACK_GEN_MASK) ? 1u : (gen + 1u);
 
     xb_pack_http_slot_t *slot = &g_pack_http_slots[found];
     xb_pack_slot_reset(slot);
@@ -1831,6 +1914,7 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
         return 0;
     }
 #endif
+    g_pack_http_next_gen = gen + 1u;
     xb_pack_unlock();
     return handle;
 }

@@ -193,19 +193,27 @@ pub fn vp_tick_physics(
         vp.impulse_y = .None
     }
     if damage > 0.0f32 && !vp.dead {
-        let next_hp = std.f32.max(0.0f32, vp.health - damage)
-        vp.health = next_hp
-        if next_hp <= 0.0f32 {
-            if vp_apply_totem_save(mut srv, mut vp, .None).is_none() {
-                vp.dead = true
+        let hurt = vp_hurt_state(srv, vp)
+        let armor = vp_armor_profile(srv, vp, .Fall, 0.0f32)
+        let fall_res = xb_combat.apply_hurt_with_iframes(hurt, damage, .Fall, armor, .None)
+        if fall_res.applied {
+            vp.hurt_invuln_ticks = fall_res.new_invuln_ticks
+            vp.last_hurt_raw = fall_res.new_last_hurt_raw
+            vp.health = fall_res.new_health
+            vp.absorption = fall_res.new_absorption
+            vp.dead = fall_res.died
+            if fall_res.totem_triggered {
+                let _ = vp_apply_totem_save(mut srv, mut vp, .None)
+            } else if fall_res.died {
                 vp.absorption = 0.0f32
                 vp.sprinting = false
                 vp.using_item = false
+                vp.fire_ticks = 0i32
+                vp_sync_hp_kv(mut srv, mut vp)
                 vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
+            } else {
                 vp_sync_hp_kv(mut srv, mut vp)
             }
-        } else {
-            vp_sync_hp_kv(mut srv, mut vp)
         }
     }
 
@@ -215,6 +223,9 @@ pub fn vp_tick_physics(
     if pos_changed {
         vp_vis_update_pos(mut srv, vp.entity_id, vp.dim, vp.x, vp.z)
         vp_vis_prune_watchers_for_move(mut srv, mut vp)
+        if !vp.dead {
+            vp_sync_pos_kv(mut srv, mut vp)
+        }
     }
     if pos_changed || rot_changed || ground_changed {
         vp_broadcast_move(mut srv, vp.entity_id, vp.x, vp.y, vp.z, vp.yaw, vp.pitch, vp.on_ground, pos_changed, rot_changed, ground_changed)
@@ -237,17 +248,60 @@ pub fn vp_tick_effects(
     let expired: Vec<xb_player.EffectKind> = []
     let delta = xb_player.tick_effects(mut vp.effects, mut expired)
     let hp_changed = false
+    let died_now = false
     if delta.heal_hp > 0.0f32 {
-        vp.health = std.f32.min(vp.max_health, vp.health + delta.heal_hp)
-        hp_changed = true
+        let next_heal_hp = std.f32.min(vp.max_health, vp.health + delta.heal_hp)
+        if next_heal_hp != vp.health {
+            vp.health = next_heal_hp
+            hp_changed = true
+        }
     }
-    if delta.poison_dmg > 0.0f32 && vp.health > 1.0f32 {
-        vp.health = std.f32.max(1.0f32, vp.health - delta.poison_dmg)
-        hp_changed = true
+    if !vp.dead && delta.poison_dmg > 0.0f32 && vp.health > 1.0f32 {
+        let cur_abs = if vp.absorption > 0.0f32 && std.f32.is_finite(vp.absorption) { vp.absorption } else { 0.0f32 }
+        let max_nonlethal = (vp.health - 1.0f32) + cur_abs
+        let poison_amt = if cur_abs >= delta.poison_dmg { delta.poison_dmg } else { std.f32.min(delta.poison_dmg, max_nonlethal) }
+        if poison_amt > 0.0f32 {
+            let hurt = vp_hurt_state(srv, vp)
+            let armor = vp_armor_profile(srv, vp, .Poison, 0.0f32)
+            let res = xb_combat.apply_hurt_with_iframes(hurt, poison_amt, .Poison, armor, .None)
+            if res.applied {
+                let next_hp = if res.new_health < 1.0f32 { 1.0f32 } else { res.new_health }
+                vp.hurt_invuln_ticks = res.new_invuln_ticks
+                vp.last_hurt_raw = res.new_last_hurt_raw
+                if next_hp != vp.health || res.new_absorption != vp.absorption {
+                    hp_changed = true
+                }
+                vp.health = next_hp
+                vp.absorption = res.new_absorption
+            }
+        }
     }
-    if delta.wither_dmg > 0.0f32 {
-        vp.health = std.f32.max(0.0f32, vp.health - delta.wither_dmg)
-        hp_changed = true
+    if !vp.dead && delta.wither_dmg > 0.0f32 {
+        let hurt = vp_hurt_state(srv, vp)
+        let armor = vp_armor_profile(srv, vp, .Wither, 0.0f32)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, delta.wither_dmg, .Wither, armor, .None)
+        if res.applied {
+            vp.hurt_invuln_ticks = res.new_invuln_ticks
+            vp.last_hurt_raw = res.new_last_hurt_raw
+            vp.health = res.new_health
+            vp.absorption = res.new_absorption
+            if res.totem_triggered {
+                let _ = vp_apply_totem_save(mut srv, mut vp, .None)
+                hp_changed = false
+            } else if res.died {
+                vp.dead = true
+                vp.absorption = 0.0f32
+                vp.sprinting = false
+                vp.using_item = false
+                vp.fire_ticks = 0i32
+                died_now = true
+                hp_changed = false
+                vp_sync_hp_kv(mut srv, mut vp)
+                vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
+            } else if res.final_damage > 0.0f32 {
+                hp_changed = true
+            }
+        }
     }
     if delta.food_add > 0 {
         vp.food.food = std.num.min(xb_player.MAX_FOOD_LEVEL, vp.food.food + delta.food_add)
@@ -266,11 +320,17 @@ pub fn vp_tick_effects(
             vp.absorption = 0.0f32
             vp.sprinting = false
             vp.using_item = false
+            vp.fire_ticks = 0i32
+            died_now = true
+            hp_changed = false
+            vp_sync_hp_kv(mut srv, mut vp)
             vp_broadcast_death_feedback(mut srv, vp.entity_id, vp.x, vp.y, vp.z)
         }
     }
-    if hp_changed {
+    if hp_changed && !vp.dead {
         vp_sync_hp_kv(mut srv, mut vp)
+    }
+    if hp_changed || died_now {
         vp_broadcast_metadata_diff(mut srv, mut vp)
     }
 }
@@ -660,7 +720,9 @@ pub fn vp_handle_select_slot(
         return
     }
     vp.selected_slot = slot
-    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_selected, vp_format_i32(slot.to_i32()))
+    if !vp.dead && vp.kv_published {
+        srv.hot_plugins.set_runtime_input(vp.owner, vp.k_selected, vp_format_i32(slot.to_i32()))
+    }
     let wslot = xb_api.VIRTUAL_WIRE_HOTBAR_START + slot
     vp_sync_equip_from_wire(mut srv, mut vp, wslot)
     srv.virtual_players.entries.insert(eid, move vp)
@@ -821,6 +883,8 @@ priv fn is_virtual_query_op(op: xb_api.VirtualPlayerOp) -> bool {
         .QueryIsBot { .. } => true,
         .QueryHasEffect { .. } => true,
         .QueryInventory { .. } => true,
+        .Teleport { .. } => false,
+        .SetResistance { .. } => false,
         _ => false,
     }
 }

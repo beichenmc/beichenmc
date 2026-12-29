@@ -442,7 +442,7 @@ test "async stage_chunks handles multi-batch burst priority, boot_results promot
                 asc_queue_release(mut srv, "alpha", 310u64, "world", "overlap")
                 world_edit_flush(mut srv)
                 assert asc_kv_get(mut srv, st, "alpha", "host.level.310.result") == .Some("ok:released=2")
-                assert !srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "overlap"))
+                assert !srv.world_edits.staged_tickets.contains(stage_ticket_key("alpha", "overlap"))
                 assert srv.tickets.ticket_count(boot_pos) == 0u64
                 assert srv.tickets.ticket_count(xb_math.ChunkPos.new(20, 0)) == 0u64
                 gen_pool.close()
@@ -477,7 +477,9 @@ test "async stage_chunks enforces same-owner dup rejection and cross-owner isola
                 world_edit_flush(mut srv)
                 assert acs_has_pending_work(srv)
 
-                // Same-owner duplicate while deferred is rejected.
+                // Retrying the same coordinates joins the pending operation;
+                // changing its meaning while deferred is rejected.
+                asc_queue_stage(mut srv, "alpha", 101u64, "world", "shared_id|31,0;30,0")
                 asc_queue_stage(mut srv, "alpha", 2u64, "world", "shared_id|32,0")
                 // Cross-owner same ticket_id is isolated and accepted.
                 asc_queue_stage(mut srv, "beta", 3u64, "world", "shared_id|33,0;34,0")
@@ -494,7 +496,8 @@ test "async stage_chunks enforces same-owner dup rejection and cross-owner isola
                 assert asc_kv_get(mut srv, st, "beta", "host.level.3.result") == .Some("ok:resident=2/2,failed=0")
                 assert srv.tickets.total_tickets() == 4u64
 
-                // Same-owner duplicate while active is rejected.
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.101.result") == .Some("ok:resident=2/2,failed=0")
+                // Same ticket with different coordinates is still rejected.
                 asc_queue_stage(mut srv, "alpha", 4u64, "world", "shared_id|35,0")
                 world_edit_flush(mut srv)
                 assert asc_kv_get(mut srv, st, "alpha", "host.level.4.result") == .Some("error:stage ticket_id already active")
@@ -522,6 +525,46 @@ test "async stage_chunks enforces same-owner dup rejection and cross-owner isola
     std.sync.Shared.release_mutex(move hub)
 }
 
+test "queued stage release uses the server registry even inside a secondary dimension" {
+    let st = std.sync.Shared.new_mutex(AscMockState.new())
+    let driver = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), HotLoader.AscMock(driver) } {
+        let (ok, srv) = asc_setup_flat_plugin_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        for i in 0u64..49u64 {
+            let x = i.to_i32() * 4
+            let parts = "$x,0;${x+1},0;${x+2},0;${x+3},0"
+            asc_queue_stage(mut srv, "alpha", 100u64 + i, "world", "group_$i|$parts")
+            world_edit_flush(mut srv)
+            assert asc_kv_get(mut srv, st, "alpha", "host.level.${100u64 + i}.result") == .Some("ok:resident=4/4,failed=0")
+        }
+        assert srv.tickets.total_tickets() == 196u64
+        for i in 0u64..49u64 {
+            asc_queue_release(mut srv, "alpha", 300u64 + i, "world", "group_$i")
+        }
+        for batch in 0u64..7u64 {
+            if batch == 2u64 { assert dim_enter(mut srv, .Nether) }
+            world_edit_flush(mut srv)
+            if batch == 2u64 { dim_leave(mut srv) }
+            for i in (batch * 8u64)..std.num.min((batch+1u64)*8u64,49u64) {
+                assert asc_kv_get(mut srv, st, "alpha", "host.level.${300u64+i}.result") == .Some("ok:released=4")
+            }
+            srv.tick += 1u64
+        }
+        assert srv.world_edits.failed_ops == 0u64
+        assert srv.tickets.total_tickets() == 0u64
+        assert srv.world_edits.staged_tickets.is_empty()
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move driver)
+    std.sync.Shared.release_mutex(move st)
+}
+
 test "async stage_chunks cancels cleanly on release_ticket, owner reload, and owner unload without leaks" {
     let st = std.sync.Shared.new_mutex(AscMockState.new())
     let st_lay = st.share()
@@ -541,11 +584,13 @@ test "async stage_chunks cancels cleanly on release_ticket, owner reload, and ow
         asc_queue_stage(mut srv, "alpha", 1u64, "world", "t_cancel|40,0;41,0")
         world_edit_flush(mut srv)
         assert acs_has_pending_work(srv)
+        asc_queue_stage(mut srv, "alpha", 102u64, "world", "t_cancel|40,0;41,0")
         asc_queue_release(mut srv, "alpha", 2u64, "world", "t_cancel")
         world_edit_flush(mut srv)
         assert !acs_has_pending_work(srv)
         assert asc_kv_get(mut srv, st, "alpha", "host.level.2.result") == .Some("ok:released=0")
         assert asc_kv_get(mut srv, st, "alpha", "host.level.1.result") == .Some("error:cancelled")
+        assert asc_kv_get(mut srv, st, "alpha", "host.level.102.result") == .Some("error:cancelled")
         assert asc_count_stage_events(srv, "t_cancel") == 0u64
         assert srv.tickets.total_tickets() == 0u64
 
@@ -569,12 +614,12 @@ test "async stage_chunks cancels cleanly on release_ticket, owner reload, and ow
         asc_queue_stage(mut srv, "alpha", 3u64, "world", "t_reload|52,0;53,0")
         world_edit_flush(mut srv)
         assert srv.tickets.total_tickets() == 1u64
-        assert srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
+        assert srv.world_edits.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
         assert acs_has_pending_work(srv)
         assert srv.hot_plugins.reload_plugin("alpha", .None, 2u64, 0u64).is_ok()
         world_edit_flush(mut srv)
         assert !acs_has_pending_work(srv)
-        assert !srv.stage6.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
+        assert !srv.world_edits.staged_tickets.contains(stage_ticket_key("alpha", "t_active_reload"))
         assert asc_kv_get(mut srv, st, "alpha", "host.level.3.result").is_none()
         assert srv.tickets.total_tickets() == 0u64
 

@@ -280,6 +280,8 @@ esac
 
 # Default to generic CPU baseline unless explicitly overridden by the caller.
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
+export BLOOD_JOBS="${BLOOD_JOBS:-4}"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-40}"
 
 # Sanitize archive filename tokens.
 if ! [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || [[ "$VERSION" == *..* ]]; then
@@ -603,21 +605,7 @@ if [ "$DO_STRIP" -eq 1 ]; then
     chmod 0755 -- "${ALL_BINS[@]}"
 fi
 
-# Verify dynamic exports on host, proxy, and every plugin.
-echo "=== Verifying dynamic exports ==="
-# Drain nm completely: grep -q can close the pipe early, turning a match
-# into SIGPIPE (141) under pipefail. Real nm failures must still fail closed.
-if ! nm -D --defined-only -- "$STAGING_DIR/xbeichen" | grep -E ' (_*blood_rt_|xb_hot_)' >/dev/null; then
-    echo "FAIL: missing runtime exports in xbeichen" >&2
-    exit 1
-fi
-for plugin in "${SELECTED_PLUGINS[@]}"; do
-    so_path="$STAGING_DIR/plugins/${plugin}.so"
-    if ! nm -D --defined-only -- "$so_path" | grep -E ' xb_plugin_on_event$' >/dev/null; then
-        echo "FAIL: plugin $plugin missing exported symbol xb_plugin_on_event" >&2
-        exit 1
-    fi
-done
+"$ROOT/tools/plugin_guard.sh" "$STAGING_DIR/xbeichen" "$STAGING_DIR"/plugins/*.so
 for bin in "${ALL_BINS[@]}"; do
     check_no_native_bedrock_symbols "$bin" "post-strip"
     und_bedrock="$(nm -D -- "$bin" 2>/dev/null | grep -iE 'xb_geyser|xb_bedrock_proto|xb_bedrock_raknet|xb_bedrock_nethernet' | head -n 5 || true)"
@@ -650,7 +638,20 @@ for bin in "${ALL_BINS[@]}"; do
     bin_name="$(basename -- "$bin")"
     bin_leaked=0
 
-    dyn_info="$(readelf -d -- "$bin" 2>/dev/null || true)"
+    # The system-library Linux release requires glibc 2.38 or older symbols.
+    # This includes the plugins, not just the three executables.
+    LC_ALL=C readelf --version-info -- "$bin" | awk '
+        /Name: GLIBC_[0-9]/ {
+            split($0, part, "Name: GLIBC_")
+            split(part[2], v, /[. ]/)
+            if (v[1]+0 > 2 || (v[1]+0 == 2 && v[2]+0 > 38)) {
+                print "FAIL: requires GLIBC_" v[1] "." v[2] ": " file > "/dev/stderr"
+                failed=1
+            }
+        }
+        END { exit failed }
+    ' file="$bin_name"
+    dyn_info="$(readelf -d -- "$bin")"
     bad_needed="$(printf '%s\n' "$dyn_info" | grep '(NEEDED)' | grep -iE 'libjvm|libpython|libbedrock|libgeyser' | head -n 5 || true)"
     if [ -n "$bad_needed" ]; then
         echo "FAIL: forbidden runtime library dependency in $bin_name:" >&2

@@ -442,6 +442,7 @@ priv fn sc_guard_allows_flags(
     mut state_cache: Map<u32, u8>,
 ) -> u8 {
     match guard {
+        .Loaded => xb_api.CELL_OK,
         .Air => if (old_flags & SC_FLAG_AIR) != 0u8 { xb_api.CELL_OK } else { xb_api.CELL_MISS },
         .WaterSource => {
             let fs = srv.stage6.fluids.table.fluid_of(old_state)
@@ -692,31 +693,24 @@ priv fn scoped_edit_core(
     }
     let pos = xb_math.BlockPos.new(edit.x, edit.y, edit.z)
     let old_state = col.get_block((edit.x & 15).to_u64(), edit.y, (edit.z & 15).to_u64())
-    let old_flags = sc_state_flags_cached(srv, old_state, mut ctx.state_cache)
-    if (old_flags & SC_FLAG_BEDROCK) != 0u8 {
-        return xb_api.CELL_DENIED
+    // Loaded is the construction equivalent of a bounded set-blocks batch.
+    // Scope, budget, state parsing and residency have already been checked.
+    // Conditional live edits retain every guard, including the equality check.
+    let construction = edit.guard is .Loaded
+    if !construction {
+        let old_flags = sc_state_flags_cached(srv, old_state, mut ctx.state_cache)
+        if (old_flags & SC_FLAG_BEDROCK) != 0u8 { return xb_api.CELL_DENIED }
+        let status = sc_guard_allows_flags(srv, old_state, old_flags, edit.guard, new_state, mut ctx.state_cache)
+        if status != xb_api.CELL_OK { return status }
+        if old_state != new_state && ((old_flags & SC_FLAG_HAS_BE) != 0u8
+            || spec.has_be
+            || (!srv.stage6.block_entities.is_empty() && srv.stage6.block_entities.get_view(pos).is_some()))
+        {
+            return xb_api.CELL_DENIED
+        }
     }
-    let guard_res = sc_guard_allows_flags(
-        srv,
-        old_state,
-        old_flags,
-        edit.guard,
-        new_state,
-        mut ctx.state_cache,
-    )
-    if guard_res != xb_api.CELL_OK {
-        return guard_res
-    }
-    if old_state == new_state {
-        return xb_api.CELL_UNCHANGED
-    }
-    if (old_flags & SC_FLAG_HAS_BE) != 0u8
-        || spec.has_be
-        || (!srv.stage6.block_entities.is_empty() && srv.stage6.block_entities.get_view(pos).is_some())
-    {
-        return xb_api.CELL_DENIED
-    }
-    if !srv.play_conns.is_empty() {
+    if old_state == new_state { return xb_api.CELL_UNCHANGED }
+    if !construction && !srv.play_conns.is_empty() {
         let x = pos.x.to_f64()
         let y = pos.y.to_f64()
         let z = pos.z.to_f64()
@@ -734,7 +728,10 @@ priv fn scoped_edit_core(
     if srv.world.set_block_checked(pos, new_state) {
         srv.light.on_block_changed(srv.world, pos, old_state, new_state)
         srv.stage6.block_updates_pending = true
+        let silent = srv.stage6.silent_replace
+        if construction { srv.stage6.silent_replace = true }
         stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+        srv.stage6.silent_replace = silent
         // The live engine marks its own chunk; the legacy path needs an explicit flush.
         if !(srv.stage6.live_flush_depth < 8u32 && srv.stage6.obu_ready) {
             let _ = ctx.dirty_chunks.insert(cpos.pack_long())
@@ -745,8 +742,8 @@ priv fn scoped_edit_core(
 }
 
 /// Applies one guarded block edit in the already-active dimension.
-/// Never loads chunks, never mutates block entities or player-built protected blocks,
-/// and touches at most one block.
+/// Never loads chunks and touches at most one block. Conditional writes
+/// preserve protected blocks; Loaded is an explicit construction operation.
 priv fn scoped_edit(mut srv: ServerState, edit: xb_api.GuardedEdit) -> u8 needs { xb_net.NetTransport } {
     let ctx = sc_batch_ctx_new()
     let status = scoped_edit_core(mut srv, edit, mut ctx)

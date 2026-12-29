@@ -478,3 +478,523 @@ test "SetWorldGamerule isolates per-level pvp and naturalRegeneration across cus
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+priv fn pwa_loot_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:bedrock","id":2,"item":"minecraft:bedrock","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:chest","id":3,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:barrel","id":4,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,2],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,3],[[],2.5,2.5,0,15,true,true,true,false,false,false,false,4]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:diamond_sword","class":"Item","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:apple","class":"Item","max_stack_size":64,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pwa_loot_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:pwa_loot_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+    (true, move srv)
+}
+
+priv fn pwa_loot_count_tnt(srv: ServerState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].kind == S8_EXTRA_TNT {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn pwa_loot_try_prime(
+    mut srv: ServerState,
+    owner: str,
+    world: str,
+    pos: xb_math.BlockPos,
+    marker: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let before = pwa_loot_count_tnt(srv)
+    world_edit_queue(mut srv, owner, .PrimeMarkedChest {
+        world: world.clone(),
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        marker: marker.clone(),
+    })
+    world_edit_flush(mut srv)
+    pwa_loot_count_tnt(srv) == before + 1u64
+}
+
+priv fn pwa_loot_assert_nbt_no_chest_meta(comp: xb_nbt.NbtCompound) {
+    assert !comp.contains("runtime_token")
+    assert !comp.contains("marker")
+    assert !comp.contains("owner")
+    assert !comp.contains("owner_epoch")
+    assert !comp.contains("CustomName")
+    assert !comp.contains("lock")
+}
+
+priv fn pwa_loot_assert_container_private(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.BlockPos,
+) {
+    let entered = if ml_dim_code(dim) != srv.active_dim { dim_enter(mut srv, dim) } else { false }
+    if srv.stage6.block_entities.get_view(pos) is .Some(.Chest(c)) {
+        assert pwa_loot_chest_is_private(c)
+    } else {
+        assert false
+    }
+    let items_v = items_reg_view(srv)
+    if srv.stage6.block_entities.get_view(pos) is .Some(be_view) {
+        let anvil = xb_block_entities.encode_block_entity_nbt(pos, be_view, items_v)
+        pwa_loot_assert_nbt_no_chest_meta(anvil)
+    } else {
+        assert false
+    }
+    let exported = srv.stage6.block_entities.export_chunk_nbt(pos.chunk_pos(), items_v)
+    let saw_pos = false
+    for i in 0u64..exported.len() {
+        if exported[i].get_int("x") == .Some(pos.x) && exported[i].get_int("y") == .Some(pos.y) && exported[i].get_int("z") == .Some(pos.z) {
+            saw_pos = true
+            pwa_loot_assert_nbt_no_chest_meta(exported[i])
+        }
+    }
+    assert saw_pos
+    let comp = s7_data_block_compound(srv, dim, pos)
+    pwa_loot_assert_nbt_no_chest_meta(comp)
+    if entered {
+        dim_leave(mut srv)
+    }
+}
+
+priv fn pwa_loot_mock_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if fn_ptr == 502u64 && ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+            ctx.cancel_event = true
+            xb_api.HOT_RET_CANCEL
+        } else {
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+}
+
+priv layer HotLoader.PwaLootMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "plugins/pwa_cancel.so" {
+            502u64
+        } else if path == "plugins/pwa_allow.so" {
+            503u64
+        } else if path == "plugins/pwa_other.so" {
+            504u64
+        } else {
+            0u64
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 502u64 || lib == 503u64 || lib == 504u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { pwa_loot_mock_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { pwa_loot_mock_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv fn pwa_loot_load_plugin(mut srv: ServerState, name: str, path: str) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = try {
+        std.sys.Fs.make_dir_all("plugins")?
+        std.sys.Fs.write(path, [])?
+        true
+    } catch {
+        std.sys.IoError { .. } => { assert false; false },
+    }
+    assert (handle_plugin_rcon_command(mut srv, "xload $name $path") ?? "") == "Loaded plugin $name from $path"
+}
+
+priv fn pwa_loot_container_non_empty(c: xb_block_entities.ContainerBe) -> u64 {
+    let n = 0u64
+    for i in 0u64..c.slots.len() {
+        if !xb_menu.is_empty(c.slots[i]) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn pwa_loot_chest_is_private(c: xb_block_entities.ContainerBe) -> bool {
+    c.custom_name.is_empty() && c.lock.is_empty() && c.extra.is_empty()
+}
+
+priv fn pwa_loot_make_sword(srv: ServerState) -> xb_menu.ItemStack {
+    let .Some(sword) = new_item_stack_by_name(srv, "minecraft:diamond_sword", 1u8) else {
+        assert false
+        return xb_menu.ItemStack.empty()
+    }
+    sword.damage = 19u16
+    sword.max_damage = 1561u16
+    sword.enchants.push(xb_menu.EnchantEntry { name: xb_api.own_str("minecraft:sharpness"), level: 5u8 })
+    sword.components.put_str(xb_api.own_str("minecraft:custom_name"), xb_api.own_str("Relic"))
+    sword
+}
+
+test "TransferMarkedDeathLoot handles empty inventory, preserves full components privately, and rejects stale or invalid actions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PwaLootMock } {
+        let (ok, srv) = pwa_loot_setup_server()
+        assert ok
+        pwa_loot_load_plugin(mut srv, "lootplug", "plugins/pwa_allow.so")
+        let .Some((_, chest_st)) = s7_resolve_block_spec(srv, "minecraft:chest") else { assert false; return }
+
+        // No pending death loot: must not record deferred transfer or create/arm any chest.
+        let pos_stale = xb_math.BlockPos.new(1, 64, 1)
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 77u64, x: 1, y: 64, z: 1, marker: "100-1" },
+        ])
+        assert srv.hot_plugins.death_loot_transfers.is_empty()
+        assert srv.world.get_block(pos_stale) == 0u32
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pos_stale, "100-1")
+
+        // Invalid owner, spoofed origin, mismatched origin length, unsafe name, and invalid markers fail closed.
+        let .Some(d_keep) = new_item_stack_by_name(srv, "minecraft:diamond", 3u8) else { assert false; return }
+        srv.pending_death_items.insert(88u64, PendingDeathLoot { items: [move d_keep], x: 2.5, y: 65.0, z: 2.5, dim: 0u8 })
+        let overlong = "111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "", target: 88u64, x: 2, y: 64, z: 2, marker: "100-2" },
+            .TransferMarkedDeathLoot { owner: "../bad", target: 88u64, x: 2, y: 64, z: 2, marker: "100-2" },
+            .TransferMarkedDeathLoot { owner: "unloaded", target: 88u64, x: 2, y: 64, z: 2, marker: "100-2" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 88u64, x: 2, y: 64, z: 2, marker: "" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 88u64, x: 2, y: 64, z: 2, marker: "abc" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 88u64, x: 2, y: 64, z: 2, marker: "{tag:1}" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 88u64, x: 2, y: 64, z: 2, marker: overlong },
+        ])
+        let spoof_actions: Vec<xb_api.PluginAction> = [
+            .TransferMarkedDeathLoot { owner: "other", target: 88u64, x: 2, y: 64, z: 2, marker: "100-2" },
+        ]
+        let spoof_origins: Vec<(str, u64)> = [(xb_api.own_str("lootplug"), 1u64)]
+        apply_plugin_actions_with_origins(mut srv, spoof_actions.view_of(), .AllowTop, "", spoof_origins.view_of())
+        let bad_origins: Vec<(str, u64)> = []
+        bad_origins.push((xb_api.own_str("lootplug"), 1u64))
+        bad_origins.push((xb_api.own_str("lootplug"), 1u64))
+        apply_plugin_actions_with_origins(mut srv, spoof_actions.view_of(), .AllowTop, "", bad_origins.view_of())
+        assert srv.pending_death_items.contains(88u64)
+        assert srv.world.get_block(xb_math.BlockPos.new(2, 64, 2)) == 0u32
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", xb_math.BlockPos.new(2, 64, 2), "100-2")
+
+        // Valid empty-inventory transfer creates and arms a clean private chest once.
+        let pos_empty = xb_math.BlockPos.new(2, 64, 2)
+        srv.pending_death_items.insert(89u64, PendingDeathLoot { items: [], x: 2.5, y: 65.0, z: 2.5, dim: 0u8 })
+        let _ = srv.hot_plugins.suppressed_death_drops.insert(89u64)
+        srv.hot_plugins.death_loot_transfers.insert(89u64, (9, 64, 9))
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 89u64, x: 2, y: 64, z: 2, marker: "200-0" },
+        ])
+        assert !srv.pending_death_items.contains(89u64)
+        assert !srv.hot_plugins.suppressed_death_drops.contains(89u64)
+        assert !srv.hot_plugins.death_loot_transfers.contains(89u64)
+        assert srv.world.get_block(pos_empty) == chest_st
+        assert srv.stage6.block_entities.get_view(pos_empty) is .Some(.Chest(ce)) && pwa_loot_chest_is_private(ce) && pwa_loot_container_non_empty(ce) == 0u64
+        pwa_loot_assert_container_private(mut srv, .Overworld, pos_empty)
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pos_empty, "999-9")
+        assert pwa_loot_try_prime(mut srv, "lootplug", "world", pos_empty, "200-0")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pos_empty, "200-0")
+
+        // Valid transfer with empty action owner binds to verified origin owner and preserves all item components.
+        let pos_full = xb_math.BlockPos.new(4, 64, 2)
+        let sword = pwa_loot_make_sword(srv)
+        let sword_id = sword.item_id
+        let .Some(apple) = new_item_stack_by_name(srv, "minecraft:apple", 5u8) else { assert false; return }
+        srv.pending_death_items.insert(90u64, PendingDeathLoot { items: [move sword, move apple], x: 4.5, y: 65.0, z: 2.5, dim: 0u8 })
+        let bound_actions: Vec<xb_api.PluginAction> = [
+            .TransferMarkedDeathLoot { owner: "", target: 90u64, x: 4, y: 64, z: 2, marker: "200-1" },
+        ]
+        let bound_origins: Vec<(str, u64)> = [(xb_api.own_str("lootplug"), 1u64)]
+        apply_plugin_actions_with_origins(mut srv, bound_actions.view_of(), .AllowTop, "", bound_origins.view_of())
+        assert srv.world.get_block(pos_full) == chest_st
+        match srv.stage6.block_entities.get_view(pos_full) {
+            .Some(.Chest(cf)) => {
+                assert pwa_loot_chest_is_private(cf)
+                assert pwa_loot_container_non_empty(cf) == 2u64
+                assert cf.slots[0].item_id == sword_id && cf.slots[0].damage == 19u16 && cf.slots[0].max_damage == 1561u16
+                assert cf.slots[0].enchants.len() == 1u64 && cf.slots[0].enchants[0].name == "minecraft:sharpness" && cf.slots[0].enchants[0].level == 5u8
+                assert cf.slots[0].components.get_str("minecraft:custom_name") == .Some("Relic")
+                assert cf.slots[1].count == 5u8
+            },
+            _ => { assert false },
+        }
+        pwa_loot_assert_container_private(mut srv, .Overworld, pos_full)
+        assert pwa_loot_try_prime(mut srv, "lootplug", "world", pos_full, "200-1")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pos_full, "200-1")
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "TransferMarkedDeathLoot handles overflow, protects pre-existing containers, and falls back on bad bounds or unloaded chunks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PwaLootMock } {
+        let (ok, srv) = pwa_loot_setup_server()
+        assert ok
+        pwa_loot_load_plugin(mut srv, "lootplug", "plugins/pwa_allow.so")
+        let .Some((_, chest_st)) = s7_resolve_block_spec(srv, "minecraft:chest") else { assert false; return }
+        let .Some((_, barrel_st)) = s7_resolve_block_spec(srv, "minecraft:barrel") else { assert false; return }
+        let .Some((_, bedrock_st)) = s7_resolve_block_spec(srv, "minecraft:bedrock") else { assert false; return }
+
+        // 29 non-empty stacks + 1 empty stack -> 27 in marked pos1, 2 in unmarked new pos2, none scattered.
+        let p1 = xb_math.BlockPos.new(1, 64, 5)
+        let p2 = xb_math.BlockPos.new(2, 64, 5)
+        let many: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.empty()]
+        for _ in 0..29 {
+            let .Some(st) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+            many.push(move st)
+        }
+        srv.pending_death_items.insert(1u64, PendingDeathLoot { items: move many, x: 1.5, y: 65.0, z: 5.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 1u64, x: 1, y: 64, z: 5, marker: "300-1" },
+        ])
+        assert srv.world.get_block(p1) == chest_st && srv.world.get_block(p2) == chest_st
+        assert srv.stage6.block_entities.get_view(p1) is .Some(.Chest(c1)) && pwa_loot_container_non_empty(c1) == 27u64 && pwa_loot_chest_is_private(c1)
+        assert srv.stage6.block_entities.get_view(p2) is .Some(.Chest(c2)) && pwa_loot_container_non_empty(c2) == 2u64 && pwa_loot_chest_is_private(c2)
+        pwa_loot_assert_container_private(mut srv, .Overworld, p1)
+        pwa_loot_assert_container_private(mut srv, .Overworld, p2)
+        assert pwa_loot_try_prime(mut srv, "lootplug", "world", p1, "300-1")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p1, "300-1")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p2, "300-1")
+        assert srv.ground_stacks.is_empty()
+
+        // Overflow into pre-existing barrel at pos2 leaves barrel untouched and scatters leftover #28.
+        let o1 = xb_math.BlockPos.new(5, 64, 5)
+        let o2 = xb_math.BlockPos.new(6, 64, 5)
+        let _ = srv.world.set_block_checked(o2, barrel_st)
+        let b_sent = xb_block_entities.ContainerBe.new()
+        let .Some(sent_d) = new_item_stack_by_name(srv, "minecraft:diamond", 13u8) else { assert false; return }
+        b_sent.slots[0] = move sent_d
+        srv.stage6.block_entities.insert(o2, xb_block_entities.BlockEntity.Barrel(move b_sent))
+        let ov_items: Vec<xb_menu.ItemStack> = []
+        for _ in 0..28 {
+            let .Some(st) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+            ov_items.push(move st)
+        }
+        srv.pending_death_items.insert(2u64, PendingDeathLoot { items: move ov_items, x: 5.5, y: 65.0, z: 5.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 2u64, x: 5, y: 64, z: 5, marker: "300-2" },
+        ])
+        assert srv.world.get_block(o1) == chest_st && pwa_loot_try_prime(mut srv, "lootplug", "world", o1, "300-2")
+        assert srv.world.get_block(o2) == barrel_st && !pwa_loot_try_prime(mut srv, "lootplug", "world", o2, "300-2")
+        assert srv.stage6.block_entities.get_view(o2) is .Some(.Barrel(ob)) && ob.slots[0].count == 13u8
+        assert srv.ground_stacks.len() == 1u64
+        srv.ground_stacks = Map.new()
+
+        // Pre-existing barrel at primary pos1 is neither overwritten nor armed, and loot falls back to ground.
+        let pr = xb_math.BlockPos.new(9, 64, 5)
+        let _ = srv.world.set_block_checked(pr, barrel_st)
+        let b_prim = xb_block_entities.ContainerBe.new()
+        let .Some(prim_d) = new_item_stack_by_name(srv, "minecraft:diamond", 7u8) else { assert false; return }
+        b_prim.slots[0] = move prim_d
+        srv.stage6.block_entities.insert(pr, xb_block_entities.BlockEntity.Barrel(move b_prim))
+        let .Some(drop1) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        srv.pending_death_items.insert(3u64, PendingDeathLoot { items: [move drop1], x: 9.5, y: 65.0, z: 5.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 3u64, x: 9, y: 64, z: 5, marker: "300-3" },
+        ])
+        assert srv.world.get_block(pr) == barrel_st && !pwa_loot_try_prime(mut srv, "lootplug", "world", pr, "300-3")
+        assert srv.stage6.block_entities.get_view(pr) is .Some(.Barrel(pb)) && pb.slots[0].count == 7u8
+        assert srv.world.get_block(xb_math.BlockPos.new(10, 64, 5)) == 0u32
+        assert srv.ground_stacks.len() == 1u64
+        srv.ground_stacks = Map.new()
+
+        // Protected bedrock, bare pre-existing chest (without BE), and out-of-bounds / height / unloaded chunk scatter.
+        let br = xb_math.BlockPos.new(11, 64, 5)
+        let _ = srv.world.set_block_checked(br, bedrock_st)
+        let bare_ch = xb_math.BlockPos.new(12, 64, 5)
+        let _ = srv.world.set_block_checked(bare_ch, chest_st)
+        let unl_chunk = xb_math.ChunkPos.new(40, 40)
+        assert !srv.world.contains_chunk(unl_chunk)
+        let bad_coords: Vec<(i32, i32, i32)> = [
+            (11, 64, 5),
+            (12, 64, 5),
+            (MAX_WORLD_COORD + 1, 64, 0),
+            (0, srv.light.min_y() - 1, 0),
+            (0, srv.light.max_y(), 0),
+            (40 * 16 + 2, 64, 40 * 16 + 2),
+        ]
+        for bi in 0u64..bad_coords.len() {
+            let (bx, by, bz) = bad_coords[bi]
+            let .Some(di) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+            let tid = 10u64 + bi
+            srv.pending_death_items.insert(tid, PendingDeathLoot { items: [move di], x: 3.5, y: 65.0, z: 3.5, dim: 0u8 })
+            apply_plugin_actions(mut srv, [
+                .TransferMarkedDeathLoot { owner: "lootplug", target: tid, x: bx, y: by, z: bz, marker: "300-4" },
+            ])
+        }
+        assert srv.world.get_block(br) == bedrock_st
+        assert srv.world.get_block(bare_ch) == chest_st
+        assert srv.stage6.block_entities.get_view(bare_ch).is_none()
+        assert !srv.world.contains_chunk(unl_chunk)
+        assert srv.ground_stacks.len() == bad_coords.len()
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", br, "300-4")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", bare_ch, "300-4")
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "TransferMarkedDeathLoot honors death dimension, fails closed if custom dim unloaded, and invalidates via owned hooks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.PwaLootMock } {
+        let (ok, srv) = pwa_loot_setup_server()
+        assert ok
+        pwa_loot_load_plugin(mut srv, "lootplug", "plugins/pwa_allow.so")
+        pwa_loot_load_plugin(mut srv, "otherplug", "plugins/pwa_other.so")
+        assert managed_create(mut srv, "dl_arena", "normal", "void", 55i64)
+        let .Some(arena_dim) = managed_resolve(srv, "dl_arena") else { assert false; return }
+        let arena_code = ml_dim_code(arena_dim)
+        assert dim_enter(mut srv, arena_dim)
+        let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), srv.light.min_y(), srv.light.section_count(), 0u32)
+        dim_leave(mut srv)
+        let .Some((_, chest_st)) = s7_resolve_block_spec(srv, "minecraft:chest") else { assert false; return }
+
+        // From Overworld, death in dl_arena creates and arms chests only in dl_arena.
+        let pa = xb_math.BlockPos.new(3, 64, 3)
+        let pa_unld = xb_math.BlockPos.new(3, 64, 4)
+        let .Some(da) = new_item_stack_by_name(srv, "minecraft:diamond", 4u8) else { assert false; return }
+        srv.pending_death_items.insert(20u64, PendingDeathLoot { items: [move da], x: 3.5, y: 65.0, z: 3.5, dim: arena_code })
+        srv.pending_death_items.insert(28u64, PendingDeathLoot { items: [], x: 3.5, y: 65.0, z: 4.5, dim: arena_code })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 20u64, x: 3, y: 64, z: 3, marker: "400-1" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 28u64, x: 3, y: 64, z: 4, marker: "400-1-2" },
+        ])
+        assert srv.active_dim == 0u8 && srv.stage8.pending_dim == 0u8
+        assert srv.world.get_block(pa) == 0u32
+        assert dim_get_block(srv, arena_code, pa) == chest_st
+        assert dim_get_block(srv, arena_code, pa_unld) == chest_st
+        pwa_loot_assert_container_private(mut srv, arena_dim, pa)
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pa, "400-1")
+        assert pwa_loot_try_prime(mut srv, "lootplug", "dl_arena", pa, "400-1")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "dl_arena", pa, "400-1")
+
+        // While inside dl_arena, death in Overworld creates and arms chest only in Overworld.
+        let po = xb_math.BlockPos.new(4, 64, 3)
+        assert dim_enter(mut srv, arena_dim)
+        let .Some(dov) = new_item_stack_by_name(srv, "minecraft:apple", 2u8) else { assert false; return }
+        srv.pending_death_items.insert(21u64, PendingDeathLoot { items: [move dov], x: 4.5, y: 65.0, z: 3.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 21u64, x: 4, y: 64, z: 3, marker: "400-2" },
+        ])
+        assert srv.active_dim == arena_code && srv.stage8.pending_dim == arena_code
+        assert srv.world.get_block(po) == 0u32
+        dim_leave(mut srv)
+        assert srv.world.get_block(po) == chest_st
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "dl_arena", po, "400-2")
+
+        // Unloading dl_arena discards its armed chest, and subsequent transfer into unloaded dim fails closed.
+        apply_plugin_unload_world(mut srv, "dl_arena")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "dl_arena", pa_unld, "400-1-2")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", pa_unld, "400-1-2")
+        let .Some(dg) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        srv.pending_death_items.insert(22u64, PendingDeathLoot { items: [move dg], x: 2.5, y: 65.0, z: 2.5, dim: arena_code })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 22u64, x: 2, y: 64, z: 2, marker: "400-3" },
+        ])
+        assert srv.world.get_block(xb_math.BlockPos.new(2, 64, 2)) == 0u32
+        assert srv.ground_stacks.is_empty()
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", xb_math.BlockPos.new(2, 64, 2), "400-3")
+
+        // Cancelled break keeps chest armed; actual break removal, SetBlock to air, regen to air,
+        // direct BE replacement, and xunload disarm cleanly; in-place loot placement preserves privacy.
+        let p_other = xb_math.BlockPos.new(8, 64, 8)
+        let .Some(do1) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        srv.pending_death_items.insert(23u64, PendingDeathLoot { items: [move do1], x: 8.5, y: 65.0, z: 8.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "otherplug", target: 23u64, x: 8, y: 64, z: 8, marker: "400-4" },
+        ])
+        let p_brk = xb_math.BlockPos.new(4, 64, 4)
+        srv.pending_death_items.insert(29u64, PendingDeathLoot { items: [], x: 4.5, y: 65.0, z: 4.5, dim: 0u8 })
+        let p_set = xb_math.BlockPos.new(5, 64, 3)
+        srv.pending_death_items.insert(24u64, PendingDeathLoot { items: [], x: 5.5, y: 65.0, z: 3.5, dim: 0u8 })
+        let p_reg = xb_math.BlockPos.new(6, 64, 3)
+        srv.pending_death_items.insert(25u64, PendingDeathLoot { items: [], x: 6.5, y: 65.0, z: 3.5, dim: 0u8 })
+        let p_direct = xb_math.BlockPos.new(6, 64, 4)
+        srv.pending_death_items.insert(30u64, PendingDeathLoot { items: [], x: 6.5, y: 65.0, z: 4.5, dim: 0u8 })
+        let p_loot = xb_math.BlockPos.new(7, 64, 3)
+        srv.pending_death_items.insert(26u64, PendingDeathLoot { items: [], x: 7.5, y: 65.0, z: 3.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 29u64, x: 4, y: 64, z: 4, marker: "400-2-2" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 24u64, x: 5, y: 64, z: 3, marker: "400-5" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 25u64, x: 6, y: 64, z: 3, marker: "400-6" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 30u64, x: 6, y: 64, z: 4, marker: "400-6-2" },
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 26u64, x: 7, y: 64, z: 3, marker: "400-7" },
+        ])
+        pwa_loot_load_plugin(mut srv, "canceler", "plugins/pwa_cancel.so")
+        assert dispatch_plugin_block_event(mut srv, xb_api.HOT_EVENT_BLOCK_BREAK, 0u64, 4, 64, 3, chest_st) is .Cancel { .. }
+        assert (handle_plugin_rcon_command(mut srv, "xunload canceler") ?? "") == "Unloaded plugin canceler"
+        assert srv.world.get_block(po) == chest_st
+        assert pwa_loot_try_prime(mut srv, "lootplug", "world", po, "400-2")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", po, "400-2")
+
+        assert dispatch_plugin_block_event(mut srv, xb_api.HOT_EVENT_BLOCK_BREAK, 0u64, 4, 64, 4, chest_st) is .Allow
+        let _ = srv.world.set_block(p_brk, 0u32)
+        let _ = srv.stage6.block_entities.remove(p_brk)
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_brk, "400-2-2")
+
+        apply_plugin_actions(mut srv, [.SetBlock { x: 5, y: 64, z: 3, state_id: 0u32 }])
+        assert srv.world.get_block(p_set) == 0u32
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_set, "400-5")
+
+        apply_plugin_regen_region(mut srv, "world", 6, 64, 3, 6, 64, 3, "air")
+        assert srv.world.get_block(p_reg) == 0u32
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_reg, "400-6")
+
+        // Direct BE replacement without callbacks in the same tick loses the mark immediately.
+        srv.stage6.block_entities.insert(p_direct, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_direct, "400-6-2")
+
+        // Legitimate in-place loot placement populates slots cleanly and preserves privacy.
+        let .Some(apple_ref) = new_item_stack_by_name(srv, "minecraft:apple", 1u8) else { assert false; return }
+        let apple_id = apple_ref.item_id
+        place_container_loot_action(mut srv, "world", 7, 64, 3, "minecraft:apple:1")
+        if srv.stage6.block_entities.get_view(p_loot) is .Some(.Chest(cl)) {
+            assert pwa_loot_container_non_empty(cl) == 1u64
+            assert cl.slots[0].item_id == apple_id && cl.slots[0].count == 1u8
+        } else {
+            assert false
+        }
+        pwa_loot_assert_container_private(mut srv, .Overworld, p_loot)
+        assert pwa_loot_try_prime(mut srv, "lootplug", "world", p_loot, "400-7")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_loot, "400-7")
+
+        // Unloading (and even re-loading) lootplug prevents priming lootplug marks,
+        // while otherplug's chest remains armed and still primes once.
+        let p_lp = xb_math.BlockPos.new(9, 64, 8)
+        srv.pending_death_items.insert(27u64, PendingDeathLoot { items: [], x: 9.5, y: 65.0, z: 8.5, dim: 0u8 })
+        apply_plugin_actions(mut srv, [
+            .TransferMarkedDeathLoot { owner: "lootplug", target: 27u64, x: 9, y: 64, z: 8, marker: "400-8" },
+        ])
+        assert !pwa_loot_try_prime(mut srv, "otherplug", "world", p_lp, "400-8")
+        assert (handle_plugin_rcon_command(mut srv, "xunload lootplug") ?? "") == "Unloaded plugin lootplug"
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_lp, "400-8")
+        pwa_loot_load_plugin(mut srv, "lootplug", "plugins/pwa_allow.so")
+        assert !pwa_loot_try_prime(mut srv, "lootplug", "world", p_lp, "400-8")
+        assert pwa_loot_try_prime(mut srv, "otherplug", "world", p_other, "400-4")
+        assert !pwa_loot_try_prime(mut srv, "otherplug", "world", p_other, "400-4")
+        shutdown_plugins(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

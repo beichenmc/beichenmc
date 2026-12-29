@@ -1658,11 +1658,14 @@ priv fn structure_spec(kind: StructureKind) -> StructureGridSpec {
             salt: 30084232,
             min_dist_sq_chunks: 0,
         },
+        // Shares `minecraft:nether_complexes` (spacing 27, separation 4, salt 30084232)
+        // with `NetherFortress`; weighted winner (`fortress`: 2, `bastion_remnant`: 3)
+        // is selected via `nether_complexes_winner`.
         .BastionRemnant => StructureGridSpec {
             dimension: DimensionKind.Nether,
             spacing: 27,
             separation: 4,
-            salt: 30084233,
+            salt: 30084232,
             min_dist_sq_chunks: 0,
         },
         .EndCity => StructureGridSpec {
@@ -1717,6 +1720,21 @@ priv fn candidate_in_cell(
     .Some(xb_math.ChunkPos.new(cx, cz))
 }
 
+/// Resolves the winning structure in `minecraft:nether_complexes` at `(cx, cz)`
+/// using the exact weighted order (`fortress`: 2, `bastion_remnant`: 3).
+priv fn nether_complexes_winner(seed: i64, cx: i32, cz: i32) -> StructureKind {
+    let entries: Vec<WeightedStructureEntry> = [
+        WeightedStructureEntry { structure: "minecraft:fortress", weight: 2 },
+        WeightedStructureEntry { structure: "minecraft:bastion_remnant", weight: 3 },
+    ]
+    let order = select_weighted_structure_order(entries, seed, cx, cz)
+    if order.len() > 0u64 && order[0] == "minecraft:fortress" {
+        StructureKind.NetherFortress
+    } else {
+        StructureKind.BastionRemnant
+    }
+}
+
 /// True iff `kind` starts in chunk `(cx, cz)` for `seed` and `dim`.
 pub fn is_structure_at(seed: i64, dim: DimensionKind, kind: StructureKind, cx: i32, cz: i32) -> bool {
     let spec = structure_spec(kind)
@@ -1726,7 +1744,13 @@ pub fn is_structure_at(seed: i64, dim: DimensionKind, kind: StructureKind, cx: i
     let gx = floor_div_i32(cx, spec.spacing)
     let gz = floor_div_i32(cz, spec.spacing)
     if candidate_in_cell(seed, spec, gx, gz) is .Some(pos) {
-        pos.x == cx && pos.z == cz
+        if pos.x != cx || pos.z != cz {
+            return false
+        }
+        if kind == StructureKind.NetherFortress || kind == StructureKind.BastionRemnant {
+            return nether_complexes_winner(seed, cx, cz) == kind
+        }
+        true
     } else {
         false
     }
@@ -1776,8 +1800,15 @@ pub fn locate_nearest_structure(
                         false
                     }
                     if take {
-                        best_d2 = d2
-                        best = .Some(cand)
+                        let kind_ok = if kind == StructureKind.NetherFortress || kind == StructureKind.BastionRemnant {
+                            nether_complexes_winner(seed, cand.x, cand.z) == kind
+                        } else {
+                            true
+                        }
+                        if kind_ok {
+                            best_d2 = d2
+                            best = .Some(cand)
+                        }
                     }
                 }
             }
@@ -1786,6 +1817,221 @@ pub fn locate_nearest_structure(
         continue(gz + 1)
     }
     best
+}
+
+priv fn st_cmp_dist_chunk(a: (i64, i32, i32), b: (i64, i32, i32)) -> Ordering {
+    if a.0 != b.0 {
+        return if a.0 < b.0 { .Less } else { .Greater }
+    }
+    if a.1 != b.1 {
+        return if a.1 < b.1 { .Less } else { .Greater }
+    }
+    if a.2 != b.2 {
+        return if a.2 < b.2 { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn st_append_set_starts_in_bounds(
+    state: StructureState264,
+    si: u64,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+    mut out: Vec<(i32, i32)>,
+) {
+    if si >= state.sets.len() || si >= state.fast_sets.len() {
+        return
+    }
+    let spec = state.fast_sets[si]
+    if !spec.is_concentric {
+        if spec.spacing > 1 && spec.limit > 0 {
+            let gx0 = st_floor_div_i32(x0, spec.spacing)
+            let gx1 = st_floor_div_i32(x1, spec.spacing)
+            let gz0 = st_floor_div_i32(z0, spec.spacing)
+            let gz1 = st_floor_div_i32(z1, spec.spacing)
+            loop (gz: i32 = gz0) {
+                if gz > gz1 { break }
+                loop (gx: i32 = gx0) {
+                    if gx > gx1 { break }
+                    let (px, pz) = st_fast_potential_in_grid(spec, state.level_seed, gx, gz)
+                    if px >= x0 && px <= x1 && pz >= z0 && pz <= z1 {
+                        let ok_f = spec.frequency >= 1.0f32
+                            || spec.freq_method.should_generate(state.level_seed, spec.salt, px, pz, spec.frequency)
+                        if ok_f {
+                            let excl = spec.excl_set_idx != NO_EXCLUSION_SET
+                                && has_in_range_idx(state, spec.excl_set_idx, px, pz, spec.excl_range, 0)
+                            if !excl {
+                                out.push((px, pz))
+                            }
+                        }
+                    }
+                    continue(gx + 1)
+                }
+                continue(gz + 1)
+            }
+        } else if spec.spacing == 1 && spec.limit > 0 {
+            loop (cz: i32 = z0) {
+                if cz > z1 { break }
+                loop (cx: i32 = x0) {
+                    if cx > x1 { break }
+                    let ok_f = spec.frequency >= 1.0f32
+                        || spec.freq_method.should_generate(state.level_seed, spec.salt, cx, cz, spec.frequency)
+                    if ok_f {
+                        let excl = spec.excl_set_idx != NO_EXCLUSION_SET
+                            && has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range, 0)
+                        if !excl {
+                            out.push((cx, cz))
+                        }
+                    }
+                    continue(cx + 1)
+                }
+                continue(cz + 1)
+            }
+        }
+    } else if state.has_any_rings {
+        let s = state.sets[si]
+        if state.ring_positions.get_view(s.id) is .Some(positions) {
+            for pi in 0u64..positions.len() {
+                let p = positions[pi]
+                if p.x >= x0 && p.x <= x1 && p.z >= z0 && p.z <= z1 {
+                    let ok_f = spec.frequency >= 1.0f32
+                        || spec.freq_method.should_generate(state.level_seed, spec.salt, p.x, p.z, spec.frequency)
+                    if ok_f {
+                        let excl = spec.excl_set_idx != NO_EXCLUSION_SET
+                            && has_in_range_idx(state, spec.excl_set_idx, p.x, p.z, spec.excl_range, 0)
+                        if !excl {
+                            out.push((p.x, p.z))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects candidate origin chunks in `dim` within Euclidean radius `max_radius_chunks`
+/// of `(origin_cx, origin_cz)` for structure sets containing `structure_id`.
+/// Scans only matching sets, honors spacing, separation, spread type, frequency
+/// reduction, and exclusion zones, deduplicates chunks, and sorts deterministically
+/// by `(dist_sq, cx, cz)`. Pure (`caps: []`).
+pub fn StructureState264.collect_structure_candidates_by_distance(
+    state: StructureState264,
+    dim: DimensionKind,
+    structure_id: str,
+    origin_cx: i32,
+    origin_cz: i32,
+    max_radius_chunks: i32,
+) -> Vec<xb_math.ChunkPos> {
+    let out: Vec<xb_math.ChunkPos> = []
+    if max_radius_chunks < 0 {
+        return out
+    }
+    let want = normalize_mc_id(structure_id)
+    let dim_bit = st_dim_bit(dim)
+    let want_sets: Vec<u64> = []
+    for si in 0u64..state.sets.len() {
+        if si >= state.fast_sets.len() {
+            break
+        }
+        if (state.fast_sets[si].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        let sset = state.sets[si]
+        for ei in 0u64..sset.structures.len() {
+            if sset.structures[ei].weight > 0 && normalize_mc_id(sset.structures[ei].structure) == want {
+                want_sets.push(si)
+                break
+            }
+        }
+    }
+    if want_sets.is_empty() {
+        return out
+    }
+    let raw: Vec<(i32, i32)> = []
+    let x0 = origin_cx - max_radius_chunks
+    let z0 = origin_cz - max_radius_chunks
+    let x1 = origin_cx + max_radius_chunks
+    let z1 = origin_cz + max_radius_chunks
+    for wi in 0u64..want_sets.len() {
+        st_append_set_starts_in_bounds(state, want_sets[wi], x0, z0, x1, z1, mut raw)
+    }
+    let max_d2 = max_radius_chunks.to_i64() * max_radius_chunks.to_i64()
+    let seen: Set<i64> = Set.new()
+    let ranked: Vec<(i64, i32, i32)> = []
+    for i in 0u64..raw.len() {
+        let (cx, cz) = raw[i]
+        let dx = cx.to_i64() - origin_cx.to_i64()
+        let dz = cz.to_i64() - origin_cz.to_i64()
+        let d2 = dx * dx + dz * dz
+        if d2 <= max_d2 && seen.insert(pack_chunk_pos(cx, cz)) {
+            ranked.push((d2, cx, cz))
+        }
+    }
+    ranked.sort_by(st_cmp_dist_chunk)
+    for i in 0u64..ranked.len() {
+        out.push(xb_math.ChunkPos.new(ranked[i].1, ranked[i].2))
+    }
+    out
+}
+
+/// Deterministically locates the nearest actually generated `StructureStart264`
+/// matching `structure_id` in `dim` within `max_radius_chunks` of `(origin_cx, origin_cz)`.
+/// Uses `state.level_seed` for both candidate enumeration and start generation,
+/// honoring weighted set rolls, biome gates, height/padding gates, and full
+/// jigsaw/template assembly. Never forces a seed/coordinate or fabricates geometry.
+pub fn locate_generated_structure_start(
+    mut pack: StructureDataPack,
+    state: StructureState264,
+    resolver: BlockStateResolver,
+    rs: xb_worldgen_noise.RandomState264,
+    mut bsrc: xb_worldgen_noise.BiomeSource264,
+    dim: DimensionKind,
+    structure_id: str,
+    origin_cx: i32,
+    origin_cz: i32,
+    max_radius_chunks: i32,
+) -> Option<(xb_math.ChunkPos, StructureStart264)> needs { std.sys.Fs } {
+    let cands = state.collect_structure_candidates_by_distance(
+        dim,
+        structure_id,
+        origin_cx,
+        origin_cz,
+        max_radius_chunks,
+    )
+    if cands.is_empty() {
+        return .None
+    }
+    let want = normalize_mc_id(structure_id)
+    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let start_scratch = LiveStartScratch.new(rs, dim, resolver.blocks)
+    for i in 0u64..cands.len() {
+        let pos = cands[i]
+        prelim_cache.reset_graph()
+        biome_cache.reset_graph()
+        let starts = live_generate_full_structure_starts_cached(
+            mut pack,
+            state,
+            resolver,
+            rs,
+            mut bsrc,
+            mut prelim_cache,
+            mut biome_cache,
+            mut start_scratch,
+            state.level_seed,
+            dim,
+            pos.x,
+            pos.z,
+        )
+        for st in move starts {
+            if st.is_valid() && normalize_mc_id(st.structure_id) == want {
+                return .Some((pos, move st))
+            }
+        }
+    }
+    .None
 }
 
 priv fn put_block_safe(

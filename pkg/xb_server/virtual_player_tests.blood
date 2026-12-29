@@ -247,14 +247,54 @@ priv fn vpt_dump_kv(srv: ServerState, owner: str, key: str) -> (str, str, str) {
     (eid, hp, rev)
 }
 
-priv fn vpt_has_persisted_leak(srv: ServerState, owner: str, key: str) -> bool {
+priv fn vpt_kv_lookup(srv: ServerState, owner: str, full_key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                out = ctx.kv.lookup(full_key)
+            }
+        }
+    }
+    out
+}
+
+priv fn vpt_kv_set(srv: ServerState, owner: str, full_key: str, val: str) {
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                ctx.kv.insert(xb_api.own_str(full_key), xb_api.own_str(val))
+            }
+        }
+    }
+}
+
+priv fn vpt_assert_all_kv_absent(srv: ServerState, owner: str, key: str, eid: i32) {
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.entity_id").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.hp").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.id.$eid").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.is_bot").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.world").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.selected_slot").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.uuid").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.name").is_none()
+    assert vpt_kv_lookup(srv, owner, "host.virtual.$key.pos").is_none()
+}
+
+priv fn vpt_has_persisted_leak(srv: ServerState, owner: str, _key: str) -> bool {
     let leaked = false
     for i in 0..srv.hot_plugins.entries.len() {
         if srv.hot_plugins.entries[i].name == owner {
             let h = srv.hot_plugins.entries[i].ctx_handle
             std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
-                leaked = ctx.persisted_data.contains("host.virtual.$key.entity_id")
-                    || ctx.persisted_data.contains("host.virtual.$key.hp")
+                let keys = ctx.persisted_data.keys_view()
+                for j in 0..keys.len() {
+                    if keys[j].starts_with("host.virtual.") {
+                        leaked = true
+                    }
+                }
             }
         }
     }
@@ -385,7 +425,17 @@ priv fn vpt_test_spawns(
         // Owner KV isolated in ctx.kv (never persisted_data).
         let (k1_eid, k1_hp, k1_rev) = vpt_dump_kv(srv, "vp1", "dummy")
         assert k1_eid == "$eid1" && k1_hp == "24" && k1_rev == "dummy"
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.uuid") == .Some(vp_uuid_for("vp1", "dummy").to_dashed_str())
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.name") == .Some(p1.name.clone())
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.world") == .Some("world")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.pos") == .Some("2,64,0")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.is_bot") == .Some("true")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.dummy.selected_slot") == .Some("0")
+        assert vpt_kv_lookup(srv, "vp2", "host.virtual.dummy.uuid") == .Some(vp_uuid_for("vp2", "dummy").to_dashed_str())
+        assert vpt_kv_lookup(srv, "vp2", "host.virtual.dummy.name") == .Some(p2.name.clone())
+        assert vpt_kv_lookup(srv, "vp2", "host.virtual.dummy.pos") == .Some("2.5,64,0")
         assert !vpt_has_persisted_leak(srv, "vp1", "dummy")
+        assert !vpt_has_persisted_leak(srv, "vp2", "dummy")
 
         // A real tick callback resolves the reverse ID and moves only its own
         // same-key player. The next identical update must be silent.
@@ -537,10 +587,11 @@ priv fn vpt_test_visibility(
         assert tv_has_add_entity(reentered.view_of(), eid)?
         assert vpt_count_pid(reentered.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 1u64
 
-        // Explicit removal clears KV immediately.
+        // Explicit removal clears all owner KV keys immediately.
         virtual_apply(mut srv, "vp1", .Remove { key: "a" })
         let (reid, rhp, rrev) = vpt_dump_kv(srv, "vp1", "a")
         assert reid.is_empty() && rhp.is_empty() && rrev.is_empty()
+        vpt_assert_all_kv_absent(srv, "vp1", "a", eid)
       } catch {
         err => { let _ = err; err_seen = true },
       }
@@ -630,10 +681,11 @@ priv fn vpt_test_combat(
         let hp_att_hit = match srv.sessions.get_view(att.raw) { .Some(s) => s.vitals.health, .None => 20.0f32 }
         assert hp_att_hit == 16.0f32
 
-        // Health to 0 emits death event before metadata diff, death sound, blocks dead SetPose, and updates KV; unknown entity returns false.
+        // Health to 0 emits death event before metadata diff, death sound, blocks dead SetPose, and clears all owner KV; unknown entity returns false.
         virtual_apply(mut srv, "vp1", .Health { key: "bot", health: 0.0f32 })
         let (_, hp_dead, _) = vpt_dump_kv(srv, "vp1", "bot")
-        assert hp_dead == "0"
+        assert hp_dead.is_empty()
+        vpt_assert_all_kv_absent(srv, "vp1", "bot", eid)
         let dframes = drain_s2c(hub, att)
         assert vpt_count_pid(dframes.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT)? == 1u64
         assert vpt_count_pid(dframes.view_of(), xb_proto.PLAY_CB_SOUND)? >= 1u64
@@ -811,6 +863,433 @@ priv fn vpt_test_non_listed_scoping(
             .None => false,
         }
         assert !secret_sent_after
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}
+
+test "VirtualPlayerOp.owned and emit_virtual_player preserve Teleport and SetResistance fields" {
+    let owned_tp = xb_api.VirtualPlayerOp.owned(.Teleport {
+        key: "bot_tp",
+        world: "arena_b",
+        x: 10.5,
+        y: 70.0,
+        z: -4.25,
+        yaw: 90.0f32,
+        pitch: -15.0f32,
+    })
+    match owned_tp {
+        .Teleport { key, world, x, y, z, yaw, pitch } => {
+            assert key == "bot_tp"
+            assert world == "arena_b"
+            assert x == 10.5 && y == 70.0 && z == -4.25
+            assert yaw == 90.0f32 && pitch == -15.0f32
+        },
+        _ => assert false,
+    }
+    let owned_res = xb_api.VirtualPlayerOp.owned(.SetResistance {
+        key: "bot_res",
+        amplifier: 4u8,
+        ticks: -1i32,
+    })
+    match owned_res {
+        .SetResistance { key, amplifier, ticks } => {
+            assert key == "bot_res"
+            assert amplifier == 4u8
+            assert ticks == -1i32
+        },
+        _ => assert false,
+    }
+
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let transport = hub.share()
+    provide { std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(transport) } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
+        assert srv.hot_plugins.entries.len() == 1u64
+        let h = srv.hot_plugins.entries[0].ctx_handle
+        std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+            ctx.actions.clear()
+            ctx.emit_virtual_player(.Teleport {
+                key: "emit_bot",
+                world: "world",
+                x: 1.0,
+                y: 65.0,
+                z: -2.0,
+                yaw: 45.0f32,
+                pitch: 10.0f32,
+            })
+            ctx.emit_virtual_player(.SetResistance {
+                key: "emit_bot",
+                amplifier: 2u8,
+                ticks: 100i32,
+            })
+            assert ctx.actions.len() == 2u64
+            let a1_opt: Option<xb_api.PluginAction> = try {
+                .Some(ctx.actions.pop()?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            match a1_opt {
+                .Some(.VirtualPlayer { owner, op }) => {
+                    assert owner == "vp1"
+                    match op {
+                        .SetResistance { key, amplifier, ticks } => {
+                            assert key == "emit_bot" && amplifier == 2u8 && ticks == 100i32
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+            let a0_opt: Option<xb_api.PluginAction> = try {
+                .Some(ctx.actions.pop()?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            match a0_opt {
+                .Some(.VirtualPlayer { owner, op }) => {
+                    assert owner == "vp1"
+                    match op {
+                        .Teleport { key, world, x, y, z, yaw, pitch } => {
+                            assert key == "emit_bot" && world == "world"
+                            assert x == 1.0 && y == 65.0 && z == -2.0
+                            assert yaw == 45.0f32 && pitch == 10.0f32
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        }
+        srv.hot_plugins.close_all()
+    }
+    std.sync.Shared.release_mutex(move transport)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual player owner KV publishes uuid/name/world/comma-pos, gates stationary updates, and clears on death/despawn" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            std.sys.Fs.write("plugins/vp2.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 plugins/vp2.so") == .Some("Loaded plugin vp2 from plugins/vp2.so")
+
+        assert vp_format_pos(-0.0, 1.2346, -2.5) == "0,1.235,-2.5"
+        assert vp_format_pos(std.f64.NAN, 64.0, 0.0) == "0,64,0"
+
+        let custom_uuid = "11111111-2222-3333-4444-555555555555"
+        virtual_apply(mut srv, "vp1", .SpawnProfile {
+            key: "kvbot",
+            name: "CustomName",
+            uuid: custom_uuid.clone(),
+            skin_value: "",
+            skin_signature: "",
+            world: "overworld",
+            x: -1.25,
+            y: 64.5,
+            z: -0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 20.0f32,
+            listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "kvbot") else { assert false; return }
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.entity_id") == .Some("$eid")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.hp") == .Some("20")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.id.$eid") == .Some("kvbot")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.is_bot") == .Some("true")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.world") == .Some("world")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.selected_slot") == .Some("0")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.uuid") == .Some(custom_uuid.clone())
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.name") == .Some("CustomName")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("-1.25,64.5,0")
+        assert !vpt_has_persisted_leak(srv, "vp1", "kvbot")
+        vpt_assert_all_kv_absent(srv, "vp2", "kvbot", eid)
+
+        // Change-gated stationary calls must not overwrite a sentinel in ctx.kv.
+        vpt_kv_set(srv, "vp1", "host.virtual.kvbot.pos", "sentinel")
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            vp_sync_pos_kv(mut srv, mut vp)
+            srv.virtual_players.entries.insert(eid, move vp)
+        } else {
+            assert false
+        }
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("sentinel")
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "kvbot", x: -1.25, y: 64.5, z: 0.0, yaw: 30.0f32, pitch: 5.0f32, on_ground: true,
+        })
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("sentinel")
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "kvbot", x: -1.2501, y: 64.5, z: 0.0, yaw: 30.0f32, pitch: 5.0f32, on_ground: true,
+        })
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("sentinel")
+        virtual_apply(mut srv, "vp1", .Move {
+            key: "kvbot", x: -0.75, y: 64.5, z: 1.5, yaw: 30.0f32, pitch: 5.0f32, on_ground: true,
+        })
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("-0.75,64.5,1.5")
+
+        // Death removes all 9 keys and dead KV sync calls do not republish them.
+        virtual_apply(mut srv, "vp1", .Health { key: "kvbot", health: 0.0f32 })
+        vpt_assert_all_kv_absent(srv, "vp1", "kvbot", eid)
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            vp_sync_pos_kv(mut srv, mut vp)
+            vp_sync_hp_kv(mut srv, mut vp)
+            srv.virtual_players.entries.insert(eid, move vp)
+        } else {
+            assert false
+        }
+        vpt_assert_all_kv_absent(srv, "vp1", "kvbot", eid)
+
+        // Reviving republishes all 9 keys with current hp/pos/world/uuid/name.
+        virtual_apply(mut srv, "vp1", .Health { key: "kvbot", health: 10.0f32 })
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.hp") == .Some("10")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.uuid") == .Some(custom_uuid)
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.name") == .Some("CustomName")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.world") == .Some("world")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.kvbot.pos") == .Some("-0.75,64.5,1.5")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.id.$eid") == .Some("kvbot")
+
+        // Spawning dead (health 0) does not publish owner KV.
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "deadspawn", name: "DeadSpawn", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 0.0f32, listed: false,
+        })
+        let .Some(deid) = vp_entity_id_for(srv, "vp1", "deadspawn") else { assert false; return }
+        vpt_assert_all_kv_absent(srv, "vp1", "deadspawn", deid)
+
+        // Explicit remove clears all 9 keys.
+        virtual_apply(mut srv, "vp1", .Remove { key: "kvbot" })
+        vpt_assert_all_kv_absent(srv, "vp1", "kvbot", eid)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual player SetResistance handles infinite, replacement, expiry, removal, dead bots, and owner isolation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            std.sys.Fs.write("plugins/vp2.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 plugins/vp2.so") == .Some("Loaded plugin vp2 from plugins/vp2.so")
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "tank", name: "TankBot", world: "world",
+            x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "tank") else { assert false; return }
+
+        // Infinite amplifier 4 persists across 200 ticks.
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 4u8, ticks: -1i32 })
+        for _ in 0..200 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => match xb_player.get_effect(vp.effects, .Resistance) {
+                .Some(inst) => inst.amplifier == 4u8 && inst.duration_ticks == -1i32,
+                .None => false,
+            },
+            .None => false,
+        }
+
+        // Cross-owner call and invalid negative ticks (< -1) must not alter existing Resistance.
+        virtual_apply(mut srv, "vp2", .SetResistance { key: "tank", amplifier: 0u8, ticks: 0i32 })
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 0u8, ticks: -2i32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => xb_player.amplifier_of(vp.effects, .Resistance) == .Some(4u8),
+            .None => false,
+        }
+
+        // Lower amplifier with finite duration replaces infinite higher amplifier cleanly and expires on schedule.
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 1u8, ticks: 3i32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => match xb_player.get_effect(vp.effects, .Resistance) {
+                .Some(inst) => inst.amplifier == 1u8 && inst.duration_ticks == 3i32,
+                .None => false,
+            },
+            .None => false,
+        }
+        for _ in 0..2 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => xb_player.amplifier_of(vp.effects, .Resistance) == .Some(1u8),
+            .None => false,
+        }
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => !xb_player.has(vp.effects, .Resistance),
+            .None => false,
+        }
+
+        // ticks == 0 removes active Resistance immediately.
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 2u8, ticks: -1i32 })
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 0u8, ticks: 0i32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => !xb_player.has(vp.effects, .Resistance),
+            .None => false,
+        }
+
+        // Dead bots ignore SetResistance.
+        virtual_apply(mut srv, "vp1", .Health { key: "tank", health: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 4u8, ticks: -1i32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => !xb_player.has(vp.effects, .Resistance),
+            .None => false,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual player same-dimension Teleport validates inputs, resets motion, updates watchers, and isolates owners" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_same_dim_teleport(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_same_dim_teleport(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            std.sys.Fs.write("plugins/vp2.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 plugins/vp2.so") == .Some("Loaded plugin vp2 from plugins/vp2.so")
+        tv_set_range(mut srv, srv.player_entity_type_id, 2u32)
+
+        let stay = join_offline_player(mut srv, hub, "Stay")
+        let leave = join_offline_player(mut srv, hub, "Leave")
+        let arrive = join_offline_player(mut srv, hub, "Arrive")
+        send_c2s_empty(hub, stay, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, leave, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, arrive, xb_proto.PLAY_SB_PLAYER_LOADED)
+        tv_set_pos(mut srv, stay.raw, 20.0, 64.0, 0.0)
+        tv_set_pos(mut srv, leave.raw, 0.0, 64.0, 0.0)
+        tv_set_pos(mut srv, arrive.raw, 40.0, 64.0, 0.0)
+        tv_mark_chunk_sent(mut srv, stay.raw, 0i32, 0i32)
+        tv_mark_chunk_sent(mut srv, stay.raw, 2i32, 0i32)
+        tv_mark_chunk_sent(mut srv, leave.raw, 0i32, 0i32)
+        tv_mark_chunk_sent(mut srv, arrive.raw, 2i32, 0i32)
+        let _ = drain_s2c(hub, stay)
+        let _ = drain_s2c(hub, leave)
+        let _ = drain_s2c(hub, arrive)
+
+        let base_sessions = srv.sessions.len()
+        let base_conns = srv.play_conns.len()
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "tpbot", name: "TpBot", world: "world",
+            x: 4.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "tpbot") else { assert false; return }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, stay.raw, eid)
+        assert vp_is_watched_by(srv, leave.raw, eid)
+        assert !vp_is_watched_by(srv, arrive.raw, eid)
+        let _ = drain_s2c(hub, stay)
+        let _ = drain_s2c(hub, leave)
+        let _ = drain_s2c(hub, arrive)
+
+        // Invalid world, non-finite coords/angles, out-of-range coord, and cross-owner calls must be no-ops.
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "no_such_world", x: 40.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "world", x: std.f64.NAN, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "world", x: 40.0, y: 64.0, z: 0.0, yaw: std.f32.NAN, pitch: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "world", x: 40000000.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 })
+        virtual_apply(mut srv, "vp2", .Teleport { key: "tpbot", world: "world", x: 40.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => vp.x == 4.0 && vp.y == 64.0 && vp.z == 0.0 && vp.world == "world",
+            .None => false,
+        }
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.tpbot.pos") == .Some("4,64,0")
+
+        // Seed transient motion and move baseline, then execute valid same-dim Teleport.
+        if srv.virtual_players.entries.remove(eid) is .Some(vp) {
+            vp.vx = 0.5
+            vp.vy = 0.3
+            vp.vz = -0.4
+            vp.fall_distance = 5.0
+            vp.impulse_y = .Some(70.0)
+            srv.virtual_players.entries.insert(eid, move vp)
+        } else {
+            assert false
+        }
+        srv.player_move_base.insert(eid, (0i64, 0i64, 0i64, true))
+
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "world", x: 40.0, y: 68.0, z: 0.0, yaw: 90.0f32, pitch: 25.0f32 })
+        assert srv.sessions.len() == base_sessions
+        assert srv.play_conns.len() == base_conns
+        assert !srv.entity_to_conn.contains(eid)
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.tpbot.pos") == .Some("40,68,0")
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => vp.x == 40.0 && vp.y == 68.0 && vp.z == 0.0 && vp.vx == 0.0 && vp.vy == 0.0 && vp.vz == 0.0 && vp.fall_distance == 0.0 && vp.impulse_y.is_none(),
+            .None => false,
+        }
+        assert vp_is_watched_by(srv, stay.raw, eid)
+        assert !vp_is_watched_by(srv, leave.raw, eid)
+        assert vp_is_watched_by(srv, arrive.raw, eid)
+
+        let stay_frames = drain_s2c(hub, stay)
+        assert vpt_count_pid(stay_frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)? == 1u64
+        assert vpt_last_head_rot(stay_frames.view_of(), eid)? == .Some(xb_proto.pack_angle_byte(90.0f32))
+        let leave_frames = drain_s2c(hub, leave)
+        assert tv_has_remove_entity(leave_frames.view_of(), eid)?
+        let arrive_frames = drain_s2c(hub, arrive)
+        assert tv_has_add_entity(arrive_frames.view_of(), eid)?
+
+        // Dead bots ignore Teleport.
+        virtual_apply(mut srv, "vp1", .Health { key: "tpbot", health: 0.0f32 })
+        virtual_apply(mut srv, "vp1", .Teleport { key: "tpbot", world: "world", x: 0.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32 })
+        assert match srv.virtual_players.entries.get_view(eid) {
+            .Some(vp) => vp.x == 40.0 && vp.y == 68.0,
+            .None => false,
+        }
       } catch {
         err => { let _ = err; err_seen = true },
       }

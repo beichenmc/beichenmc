@@ -1,0 +1,281 @@
+/// Typed metadata world-edit handlers (`HeadProfile`, `PrimeMarkedChest`).
+/// Marked-chest ownership tokens live strictly in memory-only
+/// `ContainerBe.runtime_token` so plugin metadata is never encoded in Anvil,
+/// block-entity packets, or `/data`.
+namespace xb_server
+
+priv const WE_HEAD_PROFILE_NAME_MAX_BYTES: u64 = 64u64
+
+priv fn marked_chest_token(
+    dim: u8,
+    pos: xb_math.BlockPos,
+    owner: str,
+    owner_epoch: u64,
+    marker: str,
+) -> str {
+    xb_api.own_str("mc|$dim|${pos.pack_long()}|$owner_epoch|${owner.len()}|$owner|$marker")
+}
+
+/// Validates owner, dimension, and marker, reconciles the owner's epoch, and
+/// returns a collision-free memory-only token for a newly created marked chest.
+priv fn marked_chest_build_token(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    owner: str,
+    marker: str,
+) -> Option<str> {
+    if owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+        || !xb_api.is_valid_chest_marker(marker)
+    {
+        return .None
+    }
+    if dim >= MANAGED_SLOT_MIN && !srv.stage10.managed.contains(dim) {
+        return .None
+    }
+    let epoch = we_reconcile_owner(mut srv, owner)
+    if epoch == 0u64 {
+        return .None
+    }
+    .Some(marked_chest_token(dim, pos, owner, epoch, marker))
+}
+
+priv fn we_validate_head_profile_name(name: str) -> Result<str, str> {
+    if name.is_empty() {
+        return .Err("empty head profile name")
+    }
+    if name.len() > WE_HEAD_PROFILE_NAME_MAX_BYTES {
+        return .Err("head profile name exceeds $WE_HEAD_PROFILE_NAME_MAX_BYTES bytes")
+    }
+    if name.trim().len() != name.len() {
+        return .Err("head profile name must not have leading or trailing whitespace")
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return .Err("head profile name contains control character")
+        }
+    }
+    .Ok(xb_api.own_str(name))
+}
+
+priv fn we_apply_head_profile_active(
+    mut srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+    clean_name: str,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    if !s7_valid_block_xz(x, z) || y < srv.light.min_y() || y >= srv.light.max_y() {
+        return .Err("head profile position out of world bounds")
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return .Err("chunk not loaded")
+    }
+    let bname = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    if !is_player_head_block_name(bname) {
+        return .Err("block is not a player head")
+    }
+    let created_be = false
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Skull(_)) => {},
+        .Some(_) => return .Err("block entity is not a skull"),
+        .None => {
+            srv.stage6.block_entities.insert(
+                pos,
+                xb_block_entities.BlockEntity.Skull(xb_block_entities.SkullBe.new()),
+            )
+            created_be = true
+        },
+    }
+    let base_comp = match srv.stage6.block_entities.get_view(pos) {
+        .Some(be_view) => xb_block_entities.encode_block_entity_nbt(pos, be_view, items_reg_view(srv)),
+        .None => return .Err("block entity missing"),
+    }
+    let patch = xb_nbt.NbtCompound.new()
+    let patch_prof = xb_nbt.NbtCompound.new()
+    patch_prof.put_str("name", clean_name.clone())
+    patch.put_compound("profile", move patch_prof)
+
+    // Compare against the post-enrichment profile so switching to an offline,
+    // textureless, or masked player strips any stale `id`/`properties` from the
+    // prior owner instead of blending them via `merge_compound`.
+    let enriched_opt = enrich_skull_profile_nbt_if_needed(srv, bname, patch)
+    let eff_prof_opt: Option<xb_nbt.NbtCompound> = match enriched_opt {
+        .Some(enr) => enr.get_compound("profile"),
+        .None => patch.get_compound("profile"),
+    }
+    let old_prof_opt = base_comp.get_compound("profile")
+    let has_old_prof = old_prof_opt.is_some()
+    let same_prof = match old_prof_opt {
+        .Some(old_prof) => match eff_prof_opt {
+            .Some(eff_prof) => xb_nbt.compounds_equal_unordered(old_prof, eff_prof),
+            .None => false,
+        },
+        .None => false,
+    }
+    if same_prof {
+        if created_be {
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+            stage6_broadcast_be_at(mut srv, pos)
+        }
+        return .Ok(0u64)
+    }
+    if has_old_prof {
+        let _ = base_comp.remove("profile")
+    }
+    let ok = s7_merge_block_entity_nbt_inner(mut srv, pos, bname, patch, move base_comp, true)
+    if !ok {
+        if created_be {
+            let _ = srv.stage6.block_entities.remove(pos)
+        }
+        return .Err("failed to apply head profile")
+    }
+    .Ok(1u64)
+}
+
+/// Applies `WorldEditOp.HeadProfile` in exact resolved `world` without loading chunks.
+priv fn we_exec_head_profile(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    name: str,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    let clean_name = we_validate_head_profile_name(name)?
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = we_apply_head_profile_active(mut srv, x, y, z, clean_name)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}
+
+priv fn we_apply_prime_marked_chest_active(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    target_code: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    marker: str,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    if !s7_valid_block_xz(x, z) || y < srv.light.min_y() || y >= srv.light.max_y() {
+        return .Err("marked chest position out of world bounds")
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return .Err("chunk not loaded")
+    }
+    if s6_block_name_for_state(srv, srv.world.get_block(pos)) != "minecraft:chest" {
+        return .Ok(0u64)
+    }
+    if owner_epoch == 0u64
+        || owner.is_empty()
+        || !xb_plugins.is_safe_plugin_name(owner)
+        || !srv.hot_plugins.runtime_owner_loaded(owner)
+        || we_current_epoch(srv, owner) != owner_epoch
+    {
+        return .Ok(0u64)
+    }
+    let expected = marked_chest_token(target_code, pos, owner, owner_epoch, marker)
+    let pre_ok = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(c)) => !c.runtime_token.is_empty() && c.runtime_token == expected,
+        _ => false,
+    }
+    if !pre_ok {
+        return .Ok(0u64)
+    }
+    // Atomically verify and clear the memory-only token without marking the chunk
+    // dirty or broadcasting a block-entity packet; consume before checking
+    // `tnt_explodes` so a chest can never be primed twice.
+    let .Some(owned) = srv.stage6.block_entities.remove(pos) else {
+        return .Ok(0u64)
+    }
+    let matched = match move owned {
+        .Chest(c) => {
+            let ok = !c.runtime_token.is_empty() && c.runtime_token == expected
+            if ok {
+                c.runtime_token = ""
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+            ok
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+            false
+        },
+    }
+    if !matched {
+        return .Ok(0u64)
+    }
+    if !effective_world_tnt_explodes(srv) {
+        return .Ok(0u64)
+    }
+    let angle = srv.stage6.random_tick_rng.next_double()
+    s8_spawn_primed_tnt(mut srv, pos, angle, 1, -1)
+    broadcast_sound_in_dim(
+        mut srv,
+        "minecraft:entity.tnt.primed",
+        xb_proto.SOUND_SRC_BLOCKS,
+        target_code,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64(),
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+    .Ok(1u64)
+}
+
+/// Applies one-shot `WorldEditOp.PrimeMarkedChest` in exact resolved `world` without
+/// loading chunks or modifying container NBT.
+priv fn we_exec_prime_marked_chest(
+    mut srv: ServerState,
+    owner: str,
+    owner_epoch: u64,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    marker: str,
+) -> Result<u64, str> needs { xb_net.NetTransport } {
+    if !xb_api.is_valid_chest_marker(marker) {
+        return .Err("invalid chest marker")
+    }
+    let dim = we_resolve_dim(srv, world)?
+    let target_code = s8_dim_to_u8(dim)
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        return .Err("failed to enter world '${world.trim()}'")
+    }
+    let res = we_apply_prime_marked_chest_active(mut srv, owner, owner_epoch, target_code, x, y, z, marker)
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    res
+}

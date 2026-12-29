@@ -211,18 +211,6 @@ static __inline void *xb_w32_dlsym(void *handle, const char *symbol, char *err_b
     return (void *)(uintptr_t)proc;
 }
 
-static __inline int xb_w32_dlclose(void *handle, char *err_buf, size_t err_cap) {
-    if (!handle) {
-        return 0;
-    }
-    SetLastError(0);
-    if (!FreeLibrary((HMODULE)handle)) {
-        xb_w32_format_error(GetLastError(), err_buf, err_cap);
-        return -1;
-    }
-    return 0;
-}
-
 /* ------------------------------------------------------------------------- */
 /* Exception containment (native SEH on MSVC/Clang-cl, VEH+setjmp on MinGW)  */
 /* ------------------------------------------------------------------------- */
@@ -352,6 +340,12 @@ static XB_W32_TLS volatile LONG g_xb_w32_trap_depth = 0;
 static INIT_ONCE g_xb_w32_veh_once = INIT_ONCE_STATIC_INIT;
 static PVOID g_xb_w32_veh_handle = NULL;
 
+static __inline void xb_w32_signal_fence(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 static LONG CALLBACK xb_w32_veh_handler(PEXCEPTION_POINTERS info) {
     if (!info || !info->ExceptionRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -367,7 +361,9 @@ static LONG CALLBACK xb_w32_veh_handler(PEXCEPTION_POINTERS info) {
             if (xb_w32_trap_code_slot(code) != 0) {
                 frame->active = 0;
                 frame->caught_code = code;
+                xb_w32_signal_fence();
                 g_xb_w32_trap_depth = d - 1;
+                xb_w32_signal_fence();
                 longjmp(frame->jmp, 1);
             }
         }
@@ -415,14 +411,27 @@ static __inline int32_t xb_w32_call_guarded(
     int32_t result = 0;
     if (setjmp(frame->jmp) == 0) {
         frame->active = 1;
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth + 1;
+        xb_w32_signal_fence();
         result = fn(ctx_handle);
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth;
+        xb_w32_signal_fence();
         frame->active = 0;
+        xb_w32_signal_fence();
     } else {
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth;
+        xb_w32_signal_fence();
         frame->active = 0;
+        xb_w32_signal_fence();
         DWORD caught = frame->caught_code;
+#if defined(__MINGW64_VERSION_MAJOR) || defined(_MSC_VER)
+        if (caught == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
+#endif
         int slot = xb_w32_trap_code_slot(caught);
         if (slot <= 0) {
             slot = 1;
@@ -460,14 +469,27 @@ static __inline int xb_w32_call_abi_guarded(
     int trapped = 0;
     if (setjmp(frame->jmp) == 0) {
         frame->active = 1;
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth + 1;
+        xb_w32_signal_fence();
         *out_ver = fn();
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth;
+        xb_w32_signal_fence();
         frame->active = 0;
+        xb_w32_signal_fence();
     } else {
+        xb_w32_signal_fence();
         g_xb_w32_trap_depth = depth;
+        xb_w32_signal_fence();
         frame->active = 0;
+        xb_w32_signal_fence();
         DWORD caught = frame->caught_code;
+#if defined(__MINGW64_VERSION_MAJOR) || defined(_MSC_VER)
+        if (caught == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
+#endif
         if (err_buf && err_cap > 0) {
             snprintf(err_buf, err_cap, "plugin trapped with exception %s (code=0x%08lX)",
                      xb_w32_exception_name(caught), (unsigned long)caught);

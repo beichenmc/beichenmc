@@ -1,6 +1,6 @@
 # Proxy Setup & Deployment Guide
 
-BeichenMC (`xbeichen`, `v1.0.0-alpha.1`) and its companion edge proxy **`xbeichen_proxy`** live in the **same repository** (`beichenmc/beichenmc`, pure Blood **`0.0.26`**), designed for a **single release download** (`beichenmc-<version>-<arch>.tar.gz` + `SHA256SUMS`) with **zero dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**.
+BeichenMC (`xbeichen`) and its companion edge proxy **`xbeichen_proxy`** live in the **same repository** (`beichenmc/beichenmc`, pure Blood **`0.0.26`**), designed for a **single release download** (`beichenmc-<version>-<arch>.tar.gz` + `SHA256SUMS`) with **zero dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. Run `./xbeichen --version` or `./xbeichen_proxy --version` to identify a build without starting the service.
 
 Do not expose `xbeichen`'s backend port or RCON port directly to the public Internet. Place `xbeichen` on IPv4 loopback (`127.0.0.1`) or a firewalled private IPv4 network behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)**.
 

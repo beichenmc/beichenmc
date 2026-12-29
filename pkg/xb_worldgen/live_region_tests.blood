@@ -1601,3 +1601,250 @@ test "mixed_set_consumers_and_neighbor_propagation_single_winner" {
         assert !refs_f.refs.contains("minecraft:bastion_remnant")
     }
 }
+
+priv fn lrt_push_reg_block(
+    mut b: std.bytes.Bytes,
+    comma: bool,
+    id: u64,
+    name: str,
+    sid: u64,
+) {
+    if comma { b.push_str(",") }
+    b.push_str("{\"id\":$id,\"name\":\"$name\",\"state_min\":$sid,\"state_max\":$sid,\"default_state\":$sid,\"friction\":0.6,\"speed_factor\":1.0,\"jump_factor\":1.0,\"explosion_resistance\":1.0,\"has_block_entity\":false,\"property_keys\":[],\"property_values\":[]}")
+}
+
+priv fn lrt_push_reg_state(mut b: std.bytes.Bytes, comma: bool, solid: bool, air: bool, liquid: bool) {
+    if comma { b.push_str(",") }
+    let s = if solid { "true" } else { "false" }
+    let a = if air { "true" } else { "false" }
+    let l = if liquid { "true" } else { "false" }
+    b.push_str("[0.0,0.0,0,0,$s,$s,$s,false,$a,$a,$l]")
+}
+
+priv fn lrt_make_nether_tick_registry() -> xb_data.BlockRegistry fails { xb_data.DataError } {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"state_fields\":[\"destroy_speed\",\"explosion_resistance\",\"light\",\"light_damp\",\"occludes\",\"solid\",\"blocks_motion\",\"random_tick\",\"air\",\"replaceable\",\"liquid\"],\"blocks\":[")
+    lrt_push_reg_block(mut b, false, 0u64, "minecraft:air", 0u64)
+    lrt_push_reg_block(mut b, true, 1u64, "minecraft:netherrack", 1u64)
+    lrt_push_reg_block(mut b, true, 2u64, "minecraft:lava", 2u64)
+    lrt_push_reg_block(mut b, true, 3u64, "minecraft:basalt", 3u64)
+    lrt_push_reg_block(mut b, true, 4u64, "minecraft:obsidian", 4u64)
+    lrt_push_reg_block(mut b, true, 5u64, "minecraft:bedrock", 5u64)
+    lrt_push_reg_block(mut b, true, 6u64, "minecraft:nether_bricks", 6u64)
+    lrt_push_reg_block(mut b, true, 7u64, "minecraft:water", 7u64)
+    b.push_str("],\"states\":[")
+    for i in 0u64..8u64 {
+        let is_air = i == 0u64
+        let is_liquid = i == 2u64 || i == 7u64
+        let is_solid = !is_air && !is_liquid
+        lrt_push_reg_state(mut b, i > 0u64, is_solid, is_air, is_liquid)
+    }
+    b.push_str("]}")
+    xb_data.BlockRegistry.parse(b.view_of(), "synthetic:lrt_nether_ticks.json")?
+}
+
+priv fn lrt_make_empty_structure_pack() -> StructureDataPack {
+    StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+}
+
+priv fn lrt_make_nether_rs_mobs(seed: i64, disable_mobs: bool) -> Option<xb_worldgen_noise.RandomState264> {
+    let dm = if disable_mobs { "true" } else { "false" }
+    let settings_json = "{\"legacy_random_source\":false,\"disable_mob_generation\":$dm,\"sea_level\":32,\"default_fluid\":\"minecraft:lava\",\"noise\":{\"min_y\":0,\"height\":128},\"noise_router\":{\"final_density\":1.0,\"chunk_surface_level\":32.0}}"
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:nether", settings_json)
+    let pack = xb_worldgen_noise.NoisePack264 {
+        noises: Map.new(),
+        densities: Map.new(),
+        settings,
+    }
+    try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:nether", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+}
+
+priv fn lrt_make_nether_data_custom(
+    seed: i64,
+    disable_mobs: bool,
+    move resolver: BlockStateResolver,
+    move fpack: FeatureDataPack,
+) -> Option<VanillaPipelineData> {
+    let .Some(rs) = lrt_make_nether_rs_mobs(seed, disable_mobs) else {
+        return .None
+    }
+    let blocks = resolver.blocks.duplicate()
+    let surface_sys = SurfaceSystem264.new(seed, DimensionKind.Nether, resolver, false)
+    let rule_sys = SurfaceSystem264.new(seed, DimensionKind.Nether, resolver, false)
+    let rule_noises = rule_sys.noises
+    let empty_src = RuleSource {
+        rules: [RuleNode.Sequence { children: [] }],
+        conds: [],
+        root: 0u32,
+    }
+    let compiled_rule = CompiledSurfaceRule.compile(
+        empty_src,
+        resolver,
+        rule_noises,
+        0,
+        128,
+        32,
+        seed,
+        false,
+    )
+    let spack = lrt_make_empty_structure_pack()
+    let structure_state = StructureState264.create(seed, spack)
+    let vein_blocks = OreVeinBlocks.from_worldgen(blocks)
+    let default_block = blocks.netherrack
+    let default_fluid = blocks.lava
+    .Some(VanillaPipelineData {
+        rs,
+        biome_source: xb_worldgen_noise.BiomeSource264.nether(),
+        compiled_rule,
+        surface_sys,
+        carver_pack: CarverConfigPack.defaults(),
+        feature_pack: move fpack,
+        structure_pack: move spack,
+        structure_state,
+        resolver,
+        blocks,
+        vein_blocks,
+        default_block,
+        default_fluid,
+        settings_id: "minecraft:nether",
+    })
+}
+
+priv fn lrt_make_nether_strider_pack(resolver: BlockStateResolver) -> FeatureDataPack {
+    let pack = FeatureDataPack.empty(resolver)
+    let b = BiomeFeatureData.empty(BIOME_NETHER_WASTES, "minecraft:nether_wastes")
+    b.creature_spawn_probability = 0.5f32
+    b.spawners = [
+        SpawnerData {
+            entity_type: "minecraft:strider",
+            min_count: 1,
+            max_count: 2,
+            weight: 60,
+            category: .Creature,
+        },
+    ]
+    let slot = pack.biomes.len().to_u32()
+    pack.biomes.push(move b)
+    pack.biome_slot_lut[BIOME_NETHER_WASTES.to_u64()] = slot.to_i32()
+    pack.biome_id_to_slot.insert(BIOME_NETHER_WASTES, slot)
+    pack
+}
+
+test "live_finalize_finalizes_nether_ticks_without_mutating_cache" {
+    let reg = lrt_make_nether_tick_registry() catch {
+        xb_data.DataError.Io { .. }
+        | xb_data.DataError.Malformed { .. }
+        | xb_data.DataError.MissingField { .. }
+        | xb_data.DataError.InvalidSchema { .. }
+        | xb_data.DataError.NotFound { .. } => {
+            assert false
+            return
+        },
+    }
+    let resolver = BlockStateResolver.from_registry(move reg)
+    let basalt = resolver.blocks.basalt
+    let lava = resolver.blocks.lava
+    let water = resolver.blocks.water
+    let obsidian = resolver.blocks.obsidian
+    let fpack = FeatureDataPack.empty(resolver)
+    let .Some(data) = lrt_make_nether_data_custom(17i64, false, move resolver, move fpack) else {
+        assert false
+        return
+    }
+    let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 16u64, BIOME_NETHER_WASTES)
+    let _ = ch.set_block(1u64, 40, 1u64, basalt)
+    let _ = ch.set_block(2u64, 40, 2u64, water)
+    let _ = ch.set_block(3u64, 31, 3u64, lava)
+    let _ = ch.set_block(4u64, 40, 4u64, obsidian)
+    ch.schedule_fluid_tick("minecraft:lava", 1, 40, 1, 0, 0)
+    ch.schedule_fluid_tick("minecraft:lava", 2, 40, 2, 0, 0)
+    ch.schedule_fluid_tick("minecraft:lava", 3, 31, 3, 0, 0)
+    ch.schedule_block_tick("minecraft:netherrack", 4, 40, 4, 2, 1)
+
+    let cache = LiveTerrainCache.default()
+    let key = lr_pack(0, 0)
+    lr_store_base_chunk_with_wg(mut cache, 0, 0, move ch, BIOME_NETHER_WASTES, [128; 256], [128; 256])
+    let _ = cache.struct_placed_done.insert(key)
+
+    let first = lr_finalize_chunk_from_cache(mut cache, data, DimensionKind.Nether, 17i64, data.resolver, 0, 0)
+    assert first.chunk.fluid_ticks.len() == 2u64
+    assert first.chunk.fluid_ticks[0].id == "minecraft:water" && first.chunk.fluid_ticks[0].x == 2
+    assert first.chunk.fluid_ticks[1].id == "minecraft:lava" && first.chunk.fluid_ticks[1].x == 3
+    assert first.chunk.block_ticks.len() == 1u64
+    assert first.chunk.block_ticks[0].id == "minecraft:obsidian"
+    assert first.chunk.block_ticks[0].delay == 2 && first.chunk.block_ticks[0].priority == 1
+
+    // Resident cached chunk keeps raw pre-finalization ticks until all neighbor passes finish.
+    if cache.chunks.get_view(key) is .Some(resident) {
+        assert resident.fluid_ticks.len() == 3u64
+        assert resident.fluid_ticks[0].id == "minecraft:lava" && resident.fluid_ticks[0].x == 1
+        assert resident.block_ticks[0].id == "minecraft:netherrack"
+    } else {
+        assert false
+        return
+    }
+
+    let second = lr_finalize_chunk_from_cache(mut cache, data, DimensionKind.Nether, 17i64, data.resolver, 0, 0)
+    assert second.chunk.fluid_ticks.len() == 2u64
+    assert second.chunk.fluid_ticks[0].id == "minecraft:water" && second.chunk.fluid_ticks[0].x == 2
+    assert second.chunk.fluid_ticks[1].id == "minecraft:lava" && second.chunk.fluid_ticks[1].x == 3
+    assert second.chunk.block_ticks.len() == 1u64
+    assert second.chunk.block_ticks[0].id == "minecraft:obsidian"
+}
+
+test "live_finalize_respects_disable_mob_generation_in_nether" {
+    let resolver_on = lrt_test_resolver()
+    let blocks = resolver_on.blocks.duplicate()
+    let fpack_on = lrt_make_nether_strider_pack(resolver_on)
+    let .Some(data_on) = lrt_make_nether_data_custom(1i64, false, move resolver_on, move fpack_on) else {
+        assert false
+        return
+    }
+    let resolver_off = lrt_test_resolver()
+    let fpack_off = lrt_make_nether_strider_pack(resolver_off)
+    let .Some(data_off) = lrt_make_nether_data_custom(1i64, true, move resolver_off, move fpack_off) else {
+        assert false
+        return
+    }
+
+    let ch_on = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(1, 2), 0, 16u64, BIOME_NETHER_WASTES)
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let _ = ch_on.set_block(lx, 30, lz, blocks.netherrack)
+            let _ = ch_on.set_block(lx, 31, lz, blocks.lava)
+            let _ = ch_on.set_block(lx, 127, lz, blocks.bedrock)
+        }
+    }
+    let ch_off = ch_on.clone()
+    let key = lr_pack(1, 2)
+
+    let cache_on = LiveTerrainCache.default()
+    lr_store_base_chunk_with_wg(mut cache_on, 1, 2, move ch_on, BIOME_NETHER_WASTES, [128; 256], [128; 256])
+    let _ = cache_on.struct_placed_done.insert(key)
+    let got_on = lr_finalize_chunk_from_cache(mut cache_on, data_on, DimensionKind.Nether, 1i64, data_on.resolver, 1, 2)
+    assert got_on.chunk.pregen_entities.len() == 2u64
+    assert got_on.chunk.pregen_entities[0].get_str("id") == .Some("minecraft:strider")
+    assert got_on.chunk.pregen_entities[1].get_str("id") == .Some("minecraft:strider")
+
+    let cache_off = LiveTerrainCache.default()
+    lr_store_base_chunk_with_wg(mut cache_off, 1, 2, move ch_off, BIOME_NETHER_WASTES, [128; 256], [128; 256])
+    let _ = cache_off.struct_placed_done.insert(key)
+    let got_off = lr_finalize_chunk_from_cache(mut cache_off, data_off, DimensionKind.Nether, 1i64, data_off.resolver, 1, 2)
+    assert got_off.chunk.pregen_entities.is_empty()
+}

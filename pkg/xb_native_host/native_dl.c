@@ -177,7 +177,9 @@ _Static_assert(
 enum {
     XB_NAT_ENTRY_FREE = 0u,
     XB_NAT_ENTRY_ACTIVE = 1u,
-    XB_NAT_ENTRY_TEARING_DOWN = 2u
+    XB_NAT_ENTRY_TEARING_DOWN = 2u,
+    XB_NAT_ENTRY_OPENING = 3u,
+    XB_NAT_ENTRY_RETIRED = 4u
 };
 
 typedef struct XbNatLibEntry {
@@ -189,7 +191,6 @@ typedef struct XbNatLibEntry {
 } XbNatLibEntry;
 
 typedef struct XbNatSlotObj {
-    uint64_t lib_handle;
     uint32_t lib_idx;
     uint32_t lib_gen;
     size_t vt_size;
@@ -217,6 +218,9 @@ static void xb_unlock(void) { (void)pthread_mutex_unlock(&g_lock); }
 
 static XbNatLibEntry g_libs[XB_NAT_MAX_LIBS];
 static XbNatSlotEntry g_slots[XB_NAT_MAX_SLOTS];
+/* Issued under g_lock only. The externally visible 24-bit field must never
+ * wrap into an earlier handle, even if an addon keeps a slot for years. */
+static uint32_t g_handle_serial;
 
 // ---------------------------------------------------------------------------
 // Thread-local state (owned per-thread buffers freed on thread exit)
@@ -364,11 +368,6 @@ static void xb_clear_last_direct(void) {
 // ---------------------------------------------------------------------------
 // Opaque handle helpers & vtable validation
 // ---------------------------------------------------------------------------
-
-static uint32_t xb_nat_next_gen(uint32_t cur) {
-    uint32_t next = (cur + 1u) & XB_NAT_GEN_MASK;
-    return (next == 0u) ? 1u : next;
-}
 
 static uint64_t xb_nat_make_handle(uint32_t kind, uint32_t gen, uint32_t idx) {
     return ((uint64_t)XB_NAT_HANDLE_MAGIC << 48)
@@ -669,44 +668,48 @@ static void *xb_nat_os_open(const char *path) {
 #endif
 }
 
-static int32_t xb_nat_os_close(void *raw) {
-    if (!raw) {
-        return 0;
-    }
-#if defined(_WIN32)
-    if (!FreeLibrary((HMODULE)raw)) {
-        xb_set_win32_error("FreeLibrary failed", GetLastError());
-        return -1;
-    }
-    return 0;
-#else
-    dlerror();
-    int rc = dlclose(raw);
-    if (rc != 0) {
-        const char *err = dlerror();
-        xb_set_error(err ? err : "dlclose failed");
-    }
-    return (int32_t)rc;
-#endif
-}
-
-static uint64_t xb_nat_lib_insert(void *raw_handle) {
-    uint64_t handle = 0u;
+/* A Blood cdylib can register a per-thread destructor before init returns.
+ * Keep its OS reference until process exit, including failed init and probes.
+ * A reservation bounds the total resident images even across concurrent opens.
+ * Never hold g_lock across loader calls: constructors may reenter the host. */
+static uint32_t xb_nat_reserve_lib(void) {
     xb_lock();
-    for (uint32_t i = 0u; i < XB_NAT_MAX_LIBS; i++) {
-        if (g_libs[i].state == XB_NAT_ENTRY_FREE) {
-            uint32_t gen = xb_nat_next_gen(g_libs[i].generation);
-            g_libs[i].generation = gen;
-            g_libs[i].state = XB_NAT_ENTRY_ACTIVE;
-            g_libs[i].closing = false;
-            g_libs[i].refs = 0u;
-            g_libs[i].raw_handle = raw_handle;
-            handle = xb_nat_make_handle(XB_NAT_KIND_LIB, gen, i);
-            break;
-        }
+    uint32_t idx = 0u;
+    while (idx < XB_NAT_MAX_LIBS && g_libs[idx].state != XB_NAT_ENTRY_FREE) {
+        idx++;
+    }
+    if (idx < XB_NAT_MAX_LIBS) {
+        g_libs[idx].state = XB_NAT_ENTRY_OPENING;
     }
     xb_unlock();
-    return handle;
+    return idx;
+}
+
+/* Plain C ABI addons have no embedded Blood runtime. For the default prefix
+ * discover it by its exports; a declared --rt-prefix is always mandatory. */
+static bool xb_nat_runtime_complete(void *raw, const uint8_t *prefix, size_t len) {
+    const bool declared = len != 0;
+    if (!declared) {
+        prefix = (const uint8_t *)"blood";
+        len = 5;
+    }
+    static const char *const suffixes[] = {
+        "_thread_enter", "_thread_leave", "_last_trap_code",
+        "_last_trap_msg", "_cdylib_last_trap"
+    };
+    const size_t count = sizeof(suffixes) / sizeof(suffixes[0]);
+    size_t found = 0;
+    char symbol[XB_NAT_NAME_MAX + 32];
+    memcpy(symbol, prefix, len);
+    for (size_t i = 0; i < count; ++i) {
+        strcpy(symbol + len, suffixes[i]);
+#if defined(_WIN32)
+        if (GetProcAddress((HMODULE)raw, symbol)) found++;
+#else
+        if (dlsym(raw, symbol)) found++;
+#endif
+    }
+    return found == count || (!declared && found == 0);
 }
 
 static bool xb_nat_lib_acquire(
@@ -741,50 +744,14 @@ static bool xb_nat_lib_acquire(
     return ok;
 }
 
-static void xb_nat_lib_release(
-    uint32_t idx,
-    uint32_t gen,
-    bool mark_closing,
-    int32_t *out_close_rc) {
-    void *raw_to_close = NULL;
+static void xb_nat_lib_release(uint32_t idx, uint32_t gen, bool mark_closing) {
     xb_lock();
-    if (idx < XB_NAT_MAX_LIBS &&
-        g_libs[idx].generation == gen &&
-        g_libs[idx].state == XB_NAT_ENTRY_ACTIVE) {
-        if (mark_closing) {
-            g_libs[idx].closing = true;
-        }
-        if (g_libs[idx].refs > 0u) {
-            g_libs[idx].refs -= 1u;
-        }
-        if (g_libs[idx].closing && g_libs[idx].refs == 0u) {
-            g_libs[idx].state = XB_NAT_ENTRY_TEARING_DOWN;
-            raw_to_close = g_libs[idx].raw_handle;
-            g_libs[idx].raw_handle = NULL;
-        }
+    XbNatLibEntry *e = &g_libs[idx];
+    if (e->generation == gen && e->state == XB_NAT_ENTRY_ACTIVE) {
+        if (mark_closing) e->closing = true;
+        if (--e->refs == 0u && e->closing) e->state = XB_NAT_ENTRY_RETIRED;
     }
     xb_unlock();
-    int32_t close_rc = 0;
-    if (raw_to_close) {
-        char saved_err[sizeof(g_last_error)];
-        bool had_err = (g_last_error[0] != '\0');
-        if (had_err) {
-            memcpy(saved_err, g_last_error, sizeof(saved_err));
-        }
-        close_rc = xb_nat_os_close(raw_to_close);
-        if (had_err) {
-            memcpy(g_last_error, saved_err, sizeof(g_last_error));
-        }
-        xb_lock();
-        g_libs[idx].closing = false;
-        g_libs[idx].refs = 0u;
-        g_libs[idx].state = XB_NAT_ENTRY_FREE;
-        g_libs[idx].generation = xb_nat_next_gen(g_libs[idx].generation);
-        xb_unlock();
-    }
-    if (out_close_rc) {
-        *out_close_rc = close_rc;
-    }
 }
 
 static bool xb_nat_slot_acquire(
@@ -819,29 +786,18 @@ static bool xb_nat_slot_acquire(
     return ok;
 }
 
-static int32_t xb_nat_slot_teardown(uint32_t idx, uint32_t gen, XbNatSlotObj *obj) {
-    (void)gen;
-    int32_t close_rc = 0;
-    if (obj) {
-        if (xb_nat_slot_vt_valid(obj) && obj->vt.destroy) {
-            obj->vt.destroy(obj->vt.addon_ctx);
-        }
-        uint64_t lib_handle = obj->lib_handle;
-        uint32_t lib_idx = obj->lib_idx;
-        uint32_t lib_gen = obj->lib_gen;
-        free(obj);
-        if (lib_handle != 0u) {
-            xb_nat_lib_release(lib_idx, lib_gen, true, &close_rc);
-        }
+static void xb_nat_slot_teardown(uint32_t idx, XbNatSlotObj *obj) {
+    if (xb_nat_slot_vt_valid(obj) && obj->vt.destroy) {
+        obj->vt.destroy(obj->vt.addon_ctx);
     }
+    xb_nat_lib_release(obj->lib_idx, obj->lib_gen, true);
+    free(obj);
     xb_lock();
     g_slots[idx].closing = false;
     g_slots[idx].refs = 0u;
     g_slots[idx].obj = NULL;
     g_slots[idx].state = XB_NAT_ENTRY_FREE;
-    g_slots[idx].generation = xb_nat_next_gen(g_slots[idx].generation);
     xb_unlock();
-    return close_rc;
 }
 
 static void xb_nat_slot_release(uint32_t idx, uint32_t gen) {
@@ -866,7 +822,7 @@ static void xb_nat_slot_release(uint32_t idx, uint32_t gen) {
         if (had_err) {
             memcpy(saved_err, g_last_error, sizeof(saved_err));
         }
-        (void)xb_nat_slot_teardown(idx, gen, to_destroy);
+        xb_nat_slot_teardown(idx, to_destroy);
         if (had_err) {
             memcpy(g_last_error, saved_err, sizeof(g_last_error));
         }
@@ -961,66 +917,72 @@ int32_t xb_nat_set_trampoline_resp(const uint8_t *data, size_t len) {
 // Library open/close/error
 // ---------------------------------------------------------------------------
 
-uint64_t xb_nat_open(const char *path) {
+uint64_t xb_nat_open(const char *path, const uint8_t *prefix, size_t len) {
     xb_clear_error();
     if (!path || path[0] == '\0') {
         xb_set_error("empty addon path");
         return 0u;
     }
-    void *raw = xb_nat_os_open(path);
-    if (!raw) {
+    if (len > XB_NAT_NAME_MAX || (len && !prefix)) {
+        xb_set_error("invalid runtime prefix length");
         return 0u;
     }
-    uint64_t handle = xb_nat_lib_insert(raw);
-    if (handle == 0u) {
-        (void)xb_nat_os_close(raw);
-        xb_set_error("native library table full");
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t ch = prefix[i];
+        if (ch != '_' && !(ch >= 'a' && ch <= 'z') &&
+            !(ch >= 'A' && ch <= 'Z') && !(i && ch >= '0' && ch <= '9')) {
+            xb_set_error("invalid runtime prefix");
+            return 0u;
+        }
+    }
+    const uint32_t idx = xb_nat_reserve_lib();
+    if (idx == XB_NAT_MAX_LIBS) {
+        xb_set_error("native resident library budget reached; restart required");
         return 0u;
+    }
+    void *raw = xb_nat_os_open(path);
+    bool valid = raw && xb_nat_runtime_complete(raw, prefix, len);
+    uint64_t handle = 0u;
+    xb_lock();
+    XbNatLibEntry *e = &g_libs[idx];
+    if (!raw) {
+        e->state = XB_NAT_ENTRY_FREE;
+    } else {
+        e->raw_handle = raw;
+        if (!valid || g_handle_serial == XB_NAT_GEN_MASK) {
+            e->state = XB_NAT_ENTRY_RETIRED;
+        } else {
+            e->generation = ++g_handle_serial;
+            e->state = XB_NAT_ENTRY_ACTIVE;
+            handle = xb_nat_make_handle(XB_NAT_KIND_LIB, e->generation, idx);
+        }
+    }
+    xb_unlock();
+    if (raw && !handle) {
+        xb_set_error(valid ? "native handle serial exhausted; restart required"
+                           : "missing Blood runtime thread or trap exports");
     }
     return handle;
 }
 
 int32_t xb_nat_close(uint64_t lib) {
-    if (lib == 0u) {
-        xb_clear_error();
-        return 0;
-    }
-    uint32_t idx = 0u;
-    uint32_t gen = 0u;
+    xb_clear_error();
+    if (lib == 0u) return 0;
+    uint32_t idx, gen;
     if (!xb_nat_parse_handle(lib, XB_NAT_KIND_LIB, XB_NAT_MAX_LIBS, &idx, &gen)) {
         xb_set_error("invalid library handle");
         return -1;
     }
-    void *raw_to_close = NULL;
     xb_lock();
     XbNatLibEntry *e = &g_libs[idx];
-    if (e->generation != gen || e->state == XB_NAT_ENTRY_FREE) {
+    if (e->generation != gen || e->state != XB_NAT_ENTRY_ACTIVE) {
         xb_unlock();
         xb_set_error("invalid or stale library handle");
         return -1;
     }
-    if (e->state == XB_NAT_ENTRY_TEARING_DOWN) {
-        xb_unlock();
-        return 0;
-    }
     e->closing = true;
-    if (e->refs == 0u) {
-        e->state = XB_NAT_ENTRY_TEARING_DOWN;
-        raw_to_close = e->raw_handle;
-        e->raw_handle = NULL;
-    }
+    if (e->refs == 0u) e->state = XB_NAT_ENTRY_RETIRED;
     xb_unlock();
-    if (raw_to_close) {
-        xb_clear_error();
-        int32_t rc = xb_nat_os_close(raw_to_close);
-        xb_lock();
-        g_libs[idx].closing = false;
-        g_libs[idx].refs = 0u;
-        g_libs[idx].state = XB_NAT_ENTRY_FREE;
-        g_libs[idx].generation = xb_nat_next_gen(g_libs[idx].generation);
-        xb_unlock();
-        return rc;
-    }
     return 0;
 }
 
@@ -1063,7 +1025,7 @@ uint64_t xb_nat_init_addon(
     FARPROC sym = GetProcAddress((HMODULE)raw_lib, "beichen_native_addon_init");
     if (!sym) {
         DWORD sym_err = GetLastError();
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_win32_error("missing symbol beichen_native_addon_init", sym_err);
         return 0u;
     }
@@ -1076,7 +1038,7 @@ uint64_t xb_nat_init_addon(
         char msg[320];
         snprintf(msg, sizeof(msg), "%s",
                  derr ? derr : "missing symbol beichen_native_addon_init");
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_error(msg);
         return 0u;
     }
@@ -1099,14 +1061,14 @@ uint64_t xb_nat_init_addon(
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "beichen_native_addon_init returned error status %d", (int)rc);
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_error(msg);
         return 0u;
     }
     char vmsg[160];
     if (!xb_nat_validate_vtable(&vt, sizeof(vt), vmsg, sizeof(vmsg))) {
         /* Never invoke callbacks (including destroy) on an ABI-incompatible vtable. */
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_error(vmsg);
         return 0u;
     }
@@ -1116,11 +1078,10 @@ uint64_t xb_nat_init_addon(
         if (vt.destroy) {
             vt.destroy(vt.addon_ctx);
         }
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_error("out of memory allocating addon slot");
         return 0u;
     }
-    obj->lib_handle = lib_handle;
     obj->lib_idx = lib_idx;
     obj->lib_gen = lib_gen;
     obj->vt_size = sizeof(vt);
@@ -1138,15 +1099,18 @@ uint64_t xb_nat_init_addon(
 
     uint64_t slot_handle = 0u;
     bool lib_closed = false;
+    bool serial_exhausted = false;
     xb_lock();
     if (g_libs[lib_idx].state != XB_NAT_ENTRY_ACTIVE ||
         g_libs[lib_idx].generation != lib_gen ||
         g_libs[lib_idx].closing) {
         lib_closed = true;
+    } else if (g_handle_serial == XB_NAT_GEN_MASK) {
+        serial_exhausted = true;
     } else {
         for (uint32_t i = 0u; i < XB_NAT_MAX_SLOTS; i++) {
             if (g_slots[i].state == XB_NAT_ENTRY_FREE) {
-                uint32_t gen = xb_nat_next_gen(g_slots[i].generation);
+                uint32_t gen = ++g_handle_serial;
                 g_slots[i].generation = gen;
                 g_slots[i].state = XB_NAT_ENTRY_ACTIVE;
                 g_slots[i].closing = false;
@@ -1164,10 +1128,11 @@ uint64_t xb_nat_init_addon(
             obj->vt.destroy(obj->vt.addon_ctx);
         }
         free(obj);
-        xb_nat_lib_release(lib_idx, lib_gen, false, NULL);
+        xb_nat_lib_release(lib_idx, lib_gen, false);
         xb_set_error(lib_closed
                          ? "library closed during addon initialization"
-                         : "native addon slot table full");
+                         : serial_exhausted ? "native handle serial exhausted; restart required"
+                                            : "native addon slot table full");
         return 0u;
     }
     /* Ownership of lib's ref transfers to the published addon slot. */
@@ -1493,7 +1458,7 @@ int32_t xb_nat_destroy(uint64_t slot_raw) {
     xb_unlock();
     if (to_destroy) {
         xb_clear_error();
-        return xb_nat_slot_teardown(idx, gen, to_destroy);
+        xb_nat_slot_teardown(idx, to_destroy);
     }
     return 0;
 }

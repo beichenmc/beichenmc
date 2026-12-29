@@ -364,6 +364,8 @@ if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $Version.Contains('..
     throw "FAIL: invalid -Version label: $Version"
 }
 
+if ([string]::IsNullOrEmpty($env:BLOOD_JOBS)) { $env:BLOOD_JOBS = '4' }
+if ([string]::IsNullOrEmpty($env:BLOOD_CACHE_MAX_GB)) { $env:BLOOD_CACHE_MAX_GB = '40' }
 if ([string]::IsNullOrEmpty($env:BLOOD_CPU)) {
     $env:BLOOD_CPU = 'generic'
 }

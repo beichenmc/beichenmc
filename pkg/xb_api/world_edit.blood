@@ -100,6 +100,9 @@ pub enum CellGuard {
     Replaceable
     Natural
     Fluid
+    /// Bulk terrain construction in a bounded scope. Does not generate a missing chunk.
+    /// Use Exact or Blocks, not Loaded, for in-play conditional changes.
+    Loaded
 }
 
 @derive(Show)
@@ -135,6 +138,7 @@ pub fn ScopedWorldOp.owned(op: ScopedWorldOp) -> ScopedWorldOp {
                     .Natural => .Natural,
                     .Air => .Air,
                     .Fluid => .Fluid,
+                    .Loaded => .Loaded,
                     .LavaSource => .LavaSource,
                     .WaterSource => .WaterSource,
                     .Replaceable => .Replaceable,
@@ -216,6 +220,10 @@ pub enum WorldEditOp {
     ShelfWrite { world: str, x: i32, y: i32, z: i32, request: u64, slot: i32, stack: str }
     /// Begin with generation zero. Use the returned generation until End or expiry.
     Scoped { world: str, epoch: u64, request: u64, generation: u64, action: ScopedWorldOp }
+    /// Sets a player-head block entity's profile name via host skew-safe NBT merge and profile lookup/masking.
+    HeadProfile { world: str, x: i32, y: i32, z: i32, name: str }
+    /// One-shot prime of an owner-marked live chest at `(x, y, z)` in `world` using real TNT (fuse 1).
+    PrimeMarkedChest { world: str, x: i32, y: i32, z: i32, marker: str }
 }
 
 /// Returns a host-heap-owned deep copy of `op` so no borrowed `.rodata` slice is retained.
@@ -353,7 +361,57 @@ pub fn WorldEditOp.owned(op: WorldEditOp) -> WorldEditOp {
             slot,
             stack: own_str(stack),
         },
+        .HeadProfile { world, x, y, z, name } => .HeadProfile {
+            world: own_str(world),
+            x,
+            y,
+            z,
+            name: own_str(name),
+        },
+        .PrimeMarkedChest { world, x, y, z, marker } => .PrimeMarkedChest {
+            world: own_str(world),
+            x,
+            y,
+            z,
+            marker: own_str(marker),
+        },
     }
+}
+
+pub const MARKED_CHEST_TOKEN_MAX_BYTES: u64 = 80u64
+
+/// Returns `true` iff `marker` is a non-empty plain ASCII digits-and-hyphens token
+/// of at most 80 bytes (never SNBT, whitespace, or arbitrary keys).
+pub fn is_valid_chest_marker(marker: str) -> bool {
+    if marker.is_empty() || marker.len() > MARKED_CHEST_TOKEN_MAX_BYTES {
+        return false
+    }
+    for i in 0u64..marker.len() {
+        let b = marker.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Queues a synchronous owner-marked death-loot transfer with owned host-heap copies.
+pub fn HotPluginContext.emit_transfer_marked_death_loot(
+    mut ctx: HotPluginContext,
+    target: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    marker: str,
+) {
+    ctx.actions.push(.TransferMarkedDeathLoot {
+        owner: own_str(ctx.plugin_name),
+        target,
+        x,
+        y,
+        z,
+        marker: own_str(marker),
+    })
 }
 
 /// Queues a typed `WorldEdit` action owned by `ctx.plugin_name` with all retained data owned.
@@ -662,4 +720,112 @@ test "scoped world edits preserve typed guards, order, owner and receipt fields"
     assert edits.len() == 2u64 && edits[0].x == -1 && edits[1].z == 9
     assert edits[0].guard is .Blocks { names } && names[0] == "minecraft:magma_block"
     assert edits[1].guard is .Exact { state } && state == 42u32
+}
+
+test "is_valid_chest_marker accepts only digits and hyphens up to 80 bytes" {
+    assert is_valid_chest_marker("0")
+    assert is_valid_chest_marker("-1")
+    assert is_valid_chest_marker("1234567890-0987654321")
+
+    let exact80 = std.bytes.Bytes.with_capacity(80u64)
+    for i in 0u64..80u64 {
+        let ch: u8 = if i % 5u64 == 4u64 { 45u8 } else { 49u8 }
+        exact80.push_byte(ch)
+    }
+    let s80 = exact80.into_str_lossy()
+    assert s80.len() == MARKED_CHEST_TOKEN_MAX_BYTES
+    assert is_valid_chest_marker(s80)
+
+    let over81 = s80.clone()
+    over81.push("1")
+    assert over81.len() == 81u64
+    assert !is_valid_chest_marker(over81)
+
+    assert !is_valid_chest_marker("")
+    assert !is_valid_chest_marker("123a456")
+    assert !is_valid_chest_marker("A")
+    assert !is_valid_chest_marker("{marker:1}")
+    assert !is_valid_chest_marker("12 34")
+    assert !is_valid_chest_marker(" 1")
+    assert !is_valid_chest_marker("1 ")
+    assert !is_valid_chest_marker("12:34")
+
+    let nul_buf = std.bytes.Bytes.with_capacity(5u64)
+    nul_buf.push_str("12")
+    nul_buf.push_byte(0u8)
+    nul_buf.push_str("34")
+    let nul_s = nul_buf.into_str_lossy()
+    assert nul_s.len() == 5u64
+    assert !is_valid_chest_marker(nul_s)
+}
+
+test "WorldEditOp.owned deep-copies HeadProfile and PrimeMarkedChest" {
+    let head = WorldEditOp.owned(.HeadProfile {
+        world: own_str("minecraft:overworld_custom_dimension_name"),
+        x: 10,
+        y: 65,
+        z: -20,
+        name: own_str("PlayerNameExceedingInlineStorage"),
+    })
+    let .HeadProfile { world: hw, x: hx, y: hy, z: hz, name: hn } = head else {
+        assert false
+        return
+    }
+    assert hw == "minecraft:overworld_custom_dimension_name"
+    assert hx == 10 && hy == 65 && hz == -20
+    assert hn == "PlayerNameExceedingInlineStorage"
+
+    let prime = WorldEditOp.owned(.PrimeMarkedChest {
+        world: own_str("minecraft:overworld_prime_dimension_name"),
+        x: -3,
+        y: 64,
+        z: 19,
+        marker: own_str("1234567890-1234567890-1234567890"),
+    })
+    let .PrimeMarkedChest { world: pw, x: px, y: py, z: pz, marker: pm } = prime else {
+        assert false
+        return
+    }
+    assert pw == "minecraft:overworld_prime_dimension_name"
+    assert px == -3 && py == 64 && pz == 19
+    assert pm == "1234567890-1234567890-1234567890"
+}
+
+test "emit_transfer_marked_death_loot and emit_world_edit record ctx plugin_name and owned fields" {
+    let ctx = HotPluginContext.new("owner_name_exceeding_inline_bytes")
+    let marker = own_str("1234567890-1234567890-1234567890")
+    ctx.emit_transfer_marked_death_loot(42u64, -5, 64, 17, marker)
+    ctx.emit_world_edit(.HeadProfile {
+        world: own_str("minecraft:overworld_custom_dimension_name"),
+        x: 10,
+        y: 65,
+        z: -20,
+        name: own_str("PlayerNameExceedingInlineStorage"),
+    })
+    ctx.emit_world_edit(.PrimeMarkedChest {
+        world: own_str("minecraft:overworld_prime_dimension_name"),
+        x: 11,
+        y: 66,
+        z: -21,
+        marker: own_str("9876543210-9876543210-9876543210"),
+    })
+    ctx.plugin_name = own_str("mutated_owner")
+    marker.push("-9")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .TransferMarkedDeathLoot { owner, target, x, y, z, marker: m }
+        && owner == "owner_name_exceeding_inline_bytes"
+        && target == 42u64 && x == -5 && y == 64 && z == 17
+        && m == "1234567890-1234567890-1234567890"
+    assert ctx.actions[1] is .WorldEdit { owner, op }
+        && owner == "owner_name_exceeding_inline_bytes"
+        && op is .HeadProfile { world, x, y, z, name }
+        && world == "minecraft:overworld_custom_dimension_name"
+        && x == 10 && y == 65 && z == -20
+        && name == "PlayerNameExceedingInlineStorage"
+    assert ctx.actions[2] is .WorldEdit { owner, op }
+        && owner == "owner_name_exceeding_inline_bytes"
+        && op is .PrimeMarkedChest { world, x, y, z, marker: m }
+        && world == "minecraft:overworld_prime_dimension_name"
+        && x == 11 && y == 66 && z == -21
+        && m == "9876543210-9876543210-9876543210"
 }

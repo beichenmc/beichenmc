@@ -87,8 +87,18 @@ pub struct VirtualPlayerEntry {
     pub k_is_bot: str,
     pub k_world: str,
     pub k_selected: str,
+    pub k_uuid: str,
+    pub k_name: str,
+    pub k_pos: str,
     pub s_entity_id: str,
     pub s_hp: str,
+    pub s_uuid: str,
+    pub s_pos: str,
+    pub last_kv_x: f64,
+    pub last_kv_y: f64,
+    pub last_kv_z: f64,
+    pub has_pos_kv: bool,
+    pub kv_published: bool,
 }
 
 /// Host store backing `ServerState.virtual_players`.
@@ -192,6 +202,42 @@ priv fn vp_kv_key_selected(key: str) -> str {
     b.push_str("host.virtual.")
     b.push_str(key)
     b.push_str(".selected_slot")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_uuid(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 18u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".uuid")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_name(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 18u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".name")
+    b.into_str_lossy()
+}
+
+priv fn vp_kv_key_pos(key: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 17u64)
+    b.push_str("host.virtual.")
+    b.push_str(key)
+    b.push_str(".pos")
+    b.into_str_lossy()
+}
+
+/// Formats block coordinates as comma-separated `x,y,z` using the exact
+/// `pai_finite_f64` and 3-decimal trimmed `pai_push_decimal_f64` semantics of `host.pos`.
+pub fn vp_format_pos(x: f64, y: f64, z: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    pai_push_decimal_f64(mut b, x)
+    b.push_byte(44u8)
+    pai_push_decimal_f64(mut b, y)
+    b.push_byte(44u8)
+    pai_push_decimal_f64(mut b, z)
     b.into_str_lossy()
 }
 
@@ -385,16 +431,67 @@ priv fn vp_owner_index_remove(mut srv: ServerState, owner: str, eid: i32) {
     }
 }
 
-priv fn vp_publish_spawn_kv(mut srv: ServerState, vp: VirtualPlayerEntry) {
+priv fn vp_publish_spawn_kv(mut srv: ServerState, mut vp: VirtualPlayerEntry) {
+    let npx = pai_finite_f64(vp.x)
+    let npy = pai_finite_f64(vp.y)
+    let npz = pai_finite_f64(vp.z)
+    vp.s_pos = vp_format_pos(npx, npy, npz)
+    vp.last_kv_x = npx
+    vp.last_kv_y = npy
+    vp.last_kv_z = npz
+    vp.has_pos_kv = true
+    vp.s_hp = vp_format_hp(vp.health)
+    vp.kv_published = true
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_entity_id, vp.s_entity_id)
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_hp, vp.s_hp)
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_by_id, vp.key)
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_is_bot, "true")
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_world, vp.world)
     srv.hot_plugins.set_runtime_input(vp.owner, vp.k_selected, vp_format_i32(vp.selected_slot.to_i32()))
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_uuid, vp.s_uuid)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_name, vp.profile_name)
+    srv.hot_plugins.set_runtime_input(vp.owner, vp.k_pos, vp.s_pos)
 }
 
+/// Publishes `host.virtual.<key>.pos` only when finite coordinates (and formatted output) changed.
+/// Stationary calls perform zero formatting, zero allocations, and zero KV writes.
+pub fn vp_sync_pos_kv(mut srv: ServerState, mut vp: VirtualPlayerEntry) {
+    if vp.dead || !vp.kv_published {
+        return
+    }
+    let npx = pai_finite_f64(vp.x)
+    let npy = pai_finite_f64(vp.y)
+    let npz = pai_finite_f64(vp.z)
+    if vp.has_pos_kv && npx == vp.last_kv_x && npy == vp.last_kv_y && npz == vp.last_kv_z {
+        return
+    }
+    let next_pos = vp_format_pos(npx, npy, npz)
+    let dirty = !vp.has_pos_kv || next_pos != vp.s_pos
+    vp.last_kv_x = npx
+    vp.last_kv_y = npy
+    vp.last_kv_z = npz
+    vp.has_pos_kv = true
+    if dirty {
+        vp.s_pos = move next_pos
+        srv.hot_plugins.set_runtime_input(vp.owner, vp.k_pos, vp.s_pos)
+    }
+}
+
+/// Updates `host.virtual.<key>.hp` while alive, or clears all owner KV entries on death.
 pub fn vp_sync_hp_kv(mut srv: ServerState, mut vp: VirtualPlayerEntry) {
+    if vp.dead || vp.health <= 0.0f32 {
+        if vp.kv_published {
+            vp_clear_owner_kv(mut srv, vp)
+            vp.kv_published = false
+            vp.has_pos_kv = false
+            vp.s_hp = "0"
+        }
+        return
+    }
+    if !vp.kv_published {
+        vp_publish_spawn_kv(mut srv, mut vp)
+        return
+    }
     let formatted = vp_format_hp(vp.health)
     if formatted != vp.s_hp {
         vp.s_hp = formatted
@@ -402,13 +499,17 @@ pub fn vp_sync_hp_kv(mut srv: ServerState, mut vp: VirtualPlayerEntry) {
     }
 }
 
-priv fn vp_clear_owner_kv(mut srv: ServerState, vp: VirtualPlayerEntry) {
+/// Removes all owner-scoped `host.virtual.*` runtime inputs for `vp`.
+pub fn vp_clear_owner_kv(mut srv: ServerState, vp: VirtualPlayerEntry) {
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_entity_id)
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_hp)
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_by_id)
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_is_bot)
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_world)
     srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_selected)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_uuid)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_name)
+    srv.hot_plugins.remove_runtime_input(vp.owner, vp.k_pos)
 }
 
 /// Looks up the server-allocated entity ID for `(owner, key)`, if alive or dead-retained.
@@ -653,15 +754,27 @@ priv fn vp_handle_spawn_profile(
         k_is_bot: vp_kv_key_is_bot(key),
         k_world: vp_kv_key_world(key),
         k_selected: vp_kv_key_selected(key),
+        k_uuid: vp_kv_key_uuid(key),
+        k_name: vp_kv_key_name(key),
+        k_pos: vp_kv_key_pos(key),
         s_entity_id: s_eid,
         s_hp,
+        s_uuid: resolved_uuid.to_dashed_str(),
+        s_pos: "",
+        last_kv_x: 0.0,
+        last_kv_y: 0.0,
+        last_kv_z: 0.0,
+        has_pos_kv: false,
+        kv_published: false,
     }
     vp.last_sent_entity_flags = vp_entity_flags(vp)
     vp.last_sent_pose = vp_pose(vp)
     vp.last_sent_living_flags = vp_living_flags(srv, vp)
     vp.last_sent_attr_hash = vp_compute_attr_hash(srv, vp)
 
-    vp_publish_spawn_kv(mut srv, vp)
+    if !vp.dead {
+        vp_publish_spawn_kv(mut srv, mut vp)
+    }
     vp_broadcast_player_info_add(mut srv, mut vp)
     srv.virtual_players.owner_key_to_eid.insert(okey, eid)
     vp_owner_index_add(mut srv, owner, eid)
@@ -725,11 +838,123 @@ priv fn vp_handle_move(
     }
     let dim = vp.dim
     if pos_changed {
+        vp_sync_pos_kv(mut srv, mut vp)
         vp_vis_update_pos(mut srv, eid, dim, x, z)
         vp_vis_prune_watchers_for_move(mut srv, mut vp)
     }
     srv.virtual_players.entries.insert(eid, move vp)
     vp_broadcast_move(mut srv, eid, x, y, z, yaw, clamped_pitch, on_ground, pos_changed, rot_changed, ground_changed)
+}
+
+priv fn vp_handle_teleport(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    if !is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z) {
+        return
+    }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return
+    }
+    let .Some(resolved_dim) = managed_resolve(srv, world) else {
+        return
+    }
+    let raw_world = managed_name(srv, resolved_dim)
+    if raw_world.is_empty() {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    if srv.virtual_players.entries.get_view(eid) is .Some(v) {
+        if v.dead {
+            return
+        }
+    } else {
+        return
+    }
+    let _ = s8_dismount_entity(mut srv, eid, false, true)
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+
+    let old_dim = vp.dim
+    let new_dim = s8_dim_to_u8(resolved_dim)
+    let dim_changed = old_dim != new_dim
+    let clamped_pitch = clamp_player_pitch(pitch)
+    let pos_changed = x != vp.x || y != vp.y || z != vp.z
+    let rot_changed = yaw != vp.yaw || clamped_pitch != vp.pitch
+    let world_changed = raw_world != vp.world
+
+    // Preserve identity, equipment, inventory, vitals, and effects; reset transient motion.
+    vp.vx = 0.0
+    vp.vy = 0.0
+    vp.vz = 0.0
+    vp.fall_distance = 0.0
+    vp.impulse_y = .None
+    vp.blast_motion_pending = false
+    vp.x = x
+    vp.y = y
+    vp.z = z
+    vp.yaw = yaw
+    vp.pitch = clamped_pitch
+    vp.dim = new_dim
+    if world_changed {
+        vp.world = xb_api.own_str(raw_world)
+        if vp.kv_published {
+            srv.hot_plugins.set_runtime_input(vp.owner, vp.k_world, vp.world)
+        }
+    }
+    vp_sync_pos_kv(mut srv, mut vp)
+
+    let _ = srv.player_move_base.remove(eid)
+    let on_ground = vp.on_ground
+
+    if dim_changed {
+        vp_vis_teleport_dim(mut srv, mut vp, old_dim, new_dim, x, z)
+        srv.virtual_players.entries.insert(eid, move vp)
+        vp_vis_track_eid_in_dim(mut srv, eid, new_dim)
+    } else {
+        if pos_changed {
+            vp_vis_update_pos(mut srv, eid, new_dim, x, z)
+            vp_vis_prune_watchers_for_move(mut srv, mut vp)
+        }
+        srv.virtual_players.entries.insert(eid, move vp)
+        if pos_changed || rot_changed {
+            vp_broadcast_move(mut srv, eid, x, y, z, yaw, clamped_pitch, on_ground, pos_changed, rot_changed, false)
+        }
+        vp_vis_track_eid_in_dim(mut srv, eid, new_dim)
+    }
+}
+
+priv fn vp_handle_set_resistance(
+    mut srv: ServerState,
+    owner: str,
+    key: str,
+    amplifier: u8,
+    ticks: i32,
+) {
+    if ticks < -1i32 {
+        return
+    }
+    let .Some(eid) = vp_entity_id_for(srv, owner, key) else { return }
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return }
+    if vp.dead {
+        srv.virtual_players.entries.insert(eid, move vp)
+        return
+    }
+    let _ = xb_player.remove(mut vp.effects, .Resistance)
+    if ticks != 0i32 {
+        xb_player.apply(mut vp.effects, xb_player.EffectInstance.new(.Resistance, amplifier, ticks))
+    }
+    srv.virtual_players.entries.insert(eid, move vp)
 }
 
 pub fn vp_resolve_equip_stack(srv: ServerState, item: str, count: i32) -> Option<xb_menu.ItemStack> {
@@ -787,13 +1012,16 @@ priv fn vp_handle_health(
         vp.sprinting = false
         vp.using_item = false
         vp.fire_ticks = 0i32
+        vp_sync_hp_kv(mut srv, mut vp)
     } else if was_dead {
         vp.impulse_y = .None
         vp.fall_distance = 0.0
         vp.hurt_invuln_ticks = 0u8
         vp.last_hurt_raw = 0.0f32
+        vp_publish_spawn_kv(mut srv, mut vp)
+    } else {
+        vp_sync_hp_kv(mut srv, mut vp)
     }
-    vp_sync_hp_kv(mut srv, mut vp)
     if !was_dead && now_dead {
         vp_broadcast_death_feedback(mut srv, eid, vp.x, vp.y, vp.z)
     }
@@ -942,6 +1170,12 @@ pub fn virtual_apply(
         },
         .QueryInventory { request, key } => {
             vp_handle_query_inventory(mut srv, owner, request, key)
+        },
+        .Teleport { key, world, x, y, z, yaw, pitch } => {
+            vp_handle_teleport(mut srv, owner, key, world, x, y, z, yaw, pitch)
+        },
+        .SetResistance { key, amplifier, ticks } => {
+            vp_handle_set_resistance(mut srv, owner, key, amplifier, ticks)
         },
     }
 }

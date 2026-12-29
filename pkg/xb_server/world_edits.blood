@@ -21,6 +21,8 @@ priv const WE_COST_ROLL_CONTAINER_LOOT: u64 = 64u64
 priv const WE_COST_ROLL_PLAYER_LOOT_PER_ROLL: u64 = 16u64
 priv const WE_COST_SWEEP_ENTITIES: u64 = 256u64
 priv const WE_COST_SHELF_OP: u64 = 16u64
+priv const WE_COST_HEAD_PROFILE: u64 = 16u64
+priv const WE_COST_PRIME_MARKED_CHEST: u64 = 16u64
 
 @derive(Copy)
 priv struct WeOwnerState {
@@ -28,6 +30,7 @@ priv struct WeOwnerState {
     observed_loaded: bool,
     observed_rev: u64,
     observed_tj_epoch: u64,
+    observed_hp_epoch: u64,
 }
 
 priv struct PendingWorldEdit {
@@ -38,6 +41,9 @@ priv struct PendingWorldEdit {
 
 /// Server-owned FIFO queue of deferred plugin world-edit operations.
 pub struct WorldEdits {
+    /// Owner + ticket ID -> (ticket ID, dimension, packed chunks). Like the FIFO,
+    /// these pins must stay with the server when a player's packet swaps worlds.
+    pub staged_tickets: Map<str, (str, u8, Vec<i64>)>,
     priv pending: Vec<PendingWorldEdit>,
     priv scopes: Map<str, EditScope>,
     priv budgets: Map<str, EditBudget>,
@@ -54,6 +60,7 @@ pub struct WorldEdits {
 
 pub fn WorldEdits.new() -> WorldEdits {
     WorldEdits {
+        staged_tickets: Map.new(),
         pending: [],
         scopes: Map.new(),
         budgets: Map.new(),
@@ -91,7 +98,9 @@ priv fn we_op_is_owner_gated(op: xb_api.WorldEditOp) -> bool {
         | .SweepEntities { .. }
         | .DustParticle { .. }
         | .ShelfRead { .. }
-        | .ShelfWrite { .. } => true,
+        | .ShelfWrite { .. }
+        | .HeadProfile { .. }
+        | .PrimeMarkedChest { .. } => true,
         _ => false,
     }
 }
@@ -176,10 +185,16 @@ priv fn we_dispatch_stage_chunks_op(
         .Err(reason) => return .Err(reason),
     }
     let key = stage_ticket_key(owner, ticket_id)
-    if srv.stage6.staged_tickets.contains(key) || acs_has_active_ticket(srv.async_stage, key) {
-        return .Err("stage ticket_id already active")
-    }
     let code = ml_dim_code(dim)
+    if acs_has_active_ticket(srv.async_stage, key) {
+        return acs_join_stage(mut srv.async_stage, key, request, code, coords.view_of())
+    }
+    if srv.world_edits.staged_tickets.get_view(key) is .Some(pin) {
+        if pin.1 != code || !stage_same_chunks(pin.2.view_of(), coords.view_of()) {
+            return .Err("stage ticket_id already active")
+        }
+        return .Ok("resident=${coords.len()}/${coords.len()},failed=0")
+    }
     let dim_loaded = match dim {
         .Overworld | .Nether | .TheEnd => true,
         .Custom(c) => ml_is_valid_slot_code(c) && srv.stage10.managed.contains(c),
@@ -243,9 +258,6 @@ priv fn dispatch_traps_lane_action(
             if acs_has_active_ticket(srv.async_stage, key) {
                 let _ = acs_cancel_ticket(mut srv, owner, ticket_id, true)
                 return .Ok("released=0")
-            }
-            if !srv.stage6.staged_tickets.contains(key) {
-                return .Err("ticket not found")
             }
             let released = release_owned_stage_ticket(mut srv, owner, ticket_id)
             .Ok("released=$released")
@@ -381,6 +393,8 @@ pub fn we_op_world(op: xb_api.WorldEditOp) -> str {
         .DustParticle { world, .. } => world.clone(),
         .ShelfRead { world, .. } => world.clone(),
         .ShelfWrite { world, .. } => world.clone(),
+        .HeadProfile { world, .. } => world.clone(),
+        .PrimeMarkedChest { world, .. } => world.clone(),
     }
 }
 
@@ -428,6 +442,8 @@ priv fn we_op_cost_estimate(op: xb_api.WorldEditOp) -> u64 {
             }
         },
         .ShelfRead { .. } | .ShelfWrite { .. } => WE_COST_SHELF_OP,
+        .HeadProfile { .. } => WE_COST_HEAD_PROFILE,
+        .PrimeMarkedChest { .. } => WE_COST_PRIME_MARKED_CHEST,
     }
 }
 
@@ -751,6 +767,7 @@ priv fn we_reconcile_owner_with_rev(
     let is_loaded = rev_opt.is_some()
     let cur_rev = rev_opt ?? 0u64
     let cur_tj_epoch = tj_current_epoch(srv, owner)
+    let cur_hp_epoch = srv.hot_plugins.owner_epoch(owner) ?? 0u64
     if !is_loaded {
         let _ = srv.world_edits.op_owners.remove(owner)
         let _ = acs_cancel_owner(mut srv, owner)
@@ -768,7 +785,8 @@ priv fn we_reconcile_owner_with_rev(
         } else {
             cur_tj_epoch != st.observed_tj_epoch
         }
-        if st.observed_loaded && st.observed_rev == cur_rev && !tj_reset {
+        let hp_reset = st.observed_hp_epoch != cur_hp_epoch
+        if st.observed_loaded && st.observed_rev == cur_rev && !tj_reset && !hp_reset {
             need_bump = false
             if st.observed_tj_epoch != cur_tj_epoch {
                 update_tj_only = true
@@ -781,6 +799,7 @@ priv fn we_reconcile_owner_with_rev(
             observed_loaded: true,
             observed_rev: cur_rev,
             observed_tj_epoch: cur_tj_epoch,
+            observed_hp_epoch: cur_hp_epoch,
         })
         return existing_epoch
     }
@@ -794,6 +813,7 @@ priv fn we_reconcile_owner_with_rev(
         observed_loaded: true,
         observed_rev: cur_rev,
         observed_tj_epoch: cur_tj_epoch,
+        observed_hp_epoch: cur_hp_epoch,
     })
     let _ = acs_cancel_owner(mut srv, owner)
     if existing_epoch != 0u64 {
@@ -943,7 +963,9 @@ priv fn we_exec_op(
         | .SweepEntities { .. }
         | .DustParticle { .. }
         | .ShelfRead { .. }
-        | .ShelfWrite { .. } => .Err("unreachable"),
+        | .ShelfWrite { .. }
+        | .HeadProfile { .. }
+        | .PrimeMarkedChest { .. } => .Err("unreachable"),
     }
 }
 
@@ -987,6 +1009,12 @@ priv fn we_exec_owner_gated_op(
                 },
                 .ShelfWrite { request, .. } => {
                     we_publish_receipt(mut srv, owner, "host.shelf.$request", "error:stale")
+                },
+                .HeadProfile { world, .. } => {
+                    we_report_result_str(mut srv, owner, world, "error:stale")
+                },
+                .PrimeMarkedChest { world, .. } => {
+                    we_report_result_str(mut srv, owner, world, "error:stale")
                 },
                 _ => {},
             }
@@ -1253,6 +1281,38 @@ priv fn we_exec_owner_gated_op(
                 },
             }
         },
+        .HeadProfile { world, x, y, z, name } => {
+            match we_exec_head_profile(mut srv, world, x, y, z, name) {
+                .Ok(changed) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_report_result_str(mut srv, owner, world, "ok:$changed")
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner head_profile world=$world error=$clean")
+                    we_report_result_str(mut srv, owner, world, "error:$clean")
+                    est
+                },
+            }
+        },
+        .PrimeMarkedChest { world, x, y, z, marker } => {
+            match we_exec_prime_marked_chest(mut srv, owner, owner_epoch, world, x, y, z, marker) {
+                .Ok(primed) => {
+                    srv.world_edits.completed_ops += 1u64
+                    we_report_result_str(mut srv, owner, world, "ok:$primed")
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    srv.log_line("[world-edit] owner=$owner prime_marked_chest world=$world error=$clean")
+                    we_report_result_str(mut srv, owner, world, "error:$clean")
+                    est
+                },
+            }
+        },
         _ => {
             srv.world_edits.failed_ops += 1u64
             1u64
@@ -1320,6 +1380,14 @@ pub fn world_edit_queue(mut srv: ServerState, owner: str, op: xb_api.WorldEditOp
                 .ShelfWrite { request, world, .. } => {
                     we_publish_receipt(mut srv, owned_owner, "host.shelf.$request", "error:world edit queue full")
                     srv.log_line("[world-edit] dropped shelf_write op for owner=$owned_owner req=$request world=$world: queue full")
+                },
+                .HeadProfile { world, .. } => {
+                    we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped head_profile op for owner=$owned_owner world=$world: queue full")
+                },
+                .PrimeMarkedChest { world, .. } => {
+                    we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped prime_marked_chest op for owner=$owned_owner world=$world: queue full")
                 },
                 _ => {},
             }

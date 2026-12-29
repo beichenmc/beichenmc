@@ -24,37 +24,29 @@ pub fn compute_session_entity_flags(s: Session) -> u8 {
 }
 
 priv fn compute_session_pose_for(s: Session, swimming: bool) -> i32 {
-    if s.vitals.dead {
-        xb_proto.POSE_DYING
-    } else if s.inventory.sleeping {
-        xb_proto.POSE_SLEEPING
-    } else if swimming {
-        xb_proto.POSE_SWIMMING
-    } else if s.sneaking {
-        xb_proto.POSE_CROUCHING
-    } else {
-        xb_proto.POSE_STANDING
-    }
-}
-
-priv fn fit_player_pose(srv: ServerState, s: Session, pose: i32) -> i32 {
-    if pose != xb_proto.POSE_STANDING && pose != xb_proto.POSE_CROUCHING { return pose }
-    if s.vitals.gamemode == .Spectator || srv.stage8.rider_vehicle.contains(s.entity_id) { return pose }
-    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
-
-    for h in [1.8f64, 1.5, 0.6] {
-        if h == 1.8 && pose == xb_proto.POSE_CROUCHING { continue }
-        let box = xb_math.Aabb.new(s.x - 0.2999999, s.y, s.z - 0.2999999, s.x + 0.2999999, s.y + h - 1.0e-7, s.z + 0.2999999)
-        if !s8_dim_box_collides(srv, dim, box) {
-            return if h == 1.8 { xb_proto.POSE_STANDING } else if h == 1.5 { xb_proto.POSE_CROUCHING } else { xb_proto.POSE_SWIMMING }
-        }
-    }
-    pose
+    pp_desired_pose(s, s.last_sent_pose, swimming)
 }
 
 priv fn resolved_player_pose(srv: ServerState, s: Session, swimming: bool) -> i32 {
     if seat_wire_pose_override(srv, s.conn_id.raw) is .Some(ov) { return ov }
-    fit_player_pose(srv, s, compute_session_pose_for(s, swimming))
+    if s.vitals.dead { return xb_proto.POSE_DYING }
+    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let desired = compute_session_pose_for(s, swimming)
+    let spectator = s.vitals.gamemode == .Spectator
+    let passenger = srv.stage8.rider_vehicle.contains(s.entity_id)
+    let scale = ir_player_scale(srv, s)
+    pp_resolve_pose_checked(
+        srv,
+        dim,
+        s.x,
+        s.y,
+        s.z,
+        s.last_sent_pose,
+        desired,
+        spectator,
+        passenger,
+        scale,
+    )
 }
 
 pub fn compute_session_pose(srv: ServerState, s: Session) -> i32 {
@@ -481,12 +473,12 @@ pub fn broadcast_player_metadata_full(
     tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
-pub fn flush_player_metadata_if_dirty(
+priv fn flush_player_metadata_core(
     mut srv: ServerState,
     mut s: Session,
+    refresh_pose: bool,
 ) needs { xb_net.NetTransport } {
     let flags = compute_session_entity_flags(s)
-    let pose = compute_session_pose(srv, s)
     let sleeping_pos = session_sleeping_pos(s)
     let living = compute_session_living_flags(s)
     let air = s.vitals.air_supply
@@ -496,9 +488,24 @@ pub fn flush_player_metadata_if_dirty(
     compute_session_effect_particles(s, mut eff_particles)
     let eff_ambience = compute_session_effect_ambience(s)
 
+    let sleeping_dirty = !sleeping_pos_eq(sleeping_pos, s.last_sent_sleeping_pos)
+    let pose = if refresh_pose {
+        compute_session_pose(srv, s)
+    } else {
+        match seat_wire_pose_override(srv, s.conn_id.raw) {
+            .Some(ov) => ov,
+            .None => if s.vitals.dead {
+                xb_proto.POSE_DYING
+            } else if sleeping_dirty {
+                compute_session_pose(srv, s)
+            } else {
+                s.last_sent_pose
+            },
+        }
+    }
+
     let flags_dirty = flags != s.last_sent_entity_flags
     let pose_dirty = pose != s.last_sent_pose
-    let sleeping_dirty = !sleeping_pos_eq(sleeping_pos, s.last_sent_sleeping_pos)
     let living_dirty = living != s.last_sent_living_flags
     let air_dirty = air != s.last_sent_air
     let absorption_dirty = absorption != s.last_sent_absorption
@@ -550,6 +557,20 @@ pub fn flush_player_metadata_if_dirty(
     s.last_sent_ticks_frozen = frozen
     s.last_sent_effect_particles = move eff_particles
     s.last_sent_effect_ambience = eff_ambience
+}
+
+pub fn flush_player_metadata_if_dirty(
+    mut srv: ServerState,
+    mut s: Session,
+) needs { xb_net.NetTransport } {
+    flush_player_metadata_core(mut srv, mut s, false)
+}
+
+pub fn flush_player_metadata_with_pose_if_dirty(
+    mut srv: ServerState,
+    mut s: Session,
+) needs { xb_net.NetTransport } {
+    flush_player_metadata_core(mut srv, mut s, true)
 }
 
 /// Converts an `xb_menu.ItemStack` into the unified component-aware wire stack:

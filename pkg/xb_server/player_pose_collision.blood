@@ -1,0 +1,503 @@
+/// Player pose dimensions, pose resolution, move-acceptance gates, and
+/// whole-block-group `collides_with_anything_new` collision checks for `xb_server`.
+namespace xb_server
+
+pub const PP_POSE_DEFLATE_EPS: f64 = 1.0e-7
+pub const PP_SHAPE_EPS: f64 = 9.999999747378752e-6
+
+priv fn pp_clamp_scale(scale: f64) -> f64 {
+    if std.f64.is_finite(scale) && scale > 0.0 {
+        if scale < MIN_SCALE {
+            MIN_SCALE
+        } else if scale > MAX_SCALE {
+            MAX_SCALE
+        } else {
+            scale
+        }
+    } else {
+        1.0
+    }
+}
+
+/// Uniformly deflates all six faces of `box` by `eps`.
+pub fn pp_deflate_aabb(box: xb_math.Aabb, eps: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(
+        box.min_x + eps,
+        box.min_y + eps,
+        box.min_z + eps,
+        box.max_x - eps,
+        box.max_y - eps,
+        box.max_z - eps,
+    )
+}
+
+/// Bounding box for `pose_id` at feet `(x, y, z)` scaled by clamped `scale`.
+pub fn pp_player_box_scaled(pose_id: i32, x: f64, y: f64, z: f64, scale: f64) -> xb_math.Aabb {
+    let (w, h): (f64, f64) = match pose_id {
+        xb_proto.POSE_FALL_FLYING | xb_proto.POSE_SWIMMING | xb_proto.POSE_SPIN_ATTACK => (0.6, 0.6),
+        xb_proto.POSE_CROUCHING => (0.6, 1.5),
+        xb_proto.POSE_SLEEPING => (0.2, 0.2),
+        _ => (0.6, 1.8),
+    }
+    let s = pp_clamp_scale(scale)
+    let hw = (w * s) * 0.5
+    xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h * s, z + hw)
+}
+
+/// Target pose before block-fit validation.
+pub fn pp_desired_pose(s: Session, current_pose: i32, swimming: bool) -> i32 {
+    if s.vitals.dead {
+        xb_proto.POSE_DYING
+    } else if s.inventory.sleeping {
+        xb_proto.POSE_SLEEPING
+    } else if swimming {
+        xb_proto.POSE_SWIMMING
+    } else if current_pose == xb_proto.POSE_FALL_FLYING {
+        xb_proto.POSE_FALL_FLYING
+    } else if current_pose == xb_proto.POSE_SPIN_ATTACK {
+        xb_proto.POSE_SPIN_ATTACK
+    } else if s.sneaking && !s.flying {
+        xb_proto.POSE_CROUCHING
+    } else {
+        xb_proto.POSE_STANDING
+    }
+}
+
+/// Returns whether `pose_id` fits in `dim_code` at `(x, y, z)` after uniform `1e-7` deflation.
+pub fn pp_can_fit_at(
+    srv: ServerState,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    pose_id: i32,
+    scale: f64,
+) -> bool {
+    let deflated = pp_deflate_aabb(pp_player_box_scaled(pose_id, x, y, z, scale), PP_POSE_DEFLATE_EPS)
+    !s8_dim_box_collides(srv, dim_code, deflated)
+}
+
+/// Resolves the fitted player pose, preserving `current_pose` when the `0.6x0.6` box does not fit.
+pub fn pp_resolve_pose_checked(
+    srv: ServerState,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    current_pose: i32,
+    desired: i32,
+    spectator: bool,
+    passenger: bool,
+    scale: f64,
+) -> i32 {
+    if desired == xb_proto.POSE_DYING {
+        return xb_proto.POSE_DYING
+    }
+    if spectator || passenger || desired == xb_proto.POSE_SLEEPING {
+        if !pp_can_fit_at(srv, dim_code, x, y, z, xb_proto.POSE_SWIMMING, scale) {
+            return current_pose
+        }
+        return if spectator || passenger || pp_can_fit_at(srv, dim_code, x, y, z, desired, scale) {
+            desired
+        } else if pp_can_fit_at(srv, dim_code, x, y, z, xb_proto.POSE_CROUCHING, scale) {
+            xb_proto.POSE_CROUCHING
+        } else {
+            xb_proto.POSE_SWIMMING
+        }
+    }
+    if pp_can_fit_at(srv, dim_code, x, y, z, desired, scale) {
+        return desired
+    }
+    if desired == xb_proto.POSE_SWIMMING
+        || desired == xb_proto.POSE_FALL_FLYING
+        || desired == xb_proto.POSE_SPIN_ATTACK
+    {
+        return current_pose
+    }
+    if !pp_can_fit_at(srv, dim_code, x, y, z, xb_proto.POSE_SWIMMING, scale) {
+        return current_pose
+    }
+    if desired != xb_proto.POSE_CROUCHING
+        && pp_can_fit_at(srv, dim_code, x, y, z, xb_proto.POSE_CROUCHING, scale)
+    {
+        xb_proto.POSE_CROUCHING
+    } else {
+        xb_proto.POSE_SWIMMING
+    }
+}
+
+priv fn pp_fluid_surface_height(
+    srv: ServerState,
+    dim_code: u8,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    fs: xb_fluids.FluidState,
+) -> f64 {
+    if fs.kind == xb_fluids.FluidKind.Empty && !fs.waterlogged {
+        return 0.0
+    }
+    let above_st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by + 1i32, bz))
+    let above = fp_fluid_of_state(srv, above_st)
+    if above.kind == fs.kind && fs.kind != xb_fluids.FluidKind.Empty {
+        return 1.0
+    }
+    if fs.waterlogged && above.kind == xb_fluids.FluidKind.Water {
+        return 1.0
+    }
+    fs.own_height().to_f64()
+}
+
+priv fn pp_box_in_water(srv: ServerState, dim_code: u8, box: xb_math.Aabb) -> bool {
+    let min_x = box.min_x + FP_FLUID_EPS
+    let min_y = box.min_y + FP_FLUID_EPS
+    let min_z = box.min_z + FP_FLUID_EPS
+    let max_x = box.max_x - FP_FLUID_EPS
+    let max_y = box.max_y - FP_FLUID_EPS
+    let max_z = box.max_z - FP_FLUID_EPS
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(max_x)
+        || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y)
+        || !std.f64.is_finite(min_z) || !std.f64.is_finite(max_z)
+        || min_x > max_x || min_y > max_y || min_z > max_z
+    {
+        return false
+    }
+    let x0 = xb_math.floor_f64(min_x)
+    let y0 = xb_math.floor_f64(min_y)
+    let z0 = xb_math.floor_f64(min_z)
+    let x1 = xb_math.ceil_f64(max_x) - 1i32
+    let y1 = xb_math.ceil_f64(max_y) - 1i32
+    let z1 = xb_math.ceil_f64(max_z) - 1i32
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                if st != 0u32 {
+                    let fs = fp_fluid_of_state(srv, st)
+                    if fs.kind == xb_fluids.FluidKind.Water || fs.waterlogged {
+                        let h = pp_fluid_surface_height(srv, dim_code, bx, by, bz, fs)
+                        if by.to_f64() + h >= min_y {
+                            return true
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    false
+}
+
+/// Pure read-only pose prediction at `(x, y, z)` without mutating `s` or flags.
+pub fn pp_pose_at(srv: ServerState, s: Session, x: f64, y: f64, z: f64) -> i32 {
+    if seat_wire_pose_override(srv, s.conn_id.raw) is .Some(ov) {
+        return ov
+    }
+    if s.vitals.dead {
+        return xb_proto.POSE_DYING
+    }
+    let dim_code = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let scale = pp_clamp_scale(ir_player_scale(srv, s))
+    let spectator = s.vitals.gamemode == .Spectator
+    let passenger = srv.stage8.rider_vehicle.contains(s.entity_id)
+    let was_swimming = (s.last_sent_entity_flags & xb_proto.ENTITY_FLAG_SWIMMING) != 0u8
+    let can_swim = !spectator && !s.inventory.sleeping && !s.flying && !passenger && s.sprinting
+    let hw = 0.3 * scale
+    let feet_box = xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + 0.4 * scale, z + hw)
+    let swimming = if can_swim && pp_box_in_water(srv, dim_code, feet_box) {
+        if was_swimming {
+            true
+        } else {
+            let eye_y = y + fp_player_eye_height(s.last_sent_pose) * scale
+            let eye_box = xb_math.Aabb.new(x - 0.05, eye_y, z - 0.05, x + 0.05, eye_y + 0.05, z + 0.05)
+            pp_box_in_water(srv, dim_code, eye_box)
+        }
+    } else {
+        false
+    }
+    let desired = pp_desired_pose(s, s.last_sent_pose, swimming)
+    pp_resolve_pose_checked(
+        srv,
+        dim_code,
+        x,
+        y,
+        z,
+        s.last_sent_pose,
+        desired,
+        spectator,
+        passenger,
+        scale,
+    )
+}
+
+/// Returns whether move physics are skipped for `s` (spectator or sleeping only).
+pub fn pp_skip_physics(s: Session, pose_id: i32) -> bool {
+    s.vitals.gamemode == .Spectator || s.inventory.sleeping || pose_id == xb_proto.POSE_SLEEPING
+}
+
+/// Server-side move acceptance gate.
+pub fn pp_accept_move(
+    fail: bool,
+    old_collides: bool,
+    anything_new: bool,
+    no_physics: bool,
+    sleeping: bool,
+) -> bool {
+    if no_physics || sleeping {
+        return true
+    }
+    (!fail || old_collides) && !anything_new
+}
+
+/// Returns whether `s` wears leather boots in the feet armor slot.
+pub fn pp_can_walk_on_powder_snow(srv: ServerState, s: Session) -> bool {
+    let slot = xb_menu.SLOT_ARMOR_START + 3u64
+    if slot >= s.inventory.slots.len() {
+        return false
+    }
+    let st = s.inventory.slots[slot]
+    if xb_menu.is_empty(st) {
+        return false
+    }
+    item_name_by_id(srv, st.item_id) == "minecraft:leather_boots"
+}
+
+priv fn pp_box_outside_border(b: xb_math.Aabb, x0: f64, z0: f64, x1: f64, z1: f64) -> bool {
+    if b.min_x >= b.max_x || b.min_y >= b.max_y || b.min_z >= b.max_z {
+        return false
+    }
+    b.min_x < x0 || b.max_x > x1 || b.min_z < z0 || b.max_z > z1
+}
+
+priv fn pp_border_blocks_move(
+    srv: ServerState,
+    dim_code: u8,
+    old_box: xb_math.Aabb,
+    new_box: xb_math.Aabb,
+    old_d: xb_math.Aabb,
+    new_d: xb_math.Aabb,
+) -> bool {
+    let wb = wb_for_dim(srv, s8_u8_to_dim(dim_code))
+    let half = wb.current_size(srv.tick) * 0.5
+    let x0 = wb.center_x - half
+    let x1 = wb.center_x + half
+    let z0 = wb.center_z - half
+    let z1 = wb.center_z + half
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1)
+        || !std.f64.is_finite(z0) || !std.f64.is_finite(z1)
+    {
+        return false
+    }
+    if x1 - x0 < PP_POSE_DEFLATE_EPS || z1 - z0 < PP_POSE_DEFLATE_EPS {
+        return false
+    }
+    let cx = (old_box.min_x + old_box.max_x) * 0.5
+    let cz = (old_box.min_z + old_box.max_z) * 0.5
+    let x_size = (old_box.max_x - old_box.min_x) + (new_box.min_x - old_box.min_x).abs()
+    let z_size = (old_box.max_z - old_box.min_z) + (new_box.min_z - old_box.min_z).abs()
+    let m = std.f64.max(std.f64.max(x_size, z_size), 1.0)
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cz) || !std.f64.is_finite(m) {
+        return false
+    }
+    let dist = std.f64.min(
+        std.f64.min(cx - x0, x1 - cx),
+        std.f64.min(cz - z0, z1 - cz),
+    )
+    let close = dist < m * 2.0
+        && cx > x0 - m && cx < x1 + m
+        && cz > z0 - m && cz < z1 + m
+    if !close {
+        return false
+    }
+    pp_box_outside_border(new_d, x0, z0, x1, z1) && !pp_box_outside_border(old_d, x0, z0, x1, z1)
+}
+
+priv fn pp_block_group_hits_new(
+    srv: ServerState,
+    reg: xb_data.BlockRegistry,
+    dim_code: u8,
+    check_pistons: bool,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    state: u32,
+    special: u8,
+    old_d: xb_math.Aabb,
+    new_d: xb_math.Aabb,
+    entity_bottom: f64,
+    descending: bool,
+    fall_distance: f64,
+    can_walk_on_powder_snow: bool,
+) -> bool {
+    let bx_f = bx.to_f64()
+    let by_f = by.to_f64()
+    let bz_f = bz.to_f64()
+    if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+        if !check_pistons {
+            return false
+        }
+        let parts = s8_moving_piston_boxes(srv, reg, bx, by, bz)
+        let hits_new = false
+        for i in 0..parts.len() {
+            let obs = parts[i]
+            if s8_aabb_intersects(old_d, obs) {
+                return false
+            }
+            if s8_aabb_intersects(new_d, obs) {
+                hits_new = true
+            }
+        }
+        return hits_new
+    }
+    if special == xb_data.SHAPE_SPECIAL_SCAFFOLDING {
+        let stable = entity_bottom > by_f + 1.0 - PP_SHAPE_EPS && !descending
+        if !stable {
+            if reg.shapes.scaffold_unstable(state) && entity_bottom > by_f - PP_SHAPE_EPS {
+                let slab = xb_math.Aabb.new(bx_f, by_f, bz_f, bx_f + 1.0, by_f + 0.125, bz_f + 1.0)
+                return s8_aabb_intersects(new_d, slab) && !s8_aabb_intersects(old_d, slab)
+            }
+            return false
+        }
+    } else if special == xb_data.SHAPE_SPECIAL_POWDER_SNOW {
+        if fall_distance > 2.5 {
+            let fall_box = xb_math.Aabb.new(bx_f, by_f, bz_f, bx_f + 1.0, by_f + 0.9, bz_f + 1.0)
+            return s8_aabb_intersects(new_d, fall_box) && !s8_aabb_intersects(old_d, fall_box)
+        }
+        if can_walk_on_powder_snow && entity_bottom > by_f + 1.0 - PP_SHAPE_EPS && !descending {
+            let full = xb_math.Aabb.new(bx_f, by_f, bz_f, bx_f + 1.0, by_f + 1.0, bz_f + 1.0)
+            return s8_aabb_intersects(new_d, full) && !s8_aabb_intersects(old_d, full)
+        }
+        return false
+    } else if special == xb_data.SHAPE_SPECIAL_LAVA {
+        return false
+    }
+    let boxes = reg.shapes.boxes(state)
+    if boxes.len() == 0u64 {
+        return false
+    }
+    let (odx, odz) = reg.shapes.offset_delta(state, bx, bz)
+    let ox = bx_f + odx
+    let oz = bz_f + odz
+    let hits_new = false
+    for i in 0..boxes.len() {
+        let obs = s8_blockbox_world(boxes[i], ox, by_f, oz)
+        if s8_aabb_intersects(old_d, obs) {
+            return false
+        }
+        if s8_aabb_intersects(new_d, obs) {
+            hits_new = true
+        }
+    }
+    hits_new
+}
+
+/// Checks whether `new_box` enters any world-border cell or whole per-block shape group
+/// that `old_box` did not already intersect, after uniform `PP_SHAPE_EPS` deflation.
+pub fn pp_collides_with_anything_new(
+    srv: ServerState,
+    dim_code: u8,
+    old_box: xb_math.Aabb,
+    new_box: xb_math.Aabb,
+    entity_bottom: f64,
+    descending: bool,
+    fall_distance: f64,
+    can_walk_on_powder_snow: bool,
+) -> bool {
+    let old_d = pp_deflate_aabb(old_box, PP_SHAPE_EPS)
+    let new_d = pp_deflate_aabb(new_box, PP_SHAPE_EPS)
+    if pp_border_blocks_move(srv, dim_code, old_box, new_box, old_d, new_d) {
+        return true
+    }
+    if !std.f64.is_finite(new_d.min_x) || !std.f64.is_finite(new_d.max_x)
+        || !std.f64.is_finite(new_d.min_y) || !std.f64.is_finite(new_d.max_y)
+        || !std.f64.is_finite(new_d.min_z) || !std.f64.is_finite(new_d.max_z)
+    {
+        return false
+    }
+    if new_d.max_x - new_d.min_x > 256.0
+        || new_d.max_y - new_d.min_y > 256.0
+        || new_d.max_z - new_d.min_z > 256.0
+    {
+        return false
+    }
+    if srv.block_registry is .Some(reg) {
+        let min_x = xb_math.floor_f64(new_d.min_x - PP_POSE_DEFLATE_EPS) - 1
+        let max_x = xb_math.floor_f64(new_d.max_x + PP_POSE_DEFLATE_EPS) + 1
+        let min_y = xb_math.floor_f64(new_d.min_y - PP_POSE_DEFLATE_EPS) - 1
+        let max_y = xb_math.floor_f64(new_d.max_y + PP_POSE_DEFLATE_EPS) + 1
+        let min_z = xb_math.floor_f64(new_d.min_z - PP_POSE_DEFLATE_EPS) - 1
+        let max_z = xb_math.floor_f64(new_d.max_z + PP_POSE_DEFLATE_EPS) + 1
+        let check_pistons = dim_code == srv.active_dim && srv.stage6.redstone.moving_pistons.len() > 0u64
+        for bz in min_z..=max_z {
+            for by in min_y..=max_y {
+                for bx in min_x..=max_x {
+                    let shell: i32 = (if bx == min_x || bx == max_x { 1 } else { 0 })
+                        + (if by == min_y || by == max_y { 1 } else { 0 })
+                        + (if bz == min_z || bz == max_z { 1 } else { 0 })
+                    if shell == 3 || (shell == 2 && !check_pistons) {
+                        continue
+                    }
+                    let state = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                    if state == 0u32 {
+                        continue
+                    }
+                    let special = reg.shapes.special(state)
+                    if shell == 2 && special != xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+                        continue
+                    }
+                    if shell == 1 && !reg.shapes.is_large(state) {
+                        continue
+                    }
+                    if pp_block_group_hits_new(
+                        srv,
+                        reg,
+                        dim_code,
+                        check_pistons,
+                        bx,
+                        by,
+                        bz,
+                        state,
+                        special,
+                        old_d,
+                        new_d,
+                        entity_bottom,
+                        descending,
+                        fall_distance,
+                        can_walk_on_powder_snow,
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let min_x = xb_math.floor_f64(new_d.min_x - PP_POSE_DEFLATE_EPS)
+    let max_x = xb_math.floor_f64(new_d.max_x + PP_POSE_DEFLATE_EPS)
+    let min_y = xb_math.floor_f64(new_d.min_y - PP_POSE_DEFLATE_EPS)
+    let max_y = xb_math.floor_f64(new_d.max_y + PP_POSE_DEFLATE_EPS)
+    let min_z = xb_math.floor_f64(new_d.min_z - PP_POSE_DEFLATE_EPS)
+    let max_z = xb_math.floor_f64(new_d.max_z + PP_POSE_DEFLATE_EPS)
+    for bz in min_z..=max_z {
+        for by in min_y..=max_y {
+            for bx in min_x..=max_x {
+                let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+                if s8_state_is_solid(srv, st) {
+                    let obs = xb_math.Aabb.new(
+                        bx.to_f64(), by.to_f64(), bz.to_f64(),
+                        bx.to_f64() + 1.0, by.to_f64() + 1.0, bz.to_f64() + 1.0,
+                    )
+                    if s8_aabb_intersects(new_d, obs) && !s8_aabb_intersects(old_d, obs) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}

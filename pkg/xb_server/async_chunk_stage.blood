@@ -47,6 +47,7 @@ priv struct AcsRequest {
     priv owner: str,
     priv owner_epoch: u64,
     priv request: u64,
+    priv followers: Vec<u64>,
     priv ticket_id: str,
     priv ticket_key: str,
     priv dim_code: u8,
@@ -530,6 +531,7 @@ pub fn acs_enqueue_request(
         owner: owned_owner.clone(),
         owner_epoch,
         request,
+        followers: [],
         ticket_id: xb_api.own_str(ticket_id),
         ticket_key: owned_ticket_key.clone(),
         dim_code,
@@ -787,7 +789,7 @@ pub fn acs_cancel_ticket(
             && cur_epoch == req.owner_epoch
             && srv.hot_plugins.runtime_owner_loaded(req.owner)
         if owner_live {
-            we_publish_receipt(mut srv, req.owner, "host.level.${req.request}.result", "error:cancelled")
+            acs_publish_result(mut srv, req, "error:cancelled")
         }
     }
     true
@@ -813,6 +815,37 @@ pub fn acs_cancel_owner(mut srv: ServerState, owner: str) -> u64 {
         srv.world_edits.failed_ops += cancelled
     }
     cancelled
+}
+
+/// A repeat of the same acquisition waits for the original generation result.
+/// Never advertise a pending or failed chunk as resident.
+priv fn acs_join_stage(
+    mut st: AsyncChunkStageState, key: str, request: u64, code: u8, coords: [xb_math.ChunkPos],
+) -> StageDispatchOutcome {
+    let .Some(id) = st.active_ticket_reqs.lookup(key) else { return .Err("stage ticket inactive") }
+    let .Some(req) = st.reqs.remove(id) else { return .Err("stage ticket inactive") }
+    let same = req.dim_code == code && req.coords.len() == coords.len()
+    if same {
+        for i in 0u64..coords.len() {
+            if !req.coords.contains(coords[i]) { same = false; break }
+        }
+    }
+    let full = false
+    if same && request != req.request && !req.followers.contains(request) {
+        full = req.followers.len() + 1u64 >= WORLD_EDIT_MAX_RECEIPTS_PER_OWNER
+        if !full { req.followers.push(request) }
+    }
+    st.reqs.insert(id, move req)
+    if !same { return .Err("stage ticket_id already active") }
+    if full { return .Err("too many pending stage receipts") }
+    .Deferred
+}
+
+priv fn acs_publish_result(mut srv: ServerState, req: AcsRequest, payload: str) {
+    we_publish_receipt(mut srv, req.owner, "host.level.${req.request}.result", payload)
+    for i in 0u64..req.followers.len() {
+        we_publish_receipt(mut srv, req.owner, "host.level.${req.followers[i]}.result", payload)
+    }
 }
 
 priv fn acs_finalize_req(mut srv: ServerState, move req: AcsRequest) {
@@ -880,9 +913,9 @@ priv fn acs_finalize_req(mut srv: ServerState, move req: AcsRequest) {
     }
 
     if !any_invalid && failed_count == 0u64 && total > 0u64 {
-        if srv.stage6.staged_tickets.contains(req.ticket_key) {
+        if srv.world_edits.staged_tickets.contains(req.ticket_key) {
             srv.world_edits.failed_ops += 1u64
-            we_publish_receipt(mut srv, req.owner, "host.level.${req.request}.result", "error:stage ticket_id already active")
+            acs_publish_result(mut srv, req, "error:stage ticket_id already active")
             return
         }
         let owned_chunks: Vec<i64> = []
@@ -899,17 +932,12 @@ priv fn acs_finalize_req(mut srv: ServerState, move req: AcsRequest) {
             let status = acs_state_to_status(req.states[i])
             queue_plugin_chunk_stage_receipt(mut srv, req.world_key, req.ticket_id, pos, status, status.label())
         }
-        srv.stage6.staged_tickets.insert(
+        srv.world_edits.staged_tickets.insert(
             xb_api.own_str(req.ticket_key),
             (xb_api.own_str(req.ticket_id), req.dim_code, move owned_chunks),
         )
         srv.world_edits.completed_ops += 1u64
-        we_publish_receipt(
-            mut srv,
-            req.owner,
-            "host.level.${req.request}.result",
-            "ok:resident=${resident_count}/${total},failed=0",
-        )
+        acs_publish_result(mut srv, req, "ok:resident=${resident_count}/${total},failed=0")
         return
     }
 
@@ -934,12 +962,7 @@ priv fn acs_finalize_req(mut srv: ServerState, move req: AcsRequest) {
         }
     }
     srv.world_edits.failed_ops += 1u64
-    we_publish_receipt(
-        mut srv,
-        req.owner,
-        "host.level.${req.request}.result",
-        "error:staging_failed:resident=${resident_count}/${total},failed=${failed_count}",
-    )
+    acs_publish_result(mut srv, req, "error:staging_failed:resident=${resident_count}/${total},failed=${failed_count}")
 }
 
 /// Polls active deferred `stage_chunks` requests inside `world_edit_flush` (right after

@@ -54,22 +54,27 @@ pub struct PendingDeathLoot {
 priv fn deliver_death_loot(
     mut srv: ServerState, move pd: PendingDeathLoot, chest: Option<(i32, i32, i32)>,
 ) -> i32 needs { xb_net.NetTransport } {
-    let entered = dim_enter(mut srv, dim_of_code(pd.dim))
+    let target_code = pd.dim
     let previous = srv.stage8.pending_dim
-    srv.stage8.pending_dim = pd.dim
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim_of_code(target_code)) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        srv.stage8.pending_dim = previous
+        return -1i32
+    }
+    srv.stage8.pending_dim = target_code
     let stacks = match chest {
         .Some((x, y, z)) => deposit_stacks_into_chest(mut srv, x, y, z, move pd.items),
         .None => move pd.items,
     }
-    let last = -1i32
-    for elem in mut stacks {
-        let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
-        if !xb_menu.is_empty(st) {
-            last = scatter_item_at(mut srv, pd.x, pd.y, pd.z, move st)
-        }
+    let last = scatter_death_items_here(mut srv, pd.x, pd.y, pd.z, move stacks)
+    if need_swap {
+        if entered { dim_leave(mut srv) }
+        dim_resume(mut srv, resume)
     }
     srv.stage8.pending_dim = previous
-    if entered { dim_leave(mut srv) }
     last
 }
 
@@ -1063,6 +1068,10 @@ priv fn apply_plugin_actions_with_origins(
             (action_owner.clone(), 0u64)
         }
         match actions[i] {
+            .Log { owner, text } => {
+                let line = plugin_log_text(text, 1024u64)
+                srv.log_line("[plugin] owner=$owner $line")
+            },
             .Broadcast { text } => {
                 send_plugin_system_chat(mut srv, 0u64, text, false)
                 srv.log_line(text)
@@ -1524,6 +1533,27 @@ priv fn apply_plugin_actions_with_origins(
                     let _ = deliver_death_loot(mut srv, move pd, .Some((x, y, z)))
                 } else {
                     srv.hot_plugins.death_loot_transfers.insert(target, (x, y, z))
+                }
+            },
+            .TransferMarkedDeathLoot { owner, target, x, y, z, marker } => {
+                if !action_origins.is_empty() && eff_owner.is_empty() {
+                    continue
+                }
+                if !eff_owner.is_empty() && !owner.is_empty() && owner != eff_owner {
+                    continue
+                }
+                let resolved_owner = if !eff_owner.is_empty() { xb_api.own_str(eff_owner) } else { xb_api.own_str(owner) }
+                if resolved_owner.is_empty()
+                    || !xb_plugins.is_safe_plugin_name(resolved_owner)
+                    || !srv.hot_plugins.runtime_owner_loaded(resolved_owner)
+                    || !xb_api.is_valid_chest_marker(marker)
+                {
+                    continue
+                }
+                if srv.pending_death_items.remove(target) is .Some(pd) {
+                    let _ = srv.hot_plugins.suppressed_death_drops.remove(target)
+                    let _ = srv.hot_plugins.death_loot_transfers.remove(target)
+                    let _ = deliver_marked_death_loot(mut srv, move pd, resolved_owner, x, y, z, marker)
                 }
             },
             .SetViewerProfileMask { viewer, target_uuid, display_name, skin_value, skin_signature } => {

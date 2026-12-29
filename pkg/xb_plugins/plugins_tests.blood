@@ -306,6 +306,32 @@ test "HotPluginManager real HotDl rejects nonexistent so and missing names" {
             assert HotDl.pack_http_stop(0u64) == -1i32
             assert HotDl.pack_http_stop(12345u64) == -1i32
 
+            let lib_tag = 0x2000_0000_0000_0000u64
+            let fn_tag = 0x1000_0000_0000_0000u64
+            let stale_lib = lib_tag | (999u64 << 16u64) | 1u64
+            let stale_fn = fn_tag | (999u64 << 16u64) | 1u64
+            assert HotDl.invoke_on_event(0u64, 1u64) == -1i32
+            assert HotDl.invoke_on_event(stale_fn, 0u64) == -1i32
+            assert HotDl.invoke_on_event(12345u64, 1u64) == -1i32
+            assert HotDl.invoke_on_event(PACK_HTTP_HANDLE_TAG, 1u64) == -1i32
+            assert HotDl.invoke_on_event(lib_tag, 1u64) == -1i32
+            assert HotDl.invoke_on_event(stale_lib, 1u64) == -1i32
+            assert HotDl.invoke_on_event(fn_tag, 1u64) == -1i32
+            assert HotDl.invoke_on_event(stale_fn, 1u64) == -1i32
+            assert HotDl.close(fn_tag) == -1i32
+            assert HotDl.close(stale_fn) == -1i32
+            assert HotDl.abi_version(fn_tag) == 0u32
+            assert HotDl.abi_version(stale_fn) == 0u32
+            assert HotDl.resolve_on_event(fn_tag) == 0u64
+            assert HotDl.resolve_on_event(stale_fn) == 0u64
+            assert HotDl.invoke_unguarded(0u64, 1u64) == -1i32
+            assert HotDl.invoke_unguarded(stale_fn, 0u64) == -1i32
+            assert HotDl.invoke_unguarded(PACK_HTTP_HANDLE_TAG, 1u64) == -1i32
+            assert HotDl.invoke_unguarded(lib_tag, 1u64) == -1i32
+            assert HotDl.invoke_unguarded(stale_lib, 1u64) == -1i32
+            assert HotDl.invoke_unguarded(fn_tag, 1u64) == -1i32
+            assert HotDl.invoke_unguarded(stale_fn, 1u64) == -1i32
+
             // Empty dispatchers are no-ops
             let actions: Vec<xb_api.PluginAction> = []
             mgr.dispatch_tick(1u64, 0u64, mut actions)
@@ -1355,4 +1381,607 @@ test "dispatch_command_with_meta lets persistence-only observer pass through in 
 
         mgr.close_all()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Path-keyed refcounting HotLoader mock & handle-lifecycle regression tests
+// ---------------------------------------------------------------------------
+
+struct RefCountMockState {
+    next_handle: u64,
+    active_paths: Map<str, u64>,
+    handle_paths: Map<u64, str>,
+    open_refs: Map<u64, u64>,
+    live_handles: u64,
+    close_calls: u64,
+    double_close_count: u64,
+    uaf_invoke_count: u64,
+    path_abi: Map<str, u32>,
+    path_missing_sym: Set<str>,
+    path_schema_hash: Map<str, u64>,
+    path_probe_fail: Set<str>,
+    path_load_ret: Map<str, i32>,
+    path_register_ret: Map<str, i32>,
+    path_reload_ret: Map<str, i32>,
+    path_health_ret: Map<str, i32>,
+    path_tick_ret: Map<str, i32>,
+    last_err: str,
+}
+
+fn RefCountMockState.new() -> RefCountMockState {
+    RefCountMockState {
+        next_handle: 5000u64,
+        active_paths: Map.new(),
+        handle_paths: Map.new(),
+        open_refs: Map.new(),
+        live_handles: 0u64,
+        close_calls: 0u64,
+        double_close_count: 0u64,
+        uaf_invoke_count: 0u64,
+        path_abi: Map.new(),
+        path_missing_sym: Set.new(),
+        path_schema_hash: Map.new(),
+        path_probe_fail: Set.new(),
+        path_load_ret: Map.new(),
+        path_register_ret: Map.new(),
+        path_reload_ret: Map.new(),
+        path_health_ret: Map.new(),
+        path_tick_ret: Map.new(),
+        last_err: "",
+    }
+}
+
+fn RefCountMockState.ref_count(s: RefCountMockState, handle: u64) -> u64 {
+    s.open_refs.lookup(handle) ?? 0u64
+}
+
+fn RefCountMockState.handle_for(s: RefCountMockState, path: str) -> u64 {
+    s.active_paths.lookup(path) ?? 0u64
+}
+
+layer HotLoader.RefCountMock(st: std.sync.Shared<std.sync.Mutex<RefCountMockState>>): HotLoader {
+    fn open(path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if path.is_empty() {
+                s.last_err = "mock empty path"
+                return 0u64
+            }
+            if s.active_paths.lookup(path) is .Some(existing) {
+                let refs = s.open_refs.lookup(existing) ?? 0u64
+                s.open_refs.insert(existing, refs + 1u64)
+                return existing
+            }
+            let h = s.next_handle
+            s.next_handle += 1u64
+            s.active_paths.insert(xb_api.own_str(path), h)
+            s.handle_paths.insert(h, xb_api.own_str(path))
+            s.open_refs.insert(h, 1u64)
+            s.live_handles += 1u64
+            h
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let .Some(path) = s.handle_paths.lookup(lib) else {
+                s.last_err = "mock abi on closed handle $lib"
+                return 0u32
+            }
+            let abi = s.path_abi.lookup(path) ?? xb_api.HOT_ABI_VERSION
+            if abi != xb_api.HOT_ABI_VERSION && abi != xb_api.HOT_ABI_VERSION_SCHEMA {
+                s.last_err = "mock abi mismatch for $path"
+            }
+            abi
+        }
+    }
+    fn resolve_on_event(lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let .Some(path) = s.handle_paths.lookup(lib) else {
+                s.last_err = "mock resolve on closed handle $lib"
+                return 0u64
+            }
+            if s.path_missing_sym.contains(path) {
+                s.last_err = "mock missing symbol for $path"
+                return 0u64
+            }
+            lib
+        }
+    }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (path_opt, schema_hash, probe_fail): (Option<str>, u64, bool) = std.sync.Shared.with_mutex(st) { mut s =>
+            match s.handle_paths.lookup(fn_ptr) {
+                .Some(p) => {
+                    let sh = s.path_schema_hash.lookup(p) ?? xb_api.ABI_SCHEMA_HASH
+                    let pf = s.path_probe_fail.contains(p)
+                    (.Some(p), sh, pf)
+                },
+                .None => {
+                    s.uaf_invoke_count += 1u64
+                    s.last_err = "mock invoke on closed handle $fn_ptr"
+                    (.None, 0u64, false)
+                },
+            }
+        }
+        let .Some(path) = path_opt else {
+            return xb_api.HOT_RET_ERROR
+        }
+        if xb_api.handle_abi_probes_with_hash(ctx_handle, schema_hash) is .Some(probe) {
+            if probe_fail {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.last_err = "mock schema probe fail for $path"
+                }
+                return xb_api.HOT_RET_ERROR
+            }
+            return probe
+        }
+        let event_kind = std.hot.with_box<xb_api.HotPluginContext, u32>(ctx_handle) { ctx =>
+            ctx.event_kind
+        }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let ov: Option<i32> = if event_kind == xb_api.HOT_EVENT_LOAD {
+                s.path_load_ret.lookup(path)
+            } else if event_kind == xb_api.HOT_EVENT_MOD_REGISTER {
+                s.path_register_ret.lookup(path)
+            } else if event_kind == xb_api.HOT_EVENT_RELOAD {
+                s.path_reload_ret.lookup(path)
+            } else if event_kind == xb_api.HOT_EVENT_HEALTH_CHECK {
+                s.path_health_ret.lookup(path)
+            } else if event_kind == xb_api.HOT_EVENT_TICK {
+                s.path_tick_ret.lookup(path)
+            } else {
+                .None
+            }
+            let code = ov ?? xb_api.HOT_RET_ALLOW
+            if code < 0i32 {
+                s.last_err = "mock event $event_kind failed for $path"
+            }
+            code
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.close_calls += 1u64
+            if lib == 0u64 {
+                return 0i32
+            }
+            let .Some(refs) = s.open_refs.lookup(lib) else {
+                s.double_close_count += 1u64
+                s.last_err = "mock double close on handle $lib"
+                return -1i32
+            }
+            if refs == 0u64 {
+                s.double_close_count += 1u64
+                s.last_err = "mock double close on zero-ref handle $lib"
+                return -1i32
+            }
+            if refs == 1u64 {
+                let _ = s.open_refs.remove(lib)
+                if s.handle_paths.remove(lib) is .Some(p) {
+                    let _ = s.active_paths.remove(p)
+                }
+                if s.live_handles > 0u64 {
+                    s.live_handles -= 1u64
+                }
+            } else {
+                s.open_refs.insert(lib, refs - 1u64)
+            }
+            0i32
+        }
+    }
+    fn last_error() -> str {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_err.clone()
+        }
+    }
+}
+
+test "HotPluginManager A -> B -> A reload deduplicates ring refs across unload and close_all" {
+    let st = std.sync.Shared.new_mutex(RefCountMockState.new())
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.RefCountMock(st) } {
+        let path_a = "/tmp/rc_a.so"
+        let path_b = "/tmp/rc_b.so"
+        let path_c = "/tmp/rc_c.so"
+
+        assert mgr.load_plugin("p", path_a, 1u64, 0u64).is_ok()
+        let h_a = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_a) }
+        assert h_a != 0u64
+        assert mgr.reload_plugin("p", .Some(path_b.clone()), 2u64, 0u64).is_ok()
+        let h_b = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_b) }
+        assert h_b != 0u64 && h_b != h_a
+
+        // Reloading back to A hits revision_ring dedup: duplicate native ref is closed and live stays 2.
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 3u64, 0u64).is_ok()
+        let (total1, live1, _) = mgr.dlopen_stats()
+        assert total1 == 2u64 && live1 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.handle_for(path_a) == h_a
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+
+        // Self-reload A -> A also preserves exact refcounts.
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 4u64, 0u64).is_ok()
+        let (total2, live2, _) = mgr.dlopen_stats()
+        assert total2 == 2u64 && live2 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+        }
+
+        assert mgr.unload_plugin("p", 5u64, 0u64).is_ok()
+        let (_, live_after_unload, _) = mgr.dlopen_stats()
+        assert live_after_unload == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 0u64
+            assert s.ref_count(h_b) == 0u64
+            assert s.live_handles == 0u64
+            assert s.close_calls == 4u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+
+        // Reopening path_a after refcount reached 0 allocates a strictly newer handle.
+        assert mgr.load_plugin("p2", path_a, 6u64, 0u64).is_ok()
+        let h_a2 = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_a) }
+        assert h_a2 > h_b
+        assert mgr.reload_plugin("p2", .Some(path_c.clone()), 7u64, 0u64).is_ok()
+        let h_c = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_c) }
+        assert mgr.reload_plugin("p2", .Some(path_a), 8u64, 0u64).is_ok()
+        let (_, live_before_close_all, _) = mgr.dlopen_stats()
+        assert live_before_close_all == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a2) == 1u64
+            assert s.ref_count(h_c) == 1u64
+            assert s.live_handles == 2u64
+        }
+
+        mgr.close_all()
+        let (_, live_end, _) = mgr.dlopen_stats()
+        assert live_end == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a2) == 0u64
+            assert s.ref_count(h_c) == 0u64
+            assert s.live_handles == 0u64
+            assert s.close_calls == 7u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HotPluginManager A -> B -> A rollback paths keep exact open_refs and live_dlopen_handles" {
+    let st = std.sync.Shared.new_mutex(RefCountMockState.new())
+    let mgr = HotPluginManager.new()
+    mgr.verify_window_ticks = 100u64
+    provide { HotLoader.RefCountMock(st) } {
+        let path_a = "/tmp/rb_a.so"
+        let path_b = "/tmp/rb_b.so"
+        assert mgr.load_plugin("p", path_a, 1u64, 0u64).is_ok()
+        let h_a = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_a) }
+        assert mgr.reload_plugin("p", .Some(path_b.clone()), 2u64, 0u64).is_ok()
+        let h_b = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_b) }
+
+        // Immediate auto-rollback on HOT_EVENT_RELOAD failure.
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.path_reload_ret.insert(xb_api.own_str(path_a), xb_api.HOT_RET_ERROR)
+        }
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 10u64, 0u64).is_err()
+        assert mgr.list_summaries()[0].revision == 2u64
+        let (_, live1, _) = mgr.dlopen_stats()
+        assert live1 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+            assert s.double_close_count == 0u64
+            let _ = s.path_reload_ret.remove(path_a)
+            s.path_health_ret.insert(xb_api.own_str(path_a), xb_api.HOT_RET_ERROR)
+        }
+
+        // Immediate auto-rollback on HOT_EVENT_HEALTH_CHECK failure.
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 20u64, 0u64).is_err()
+        assert mgr.list_summaries()[0].revision == 2u64
+        let (_, live2, _) = mgr.dlopen_stats()
+        assert live2 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+            assert s.double_close_count == 0u64
+            let _ = s.path_health_ret.remove(path_a)
+        }
+
+        // Delayed verify-window rollback during tick.
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 100u64, 0u64).is_ok()
+        assert mgr.list_summaries()[0].revision == 3u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.path_tick_ret.insert(xb_api.own_str(path_a), xb_api.HOT_RET_ERROR)
+        }
+        let actions: Vec<xb_api.PluginAction> = []
+        mgr.dispatch_tick(150u64, 0u64, mut actions)
+        assert mgr.list_summaries()[0].revision == 2u64
+        let (_, live3, _) = mgr.dlopen_stats()
+        assert live3 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+            assert s.double_close_count == 0u64
+            let _ = s.path_tick_ret.remove(path_a)
+        }
+
+        // Manual rollback: rev #3 (A) -> rev #2 (B) retains A, rev #2 (B) -> rev #1 (A) closes B.
+        assert mgr.reload_plugin("p", .Some(path_a), 200u64, 0u64).is_ok()
+        assert mgr.rollback_plugin("p", 300u64, 0u64).is_ok()
+        assert mgr.list_summaries()[0].revision == 2u64
+        let (_, live4, _) = mgr.dlopen_stats()
+        assert live4 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+        }
+        assert mgr.rollback_plugin("p", 310u64, 0u64).is_ok()
+        assert mgr.list_summaries()[0].revision == 1u64
+        let (_, live5, _) = mgr.dlopen_stats()
+        assert live5 == 1u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 0u64
+            assert s.live_handles == 1u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+
+        mgr.close_all()
+        let (_, live_end, _) = mgr.dlopen_stats()
+        assert live_end == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 0u64
+            assert s.live_handles == 0u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HotPluginManager full ring eviction handles duplicate and ring[0] incoming image" {
+    let st = std.sync.Shared.new_mutex(RefCountMockState.new())
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.RefCountMock(st) } {
+        // Case 1: A -> B -> A -> C1..C9 keeps A alive past first eviction, closes on final eviction.
+        let path_a = "/tmp/ev_a.so"
+        let path_b = "/tmp/ev_b.so"
+        assert mgr.load_plugin("p", path_a, 1u64, 0u64).is_ok()
+        let h_a = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_a) }
+        assert mgr.reload_plugin("p", .Some(path_b.clone()), 2u64, 0u64).is_ok()
+        let h_b = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_b) }
+        assert mgr.reload_plugin("p", .Some(path_a.clone()), 3u64, 0u64).is_ok()
+
+        for i in 1..=6u64 {
+            assert mgr.reload_plugin("p", .Some("/tmp/ev_c$i.so"), 10u64 + i, 0u64).is_ok()
+        }
+        assert mgr.list_summaries()[0].ring_depth == RELOAD_RING_CAP
+        let (_, live_c6, _) = mgr.dlopen_stats()
+        assert live_c6 == 8u64
+
+        // C7 evicts ring[0] (first A); second A remains in ring[1].
+        assert mgr.reload_plugin("p", .Some("/tmp/ev_c7.so"), 17u64, 0u64).is_ok()
+        let (_, live_c7, _) = mgr.dlopen_stats()
+        assert live_c7 == 9u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 9u64
+        }
+
+        // C8 evicts ring[0] (B).
+        assert mgr.reload_plugin("p", .Some("/tmp/ev_c8.so"), 18u64, 0u64).is_ok()
+        let (_, live_c8, _) = mgr.dlopen_stats()
+        assert live_c8 == 9u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_b) == 0u64
+            assert s.ref_count(h_a) == 1u64
+            assert s.live_handles == 9u64
+        }
+
+        // C9 evicts ring[0] (last A); A closes exactly once.
+        assert mgr.reload_plugin("p", .Some("/tmp/ev_c9.so"), 19u64, 0u64).is_ok()
+        let (_, live_c9, _) = mgr.dlopen_stats()
+        assert live_c9 == 9u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 0u64
+            assert s.live_handles == 9u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+        assert mgr.unload_plugin("p", 20u64, 0u64).is_ok()
+        let (_, live_after_p, _) = mgr.dlopen_stats()
+        assert live_after_p == 0u64
+
+        // Case 2: Ring full with A only at ring[0] (A -> R2..R9), reload back to A succeeds.
+        let path_q_a = "/tmp/ev_qa.so"
+        assert mgr.load_plugin("q", path_q_a, 30u64, 0u64).is_ok()
+        let h_qa = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_q_a) }
+        for i in 2..=9u64 {
+            assert mgr.reload_plugin("q", .Some("/tmp/ev_r$i.so"), 30u64 + i, 0u64).is_ok()
+        }
+        assert mgr.list_summaries()[0].ring_depth == RELOAD_RING_CAP
+        assert mgr.reload_plugin("q", .Some(path_q_a), 40u64, 0u64).is_ok()
+        let actions: Vec<xb_api.PluginAction> = []
+        mgr.dispatch_tick(41u64, 0u64, mut actions)
+        let (_, live_q, _) = mgr.dlopen_stats()
+        assert live_q == 9u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_qa) == 1u64
+            assert s.live_handles == 9u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+        assert mgr.unload_plugin("q", 42u64, 0u64).is_ok()
+
+        // Case 3: Ring full with A2 only at ring[0] (A2 -> S2..S9), reload to A2 fails and closes A2.
+        let path_q2_a = "/tmp/ev_q2a.so"
+        assert mgr.load_plugin("q2", path_q2_a, 50u64, 0u64).is_ok()
+        let h_q2a = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_q2_a) }
+        for i in 2..=9u64 {
+            assert mgr.reload_plugin("q2", .Some("/tmp/ev_s$i.so"), 50u64 + i, 0u64).is_ok()
+        }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.path_reload_ret.insert(xb_api.own_str(path_q2_a), xb_api.HOT_RET_ERROR)
+        }
+        assert mgr.reload_plugin("q2", .Some(path_q2_a), 60u64, 0u64).is_err()
+        assert mgr.list_summaries()[0].revision == 9u64
+        let (_, live_q2, _) = mgr.dlopen_stats()
+        assert live_q2 == 8u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_q2a) == 0u64
+            assert s.live_handles == 8u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+
+        mgr.close_all()
+        let (_, live_ev_end, _) = mgr.dlopen_stats()
+        assert live_ev_end == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.live_handles == 0u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HotPluginManager shared image across plugins and failed/probe loads preserve open_refs" {
+    let st = std.sync.Shared.new_mutex(RefCountMockState.new())
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.RefCountMock(st) } {
+        let path_a = "/tmp/sh_a.so"
+        let path_b = "/tmp/sh_b.so"
+        let f_abi = "/tmp/sh_fail_abi.so"
+        let f_schema = "/tmp/sh_fail_schema.so"
+        let f_probe = "/tmp/sh_fail_probe.so"
+        let f_nosym = "/tmp/sh_fail_nosym.so"
+        let f_load = "/tmp/sh_fail_load.so"
+        let f_reg = "/tmp/sh_fail_reg.so"
+
+        assert mgr.load_plugin("p1", path_a, 1u64, 0u64).is_ok()
+        assert mgr.load_plugin("p2", path_a, 2u64, 0u64).is_ok()
+        let h_a = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_a) }
+        let (_, live_sh0, _) = mgr.dlopen_stats()
+        assert live_sh0 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 2u64
+            assert s.live_handles == 1u64
+            s.path_abi.insert(xb_api.own_str(f_abi), 99u32)
+            s.path_abi.insert(xb_api.own_str(f_schema), xb_api.HOT_ABI_VERSION_SCHEMA)
+            s.path_schema_hash.insert(xb_api.own_str(f_schema), xb_api.ABI_SCHEMA_HASH ^ 0x55u64)
+            s.path_abi.insert(xb_api.own_str(f_probe), xb_api.HOT_ABI_VERSION_SCHEMA)
+            let _ = s.path_probe_fail.insert(xb_api.own_str(f_probe))
+            let _ = s.path_missing_sym.insert(xb_api.own_str(f_nosym))
+            s.path_load_ret.insert(xb_api.own_str(f_load), xb_api.HOT_RET_ERROR)
+            s.path_abi.insert(xb_api.own_str(f_reg), xb_api.HOT_ABI_VERSION_SCHEMA)
+            s.path_register_ret.insert(xb_api.own_str(f_reg), xb_api.HOT_RET_ERROR)
+        }
+
+        // Fresh-path failures release their single ref cleanly.
+        assert mgr.load_plugin("fa", f_abi, 3u64, 0u64).is_err()
+        assert mgr.load_mod_plugin("fs", f_schema, xb_api.ABI_SCHEMA_HASH, 4u64, 0u64).is_err()
+        assert mgr.load_mod_plugin("fp", f_probe, xb_api.ABI_SCHEMA_HASH, 5u64, 0u64).is_err()
+        assert mgr.load_plugin("fn", f_nosym, 6u64, 0u64).is_err()
+        assert mgr.load_plugin("fl", f_load, 7u64, 0u64).is_err()
+        assert mgr.load_mod_plugin("fr", f_reg, xb_api.ABI_SCHEMA_HASH, 8u64, 0u64).is_err()
+        let (_, live_sh1, _) = mgr.dlopen_stats()
+        assert live_sh1 == 2u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 2u64
+            assert s.live_handles == 1u64
+            assert s.double_close_count == 0u64
+        }
+
+        // Already-open path failures return open_refs(h_a) to exactly 2 without disturbing p1/p2.
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.path_load_ret.insert(xb_api.own_str(path_a), xb_api.HOT_RET_ERROR)
+        }
+        assert mgr.load_plugin("p3", path_a, 9u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.path_load_ret.remove(path_a)
+            s.path_abi.insert(xb_api.own_str(path_a), xb_api.HOT_ABI_VERSION_SCHEMA)
+            s.path_register_ret.insert(xb_api.own_str(path_a), xb_api.HOT_RET_ERROR)
+        }
+        assert mgr.load_mod_plugin("p3", path_a, xb_api.ABI_SCHEMA_HASH, 10u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.path_register_ret.remove(path_a)
+            s.path_schema_hash.insert(xb_api.own_str(path_a), xb_api.ABI_SCHEMA_HASH ^ 1u64)
+        }
+        assert mgr.load_mod_plugin("p3", path_a, xb_api.ABI_SCHEMA_HASH, 11u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.path_schema_hash.remove(path_a)
+            let _ = s.path_probe_fail.insert(xb_api.own_str(path_a))
+        }
+        assert mgr.load_mod_plugin("p3", path_a, xb_api.ABI_SCHEMA_HASH, 12u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.path_probe_fail.remove(path_a)
+            let _ = s.path_missing_sym.insert(xb_api.own_str(path_a))
+        }
+        assert mgr.load_plugin("p3", path_a, 13u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.path_missing_sym.remove(path_a)
+            s.path_abi.insert(xb_api.own_str(path_a), 99u32)
+        }
+        assert mgr.load_plugin("p3", path_a, 14u64, 0u64).is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.path_abi.insert(xb_api.own_str(path_a), xb_api.HOT_ABI_VERSION)
+            assert s.ref_count(h_a) == 2u64
+            assert s.live_handles == 1u64
+            assert s.double_close_count == 0u64
+        }
+        let (_, live_sh2, _) = mgr.dlopen_stats()
+        assert live_sh2 == 2u64
+
+        // p1 reloads A -> B -> A and unloads while p2 remains alive on A.
+        assert mgr.reload_plugin("p1", .Some(path_b.clone()), 15u64, 0u64).is_ok()
+        let h_b = std.sync.Shared.with_mutex(st) { mut s => s.handle_for(path_b) }
+        assert mgr.reload_plugin("p1", .Some(path_a), 16u64, 0u64).is_ok()
+        let (_, live_sh3, _) = mgr.dlopen_stats()
+        assert live_sh3 == 3u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 2u64
+            assert s.ref_count(h_b) == 1u64
+            assert s.live_handles == 2u64
+        }
+
+        assert mgr.unload_plugin("p1", 17u64, 0u64).is_ok()
+        let (_, live_sh4, _) = mgr.dlopen_stats()
+        assert live_sh4 == 1u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 1u64
+            assert s.ref_count(h_b) == 0u64
+            assert s.live_handles == 1u64
+        }
+        let actions: Vec<xb_api.PluginAction> = []
+        mgr.dispatch_tick(18u64, 0u64, mut actions)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.uaf_invoke_count == 0u64
+        }
+
+        mgr.close_all()
+        let (_, live_sh_end, _) = mgr.dlopen_stats()
+        assert live_sh_end == 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ref_count(h_a) == 0u64
+            assert s.live_handles == 0u64
+            assert s.double_close_count == 0u64
+            assert s.uaf_invoke_count == 0u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st)
 }

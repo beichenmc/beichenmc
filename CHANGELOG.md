@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] — Unified Server + Proxy Documentation & Contract Alignment
+## [v1.0.0-alpha.5] — Linux Java playtest
+
+- Creative flight no longer crouches when you press sneak to descend. The server checks newly intersected block shapes, including fences under low ceilings, and sends a correction for invalid movement.
+- Plugin chunk pins now follow their owner across dimension changes. Repeating the same acquisition or release is safe.
+- Virtual players have live owner-visible profiles and positions, cross-world teleportation, and Resistance effects.
+- Scoped construction can replace loaded terrain without applying the natural-block filter. Conditional edits still check the original block. Plugins can report diagnostics to the server log without broadcasting to players.
+- Rebuild every native plugin against this release's SDK. Mixing earlier plugins with this host is unsupported.
+
+- Run `./xbeichen --version`, `./xbeichen_proxy --version` or `./xb_pregen --version` to identify the release without starting a service or generating files.
+- Updated the local playtest instructions to use the current archive, an explicit loopback address and a disposable world.
+
+## Previous Blood alphas — Unified Server + Proxy Documentation & Contract Alignment
 
 ### Changed
 - Consolidated user-facing release, installation, architecture, and role documentation for **`xbeichen` and `xbeichen_proxy` in the same repository** (`beichenmc/beichenmc`), targeting a single download (`beichenmc-<version>-<arch>.tar.gz` + `SHA256SUMS`) with no external old Rust source or `beichen-vanilla-extract` dependency.
@@ -15,11 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Qualified pre-merge backend test/oracle/benchmark counts honestly and avoided overclaiming full MC 26.4.1 or Java `763–779` parity.
 
 ### Still Pending
-- Bundling `xbeichen_proxy` inside `tools/stage_release.sh` and `.github/workflows/release.yml`.
-- Removing the stale `xb_geyser` reference in `apps/xbeichen_proxy/package.blood` and `main.blood`.
-- Adding proxy workspace members (`xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, `xbeichen_proxy`) to `tools/check-arch.sh` `TIER_MAP`.
-- Linking DB/password libraries in `pkg/xb_ossl/package.blood` for `[auth].mode = "hybrid"` / `"offline"`.
-- Running combined-workspace build, test, E2E, and parity verification (full Vanilla 26.4.1 and `763–779` parity not claimed).
+- Full Vanilla 26.4.1 and cross-version Java parity, public authentication, and production migration verification.
 - Operator generation/supply documentation for `via/mappings.bin.zlib` and `auth-registries.bin` (not produced by `xbeichen --extract`).
 
 ---

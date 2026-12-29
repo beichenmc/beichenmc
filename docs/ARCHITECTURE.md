@@ -1,6 +1,6 @@
 # BeichenMC Architecture
 
-BeichenMC (`xbeichen` / 血染北辰, `v1.0.0-alpha.1`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.26`) repository** (`beichenmc/beichenmc`), targeting a **single release download** (`beichenmc-<version>-<arch>.tar.gz`) with no external old source dependency. `xbeichen` targets Minecraft: Java Edition **26.4 / 26.4.1** (`protocol 778` / `779`) and is decoupled from edge networking so each process stays small, predictable, and easy to verify. *(Bundling `xbeichen_proxy` into `tools/stage_release.sh` is still pending.)*
+BeichenMC (`xbeichen` / 血染北辰) and the edge proxy (`xbeichen_proxy`) share one Blood `0.0.26` repository and release archive. The Linux Java playtest targets Minecraft 26.4.1 (protocol `779`). The proxy and server run in separate processes, even in standalone mode.
 
 ---
 

@@ -1,0 +1,814 @@
+/// Behavioral regression tests for player pose fitting, multi-box/large-block
+/// collision validation, rapid Shift input coalescing, Creative flying
+/// collision enforcement, fall-distance accounting on both position packet
+/// shapes, whole-block overlap exemptions, and Spectator/sleeping bypass.
+/// Note: Tests are intentionally not executed in this edit-only assignment.
+namespace xb_server
+
+priv const PPCT_STONE_STATE: u32 = 1u32
+priv const PPCT_FENCE_STATE: u32 = 2u32
+priv const PPCT_STAIRS_STATE: u32 = 3u32
+priv const PPCT_WATER_STATE: u32 = 4u32
+
+priv fn ppct_setup_server() -> (bool, ServerState) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","collision"],"shapes":[[[0.375,0.0,0.375,0.625,1.5,0.625],[0.375,0.0,0.0,0.625,1.5,0.375]],[[0.0,0.0,0.0,1.0,0.5,1.0],[0.0,0.5,0.0,1.0,1.0,0.5]]],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:oak_fence","id":2,"item":"minecraft:oak_fence","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["north"],"property_values":[["true"]],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:oak_stairs","id":3,"item":"minecraft:oak_stairs","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing"],"property_values":[["north"]],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:water","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0"]],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,4294967295],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,4294967295],[["true"],2.0,3.0,0,0,false,true,true,false,false,false,false,0],[["north"],2.0,3.0,0,0,false,true,true,false,false,false,false,1],[["0"],100.0,100.0,0,1,false,false,false,true,false,true,true,4294967295]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:ppct_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.do_fire_tick = false
+    (true, move srv)
+}
+
+priv fn ppct_stage_player(
+    mut srv: ServerState,
+    cid: u64,
+    mode: xb_player.GameMode,
+    x: f64,
+    y: f64,
+    z: f64,
+    flying: bool,
+    on_ground: bool,
+) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.loaded = true
+        s.vitals.gamemode = mode
+        s.vitals.dead = false
+        s.vitals.health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.last_plugin_move_x = x
+        s.last_plugin_move_y = y
+        s.last_plugin_move_z = z
+        s.yaw = 0.0f32
+        s.pitch = 0.0f32
+        s.on_ground = on_ground
+        s.sprinting = false
+        s.sneaking = false
+        s.flying = flying
+        s.fall_distance = 0.0
+        s.step_distance = 0.0
+        s.vel_x = 0.0
+        s.vel_y = 0.0
+        s.vel_z = 0.0
+        s.vx_horiz = 0.0
+        s.vz_horiz = 0.0
+        s.inventory.sleeping = false
+        s.last_sent_pose = xb_proto.POSE_STANDING
+        s.last_sent_entity_flags = 0u8
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn ppct_eid_of(srv: ServerState, cid: u64) -> i32 {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => s.entity_id,
+        .None => 0i32,
+    }
+}
+
+priv fn ppct_send_move_pos(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    on_ground: bool,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerPos {
+        x,
+        y,
+        z,
+        on_ground,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_POS, w)
+}
+
+priv fn ppct_send_move_pos_rot(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerPosRot {
+        x,
+        y,
+        z,
+        y_rot: yaw,
+        x_rot: pitch,
+        on_ground,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+}
+
+priv fn ppct_send_input(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    flags: u8,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.PlayerInput { flags }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_PLAYER_INPUT, w)
+}
+
+priv fn ppct_send_accept_tp(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    pkt: xb_proto.PlayerPosition,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.AcceptTeleportation {
+        id: pkt.teleport_id,
+        x: pkt.change.x,
+        y: pkt.change.y,
+        z: pkt.change.z,
+        y_rot: pkt.change.y_rot,
+        x_rot: pkt.change.x_rot,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_ACCEPT_TELEPORTATION, w)
+}
+
+priv fn ppct_collect_positions(frames: [Vec<u8>]) -> Vec<xb_proto.PlayerPosition> {
+    let out: Vec<xb_proto.PlayerPosition> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.PlayerPosition> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_PLAYER_POSITION {
+                .Some(xb_proto.PlayerPosition.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pkt) {
+            out.push(pkt)
+        }
+    }
+    out
+}
+
+priv fn ppct_count_entity_data(frames: [Vec<u8>], entity_id: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let matched: bool = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                let pkt = xb_proto.SetEntityData.decode(mut r)?
+                pkt.entity_id == entity_id
+            } else {
+                false
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+        }
+        if matched {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn ppct_read_poses_from_entries(raw: [u8], mut out: Vec<i32>) {
+    let mr = xb_proto.PacketReader.new(raw)
+    let _: bool = try {
+        while mr.remaining() > 0u64 {
+            let idx = mr.read_u8()?
+            let ser = mr.read_varint()?
+            if ser == xb_proto.META_SER_BYTE {
+                let _ = mr.read_u8()?
+            } else if ser == xb_proto.META_SER_INT
+                || ser == xb_proto.META_SER_BLOCK_STATE
+                || ser == xb_proto.META_SER_DYE_COLOR
+                || ser == xb_proto.META_SER_HUMANOID_ARM
+            {
+                let _ = mr.read_varint()?
+            } else if ser == xb_proto.META_SER_LONG {
+                let _ = mr.read_varlong()?
+            } else if ser == xb_proto.META_SER_FLOAT {
+                let _ = mr.read_f32_be()?
+            } else if ser == xb_proto.META_SER_BOOLEAN {
+                let _ = mr.read_bool()?
+            } else if ser == 11 {
+                if mr.read_bool()? {
+                    let _ = mr.read_position()?
+                }
+            } else if ser == xb_proto.META_SER_PARTICLES {
+                let n = mr.read_varint()?
+                if n < 0 {
+                    break
+                }
+                for _ in 0..n {
+                    let _ = mr.read_varint()?
+                    let _ = mr.read_i32_be()?
+                }
+            } else if ser == xb_proto.META_SER_POSE {
+                let pose = mr.read_varint()?
+                if idx == xb_proto.META_POSE {
+                    out.push(pose)
+                }
+            } else {
+                break
+            }
+        }
+        true
+    } catch {
+        xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+            | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+            | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+            | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+            | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+    }
+}
+
+priv fn ppct_collect_meta_poses(frames: [Vec<u8>], entity_id: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.SetEntityData> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                .Some(xb_proto.SetEntityData.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pkt) && pkt.entity_id == entity_id {
+            ppct_read_poses_from_entries(pkt.raw_entries.view_of(), mut out)
+        }
+    }
+    out
+}
+
+priv fn ppct_assert_close(a: f64, b: f64) {
+    assert((a - b).abs() < 1.0e-9)
+}
+
+test "pose_fit_fence_top_low_ceiling_deflation_and_preserve_current_pose" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        if srv.block_registry is .Some(reg) {
+            assert(reg.shapes.is_large(PPCT_FENCE_STATE))
+            assert(reg.collision_boxes(PPCT_FENCE_STATE).len() == 2u64)
+            assert(!reg.shapes.is_large(PPCT_STAIRS_STATE))
+            assert(reg.collision_boxes(PPCT_STAIRS_STATE).len() == 2u64)
+        } else {
+            assert(false)
+        }
+
+        // Uniform 1e-7 deflation shrinks all 6 faces symmetrically, and scale clamps safely.
+        assert(PP_POSE_DEFLATE_EPS == 1.0e-7)
+        assert(PP_SHAPE_EPS > 9.9e-6 && PP_SHAPE_EPS < 1.01e-5)
+        let raw_box = pp_player_box_scaled(xb_proto.POSE_STANDING, 4.5, 11.5, 4.5, 1.0)
+        let def_box = pp_deflate_aabb(raw_box, PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.min_x, raw_box.min_x + PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.min_y, raw_box.min_y + PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.min_z, raw_box.min_z + PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.max_x, raw_box.max_x - PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.max_y, raw_box.max_y - PP_POSE_DEFLATE_EPS)
+        ppct_assert_close(def_box.max_z, raw_box.max_z - PP_POSE_DEFLATE_EPS)
+        let tiny_box = pp_player_box_scaled(xb_proto.POSE_STANDING, 0.0, 0.0, 0.0, 0.0001)
+        let huge_box = pp_player_box_scaled(xb_proto.POSE_STANDING, 0.0, 0.0, 0.0, 1000.0)
+        let nan_box = pp_player_box_scaled(xb_proto.POSE_STANDING, 0.0, 0.0, 0.0, std.f64.NAN)
+        assert(tiny_box.max_y > 0.0 && tiny_box.max_y < 1.8)
+        assert(huge_box.max_y > 1.8 && huge_box.max_y <= 30.0)
+        ppct_assert_close(nan_box.max_y, 1.8)
+
+        let cp = xb_math.ChunkPos.new(0, 0)
+        ensure_chunk_loaded(mut srv, cp)
+        // Fence at (4, 10, 4) reaches y=11.5; stone floor at (6, 9, 4) with ceiling at (6, 11, 4) leaves 1.0m;
+        // stone floor at (8, 9, 4) with ceiling at (8, 12, 4) leaves 1.6m when standing at y=10.4.
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(4, 10, 4), PPCT_FENCE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(6, 9, 4), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(6, 11, 4), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(8, 9, 4), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(8, 12, 4), PPCT_STONE_STATE))
+
+        // Standing cleanly on fence top (y = 11.5) fits thanks to uniform 1e-7 min_y deflation.
+        assert(pp_can_fit_at(srv, 0u8, 4.5, 11.5, 4.5, xb_proto.POSE_STANDING, 1.0))
+        // 0.2m inside fence top (y = 11.3, root by=10) collides via large-block neighbor scan.
+        assert(!pp_can_fit_at(srv, 0u8, 4.5, 11.3, 4.5, xb_proto.POSE_STANDING, 1.0))
+
+        // Low ceiling leaving 1.6m fits POSE_CROUCHING but not POSE_STANDING.
+        assert(!pp_can_fit_at(srv, 0u8, 8.5, 10.4, 4.5, xb_proto.POSE_STANDING, 1.0))
+        assert(pp_can_fit_at(srv, 0u8, 8.5, 10.4, 4.5, xb_proto.POSE_CROUCHING, 1.0))
+        assert(pp_resolve_pose_checked(srv, 0u8, 8.5, 10.4, 4.5, xb_proto.POSE_STANDING, xb_proto.POSE_STANDING, false, false, 1.0) == xb_proto.POSE_CROUCHING)
+
+        // Low ceiling leaving 1.0m fits POSE_SWIMMING but not POSE_CROUCHING.
+        assert(!pp_can_fit_at(srv, 0u8, 6.5, 10.0, 4.5, xb_proto.POSE_CROUCHING, 1.0))
+        assert(pp_can_fit_at(srv, 0u8, 6.5, 10.0, 4.5, xb_proto.POSE_SWIMMING, 1.0))
+        assert(pp_resolve_pose_checked(srv, 0u8, 6.5, 10.0, 4.5, xb_proto.POSE_STANDING, xb_proto.POSE_STANDING, false, false, 1.0) == xb_proto.POSE_SWIMMING)
+
+        // Combined fence top (11.5) + stone ceiling at y=12 (gap 0.5m < 0.6m): 0.6 does NOT fit,
+        // so current pose MUST be preserved instead of overwritten by desired.
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(4, 12, 4), PPCT_STONE_STATE))
+        assert(!pp_can_fit_at(srv, 0u8, 4.5, 11.5, 4.5, xb_proto.POSE_SWIMMING, 1.0))
+        assert(pp_resolve_pose_checked(srv, 0u8, 4.5, 11.5, 4.5, xb_proto.POSE_CROUCHING, xb_proto.POSE_STANDING, false, false, 1.0) == xb_proto.POSE_CROUCHING)
+        assert(pp_resolve_pose_checked(srv, 0u8, 4.5, 11.5, 4.5, xb_proto.POSE_STANDING, xb_proto.POSE_CROUCHING, false, false, 1.0) == xb_proto.POSE_STANDING)
+
+        // Verify pp_desired_pose rules and read-only pp_pose_at in water.
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(2, 10, 2), PPCT_WATER_STATE))
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        ppct_stage_player(mut srv, alice.raw, .Creative, 2.5, 10.0, 2.5, true, false)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let _ = pp_pose_at(srv, s, 2.5, 10.0, 2.5)
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+            assert(s.last_sent_entity_flags == 0u8)
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, false) == xb_proto.POSE_STANDING)
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, true) == xb_proto.POSE_SWIMMING)
+            assert(pp_desired_pose(s, xb_proto.POSE_FALL_FLYING, false) == xb_proto.POSE_FALL_FLYING)
+            assert(pp_desired_pose(s, xb_proto.POSE_SPIN_ATTACK, false) == xb_proto.POSE_SPIN_ATTACK)
+        } else {
+            assert(false)
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.sneaking = true
+            s.flying = true
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, false) == xb_proto.POSE_STANDING)
+            s.flying = false
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, false) == xb_proto.POSE_CROUCHING)
+            s.inventory.sleeping = true
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, false) == xb_proto.POSE_SLEEPING)
+            s.vitals.dead = true
+            assert(pp_desired_pose(s, xb_proto.POSE_STANDING, false) == xb_proto.POSE_DYING)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+
+        // Creative flying player moving into the 0.5m fence+ceiling gap is rejected on both packet shapes.
+        ppct_stage_player(mut srv, alice.raw, .Creative, 3.5, 11.5, 4.5, true, false)
+        let _ = drain_s2c(hub, alice)
+        ppct_send_move_pos(hub, alice, 4.5, 11.5, 4.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        let pos_reject = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(pos_reject.len() == 1u64)
+        ppct_assert_close(pos_reject[0].change.x, 3.5)
+        ppct_assert_close(pos_reject[0].change.y, 11.5)
+        ppct_assert_close(pos_reject[0].change.z, 4.5)
+        ppct_send_accept_tp(hub, alice, pos_reject[0])
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        ppct_send_move_pos_rot(hub, alice, 4.5, 11.5, 4.5, 55.0f32, -12.0f32, false)
+        drain_net_events(mut srv, .Some(0u64))
+        let rot_reject = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(rot_reject.len() == 1u64)
+        ppct_assert_close(rot_reject[0].change.x, 3.5)
+        ppct_assert_close(rot_reject[0].change.y, 11.5)
+        ppct_assert_close(rot_reject[0].change.z, 4.5)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 3.5 && s.y == 11.5 && s.z == 4.5)
+            assert(s.yaw == 0.0f32 && s.pitch == 0.0f32)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "creative_flying_rapid_shift_coalesces_and_rejects_fence_and_ceiling_moves" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        // Fence rooted at y=10 (top 11.5) and low stone ceiling at (6, 12, 4) (bottom 12.0).
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(4, 10, 4), PPCT_FENCE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(6, 12, 4), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(2, 10, 6), PPCT_STONE_STATE))
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = ppct_eid_of(srv, alice.raw)
+        step_tick(mut srv, .Some(0u64))
+        ppct_stage_player(mut srv, alice.raw, .Creative, 2.5, 11.3, 4.5, true, false)
+        ppct_stage_player(mut srv, bob.raw, .Survival, 2.5, 11.0, 6.5, false, true)
+        step_tick(mut srv, .Some(0u64))
+        assert(tr_is_tracked(srv, bob.raw, alice_eid))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Rapid Shift toggles within one tick emit zero synchronous SetEntityData packets.
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        ppct_send_input(hub, alice, 0u8)
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        ppct_send_input(hub, alice, 0u8)
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_count_entity_data(drain_s2c(hub, alice).view_of(), alice_eid) == 0u64)
+        assert(ppct_count_entity_data(drain_s2c(hub, bob).view_of(), alice_eid) == 0u64)
+
+        // After tick flush, Creative flying keeps POSE_STANDING (sneaking && !flying is false).
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+            assert(s.sneaking)
+        } else {
+            assert(false)
+        }
+        assert(ppct_collect_meta_poses(drain_s2c(hub, alice).view_of(), alice_eid).is_empty())
+        assert(ppct_collect_meta_poses(drain_s2c(hub, bob).view_of(), alice_eid).is_empty())
+
+        // Colliding MovePlayerPos into fence top (y=11.3, root by=10) is rejected.
+        ppct_send_move_pos(hub, alice, 4.5, 11.3, 4.5, true)
+        drain_net_events(mut srv, .Some(0u64))
+        let a_f1 = drain_s2c(hub, alice)
+        let b_f1 = drain_s2c(hub, bob)
+        let p1 = ppct_collect_positions(a_f1.view_of())
+        assert(p1.len() == 1u64)
+        ppct_assert_close(p1[0].change.x, 2.5)
+        ppct_assert_close(p1[0].change.y, 11.3)
+        ppct_assert_close(p1[0].change.z, 4.5)
+        assert(ppct_count_entity_data(a_f1.view_of(), alice_eid) == 0u64)
+        assert(ppct_count_entity_data(b_f1.view_of(), alice_eid) == 0u64)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 2.5 && s.y == 11.3 && s.z == 4.5)
+            assert(s.yaw == 0.0f32 && s.pitch == 0.0f32)
+            assert(!s.on_ground && s.fall_distance == 0.0 && s.step_distance == 0.0)
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+        } else {
+            assert(false)
+        }
+        ppct_send_accept_tp(hub, alice, p1[0])
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        // Colliding MovePlayerPosRot into fence top (y=11.3) is rejected without advancing rotation or state.
+        ppct_send_move_pos_rot(hub, alice, 4.5, 11.3, 4.5, 77.0f32, -33.0f32, true)
+        drain_net_events(mut srv, .Some(0u64))
+        let a_f2 = drain_s2c(hub, alice)
+        let b_f2 = drain_s2c(hub, bob)
+        let p2 = ppct_collect_positions(a_f2.view_of())
+        assert(p2.len() == 1u64)
+        ppct_assert_close(p2[0].change.x, 2.5)
+        ppct_assert_close(p2[0].change.y, 11.3)
+        ppct_assert_close(p2[0].change.z, 4.5)
+        assert(ppct_count_entity_data(a_f2.view_of(), alice_eid) == 0u64)
+        assert(ppct_count_entity_data(b_f2.view_of(), alice_eid) == 0u64)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.x == 2.5 && s.y == 11.3 && s.z == 4.5)
+            assert(s.yaw == 0.0f32 && s.pitch == 0.0f32)
+            assert(!s.on_ground && s.fall_distance == 0.0 && s.step_distance == 0.0)
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+        } else {
+            assert(false)
+        }
+        ppct_send_accept_tp(hub, alice, p2[0])
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        // Colliding MovePlayerPos and MovePlayerPosRot into low ceiling (y=11.5 under stone at y=12,
+        // leaving 0.5m < 0.6m so POSE_SWIMMING cannot fit) are rejected.
+        ppct_send_move_pos(hub, alice, 6.5, 11.5, 4.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        let p3 = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(p3.len() == 1u64)
+        ppct_assert_close(p3[0].change.x, 2.5)
+        ppct_assert_close(p3[0].change.y, 11.3)
+        ppct_assert_close(p3[0].change.z, 4.5)
+        ppct_send_accept_tp(hub, alice, p3[0])
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        ppct_send_move_pos_rot(hub, alice, 6.5, 11.5, 4.5, 90.0f32, 15.0f32, false)
+        drain_net_events(mut srv, .Some(0u64))
+        let p4 = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(p4.len() == 1u64)
+        ppct_assert_close(p4[0].change.x, 2.5)
+        ppct_assert_close(p4[0].change.y, 11.3)
+        ppct_assert_close(p4[0].change.z, 4.5)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 2.5)
+            ppct_assert_close(s.y, 11.3)
+            ppct_assert_close(s.z, 4.5)
+            assert(s.yaw == 0.0f32 && s.pitch == 0.0f32)
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "non_flying_shift_coalesces_and_broadcasts_meta_pose_to_self_and_watcher" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(2, 10, 6), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(2, 10, 8), PPCT_STONE_STATE))
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_eid = ppct_eid_of(srv, alice.raw)
+        step_tick(mut srv, .Some(0u64))
+        ppct_stage_player(mut srv, alice.raw, .Survival, 2.5, 11.0, 6.5, false, true)
+        ppct_stage_player(mut srv, bob.raw, .Survival, 2.5, 11.0, 8.5, false, true)
+        step_tick(mut srv, .Some(0u64))
+        assert(tr_is_tracked(srv, bob.raw, alice_eid))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        // Rapid Shift toggles produce zero packets synchronously during PlayerInput.
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        ppct_send_input(hub, alice, 0u8)
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        ppct_send_input(hub, alice, 0u8)
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_count_entity_data(drain_s2c(hub, alice).view_of(), alice_eid) == 0u64)
+        assert(ppct_count_entity_data(drain_s2c(hub, bob).view_of(), alice_eid) == 0u64)
+
+        // Single coalesced tick refresh sends META_POSE = POSE_CROUCHING to BOTH self and watcher.
+        step_tick(mut srv, .Some(0u64))
+        let self_poses = ppct_collect_meta_poses(drain_s2c(hub, alice).view_of(), alice_eid)
+        let watch_poses = ppct_collect_meta_poses(drain_s2c(hub, bob).view_of(), alice_eid)
+        assert(self_poses.len() == 1u64 && self_poses[0] == xb_proto.POSE_CROUCHING)
+        assert(watch_poses.len() == 1u64 && watch_poses[0] == xb_proto.POSE_CROUCHING)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(s.last_sent_pose == xb_proto.POSE_CROUCHING)
+        } else {
+            assert(false)
+        }
+
+        // Release Shift rapidly; direct flush_player_metadata_with_pose_if_dirty emits POSE_STANDING to both.
+        ppct_send_input(hub, alice, xb_proto.INPUT_SHIFT)
+        ppct_send_input(hub, alice, 0u8)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_count_entity_data(drain_s2c(hub, alice).view_of(), alice_eid) == 0u64)
+        assert(ppct_count_entity_data(drain_s2c(hub, bob).view_of(), alice_eid) == 0u64)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            flush_player_metadata_with_pose_if_dirty(mut srv, mut s)
+            assert(s.last_sent_pose == xb_proto.POSE_STANDING)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+        let self_stand = ppct_collect_meta_poses(drain_s2c(hub, alice).view_of(), alice_eid)
+        let watch_stand = ppct_collect_meta_poses(drain_s2c(hub, bob).view_of(), alice_eid)
+        assert(self_stand.len() == 1u64 && self_stand[0] == xb_proto.POSE_STANDING)
+        assert(watch_stand.len() == 1u64 && watch_stand[0] == xb_proto.POSE_STANDING)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "move_pos_and_pos_rot_accumulate_fall_once_and_reject_preserves_state" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        // Stone platform at (10, 15, 10) occupies y=15..16.
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(10, 15, 10), PPCT_STONE_STATE))
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        ppct_stage_player(mut srv, alice.raw, .Survival, 10.5, 20.0, 10.5, false, false)
+        let _ = drain_s2c(hub, alice)
+
+        // Accepted MovePlayerPos downward accumulates exact 1.5 once.
+        ppct_send_move_pos(hub, alice, 10.5, 18.5, 10.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.y, 18.5)
+            ppct_assert_close(s.fall_distance, 1.5)
+            assert(!s.on_ground)
+        } else {
+            assert(false)
+        }
+
+        // Accepted MovePlayerPosRot downward accumulates exact 2.0 once (total 3.5).
+        ppct_send_move_pos_rot(hub, alice, 10.5, 16.5, 10.5, 45.0f32, 10.0f32, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.y, 16.5)
+            ppct_assert_close(s.fall_distance, 3.5)
+            assert(s.yaw == 45.0f32 && s.pitch == 10.0f32)
+            assert(!s.on_ground)
+        } else {
+            assert(false)
+        }
+
+        // Rejected colliding downward MovePlayerPosRot leaves coords, rotation, ground, and fall unchanged.
+        ppct_send_move_pos_rot(hub, alice, 10.5, 15.5, 10.5, 123.0f32, -22.0f32, true)
+        drain_net_events(mut srv, .Some(0u64))
+        let r1 = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(r1.len() == 1u64)
+        ppct_assert_close(r1[0].change.y, 16.5)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 10.5)
+            ppct_assert_close(s.y, 16.5)
+            ppct_assert_close(s.z, 10.5)
+            ppct_assert_close(s.fall_distance, 3.5)
+            assert(s.yaw == 45.0f32 && s.pitch == 10.0f32)
+            assert(!s.on_ground)
+        } else {
+            assert(false)
+        }
+        ppct_send_accept_tp(hub, alice, r1[0])
+        drain_net_events(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        // Rejected colliding downward MovePlayerPos also preserves fall_distance and position.
+        ppct_send_move_pos(hub, alice, 10.5, 15.5, 10.5, true)
+        drain_net_events(mut srv, .Some(0u64))
+        let r2 = ppct_collect_positions(drain_s2c(hub, alice).view_of())
+        assert(r2.len() == 1u64)
+        ppct_assert_close(r2[0].change.y, 16.5)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.y, 16.5)
+            ppct_assert_close(s.fall_distance, 3.5)
+            assert(s.yaw == 45.0f32 && s.pitch == 10.0f32)
+            assert(!s.on_ground)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "escape_from_overlap_and_multibox_same_block_group_exemption" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        let cp0 = xb_math.ChunkPos.new(0, 0)
+        let cp1 = xb_math.ChunkPos.new(1, 1)
+        ensure_chunk_loaded(mut srv, cp0)
+        ensure_chunk_loaded(mut srv, cp1)
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(12, 10, 12), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(14, 10, 14), PPCT_STAIRS_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(16, 10, 16), PPCT_FENCE_STATE))
+
+        // Leaving an already-overlapping solid block via partial overlap (12.5 -> 13.1, min_x=12.8 < 13.0)
+        // and then stepping fully clear (13.1 -> 13.5) are both accepted.
+        let esc_old = pp_player_box_scaled(xb_proto.POSE_STANDING, 12.5, 10.2, 12.5, 1.0)
+        let esc_partial = pp_player_box_scaled(xb_proto.POSE_STANDING, 13.1, 10.2, 12.5, 1.0)
+        let esc_new = pp_player_box_scaled(xb_proto.POSE_STANDING, 13.5, 10.2, 12.5, 1.0)
+        assert(!pp_collides_with_anything_new(srv, 0u8, esc_old, esc_partial, 10.2, false, 0.0, false))
+        assert(!pp_collides_with_anything_new(srv, 0u8, esc_partial, esc_new, 10.2, false, 0.0, false))
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        ppct_stage_player(mut srv, alice.raw, .Survival, 12.5, 10.2, 12.5, false, false)
+        let _ = drain_s2c(hub, alice)
+        ppct_send_move_pos(hub, alice, 13.1, 10.2, 12.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 13.1)
+        } else {
+            assert(false)
+        }
+        ppct_send_move_pos(hub, alice, 13.5, 10.2, 12.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 13.5)
+        } else {
+            assert(false)
+        }
+
+        // Stairs whole-block exemption: overlapping lower slab (14,10,14) and moving into upper step
+        // of that SAME block is accepted.
+        let st_old = pp_player_box_scaled(xb_proto.POSE_STANDING, 14.5, 10.2, 14.85, 1.0)
+        let st_new_same = pp_player_box_scaled(xb_proto.POSE_STANDING, 14.5, 10.6, 14.4, 1.0)
+        assert(!pp_collides_with_anything_new(srv, 0u8, st_old, st_new_same, 10.2, false, 0.0, false))
+
+        // Fence whole-block exemption: overlapping post (16,10,16) and moving into connected north arm
+        // of that SAME fence block is accepted.
+        let fn_old = pp_player_box_scaled(xb_proto.POSE_STANDING, 16.5, 10.2, 16.8, 1.0)
+        let fn_new_same = pp_player_box_scaled(xb_proto.POSE_STANDING, 16.5, 10.2, 15.9, 1.0)
+        assert(!pp_collides_with_anything_new(srv, 0u8, fn_old, fn_new_same, 10.2, false, 0.0, false))
+
+        // Moving from the overlapping stairs block into a NEW adjacent solid stone block is rejected.
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(14, 10, 13), PPCT_STONE_STATE))
+        let st_new_adj = pp_player_box_scaled(xb_proto.POSE_STANDING, 14.5, 10.6, 13.9, 1.0)
+        assert(pp_collides_with_anything_new(srv, 0u8, st_old, st_new_adj, 10.2, false, 0.0, false))
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(!pp_can_walk_on_powder_snow(srv, s))
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator_and_sleeping_bypass_physics_collision" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ppct_setup_server()
+        assert(ok)
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, 0))
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(1, 1))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(4, 10, 4), PPCT_FENCE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(4, 12, 4), PPCT_STONE_STATE))
+        assert(set_block_and_propagate(mut srv, xb_math.BlockPos.new(18, 10, 18), PPCT_STONE_STATE))
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        ppct_stage_player(mut srv, alice.raw, .Spectator, 2.5, 11.3, 4.5, true, false)
+        let _ = drain_s2c(hub, alice)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(pp_skip_physics(s, xb_proto.POSE_STANDING))
+            assert(pp_accept_move(false, false, true, true, false))
+        } else {
+            assert(false)
+        }
+
+        // Spectator passes freely through fence top (y=11.3) and low ceiling (y=11.5) on both packet shapes.
+        ppct_send_move_pos(hub, alice, 4.5, 11.3, 4.5, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 4.5)
+            ppct_assert_close(s.y, 11.3)
+            ppct_assert_close(s.z, 4.5)
+        } else {
+            assert(false)
+        }
+
+        ppct_send_move_pos_rot(hub, alice, 4.5, 11.5, 4.5, 120.0f32, -15.0f32, false)
+        drain_net_events(mut srv, .Some(0u64))
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            ppct_assert_close(s.x, 4.5)
+            ppct_assert_close(s.y, 11.5)
+            ppct_assert_close(s.z, 4.5)
+            assert(s.yaw == 120.0f32 && s.pitch == -15.0f32)
+        } else {
+            assert(false)
+        }
+
+        // Sleeping player short-circuits physics collision.
+        ppct_stage_player(mut srv, alice.raw, .Survival, 17.0, 10.2, 18.5, false, true)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.sleeping = true
+            s.inventory.sleep_x = 18
+            s.inventory.sleep_y = 10
+            s.inventory.sleep_z = 18
+            assert(pp_skip_physics(s, xb_proto.POSE_SLEEPING))
+            assert(pp_accept_move(false, false, true, false, true))
+            assert(validate_and_apply_player_move(mut srv, mut s, 18.5, 10.2, 18.5, true))
+            ppct_assert_close(s.x, 18.5)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert(false)
+        }
+        assert(ppct_collect_positions(drain_s2c(hub, alice).view_of()).is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

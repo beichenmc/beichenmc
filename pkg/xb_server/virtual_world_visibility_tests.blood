@@ -269,3 +269,178 @@ test "non-listed custom-world bot hides PlayerInfo from bystanders and late join
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+test "cross-dimension virtual player Teleport untracks old-dim viewer, tracks new-dim viewer, preserves entity state, and updates KV" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    vpt_test_cross_dim_teleport(hub, hub_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpt_test_cross_dim_teleport(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    hub_lay: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let _ = try {
+            std.sys.Fs.make_dir_all("plugins")?
+            std.sys.Fs.write("plugins/vp1.so", [])?
+            std.sys.Fs.write("plugins/vp2.so", [])?
+            true
+        } catch {
+            std.sys.IoError { .. } => { assert false; false },
+        }
+        assert handle_plugin_rcon_command(mut srv, "xload vp1 plugins/vp1.so") == .Some("Loaded plugin vp1 from plugins/vp1.so")
+        assert handle_plugin_rcon_command(mut srv, "xload vp2 plugins/vp2.so") == .Some("Loaded plugin vp2 from plugins/vp2.so")
+        assert managed_create(mut srv, "arena_a", "normal", "void", 11i64)
+        assert managed_create(mut srv, "arena_b", "normal", "void", 22i64)
+        let .Some(dim_a) = managed_resolve(srv, "arena_a") else { assert false; return }
+        let .Some(dim_b) = managed_resolve(srv, "arena_b") else { assert false; return }
+        let code_a = s8_dim_to_u8(dim_a)
+        let code_b = s8_dim_to_u8(dim_b)
+        tv_set_range(mut srv, srv.player_entity_type_id, 4u32)
+
+        let viewer_a = join_offline_player(mut srv, hub, "ViewerA")
+        let viewer_b = join_offline_player(mut srv, hub, "ViewerB")
+        send_c2s_empty(hub, viewer_a, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, viewer_b, xb_proto.PLAY_SB_PLAYER_LOADED)
+        assert managed_transfer(mut srv, viewer_a.raw, dim_a, 0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        assert managed_transfer(mut srv, viewer_b.raw, dim_b, 10.0, 70.0, -8.0, 0.0f32, 0.0f32)
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer_a.raw, [xb_math.ChunkPos.new(0i32, 0i32).pack_long()])
+        srv.stage10.dim_streamer.restore_loaded_keys(viewer_b.raw, [xb_math.ChunkPos.new(0i32, -1i32).pack_long()])
+        let _ = drain_s2c(hub, viewer_a)
+        let _ = drain_s2c(hub, viewer_b)
+
+        let base_sessions = srv.sessions.len()
+        let base_conns = srv.play_conns.len()
+        let listed_uuid = vp_uuid_for("vp1", "listed_bot")
+        let hidden_uuid = vp_uuid_for("vp1", "hidden_bot")
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "listed_bot", name: "ListedBot", world: "arena_a",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 24.0f32, listed: true,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "hidden_bot", name: "HiddenBot", world: "arena_a",
+            x: 2.0, y: 64.0, z: 0.0, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(listed_eid) = vp_entity_id_for(srv, "vp1", "listed_bot") else { assert false; return }
+        let .Some(hidden_eid) = vp_entity_id_for(srv, "vp1", "hidden_bot") else { assert false; return }
+        virtual_apply(mut srv, "vp1", .Equip { key: "listed_bot", slot: xb_api.VIRTUAL_SLOT_MAIN, item: "minecraft:diamond_sword", count: 1 })
+        virtual_apply(mut srv, "vp1", .Equip { key: "listed_bot", slot: xb_api.VIRTUAL_SLOT_CHEST, item: "minecraft:diamond_chestplate", count: 1 })
+        virtual_apply(mut srv, "vp1", .Health { key: "listed_bot", health: 14.0f32 })
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "listed_bot", amplifier: 4u8, ticks: -1i32 })
+        if srv.virtual_players.entries.remove(listed_eid) is .Some(vp) {
+            vp.vx = 0.5
+            vp.vy = 0.4
+            vp.vz = -0.25
+            vp.fall_distance = 4.0
+            vp.impulse_y = .Some(68.0)
+            srv.virtual_players.entries.insert(listed_eid, move vp)
+        } else {
+            assert false
+        }
+        virtual_tick(mut srv)
+        assert vp_is_watched_by(srv, viewer_a.raw, listed_eid)
+        assert vp_is_watched_by(srv, viewer_a.raw, hidden_eid)
+        assert !vp_is_watched_by(srv, viewer_b.raw, listed_eid)
+        assert !vp_is_watched_by(srv, viewer_b.raw, hidden_eid)
+        let _ = drain_s2c(hub, viewer_a)
+        let _ = drain_s2c(hub, viewer_b)
+
+        // Cross-owner teleport is ignored without touching state or watchers.
+        virtual_apply(mut srv, "vp2", .Teleport {
+            key: "listed_bot", world: "arena_b",
+            x: 10.5, y: 70.0, z: -8.25, yaw: 135.0f32, pitch: -20.0f32,
+        })
+        assert vp_is_watched_by(srv, viewer_a.raw, listed_eid)
+        assert !vp_is_watched_by(srv, viewer_b.raw, listed_eid)
+
+        // Owner cross-dim Teleport preserves entity ID, UUID, profile, equipment, health, and effects.
+        virtual_apply(mut srv, "vp1", .Teleport {
+            key: "listed_bot", world: "arena_b",
+            x: 10.5, y: 70.0, z: -8.25, yaw: 135.0f32, pitch: -20.0f32,
+        })
+        virtual_apply(mut srv, "vp1", .Teleport {
+            key: "hidden_bot", world: "arena_b",
+            x: 10.5, y: 70.0, z: -8.25, yaw: 0.0f32, pitch: 0.0f32,
+        })
+
+        assert vp_entity_id_for(srv, "vp1", "listed_bot") == .Some(listed_eid)
+        assert vp_entity_id_for(srv, "vp1", "hidden_bot") == .Some(hidden_eid)
+        assert srv.sessions.len() == base_sessions
+        assert srv.play_conns.len() == base_conns
+        assert !srv.entity_to_conn.contains(listed_eid)
+        assert !srv.entity_to_conn.contains(hidden_eid)
+        assert srv.virtual_players.dim_counts.lookup(code_a).is_none()
+        assert srv.virtual_players.dim_counts.lookup(code_b) == .Some(2u64)
+        assert !vp_is_watched_by(srv, viewer_a.raw, listed_eid)
+        assert !vp_is_watched_by(srv, viewer_a.raw, hidden_eid)
+        assert vp_is_watched_by(srv, viewer_b.raw, listed_eid)
+        assert vp_is_watched_by(srv, viewer_b.raw, hidden_eid)
+
+        assert match srv.virtual_players.entries.get_view(listed_eid) {
+            .Some(vp) => vp.uuid == listed_uuid
+                && vp.profile_name == "ListedBot"
+                && vp.world == "arena_b"
+                && vp.dim == code_b
+                && vp.health == 14.0f32
+                && vp.max_health == 24.0f32
+                && vp.vx == 0.0 && vp.vy == 0.0 && vp.vz == 0.0
+                && vp.fall_distance == 0.0
+                && vp.impulse_y.is_none()
+                && !xb_menu.is_empty(vp.equipment[0])
+                && !xb_menu.is_empty(vp.equipment[4])
+                && xb_player.amplifier_of(vp.effects, .Resistance) == .Some(4u8),
+            .None => false,
+        }
+
+        let a_frames = drain_s2c(hub, viewer_a)
+        assert tv_has_remove_entity(a_frames.view_of(), listed_eid)?
+        assert vpt_index_of_profile_remove(a_frames.view_of(), listed_uuid)?.is_none()
+        let .Some(h_rem_ent) = vpt_index_of_remove_entity(a_frames.view_of(), hidden_eid)? else { assert false; return }
+        let .Some(h_rem_pi) = vpt_index_of_profile_remove(a_frames.view_of(), hidden_uuid)? else { assert false; return }
+        assert h_rem_ent < h_rem_pi
+
+        let b_frames = drain_s2c(hub, viewer_b)
+        assert tv_bundles_balanced(b_frames.view_of())?
+        let .Some(add_l) = vpt_find_add_entity(b_frames.view_of(), listed_eid)? else { assert false; return }
+        assert add_l.uuid == listed_uuid
+        assert add_l.x == 10.5 && add_l.y == 70.0 && add_l.z == -8.25
+        assert add_l.y_rot == xb_proto.pack_angle_byte(135.0f32)
+        assert add_l.x_rot == xb_proto.pack_angle_byte(-20.0f32)
+        let (found_bl, bl_ids) = tv_bundle_for_eid(b_frames.view_of(), listed_eid)?
+        assert found_bl
+        assert tv_index_of(bl_ids.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA).is_some()
+        assert tv_index_of(bl_ids.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES).is_some()
+        assert tv_index_of(bl_ids.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT).is_some()
+        assert tv_index_of(bl_ids.view_of(), xb_proto.PLAY_CB_ROTATE_HEAD).is_some()
+        let .Some(h_pi) = vpt_index_of_profile_add(b_frames.view_of(), hidden_uuid)? else { assert false; return }
+        let .Some(h_add) = tv_add_index_for(b_frames.view_of(), hidden_eid)? else { assert false; return }
+        assert h_pi < h_add
+
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.listed_bot.world") == .Some("arena_b")
+        assert vpt_kv_lookup(srv, "vp1", "host.virtual.listed_bot.pos") == .Some("10.5,70,-8.25")
+        assert vpt_kv_lookup(srv, "vp2", "host.virtual.listed_bot.world").is_none()
+        assert !vpt_has_persisted_leak(srv, "vp1", "listed_bot")
+
+        // Next tick must not duplicate spawn/profile packets or leak updates to old-dim viewer.
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        let b_idle = drain_s2c(hub, viewer_b)
+        assert vpt_count_pid(b_idle.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)? == 0u64
+        assert vpt_count_pid(b_idle.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)? == 0u64
+        let a_idle = drain_s2c(hub, viewer_a)
+        assert a_idle.is_empty()
+      } catch {
+        err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+}

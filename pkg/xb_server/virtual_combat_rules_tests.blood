@@ -438,7 +438,7 @@ priv fn vcrt_test_guards_and_armor(
         }
         assert chest_dmg == 2u16
 
-        // Lethal player attack clears virtual player absorption along with death flags.
+        // Lethal player attack clears virtual player absorption, death flags, and all owner KV entries.
         if srv.virtual_players.entries.remove(eid) is .Some(vp) {
             vp.health = 0.5f32
             vp.absorption = 0.25f32
@@ -451,6 +451,7 @@ priv fn vcrt_test_guards_and_armor(
         } else {
             assert false
         }
+        vcrt_assert_all_kv_cleared(srv, "vp1", "bot", eid)
       } catch {
         err => { let _ = err; err_seen = true },
       }
@@ -648,4 +649,357 @@ priv fn vcrt_test_damage_rules(
       }
     }
     assert !err_seen
+}
+
+priv fn vcrt_kv_lookup(srv: ServerState, owner: str, kv_key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                out = ctx.kv.lookup(kv_key)
+            }
+        }
+    }
+    out
+}
+
+priv fn vcrt_kv_set(srv: ServerState, owner: str, kv_key: str, val: str) {
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                ctx.kv.insert(xb_api.own_str(kv_key), xb_api.own_str(val))
+            }
+        }
+    }
+}
+
+priv fn vcrt_assert_all_kv_cleared(srv: ServerState, owner: str, key: str, eid: i32) {
+    let found_owner = false
+    for i in 0..srv.hot_plugins.entries.len() {
+        if srv.hot_plugins.entries[i].name == owner {
+            found_owner = true
+            let h = srv.hot_plugins.entries[i].ctx_handle
+            std.hot.with_box_mut<xb_api.HotPluginContext, ()>(h) { mut ctx =>
+                assert ctx.kv.lookup("host.virtual.$key.entity_id").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.hp").is_none()
+                assert ctx.kv.lookup("host.virtual.id.$eid").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.is_bot").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.world").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.selected_slot").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.uuid").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.name").is_none()
+                assert ctx.kv.lookup("host.virtual.$key.pos").is_none()
+                assert !ctx.persisted_data.contains("host.virtual.$key.entity_id")
+                assert !ctx.persisted_data.contains("host.virtual.$key.hp")
+                assert !ctx.persisted_data.contains("host.virtual.id.$eid")
+                assert !ctx.persisted_data.contains("host.virtual.$key.is_bot")
+                assert !ctx.persisted_data.contains("host.virtual.$key.world")
+                assert !ctx.persisted_data.contains("host.virtual.$key.selected_slot")
+                assert !ctx.persisted_data.contains("host.virtual.$key.uuid")
+                assert !ctx.persisted_data.contains("host.virtual.$key.name")
+                assert !ctx.persisted_data.contains("host.virtual.$key.pos")
+            }
+        }
+    }
+    assert found_owner
+}
+
+priv fn vcrt_query_dispatch(fn_ptr: u64, ctx_handle: u64) -> i32 {
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        if ctx.event_kind == xb_api.HOT_EVENT_VIRTUAL_QUERY_HAS_EFFECT && (fn_ptr == 301u64 || fn_ptr == 302u64) {
+            let rk = "test.has_effect.${ctx.channel}"
+            ctx.kv.insert(xb_api.own_str(rk), xb_api.own_str(ctx.text_arg))
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+}
+
+layer HotLoader.VpQueryCaptureMock: xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "plugins/vp1.so" { 301u64 }
+        else if path == "plugins/vp2.so" { 302u64 }
+        else { 0u64 }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == 301u64 || lib == 302u64 { xb_api.HOT_ABI_VERSION } else { 0u32 }
+    }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 { vcrt_query_dispatch(fn_ptr, ctx_handle) }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 { vcrt_query_dispatch(fn_ptr, ctx_handle) }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "virtual SetResistance mitigates melee, fall, and wither damage across amplifiers 0, 1, 4, and 255" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    srv.config.compression_threshold = -1
+    srv.config.view_distance = 6u8
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vft_fill_floor(mut srv.world, -4, 4, 63, -4, 4, 1u32)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        send_c2s_empty(hub, alice, xb_proto.PLAY_SB_PLAYER_LOADED)
+        vcrt_set_dim_with_chunk(mut srv, alice.raw, .Overworld)
+        vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "tank", name: "Tank", world: "world",
+            x: 2.5, y: 64.0, z: 0.5, yaw: 90.0f32, pitch: 0.0f32, health: 20.0f32, listed: true,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "hitter", name: "Hitter", world: "world",
+            x: 2.5, y: 64.0, z: 2.0, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(tank_eid) = vp_entity_id_for(srv, "vp1", "tank") else { assert false; return }
+        let .Some(hit_eid) = vp_entity_id_for(srv, "vp1", "hitter") else { assert false; return }
+        virtual_tick(mut srv)
+
+        // Player-vs-virtual melee (fist raw = 1.0f32): amps 0, 1, 4, 255.
+        let amps: [u8; 4] = [0u8, 1u8, 4u8, 255u8]
+        let expected_fist_hp: [f32; 4] = [19.2f32, 19.4f32, 20.0f32, 20.0f32]
+        for i in 0..4u64 {
+            vtt_reset_vp_combat(mut srv, tank_eid, 20.0f32, 0.0f32)
+            vcrt_prepare_player(mut srv, alice.raw, 0.5, 64.0, 0.5, -90.0f32, .Survival, 20.0f32)
+            virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: amps[i], ticks: -1i32 })
+            assert virtual_attack(mut srv, alice.raw, tank_eid)
+            assert (vcrt_vp_hp_of(srv, tank_eid) - expected_fist_hp[i]).abs() < 0.001f32
+        }
+
+        // Virtual-vs-virtual melee (fist raw = 1.0f32): amps 0, 1, 4, 255.
+        for i in 0..4u64 {
+            vtt_reset_vp_combat(mut srv, tank_eid, 20.0f32, 0.0f32)
+            vtt_reset_vp_combat(mut srv, hit_eid, 20.0f32, 0.0f32)
+            virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: amps[i], ticks: -1i32 })
+            virtual_apply(mut srv, "vp1", .AttackEntity { key: "hitter", target_eid: tank_eid })
+            assert (vcrt_vp_hp_of(srv, tank_eid) - expected_fist_hp[i]).abs() < 0.001f32
+        }
+
+        // Fall damage via vp_tick_physics (fall_distance = 5.5 -> ceil(2.5) = 3.0f32 raw).
+        let expected_fall_hp: [f32; 4] = [17.6f32, 18.2f32, 20.0f32, 20.0f32]
+        for i in 0..4u64 {
+            vtt_reset_vp_combat(mut srv, tank_eid, 20.0f32, 0.0f32)
+            virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: amps[i], ticks: -1i32 })
+            let .Some(vp_f) = srv.virtual_players.entries.remove(tank_eid) else { assert false; return }
+            vp_f.x = 0.5
+            vp_f.y = 64.05
+            vp_f.z = 0.5
+            vp_f.vy = -0.5
+            vp_f.on_ground = false
+            vp_f.fall_distance = 5.5
+            vp_f.input_active = true
+            vp_f.input_fwd = 0.0f32
+            vp_f.input_strafe = 0.0f32
+            vp_f.input_jump = false
+            vp_tick_physics(mut srv, mut vp_f)
+            srv.virtual_players.entries.insert(tank_eid, move vp_f)
+            assert (vcrt_vp_hp_of(srv, tank_eid) - expected_fall_hp[i]).abs() < 0.001f32
+        }
+
+        // Wither tick via vp_tick_effects (Wither II fires 1.0f32 on tick 1).
+        vtt_reset_vp_combat(mut srv, tank_eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 0u8, ticks: -1i32 })
+        if srv.virtual_players.entries.remove(tank_eid) is .Some(vp_w0) {
+            xb_player.apply(mut vp_w0.effects, xb_player.EffectInstance.new(.Wither, 1u8, 100i32))
+            vp_tick_effects(mut srv, mut vp_w0)
+            srv.virtual_players.entries.insert(tank_eid, move vp_w0)
+        } else {
+            assert false
+        }
+        assert (vcrt_vp_hp_of(srv, tank_eid) - 19.2f32).abs() < 0.001f32
+
+        vtt_reset_vp_combat(mut srv, tank_eid, 0.5f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "tank", amplifier: 4u8, ticks: -1i32 })
+        if srv.virtual_players.entries.remove(tank_eid) is .Some(vp_w4) {
+            xb_player.clear(mut vp_w4.effects)
+            xb_player.apply(mut vp_w4.effects, xb_player.EffectInstance.new(.Resistance, 4u8, -1i32))
+            xb_player.apply(mut vp_w4.effects, xb_player.EffectInstance.new(.Wither, 1u8, 100i32))
+            vp_tick_effects(mut srv, mut vp_w4)
+            assert !vp_w4.dead && vp_w4.health == 0.5f32
+            srv.virtual_players.entries.insert(tank_eid, move vp_w4)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual SetResistance handles infinite, finite, remove, downgrade, owner isolation, and cross-dim Teleport" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VpQueryCaptureMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        assert srv.hot_plugins.load_plugin("vp2", "plugins/vp2.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        apply_plugin_actions(mut srv, [
+            .CreateWorld { name: "res_arena", env: "normal", generator: "flat", seed: 901i64 },
+            .SetWorldGamerule { world: "res_arena", rule: "pvp", value: "true" },
+        ])
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "rbot", name: "ResBot", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "att", name: "Att", world: "world",
+            x: 0.5, y: 64.0, z: 2.0, yaw: 180.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "rbot") else { assert false; return }
+        let .Some(att_eid) = vp_entity_id_for(srv, "vp1", "att") else { assert false; return }
+
+        // Initial query reports false.
+        virtual_apply(mut srv, "vp1", .QueryHasEffect { request: 1u64, target: "rbot", effect: "resistance" })
+        assert vcrt_kv_lookup(srv, "vp1", "test.has_effect.1") == .Some("false")
+
+        // Non-owner cannot apply Resistance.
+        virtual_apply(mut srv, "vp2", .SetResistance { key: "rbot", amplifier: 4u8, ticks: -1i32 })
+        assert !vp_has_effect(srv, "vp1", "rbot", "resistance")
+
+        // Infinite Resistance persists across 60 ticks and reports true for bare and prefixed names.
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "rbot", amplifier: 4u8, ticks: -1i32 })
+        virtual_apply(mut srv, "vp1", .QueryHasEffect { request: 2u64, target: "rbot", effect: "minecraft:resistance" })
+        assert vcrt_kv_lookup(srv, "vp1", "test.has_effect.2") == .Some("true")
+        for _ in 0..60u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert vp_has_effect(srv, "vp1", "rbot", "resistance")
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_inf) {
+            let .Some(inst) = xb_player.get_effect(vp_inf.effects, .Resistance) else { assert false; return }
+            assert inst.amplifier == 4u8 && inst.duration_ticks == -1
+        } else {
+            assert false
+        }
+
+        // Cross-dimension Teleport preserves infinite Resistance and blocks damage in new dimension.
+        virtual_apply(mut srv, "vp1", .Teleport {
+            key: "rbot", world: "res_arena", x: 0.5, y: 65.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32,
+        })
+        virtual_apply(mut srv, "vp1", .Teleport {
+            key: "att", world: "res_arena", x: 0.5, y: 65.0, z: 2.0, yaw: 180.0f32, pitch: 0.0f32,
+        })
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: eid })
+        assert vcrt_vp_hp_of(srv, eid) == 20.0f32
+
+        // Downgrading infinite amp 4 -> finite amp 0, 3 ticks applies 20% reduction and expires.
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "rbot", amplifier: 0u8, ticks: 3i32 })
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: eid })
+        assert (vcrt_vp_hp_of(srv, eid) - 19.2f32).abs() < 0.001f32
+        for _ in 0..3u64 {
+            srv.tick += 1u64
+            virtual_tick(mut srv)
+        }
+        assert !vp_has_effect(srv, "vp1", "rbot", "resistance")
+        virtual_apply(mut srv, "vp1", .QueryHasEffect { request: 3u64, target: "rbot", effect: "resistance" })
+        assert vcrt_kv_lookup(srv, "vp1", "test.has_effect.3") == .Some("false")
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: eid })
+        assert (vcrt_vp_hp_of(srv, eid) - 19.0f32).abs() < 0.001f32
+
+        // Re-apply infinite amp 4, then clear immediately with ticks == 0.
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "rbot", amplifier: 4u8, ticks: -1i32 })
+        assert vp_has_effect(srv, "vp1", "rbot", "resistance")
+        virtual_apply(mut srv, "vp1", .SetResistance { key: "rbot", amplifier: 0u8, ticks: 0i32 })
+        assert !vp_has_effect(srv, "vp1", "rbot", "resistance")
+        vtt_reset_vp_combat(mut srv, eid, 20.0f32, 0.0f32)
+        vtt_reset_vp_combat(mut srv, att_eid, 20.0f32, 0.0f32)
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "att", target_eid: eid })
+        assert (vcrt_vp_hp_of(srv, eid) - 19.0f32).abs() < 0.001f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "virtual vp_tick_physics syncs pos KV without stationary churn and death paths clear all owner KV" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let (ok, srv) = wet_setup_server()
+    assert ok
+    srv.config.compression_threshold = -1
+    srv.config.view_distance = 6u8
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.VirtualPlayerMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        assert srv.hot_plugins.load_plugin("vp1", "plugins/vp1.so", srv.tick, srv.play_conns.len()) is .Ok(_)
+        vft_fill_floor(mut srv.world, -4, 4, 63, -4, 4, 1u32)
+        let witness = join_offline_player(mut srv, hub, "Witness")
+        let _ = witness
+        let sess_before = srv.sessions.len()
+        let play_before = srv.play_conns.len()
+
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "mover", name: "Mover", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        let .Some(eid) = vp_entity_id_for(srv, "vp1", "mover") else { assert false; return }
+        assert vcrt_kv_lookup(srv, "vp1", "host.virtual.mover.pos") == .Some("0.5,64,0.5")
+
+        // Stationary physics tick must not overwrite/churn host.virtual.<key>.pos.
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "mover", forward: 0.0f32, strafe: 0.0f32, jump: false, sprint: false, sneak: false, yaw: 0.0f32, pitch: 0.0f32,
+        })
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        vcrt_kv_set(srv, "vp1", "host.virtual.mover.pos", "__unchanged__")
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        assert vcrt_kv_lookup(srv, "vp1", "host.virtual.mover.pos") == .Some("__unchanged__")
+
+        // Moving physics tick updates host.virtual.<key>.pos with comma-separated block coords.
+        virtual_apply(mut srv, "vp1", .SetInput {
+            key: "mover", forward: 1.0f32, strafe: 0.0f32, jump: false, sprint: false, sneak: false, yaw: 0.0f32, pitch: 0.0f32,
+        })
+        srv.tick += 1u64
+        virtual_tick(mut srv)
+        if srv.virtual_players.entries.get_view(eid) is .Some(vp_m) {
+            let expected_pos = vp_format_pos(vp_m.x, vp_m.y, vp_m.z)
+            assert expected_pos.contains(",")
+            assert vcrt_kv_lookup(srv, "vp1", "host.virtual.mover.pos") == .Some(expected_pos)
+        } else {
+            assert false
+        }
+
+        // Lethal fall death removes all owner KV entries and preserves real session counts.
+        if srv.virtual_players.entries.remove(eid) is .Some(vp_drop) {
+            vp_drop.x = 0.5
+            vp_drop.y = 64.05
+            vp_drop.z = 0.5
+            vp_drop.vy = -0.5
+            vp_drop.on_ground = false
+            vp_drop.fall_distance = 5.5
+            vp_drop.health = 2.0f32
+            vp_tick_physics(mut srv, mut vp_drop)
+            assert vp_drop.dead && vp_drop.health == 0.0f32
+            srv.virtual_players.entries.insert(eid, move vp_drop)
+        } else {
+            assert false
+        }
+        vcrt_assert_all_kv_cleared(srv, "vp1", "mover", eid)
+        assert srv.sessions.len() == sess_before && srv.play_conns.len() == play_before
+
+        // Lethal bot-vs-bot melee death removes all owner KV entries.
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "vatt", name: "VAtt", world: "world",
+            x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32, health: 20.0f32, listed: false,
+        })
+        virtual_apply(mut srv, "vp1", .Spawn {
+            key: "vtgt", name: "VTgt", world: "world",
+            x: 0.5, y: 64.0, z: 2.0, yaw: 180.0f32, pitch: 0.0f32, health: 0.5f32, listed: false,
+        })
+        let .Some(vtgt_eid) = vp_entity_id_for(srv, "vp1", "vtgt") else { assert false; return }
+        virtual_apply(mut srv, "vp1", .AttackEntity { key: "vatt", target_eid: vtgt_eid })
+        assert srv.virtual_players.entries.get_view(vtgt_eid) is .Some(vd) && vd.dead
+        vcrt_assert_all_kv_cleared(srv, "vp1", "vtgt", vtgt_eid)
+        assert srv.sessions.len() == sess_before && srv.play_conns.len() == play_before
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
 }

@@ -801,6 +801,21 @@ priv fn stage_ticket_owner_prefix(owner: str) -> str {
     "${owner.len()}:$owner:"
 }
 
+/// Stage requests are deduplicated and bounded to 64 coordinates. Reordering
+/// a retry does not acquire a second pin or change the ticket's meaning.
+priv fn stage_same_chunks(packed: [i64], coords: [xb_math.ChunkPos]) -> bool {
+    if packed.len() != coords.len() { return false }
+    for i in 0u64..coords.len() {
+        let key = coords[i].pack_long()
+        let found = false
+        for j in 0u64..packed.len() {
+            if packed[j] == key { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
 /// Validates an opaque staging/request ticket identifier.
 pub fn is_safe_stage_ticket_id(ticket_id: str) -> bool {
     let n = ticket_id.len()
@@ -836,7 +851,7 @@ pub fn release_owned_stage_ticket(
         return 0u64
     }
     let key = stage_ticket_key(owner, ticket_id)
-    let .Some((_, dim_code, packed)) = srv.stage6.staged_tickets.remove(key) else {
+    let .Some((_, dim_code, packed)) = srv.world_edits.staged_tickets.remove(key) else {
         return 0u64
     }
     let released: u64 = 0u64
@@ -860,12 +875,12 @@ pub fn release_all_owner_stage_tickets(
     mut srv: ServerState,
     owner: str,
 ) -> u64 {
-    if owner.is_empty() || srv.stage6.staged_tickets.is_empty() {
+    if owner.is_empty() || srv.world_edits.staged_tickets.is_empty() {
         return 0u64
     }
     let prefix = stage_ticket_owner_prefix(owner)
     let to_remove: Vec<str> = []
-    let keys = srv.stage6.staged_tickets.keys_view()
+    let keys = srv.world_edits.staged_tickets.keys_view()
     for i in 0u64..keys.len() {
         if keys[i].starts_with(prefix) {
             to_remove.push(xb_api.own_str(keys[i]))
@@ -873,7 +888,7 @@ pub fn release_all_owner_stage_tickets(
     }
     let released: u64 = 0u64
     for i in 0u64..to_remove.len() {
-        if srv.stage6.staged_tickets.remove(to_remove[i]) is .Some((_, dim_code, packed)) {
+        if srv.world_edits.staged_tickets.remove(to_remove[i]) is .Some((_, dim_code, packed)) {
             if dim_code == 0u8 {
                 for j in 0u64..packed.len() {
                     let pos = xb_math.ChunkPos.unpack_long(packed[j])
@@ -968,7 +983,7 @@ priv fn stage_chunks_inner(
     }
     if !owned_chunks.is_empty() && !owner.is_empty() && is_safe_stage_ticket_id(ticket_id) {
         let key = stage_ticket_key(owner, ticket_id)
-        srv.stage6.staged_tickets.insert(key, (xb_api.own_str(ticket_id), code, move owned_chunks))
+        srv.world_edits.staged_tickets.insert(key, (xb_api.own_str(ticket_id), code, move owned_chunks))
     }
     batch
 }
@@ -997,10 +1012,13 @@ pub fn stage_chunks_with_receipts_owned(
         return .Err("chunk batch exceeds limit")
     }
     let key = stage_ticket_key(owner, ticket_id)
-    if srv.stage6.staged_tickets.contains(key) || acs_has_active_ticket(srv.async_stage, key) {
+    if srv.world_edits.staged_tickets.contains(key) || acs_has_active_ticket(srv.async_stage, key) {
         return .Err("stage ticket_id already active")
     }
+    // Calls can originate in a packet handler running inside a different world.
+    let resume = dim_suspend(mut srv)
     let batch = stage_chunks_inner(mut srv, owner, dim, ticket_id, coords)
+    dim_resume(mut srv, resume)
     .Ok(move batch)
 }
 
@@ -1210,7 +1228,7 @@ priv fn ml_unload_chunks(
     }
     let dim = xb_survival.SurvivalDim.Custom(code)
     let resume_dim = dim_suspend(mut srv)
-    // Filter staged tickets while Overworld stage6 (which holds staged_tickets) is active.
+    // Exclude pinned chunks before entering the managed dimension for saving.
     let eligible_keys: Vec<i64> = []
     let cur_inc = srv.dim_async.incarnation_of(code)
     for i in 0..keys.len() {

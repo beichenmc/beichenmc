@@ -1953,6 +1953,250 @@ priv fn deposit_stacks_into_chest(
     insert_stacks_into_single_chest(mut srv, pos2, move rem)
 }
 
+priv fn scatter_death_items_here(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    move stacks: Vec<xb_menu.ItemStack>,
+) -> i32 needs { xb_net.NetTransport } {
+    let last = -1i32
+    for elem in mut stacks {
+        let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(st) {
+            last = scatter_item_at(mut srv, x, y, z, move st)
+        }
+    }
+    last
+}
+
+priv fn is_preexisting_container_block_name(bname: str) -> bool {
+    if bname.ends_with("shulker_box") || bname.ends_with("copper_chest") {
+        return true
+    }
+    match bname {
+        "minecraft:chest"
+        | "minecraft:trapped_chest"
+        | "minecraft:ender_chest"
+        | "minecraft:barrel"
+        | "minecraft:hopper"
+        | "minecraft:furnace"
+        | "minecraft:blast_furnace"
+        | "minecraft:smoker"
+        | "minecraft:dispenser"
+        | "minecraft:dropper"
+        | "minecraft:brewing_stand"
+        | "minecraft:crafter"
+        | "minecraft:chiseled_bookshelf"
+        | "minecraft:decorated_pot"
+        | "minecraft:campfire"
+        | "minecraft:soul_campfire"
+        | "minecraft:lectern"
+        | "minecraft:jukebox"
+        | "minecraft:beehive"
+        | "minecraft:bee_nest"
+        | "minecraft:beacon"
+        | "minecraft:conduit"
+        | "minecraft:spawner"
+        | "minecraft:mob_spawner"
+        | "minecraft:trial_spawner"
+        | "minecraft:vault"
+        | "minecraft:command_block"
+        | "minecraft:repeating_command_block"
+        | "minecraft:chain_command_block"
+        | "minecraft:structure_block"
+        | "minecraft:jigsaw"
+        | "minecraft:calibrated_sculk_sensor"
+        | "minecraft:sculk_sensor"
+        | "minecraft:sculk_catalyst"
+        | "minecraft:sculk_shrieker" => true,
+        _ => {
+            if bname.ends_with("_shelf") || bname == "minecraft:shelf" {
+                true
+            } else {
+                !s6_be_registry_name(bname).is_empty()
+            }
+        },
+    }
+}
+
+priv fn block_state_has_block_entity(srv: ServerState, state_id: u32, bname: str) -> bool {
+    if state_id != 0u32 {
+        if srv.block_registry is .Some(reg) {
+            if reg.state_by_id(state_id) is .Some(srec) {
+                if reg.block_by_id(srec.block_id) is .Some(brec) {
+                    if brec.has_block_entity {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    is_preexisting_container_block_name(bname)
+}
+
+priv fn is_pos_in_active_dim_bounds(srv: ServerState, x: i32, y: i32, z: i32) -> bool {
+    x >= -MAX_WORLD_COORD && x <= MAX_WORLD_COORD
+        && z >= -MAX_WORLD_COORD && z <= MAX_WORLD_COORD
+        && y >= srv.light.min_y() && y < srv.light.max_y()
+}
+
+priv fn can_place_new_marked_chest_at(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !is_pos_in_active_dim_bounds(srv, pos.x, pos.y, pos.z) {
+        return false
+    }
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    if srv.stage6.block_entities.get_view(pos).is_some() {
+        return false
+    }
+    let old_state = srv.world.get_block(pos)
+    if is_protected_chest_destination(srv, old_state) {
+        return false
+    }
+    let bname = s6_block_name_for_state(srv, old_state)
+    !block_state_has_block_entity(srv, old_state, bname)
+}
+
+priv fn place_new_chest_with_stacks(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    chest_state: u32,
+    move stacks: Vec<xb_menu.ItemStack>,
+    move runtime_token: str,
+) -> (bool, Vec<xb_menu.ItemStack>) needs { xb_net.NetTransport } {
+    let old_state = srv.world.get_block(pos)
+    if !srv.world.set_block_checked(pos, chest_state) {
+        return (false, move stacks)
+    }
+    srv.light.on_block_changed(srv.world, pos, old_state, chest_state)
+    s6_send_block_update(mut srv, pos, chest_state)
+
+    let container = xb_block_entities.ContainerBe.new()
+    let leftover: Vec<xb_menu.ItemStack> = []
+    for elem in move stacks {
+        if xb_menu.is_empty(elem) {
+            continue
+        }
+        let free_idx: Option<u64> = for si in 0..container.slots.len() {
+            if xb_menu.is_empty(container.slots[si]) {
+                break .Some(si)
+            }
+        } else {
+            .None
+        }
+        if free_idx is .Some(fs) {
+            container.slots[fs] = move elem
+        } else {
+            leftover.push(move elem)
+        }
+    }
+    container.runtime_token = move runtime_token
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move container))
+    srv.stage6.block_entities.content_revision += 1u64
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    stage6_broadcast_be_at(mut srv, pos)
+    (true, move leftover)
+}
+
+/// Synchronously delivers captured death loot into a newly created owner-marked
+/// chest in `pd.dim`. Never overwrites or arms pre-existing containers/block entities,
+/// never loads missing chunks, keeps ownership strictly in memory-only
+/// `ContainerBe.runtime_token` (never encoded in Anvil, block-entity packets, or
+/// `/data`), and fails closed without dropping loot into another dimension if a
+/// custom `pd.dim` is no longer loaded.
+priv fn deliver_marked_death_loot(
+    mut srv: ServerState,
+    move pd: PendingDeathLoot,
+    owner: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    marker: str,
+) -> i32 needs { xb_net.NetTransport } {
+    let target_code = pd.dim
+    let previous_pending = srv.stage8.pending_dim
+    let need_swap = srv.active_dim != target_code
+    let resume = if need_swap { dim_suspend(mut srv) } else { 0u8 }
+    let entered = if need_swap { dim_enter(mut srv, dim_of_code(target_code)) } else { false }
+    if need_swap && target_code != 0u8 && !entered {
+        dim_resume(mut srv, resume)
+        srv.stage8.pending_dim = previous_pending
+        return -1i32
+    }
+    srv.stage8.pending_dim = target_code
+
+    let valid_mark = !owner.is_empty()
+        && xb_plugins.is_safe_plugin_name(owner)
+        && srv.hot_plugins.runtime_owner_loaded(owner)
+        && xb_api.is_valid_chest_marker(marker)
+    let pos1 = xb_math.BlockPos.new(x, y, z)
+    let chest_state = if valid_mark && can_place_new_marked_chest_at(srv, pos1) {
+        match s7_resolve_block_spec(srv, "minecraft:chest") {
+            .Some((_, st)) => st,
+            .None => 0u32,
+        }
+    } else {
+        0u32
+    }
+
+    let last = -1i32
+    if chest_state == 0u32 {
+        last = scatter_death_items_here(mut srv, pd.x, pd.y, pd.z, move pd.items)
+    } else {
+        let tok_opt = marked_chest_build_token(mut srv, target_code, pos1, owner, marker)
+        match move tok_opt {
+            .None => {
+                last = scatter_death_items_here(mut srv, pd.x, pd.y, pd.z, move pd.items)
+            },
+            .Some(token) => {
+                let (placed1, rem1) = place_new_chest_with_stacks(
+                    mut srv,
+                    pos1,
+                    chest_state,
+                    move pd.items,
+                    move token,
+                )
+                if !placed1 {
+                    last = scatter_death_items_here(mut srv, pd.x, pd.y, pd.z, move rem1)
+                } else if !rem1.is_empty() {
+                    let overflow = if x < MAX_WORLD_COORD {
+                        let pos2 = xb_math.BlockPos.new(x + 1, y, z)
+                        if can_place_new_marked_chest_at(srv, pos2) {
+                            let (placed2, rem2) = place_new_chest_with_stacks(
+                                mut srv,
+                                pos2,
+                                chest_state,
+                                move rem1,
+                                "",
+                            )
+                            let _ = placed2
+                            move rem2
+                        } else {
+                            move rem1
+                        }
+                    } else {
+                        move rem1
+                    }
+                    if !overflow.is_empty() {
+                        last = scatter_death_items_here(mut srv, pd.x, pd.y, pd.z, move overflow)
+                    }
+                }
+            },
+        }
+    }
+
+    if need_swap {
+        if entered {
+            dim_leave(mut srv)
+        }
+        dim_resume(mut srv, resume)
+    }
+    srv.stage8.pending_dim = previous_pending
+    last
+}
+
 priv fn parse_container_loot_spec(
     srv: ServerState,
     spec: str,

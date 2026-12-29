@@ -219,6 +219,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"self-test ok: llvm-profdata={lp}")
         return 0
 
+    os.environ.setdefault("BLOOD_JOBS", "4")
+    os.environ.setdefault("BLOOD_CACHE_MAX_GB", "40")
     profdata_tool = find_llvm_profdata(args.llvm_profdata)
     work_dir = os.path.abspath(args.work_dir)
     prof_dir = os.path.join(work_dir, "profraw")

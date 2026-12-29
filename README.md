@@ -12,9 +12,11 @@
 
 **A Minecraft server, rewritten in Rust, now re-rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.1) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
+[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.5) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
 
-This is the first Blood alpha targeting **Minecraft: Java Edition 26.4.1** (`protocol 779`; `xbeichen_proxy`'s stock default backend protocol is `778` / 26.4, while `./beichenmc --standalone` generates `proxy.toml` with `779` — see [Status: Verified vs Pending](#status-verified-vs-pending)). Test it on a copy of your world. Do **not** assume full Vanilla 26.4.1 parity. Release archives ship from **this single repository** (`beichenmc/beichenmc`) containing the server (`xbeichen`), the companion edge proxy (`xbeichen_proxy`), `xb_pregen`, the `beichenmc` and `beichenmc-geyser` launchers (Bash 5.1+ on Linux; `.cmd`/`.ps1` PowerShell 7+ pairs on Windows), and compiled MIT plugins (`.so` on Linux, `.dll` on Windows; not enabled automatically). **Plugin-set defaults differ by staging script:** Linux `tools/stage_release.sh` defaults to `--plugin-set full` (**27** plugins, **0** deferred), while Windows `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 plugins, **13** deferred and not shipped). Both scripts accept either `full` (**27**) or `priority` (**14**) and prepend a bundle-accurate summary header to the packaged `README.md` inside each archive. It does not load Rust-era WASM binaries.
+This Blood alpha targets **Minecraft: Java Edition 26.4.1** (protocol `779`). Use a disposable local world. It is not a production or migration build, and full Vanilla parity is not established. The standalone launcher generates a protocol `779` proxy configuration; a separately configured proxy may have a different backend default.
+
+The Linux x86_64 playtest archive contains `xbeichen`, `xbeichen_proxy`, `xb_pregen`, the `beichenmc` and `beichenmc-geyser` launchers and 14 optional MIT plugins. Linux and Windows staging scripts support both the priority (14) and full (27) plugin sets. The archive header lists the actual contents. Do not mix native plugins from different releases or load Rust-era WASM binaries.
 
 > **One archive, three launch modes:** `./beichenmc --standalone` (default unless `BEICHEN_EDGE_GATE=0`) supervises `xbeichen_proxy` and a loopback-only `xbeichen`. Use `./beichenmc --proxy` and `./beichenmc --backend` to `exec` either binary directly with its native CLI.
 
@@ -69,7 +71,7 @@ python3 tools/perf_v2_bench.py --self-test
 
 ## Quickstart
 
-Download the single archive and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.1). Runtime prerequisites: **Bash 5.1+** (for `./beichenmc`), **OpenSSL 3** (`libssl3`, plus `openssl` CLI on first run to generate `forwarding.secret`), and **JDK 25+** for one-time local `vanilla-data/` extraction. No old Rust repository or `beichen-vanilla-extract` binary is required.
+Download the Linux x86_64 archive and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.5). The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction. Run as an unprivileged user in a new private directory.
 
 > **Explicit Preexisting Agreement Required:** Before extracting Mojang data or starting BeichenMC, you must **already** have read and agreed to the [Minecraft EULA](https://aka.ms/MinecraftEULA). Nothing in this repository, the launchers, or the release archive auto-accepts it. On first run without `eula=true` in `<work-dir>/eula.txt` (or explicit `--accept-eula`), `./beichenmc --standalone` writes `eula=false` and exits `2` without generating `forwarding.secret`/`proxy.toml` or starting either process. `xbeichen` and `xbeichen_proxy` enforce their own `eula.txt` gates independently when run directly (or via `--backend` / `--proxy`).
 
@@ -78,19 +80,22 @@ Download the single archive and `SHA256SUMS` from the [alpha release](https://gi
 Unpack the archive and keep runtime files in the default work directory (`.` — pass `--work-dir DIR` to relocate `eula.txt`, `forwarding.secret`, `proxy.toml`, and default `vanilla-data/` together under `DIR`):
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf beichenmc-v1.0.0-alpha.1-linux-x86_64.tar.gz
-cd beichenmc-v1.0.0-alpha.1-linux-x86_64
+sha256sum -c SHA256SUMS &&
+tar -xzf beichenmc-v1.0.0-alpha.5-linux-x86_64.tar.gz &&
+cd beichenmc-v1.0.0-alpha.5-linux-x86_64 || exit 1
+./xbeichen --version
 
 # 1. Record your preexisting agreement (do this ONLY if you agree to https://aka.ms/MinecraftEULA):
 printf 'eula=true\n' > ./eula.txt
 
 # 2. Extract MC 26.4.1 runtime data locally (requires JDK 25+ and explicit --accept-eula):
-./beichenmc --backend --extract --accept-eula --out ./vanilla-data
+./xbeichen --extract --accept-eula --out ./vanilla-data --jar /path/to/your/server.jar
 
-# 3. Start proxy (0.0.0.0:25565, online-mode=true) + loopback backend (127.0.0.1:25566, modern forwarding):
-./beichenmc --standalone -- --world-dir ./world --worldgen vanilla
+# 3. Run a fresh local playtest. Keep the explicit loopback bind.
+./beichenmc --standalone --bind 127.0.0.1 --online-mode false
 ```
+
+Connect from Java Edition 26.4.1 on the same machine at `127.0.0.1:25565`. Offline mode does not authenticate players. Do not expose it to other machines. Stop with Ctrl+C.
 
 - **Standalone defaults:** `--work-dir .`, `--vanilla-data <work-dir>/vanilla-data`, `--bind 0.0.0.0`, `--port 25565`, `--backend-port 25566`, `--online-mode true` (`false` is allowed only with `--bind 127.0.0.1`). Without `--world-dir` / `--worldgen`, `xbeichen` defaults to in-memory `flat` terrain.
 - **Generated files on first accepted run:** `0600` `<work-dir>/forwarding.secret` and `0600` `<work-dir>/proxy.toml` (with `player-info-forwarding-mode = "modern"`, `default-backend-protocol = 779`, `[via.backend-protocols] standalone = 779`, `[auth].mode = "disabled"`, and `[bans]`, `[skins]`, `[luckperms]`, `[antibot]`, `[limbo]`, `[telemetry].tcp-info-enabled` disabled). Pass `--proxy-config FILE` to use an existing operator-owned proxy config (never overwritten; if outside `--work-dir`, it needs its own `eula.txt` beside `FILE` or explicit `--accept-eula`). Pass `--config FILE` for an optional `server.toml`.
@@ -280,7 +285,7 @@ See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `xbeichen_proxy`
 | [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) | Same-repo `xbeichen_proxy`, secure defaults, deploy topologies, IPv4/forwarding, runtime data, CLI & RCON |
 | [docs/GEYSER.md](docs/GEYSER.md) | Bedrock crossplay via the real Java GeyserMC add-on (not native) |
 | [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md) | Zero-Mojang-assets policy, built-in `--extract`, explicit preexisting agreement gates for both binaries |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.0.0-alpha.1`, pending items, and `rust-v0.5` history pointer |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes, pending items, and `rust-v0.5` history pointer |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to help (issues, not pull requests), plus setup and required checks for collaborators and forks |
 | [SECURITY.md](SECURITY.md) | Supported versions, private vulnerability reporting, threat model & toolchain notes |
 

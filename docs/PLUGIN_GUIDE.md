@@ -1,6 +1,6 @@
 # BeichenMC Plugin Guide
 
-BeichenMC (`xbeichen`, `v1.0.0-alpha.1`, Pure Blood **`0.0.26`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
+BeichenMC (`xbeichen`, Blood **`0.0.26`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
 
 > **Looking for custom items, blocks, entities, synced registries, or automatic SHA-1 resource packs?** See the dedicated [Pure-Blood Native Modding Guide (`docs/MODDING_GUIDE.md`)](MODDING_GUIDE.md) for `.xbmod` bundles.
 
@@ -33,6 +33,15 @@ In `pkg/xb_plugins/dispatch.blood`, Tier-A hooks are invoked through narrow-effe
 ---
 
 ## 2. ABI Version & 64-bit `ABI_SCHEMA_HASH` (`pkg/xb_api/hot_abi.blood`)
+
+**Alpha.5 changes the plugin layout.** Rebuild the complete plugin set with Blood `0.0.26` and this release's SDK (`0x82E0B87BF99253BA`) before starting a new process. Do not mix host and plugin builds from different alphas.
+
+- `ctx.emit_log(text)` writes a bounded, single-line message to the server log, not chat. The loader binds it to the calling plugin.
+- In a player death callback, use `ctx.emit_transfer_marked_death_loot(target, x, y, z, marker)` for one-shot delayed activation. Pass the same marker and world to `WorldEditOp.PrimeMarkedChest`. Only a new chest owned by this plugin is eligible; do not rely on marks surviving reload.
+- `WorldEditOp.HeadProfile` applies a player name to a loaded player head. Queue placement before the profile, and omit it when identity must be hidden.
+- Owner-scoped virtual players expose `host.virtual.<key>.uuid`, `.name`, `.world`, `.pos` (`x,y,z`), `.entity_id` and `.hp`. Use `VirtualPlayerOp.Teleport` and `SetResistance` with that key, never a made-up connection ID.
+- `CellGuard.Loaded` is for construction on a disposable map, before play. It can replace existing blocks, including containers. Only already resident cells inside the scope and budget are eligible. Use `Exact` or `Blocks` to protect player changes during play.
+- Retrying a stage request with the same owner, ticket and coordinates does not double-pin. Another coordinate set needs a new ticket. Releasing a missing ticket succeeds with `released=0` and never releases another plugin's chunks.
 
 Before the host ever dereferences `HotPluginContext` inside a Tier-B `.so`, it probes the plugin using sentinel `ctx_handle` values:
 
@@ -151,9 +160,13 @@ In `pkg/xb_plugins/dl_host.c` and `pkg/xb_plugins/hot_host.blood`, every Tier-B 
 - **Signal-safe `sigsetjmp` guard (`xb_hot_call_guarded`):** Catches `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGABRT`, and `SIGTRAP`, returning `-100 - sig` without crashing the server. *(Only trusted native bridges such as `beichen-paper-bridge` use `HotLoader.invoke_unguarded` — see [ARCHITECTURE.md](ARCHITECTURE.md#5-capability-isolated-plugins--guarded-vs-unguarded-native-dispatch).)*
 - **3-fault / 60s quarantine:** `QUARANTINE_FAULT_THRESHOLD = 3`, `QUARANTINE_WINDOW_TICKS = 1200` (60s at 20 TPS). Quarantined slots are skipped on dispatch until cleared via `xunquarantine <name>`.
 - **8-revision auto-rollback reload ring:** `RELOAD_RING_CAP = 8`. Retains previous handles and `ContextStateSnapshot` state. If `HOT_EVENT_RELOAD` or `HOT_EVENT_HEALTH_CHECK` fails, or if any fault happens inside the `DEFAULT_VERIFY_WINDOW_TICKS = 100` (5s) post-reload verify window, the host automatically rolls back to the previous healthy revision.
-- **`dlopen` budget & notices:** Warns at `DEFAULT_DLOPEN_BUDGET_WARN_AT = 64` live handles (`128` total opens) and keeps the latest `MAX_SAFETY_NOTICES = 128` safety log lines.
+- **Reload budget:** The host warns at 64 live handles or 128 total opens. Closing a plugin invalidates its handles but leaves its code mapped for pending callbacks and thread-exit cleanup. After 1,024 successful OS opens (including probes), restart before loading more plugins. Use a new image path for a changed plugin.
 
 ---
+
+**Native vtable addons (`--native-plugins`)** are distinct from shared-runtime Tier-B plugins. If a standalone Blood addon uses `--rt-prefix NAME`, put `NAME` in a UTF-8 file beside the library, for example `example.so.rt-prefix` for `example.so`. Use a C identifier of at most 128 bytes. The loader requires all five matching thread and trap exports before initializing the addon. Without a declaration it checks the default `blood` export family if present; plain C addons do not require a Blood runtime.
+
+The host retires native library handles on close but keeps their code mapped until exit so thread-local cleanup can still run. Restart to replace a native addon at the same path or when the process reaches 1,024 successful native library opens. Failed initialization after the OS has loaded a library also consumes a slot.
 
 ## 6. Headless Testing with `SimHost`
 
