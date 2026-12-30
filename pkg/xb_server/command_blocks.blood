@@ -66,7 +66,7 @@ pub fn cb_apply_execution_output(
 
 /// Returns true when `eid_u` is a command block minecart entity.
 pub fn cb_is_command_minecart(srv: ServerState, eid_u: u32) -> bool {
-    match srv.stage8.vehicle_kinds.lookup(eid_u) {
+    match srv.stage8.vehicle_kinds.get_view(eid_u) {
         .Some(k) => k == "minecraft:command_block_minecart",
         .None => false,
     }
@@ -88,6 +88,11 @@ pub fn cb_normalize_minecart_nbt(mut srv: ServerState, eid_u: u32) {
     } else if extra.get_str("LastOutput") is .Some(lo) {
         if lo.trim().is_empty() {
             let _ = extra.remove("LastOutput")
+        }
+    }
+    if extra.get_int("SuccessCount") is .Some(sc) {
+        if sc < 0i32 {
+            extra.put_int("SuccessCount", 0i32)
         }
     }
     srv.stage8.mob_nbt_extra.insert(eid_u, move extra)
@@ -170,6 +175,8 @@ pub fn cb_write_minecart_extras(mut c: xb_nbt.NbtCompound, srv: ServerState, eid
     }
     if last_out is .Some(lo) {
         c.put_str("LastOutput", move lo)
+    } else {
+        let _ = c.remove("LastOutput")
     }
     if !custom_name.is_empty() {
         c.put_str("CustomName", move custom_name)
@@ -183,14 +190,20 @@ pub fn cb_play_set_command_minecart(
     pkt: xb_proto.SbSetCommandMinecart,
 ) needs { xb_net.NetTransport } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if s.op_level < 2u8 || s.vitals.gamemode != .Creative {
+    let op_level = ac_op_level(srv, s)
+    if op_level < 2u8 || s.vitals.gamemode != .Creative {
         let _ = send_system_chat(mut srv, s.conn_id, "Must be an opped player in creative mode", .None, false)
         srv.sessions.insert(conn_raw, move s)
         return
     }
     if pkt.entity_id >= 0 {
         let ueid = pkt.entity_id.cast_unsigned()
-        if cb_is_command_minecart(srv, ueid) && srv.stage8.mobs.row_of(ueid).is_some() {
+        let player_dim = ml_dim_code(stage10_player_dim(srv.stage10, conn_raw))
+        let cart_live = match srv.stage8.mobs.row_of(ueid) {
+            .Some(row) => row < srv.stage8.mobs.hot.len() && srv.stage8.mobs.hot.view_of().alive[row],
+            .None => false,
+        }
+        if cart_live && cb_is_command_minecart(srv, ueid) && s8_entity_dim_u8(srv, pkt.entity_id) == player_dim {
             let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
                 .Some(c) => c,
                 .None => xb_nbt.NbtCompound.new(),
@@ -209,19 +222,50 @@ pub fn cb_play_set_command_minecart(
     srv.sessions.insert(conn_raw, move s)
 }
 
-/// Returns true when the rail at or immediately beneath `(x, feet, z)` is a powered activator rail.
-priv fn cb_rail_is_powered_activator(srv: ServerState, x: f64, feet: f64, z: f64) -> bool {
+/// Returns true when the rail at or immediately beneath `(x, feet, z)` in `dim_code` is a powered activator rail.
+priv fn cb_rail_is_powered_activator(srv: ServerState, dim_code: u8, x: f64, feet: f64, z: f64) -> bool {
     let bx = floor_to_i32(x)
     let by = floor_to_i32(feet)
     let bz = floor_to_i32(z)
     let p0 = xb_math.BlockPos.new(bx, by, bz)
-    let st0 = srv.world.get_block(p0)
+    let st0 = dim_get_block(srv, dim_code, p0)
     if s6_rail_kind(srv, st0) == 4u8 && s6_prop_bool(srv, st0, "powered") {
         return true
     }
     let p1 = xb_math.BlockPos.new(bx, by - 1, bz)
-    let st1 = srv.world.get_block(p1)
+    let st1 = dim_get_block(srv, dim_code, p1)
     s6_rail_kind(srv, st1) == 4u8 && s6_prop_bool(srv, st1, "powered")
+}
+
+/// Checks cooldown before reading rails and executes one command block minecart if ready.
+pub fn cb_tick_one_minecart(
+    mut srv: ServerState,
+    eid_u: u32,
+    x: f64,
+    feet: f64,
+    z: f64,
+    dim_code: u8,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !cb_is_command_minecart(srv, eid_u) {
+        return
+    }
+    let .Some(row) = srv.stage8.mobs.row_of(eid_u) else { return }
+    let v = srv.stage8.mobs.hot.view_of()
+    if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+        return
+    }
+    let cur_tick = srv.tick.cast_signed()
+    let last_exec: i64 = match srv.stage8.mob_nbt_extra.get_view(eid_u) {
+        .Some(extra) => extra.get_long("LastExecution") ?? -1i64,
+        .None => -1i64,
+    }
+    if last_exec >= 0i64 && cur_tick < last_exec + CB_MINECART_ACTIVATION_DELAY {
+        return
+    }
+    if !cb_rail_is_powered_activator(srv, dim_code, x, feet, z) {
+        return
+    }
+    cb_run_minecart_if_ready(mut srv, eid_u, x, feet, z, true)
 }
 
 /// Executes one command block minecart if `powered` is true and its activation delay elapsed.
@@ -358,14 +402,7 @@ pub fn cb_tick_minecarts(
             continue
         }
         let dim_code = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
-        let entered = dim_enter(mut srv, dim_of_code(dim_code))
-        let powered = cb_rail_is_powered_activator(srv, x, y, z)
-        if entered {
-            dim_leave(mut srv)
-        }
-        if powered {
-            cb_run_minecart_if_ready(mut srv, ueid, x, y, z, true)
-        }
+        cb_tick_one_minecart(mut srv, ueid, x, y, z, dim_code)
     }
 }
 
@@ -506,12 +543,28 @@ priv fn cb_run_chain(
     cur_tick: i64,
     initial_success: i32,
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let steps_left = srv.stage7.gamerules.max_command_chain_length
+    if steps_left <= 0i32 {
+        return
+    }
+    let first_pos = head_pos.offset_dir(head_dir, 1)
+    if !srv.world.contains_chunk(first_pos.chunk_pos()) {
+        return
+    }
+    let first_st = srv.world.get_block(first_pos)
+    if s6_block_name_for_state(srv, first_st) != "minecraft:chain_command_block" {
+        return
+    }
     let visited: Set<i64> = Set.new()
     let _ = visited.insert(head_pos.pack_long())
     let cur_pos = head_pos
     let cur_dir = head_dir
     let prev_success = initial_success
     loop {
+        if steps_left <= 0i32 {
+            break
+        }
+        steps_left -= 1i32
         let npos = cur_pos.offset_dir(cur_dir, 1)
         let nkey = npos.pack_long()
         if !srv.world.contains_chunk(npos.chunk_pos()) || visited.contains(nkey) {
@@ -590,7 +643,8 @@ pub fn cb_tick_command_blocks(
     if srv.stage6.block_entities.is_empty() {
         return
     }
-    let cb_keys: Vec<i64> = []
+    let cb_keys = std.mem.replace(mut srv.stage6.be_keys_buf, [])
+    cb_keys.clear()
     {
         let kv = srv.stage6.block_entities.entries.keys_view()
         for i in 0..kv.len() {
@@ -601,9 +655,13 @@ pub fn cb_tick_command_blocks(
         }
     }
     if cb_keys.is_empty() {
+        cb_keys.clear()
+        srv.stage6.be_keys_buf = move cb_keys
         return
     }
-    cb_keys.sort()
+    if cb_keys.len() > 1u64 {
+        cb_keys.sort()
+    }
     let cur_tick = srv.tick.cast_signed()
     let dim = dim_of_code(srv.active_dim)
     for i in 0..cb_keys.len() {
@@ -622,51 +680,64 @@ pub fn cb_tick_command_blocks(
         }
         let now_powered = s6_has_neighbor_signal_with_rails(srv, pos)
         if bname == "minecraft:chain_command_block" {
-            if srv.stage6.block_entities.remove(pos) is .Some(be) {
-                match move be {
-                    .CommandBlock(cb) => {
-                        let changed = cb.powered != now_powered
-                        cb.powered = now_powered
-                        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.CommandBlock(move cb))
-                        if changed {
+            let chain_changed = match srv.stage6.block_entities.get_view(pos) {
+                .Some(.CommandBlock(cb)) => cb.powered != now_powered,
+                _ => false,
+            }
+            if chain_changed {
+                if srv.stage6.block_entities.remove(pos) is .Some(be) {
+                    match move be {
+                        .CommandBlock(cb) => {
+                            cb.powered = now_powered
+                            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.CommandBlock(move cb))
                             stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-                        }
-                    },
-                    other => srv.stage6.block_entities.insert(pos, move other),
+                        },
+                        other => srv.stage6.block_entities.insert(pos, move other),
+                    }
                 }
             }
             continue
         }
+        let exists = false
         let should_run = false
         let powered_changed = false
         let facing = cb_facing_of_state(srv, st)
-        if srv.stage6.block_entities.remove(pos) is .Some(be) {
-            match move be {
-                .CommandBlock(cb) => {
-                    let was_powered = cb.powered
-                    powered_changed = was_powered != now_powered
-                    cb.powered = now_powered
-                    let already_ran = cb.update_last_execution && cb.last_execution == cur_tick
-                    if !already_ran {
-                        if bname == "minecraft:repeating_command_block" {
-                            should_run = now_powered || cb.auto
-                        } else {
-                            // Impulse triggers only on a redstone rising edge.
-                            should_run = !was_powered && now_powered
-                        }
+        match srv.stage6.block_entities.get_view(pos) {
+            .Some(.CommandBlock(cb)) => {
+                exists = true
+                let was_powered = cb.powered
+                powered_changed = was_powered != now_powered
+                let already_ran = cb.update_last_execution && cb.last_execution == cur_tick
+                if !already_ran {
+                    if bname == "minecraft:repeating_command_block" {
+                        should_run = now_powered || cb.auto
+                    } else {
+                        // Impulse triggers only on a redstone rising edge.
+                        should_run = !was_powered && now_powered
                     }
-                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.CommandBlock(move cb))
-                },
-                other => {
-                    srv.stage6.block_entities.insert(pos, move other)
-                    continue
-                },
-            }
-        } else {
+                }
+            },
+            _ => {},
+        }
+        if !exists {
             continue
         }
         if powered_changed {
-            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            if srv.stage6.block_entities.remove(pos) is .Some(be) {
+                match move be {
+                    .CommandBlock(cb) => {
+                        cb.powered = now_powered
+                        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.CommandBlock(move cb))
+                        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    },
+                    other => {
+                        srv.stage6.block_entities.insert(pos, move other)
+                        continue
+                    },
+                }
+            } else {
+                continue
+            }
         }
         if !should_run {
             continue
@@ -674,4 +745,6 @@ pub fn cb_tick_command_blocks(
         let sc = cb_exec_one_block(mut srv, pos, dim, cur_tick, true)
         cb_run_chain(mut srv, pos, facing, dim, cur_tick, sc)
     }
+    cb_keys.clear()
+    srv.stage6.be_keys_buf = move cb_keys
 }
