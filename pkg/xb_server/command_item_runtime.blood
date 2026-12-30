@@ -170,6 +170,13 @@ priv fn item_read(mut srv: ServerState, owner: ItemOwner, id: u64) -> Option<xb_
 
 // Resolve the complete modifier before a source is touched. Inline values use
 // the typed codec; enabled packs can also carry the legacy "function" key.
+priv struct ItemFilterSpec {
+    items: Vec<str>,
+    has_count: bool,
+    min_count: i32,
+    max_count: i32,
+}
+
 priv enum ItemEffect {
     Count { amount: i32, add: bool }
     Limit { low: i32, high: i32 }
@@ -178,6 +185,89 @@ priv enum ItemEffect {
     Potion(str)
     Enchantments { levels: Vec<(str, i32)>, add: bool }
     Smelt(bool)
+    Attributes { mods: Vec<xb_nbt.NbtCompound>, replace: bool }
+    Filtered { filter: ItemFilterSpec, on_pass: Vec<ItemEffect>, on_fail: Vec<ItemEffect> }
+    ModifyContents { component: str, effects: Vec<ItemEffect> }
+    EnchantRandomly { tag: Option<str>, names: Vec<str>, only_compatible: bool, include_cost: bool }
+}
+
+priv fn item_opt_bool(c: xb_nbt.NbtCompound, key: str) -> Result<Option<bool>, str> {
+    let .Some(tag) = c.get_view(key) else { return .Ok(.None) }
+    match tag {
+        .Byte(0i8) => .Ok(.Some(false)),
+        .Byte(1i8) => .Ok(.Some(true)),
+        _ => .Err("invalid $key flag"),
+    }
+}
+
+priv fn item_parse_filter(c: xb_nbt.NbtCompound) -> Result<ItemFilterSpec, str> {
+    let items: Vec<str> = []
+    if c.get_view("items") is .Some(itag) {
+        match itag {
+            .String(s) => items.push(s7_norm_id(s)),
+            .List(list) => {
+                for i in 0..list.len() {
+                    let .Some(.String(s)) = list.get_view(i) else { return .Err("invalid item filter entry") }
+                    items.push(s7_norm_id(s))
+                }
+            },
+            _ => return .Err("invalid item filter items"),
+        }
+    }
+    let has_count = false
+    let min_count = 0i32
+    let max_count = std.i32.MAX
+    if c.get_view("count") is .Some(ctag) {
+        has_count = true
+        match ctag {
+            .Compound(cc) => {
+                min_count = extra_c_int(cc, "min") ?? 0i32
+                max_count = extra_c_int(cc, "max") ?? std.i32.MAX
+            },
+            other => {
+                let .Some(n) = extra_nbt_num(other) else { return .Err("invalid item filter count") }
+                min_count = n.to_i32()
+                max_count = n.to_i32()
+            },
+        }
+    }
+    .Ok(ItemFilterSpec { items, has_count, min_count, max_count })
+}
+
+priv fn item_filter_matches(srv: ServerState, filter: ItemFilterSpec, st: xb_menu.ItemStack, count: i64) -> bool {
+    if !filter.items.is_empty() {
+        let name = item_name_by_id(srv, st.item_id)
+        let matched = false
+        for i in 0..filter.items.len() {
+            if filter.items[i] == name {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    if filter.has_count {
+        if count < filter.min_count.to_i64() || count > filter.max_count.to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn item_template_nbt(srv: ServerState, st: xb_menu.ItemStack) -> xb_nbt.NbtCompound {
+    let comp = s6_item_template_compound(srv, st)
+    let iname = item_name_by_id(srv, st.item_id)
+    if !st.enchants.is_empty() {
+        let comps = comp.get_compound("components") ?? xb_nbt.NbtCompound.new()
+        xb_menu.encode_enchant_component(mut comps, st, iname)
+        comp.put_compound("components", move comps)
+    }
+    if st.damage > 0u16 {
+        let comps = comp.get_compound("components") ?? xb_nbt.NbtCompound.new()
+        comps.put_int("minecraft:damage", st.damage.to_i32())
+        comp.put_compound("components", move comps)
+    }
+    comp
 }
 
 priv fn item_pack_modifier(srv: ServerState, raw: str) -> Option<str> needs { std.sys.Fs } {
@@ -198,14 +288,15 @@ priv fn item_pack_modifier(srv: ServerState, raw: str) -> Option<str> needs { st
 }
 
 priv fn item_decode_effects(
-    srv: ServerState, tag: xb_nbt.NbtTag, pack: bool, depth: u32, mut out: Vec<ItemEffect>,
+    srv: ServerState, tag: xb_nbt.NbtTag, pack: bool, depth: u32, mut nodes_left: u32, mut out: Vec<ItemEffect>,
 ) -> str needs { std.sys.Fs } {
-    if depth >= 32u32 || out.len() >= 4096u64 { return "item modifier too complex" }
+    if depth >= 32u32 || nodes_left == 0u32 { return "item modifier too complex" }
+    nodes_left -= 1u32
     match tag {
         .List(list) => {
             for i in 0..list.len() {
                 let .Some(child) = list.get_view(i) else { return "invalid sequence" }
-                let err = item_decode_effects(srv, child, pack, depth + 1u32, mut out)
+                let err = item_decode_effects(srv, child, pack, depth + 1u32, mut nodes_left, mut out)
                 if !err.is_empty() { return err }
             }
         },
@@ -218,8 +309,10 @@ priv fn item_decode_effects(
             if c.get_view("conditions").is_some() || c.get_view("condition").is_some() {
                 return "unsupported item modifier condition"
             }
-            let add = c.get_bool("add") ?? false
-            if c.get_view("add").is_some() && c.get_bool("add").is_none() { return "invalid add flag" }
+            let add = match item_opt_bool(c, "add") {
+                .Ok(v) => v ?? false,
+                .Err(e) => return e,
+            }
             match s7_norm_id(name) {
                 "minecraft:set_count" => {
                     let .Some(amount) = extra_c_int(c, "count") else { return "expected numeric count" }
@@ -269,14 +362,113 @@ priv fn item_decode_effects(
                     out.push(.Enchantments { levels: move levels, add })
                 },
                 "minecraft:furnace_smelt" => {
-                    if c.contains("use_input_count") && c.get_bool("use_input_count").is_none() {
-                        return "invalid use_input_count flag"
+                    let use_input = match item_opt_bool(c, "use_input_count") {
+                        .Ok(v) => v ?? true,
+                        .Err(e) => return e,
                     }
-                    out.push(.Smelt(c.get_bool("use_input_count") ?? true))
+                    out.push(.Smelt(use_input))
+                },
+                "minecraft:set_attributes" => {
+                    let replace = match item_opt_bool(c, "replace") {
+                        .Ok(v) => v ?? true,
+                        .Err(e) => return e,
+                    }
+                    let .Some(list) = c.get_list("modifiers") else { return "expected attribute modifiers list" }
+                    let mods: Vec<xb_nbt.NbtCompound> = []
+                    for i in 0..list.len() {
+                        let .Some(.Compound(mc)) = list.get_view(i) else { return "invalid attribute modifier entry" }
+                        let .Some(attr) = mc.get_str("attribute") else { return "expected modifier attribute" }
+                        let .Some(id) = mc.get_str("id") else { return "expected modifier id" }
+                        let .Some(amount) = extra_c_num(mc, "amount") else { return "expected numeric modifier amount" }
+                        let op = mc.get_str("operation") ?? "add_value"
+                        let slots: Vec<str> = []
+                        match mc.get_view("slot") {
+                            .Some(.String(s)) => slots.push(s.clone()),
+                            .Some(.List(sl)) => {
+                                for si in 0..sl.len() {
+                                    let .Some(.String(s)) = sl.get_view(si) else { return "invalid modifier slot" }
+                                    slots.push(s.clone())
+                                }
+                            },
+                            .None => slots.push("any"),
+                            _ => return "invalid modifier slot",
+                        }
+                        if slots.is_empty() { return "expected modifier slot" }
+                        for si in 0..slots.len() {
+                            let entry = xb_nbt.NbtCompound.new()
+                            entry.put_str("type", s7_norm_id(attr))
+                            entry.put_str("id", s7_norm_id(id))
+                            entry.put_double("amount", amount)
+                            entry.put_str("operation", op.clone())
+                            entry.put_str("slot", slots[si].clone())
+                            mods.push(move entry)
+                        }
+                    }
+                    out.push(.Attributes { mods: move mods, replace })
+                },
+                "minecraft:filtered" => {
+                    let .Some(fcomp) = c.get_compound("item_filter") else { return "expected item_filter" }
+                    let filter = match item_parse_filter(fcomp) {
+                        .Ok(f) => move f,
+                        .Err(e) => return e,
+                    }
+                    let on_pass: Vec<ItemEffect> = []
+                    if c.get_view("on_pass") is .Some(ptag) {
+                        let err = item_decode_effects(srv, ptag, pack, depth + 1u32, mut nodes_left, mut on_pass)
+                        if !err.is_empty() { return err }
+                    }
+                    let on_fail: Vec<ItemEffect> = []
+                    if c.get_view("on_fail") is .Some(ftag) {
+                        let err = item_decode_effects(srv, ftag, pack, depth + 1u32, mut nodes_left, mut on_fail)
+                        if !err.is_empty() { return err }
+                    }
+                    out.push(.Filtered { filter: move filter, on_pass: move on_pass, on_fail: move on_fail })
+                },
+                "minecraft:modify_contents" => {
+                    let .Some(raw_comp) = c.get_str("component") else { return "expected component" }
+                    let comp_id = s7_norm_id(raw_comp)
+                    if comp_id != "minecraft:container" && comp_id != "minecraft:bundle_contents" && comp_id != "minecraft:charged_projectiles" {
+                        return "unsupported modify_contents component '$comp_id'"
+                    }
+                    let .Some(mtag) = c.get_view("modifier") else { return "expected modifier" }
+                    let inner: Vec<ItemEffect> = []
+                    let err = item_decode_effects(srv, mtag, pack, depth + 1u32, mut nodes_left, mut inner)
+                    if !err.is_empty() { return err }
+                    out.push(.ModifyContents { component: move comp_id, effects: move inner })
+                },
+                "minecraft:enchant_randomly" => {
+                    let only_compatible = match item_opt_bool(c, "only_compatible") {
+                        .Ok(v) => v ?? true,
+                        .Err(e) => return e,
+                    }
+                    let include_cost = match item_opt_bool(c, "include_additional_cost_component") {
+                        .Ok(v) => v ?? false,
+                        .Err(e) => return e,
+                    }
+                    let tag_opt: Option<str> = .None
+                    let names: Vec<str> = []
+                    match c.get_view("options") {
+                        .Some(.String(s)) => {
+                            if s.starts_with("#") {
+                                tag_opt = .Some(s[1..s.len()].clone())
+                            } else {
+                                names.push(s.clone())
+                            }
+                        },
+                        .Some(.List(list)) => {
+                            for i in 0..list.len() {
+                                let .Some(.String(s)) = list.get_view(i) else { return "invalid enchant_randomly option" }
+                                names.push(s.clone())
+                            }
+                        },
+                        .None => {},
+                        _ => return "invalid enchant_randomly options",
+                    }
+                    out.push(.EnchantRandomly { tag: move tag_opt, names: move names, only_compatible, include_cost })
                 },
                 "minecraft:sequence" => {
                     let .Some(functions) = c.get_view("functions") else { return "expected functions" }
-                    return item_decode_effects(srv, functions, pack, depth + 1u32, mut out)
+                    return item_decode_effects(srv, functions, pack, depth + 1u32, mut nodes_left, mut out)
                 },
                 "minecraft:reference" => {
                     let .Some(id) = c.get_str("name") else { return "expected modifier name" }
@@ -285,7 +477,7 @@ priv fn item_decode_effects(
                         xb_nbt.NbtError.SnbtError { .. } => return "invalid item modifier '$id'",
                         err => return "Failed to parse structure: ${std.text.show(err)}",
                     }
-                    return item_decode_effects(srv, inner, true, depth + 1u32, mut out)
+                    return item_decode_effects(srv, inner, true, depth + 1u32, mut nodes_left, mut out)
                 },
                 _ => return "unknown item modifier type '$name'",
             }
@@ -307,14 +499,15 @@ priv fn item_modifier(srv: ServerState, raw: str, mut effects: Vec<ItemEffect>) 
         xb_nbt.NbtError.SnbtError { .. } => return "Failed to parse structure: invalid item modifier",
         err => return "Failed to parse structure: ${std.text.show(err)}",
     }
-    let err = item_decode_effects(srv, tag, pack, 0u32, mut effects)
+    let nodes_left = 4096u32
+    let err = item_decode_effects(srv, tag, pack, 0u32, mut nodes_left, mut effects)
     if err.is_empty() { return "" }
     if pack { return "Can't find element '${s7_norm_id(raw)}' in registry 'minecraft:item_modifier'" }
     "Failed to parse structure: $err"
 }
 
-priv fn item_apply(srv: ServerState, effects: Vec<ItemEffect>, mut st: xb_menu.ItemStack) {
-    if xb_menu.is_empty(st) { return }
+priv fn item_apply_inner(mut srv: ServerState, effects: [ItemEffect], mut st: xb_menu.ItemStack, depth: u32) {
+    if depth >= 32u32 || xb_menu.is_empty(st) { return }
     let count = st.count.to_i64()
     for i in 0..effects.len() {
         match effects[i] {
@@ -370,9 +563,16 @@ priv fn item_apply(srv: ServerState, effects: Vec<ItemEffect>, mut st: xb_menu.I
             },
             .Enchantments { levels, add } => {
                 if item_name_by_id(srv, st.item_id) == "minecraft:book" {
+                    let any_pos = false
+                    for j in 0..levels.len() {
+                        let (_, level) = levels[j]
+                        if level > 0i32 { any_pos = true }
+                    }
+                    if !any_pos { continue }
                     if resolve_item_id(srv, "minecraft:enchanted_book") is .Some(book) {
                         st.item_id = book
                         st.max_stack = item_max_stack(srv, book, "minecraft:enchanted_book")
+                        let _ = st.components.remove("minecraft:enchantments")
                     }
                 }
                 for j in 0..levels.len() {
@@ -388,6 +588,120 @@ priv fn item_apply(srv: ServerState, effects: Vec<ItemEffect>, mut st: xb_menu.I
                     st = xb_menu.ItemStack.new(recipe.result_item_id, recipe.result_count, recipe.result_max_stack)
                 }
             },
+            .Attributes { mods, replace } => {
+                let out_list = xb_nbt.NbtList.new()
+                if !replace {
+                    if item_component_tag(srv, st, "minecraft:attribute_modifiers") is .Some(.List(existing)) {
+                        for ei in 0..existing.len() {
+                            let .Some(.Compound(ec)) = existing.get_view(ei) else { continue }
+                            let eid = ec.get_str("id") ?? ""
+                            let etype = ec.get_str("type") ?? ""
+                            let overridden = false
+                            for mi in 0..mods.len() {
+                                let mid = mods[mi].get_str("id") ?? ""
+                                let mtype = mods[mi].get_str("type") ?? ""
+                                if eid == mid && etype == mtype {
+                                    overridden = true
+                                    break
+                                }
+                            }
+                            if !overridden {
+                                out_list.push(.Compound(xb_nbt.clone_compound(ec)))
+                            }
+                        }
+                    }
+                }
+                for mi in 0..mods.len() {
+                    out_list.push(.Compound(xb_nbt.clone_compound(mods[mi])))
+                }
+                st.components.put_list("minecraft:attribute_modifiers", move out_list)
+            },
+            .Filtered { filter, on_pass, on_fail } => {
+                st.count = if count <= 0i64 { 0u8 } else { std.num.min(count, xb_menu.max_stack_size(st).to_i64()).to_u8() }
+                let branch = if item_filter_matches(srv, filter, st, count) { on_pass.view_of() } else { on_fail.view_of() }
+                if !branch.is_empty() {
+                    item_apply_inner(mut srv, branch, mut st, depth + 1u32)
+                    count = if xb_menu.is_empty(st) { 0i64 } else { st.count.to_i64() }
+                }
+            },
+            .ModifyContents { component, effects: inner } => {
+                if st.components.get_list(component) is .Some(list) {
+                    let out_list = xb_nbt.NbtList.new()
+                    if component == "minecraft:container" {
+                        for li in 0..list.len() {
+                            let .Some(.Compound(entry)) = list.get_view(li) else { continue }
+                            let .Some(item_comp) = entry.get_compound("item") else { continue }
+                            let child = ip_stack_from_nbt(srv, item_comp, IP_MAX_COMPONENT_COUNT, true)
+                            if xb_menu.is_empty(child) { continue }
+                            item_apply_inner(mut srv, inner.view_of(), mut child, depth + 1u32)
+                            if xb_menu.is_empty(child) { continue }
+                            let next_entry = xb_nbt.NbtCompound.new()
+                            let slot_val = extra_c_int(entry, "slot") ?? 0i32
+                            next_entry.put_int("slot", slot_val)
+                            next_entry.put_compound("item", item_template_nbt(srv, child))
+                            out_list.push(.Compound(move next_entry))
+                        }
+                    } else {
+                        for li in 0..list.len() {
+                            let .Some(.Compound(item_comp)) = list.get_view(li) else { continue }
+                            let child = ip_stack_from_nbt(srv, item_comp, IP_MAX_COMPONENT_COUNT, true)
+                            if xb_menu.is_empty(child) { continue }
+                            item_apply_inner(mut srv, inner.view_of(), mut child, depth + 1u32)
+                            if xb_menu.is_empty(child) { continue }
+                            out_list.push(.Compound(item_template_nbt(srv, child)))
+                        }
+                    }
+                    if out_list.is_empty() {
+                        let _ = st.components.remove(component)
+                    } else {
+                        st.components.put_list(component.clone(), move out_list)
+                    }
+                }
+            },
+            .EnchantRandomly { tag, names, only_compatible, include_cost } => {
+                let ench = srv.stage7.loot_reg.enchantments
+                let is_book = item_name_by_id(srv, st.item_id) == "minecraft:book"
+                let raw_cands = ench.option_candidates(tag, names.view_of())
+                let cands: Vec<i32> = []
+                for ci in 0..raw_cands.len() {
+                    let cid = raw_cands[ci]
+                    if !is_book && only_compatible {
+                        if ench.def_supported_item(cid, st.item_id) {
+                            cands.push(cid)
+                        }
+                    } else {
+                        cands.push(cid)
+                    }
+                }
+                if !cands.is_empty() {
+                    let pick_i = srv.stage8.loot_rng.next_int_bounded(cands.len().to_i32())
+                    let pi = if pick_i < 0i32 { 0u64 } else { pick_i.to_u64() }
+                    if cands.get_view(pi) is .Some(cid) {
+                        let max_level = 1i32
+                        if ench.def_at(cid) is .Some(d) {
+                            max_level = if d.max_level < 1i32 { 1i32 } else { d.max_level }
+                        }
+                        let level = if max_level == 1i32 { 1i32 } else { 1i32 + srv.stage8.loot_rng.next_int_bounded(max_level) }
+                        if is_book {
+                            if resolve_item_id(srv, "minecraft:enchanted_book") is .Some(eb) {
+                                st.item_id = eb
+                                st.max_stack = item_max_stack(srv, eb, "minecraft:enchanted_book")
+                                count = 1i64
+                                st.count = 1u8
+                                st.enchants.clear()
+                                let _ = st.components.remove("minecraft:enchantments")
+                            }
+                        }
+                        if ench.name_of(cid) is .Some(en) {
+                            xb_menu.set_enchant_named(mut st, en, level.to_u8())
+                        }
+                        if include_cost {
+                            let extra = 2i32 + srv.stage8.loot_rng.next_int_bounded(5i32 + level * 10i32) + 3i32 * level
+                            st.components.put_int("minecraft:additional_trade_cost", extra)
+                        }
+                    }
+                }
+            },
         }
     }
     if count <= 0i64 {
@@ -395,6 +709,10 @@ priv fn item_apply(srv: ServerState, effects: Vec<ItemEffect>, mut st: xb_menu.I
     } else {
         st.count = std.num.min(count, xb_menu.max_stack_size(st).to_i64()).to_u8()
     }
+}
+
+priv fn item_apply(mut srv: ServerState, effects: [ItemEffect], mut st: xb_menu.ItemStack) {
+    item_apply_inner(mut srv, effects, mut st, 0u32)
 }
 
 priv struct ItemUpdates {
@@ -679,7 +997,7 @@ priv fn item_copies(
         if !err.is_empty() { return err }
         for j in 0..spec.ids.len() {
             if item_read(mut srv, owner, spec.ids[j]) is .Some(st) {
-                if modifier.is_some() { item_apply(srv, effects, mut st) }
+                if modifier.is_some() { item_apply(mut srv, effects.view_of(), mut st) }
                 items.push(move st)
             }
         }
@@ -706,7 +1024,7 @@ priv fn item_write_target(
         selected = true
         let wrote = if modify {
             let next = xb_menu.clone_stack(current)
-            item_apply(srv, effects, mut next)
+            item_apply(mut srv, effects.view_of(), mut next)
             item_put(mut srv, owner, id, current, next, mut updates)
         } else if index < items.len() {
             let ok = item_put(mut srv, owner, id, current, items[index], mut updates)

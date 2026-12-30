@@ -22,14 +22,22 @@ env:
   BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
   BLOOD_INSTALLER_PS1_SHA256: "1c80c4dfb0140b60b75ca2821d3651321e045806b4325b7913be9db40be9d156"
   BLOOD_CPU: "generic"
+  BLOOD_TOOLCHAIN_AUTO: "0"
   BLOOD_JOBS: ${{ vars.BLOOD_JOBS || '4' }}
   BLOOD_CACHE_MAX_GB: ${{ vars.BLOOD_CACHE_MAX_GB || '40' }}
+  BLOOD_TEST_PARTITIONS: "10"
+  # The server link accounts for most of a hosted runner's RAM even for
+  # small selections. Leave room for the toolchain and runner services.
+  BLOOD_TEST_SERVER_MAX_TESTS: "96"
+  BLOOD_TEST_OTHER_MAX_TESTS: "230"
+  BLOOD_TEST_MAX_FILES: "64"
+  BLOOD_TEST_COHORT_TIMEOUT_SEC: "1200"
 
 jobs:
-  check-and-test:
-    name: Check, Audit & Test (${{ matrix.runner }} / ${{ matrix.arch }})
+  hygiene-and-build:
+    name: Hygiene, Audit & Build (${{ matrix.runner }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +60,7 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           mach="$(uname -m)"
           case "$mach" in
             x86_64|amd64)   actual="linux-x86_64" ;;
@@ -69,6 +78,7 @@ jobs:
 
       - name: Configure Blood cache paths
         run: |
+          set -euo pipefail
           echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
           echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
 
@@ -100,6 +110,7 @@ jobs:
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
           trap 'rm -f "$installer"' EXIT
           curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
@@ -108,8 +119,14 @@ jobs:
 
       - name: Add Blood to PATH and verify
         run: |
+          set -euo pipefail
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          ver="$("$HOME/.blood/bin/blood" --version)"
+          echo "$ver"
+          if ! printf '%s\n' "$ver" | grep -Eq "(^|[^0-9.])${BLOOD_VERSION//./\\.}([^0-9.]|$)"; then
+            echo "FAIL: expected Blood $BLOOD_VERSION, got: $ver" >&2
+            exit 1
+          fi
 
       - name: Cache Blood incremental store
         uses: actions/cache@v4
@@ -139,8 +156,11 @@ jobs:
         run: ./tools/check-eula.sh
 
       - name: Pre-public audit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             python3 tools/pre_public_audit.py --skip-git-identities
           else
             python3 tools/pre_public_audit.py
@@ -149,8 +169,8 @@ jobs:
       - name: Verify release archive verifier self-tests
         run: python3 tools/test_release_archive.py --self-test
 
-      - name: Run Blood test suite (source-only, no EULA acceptance)
-        run: blood test --all-reaching --skip-tag vanilla
+      - name: Verify Blood test shard helper self-tests
+        run: python3 tools/test_blood_test_shards.py
 
       - name: Build and smoke-test xbeichen
         env:
@@ -482,6 +502,199 @@ jobs:
           fi
 
           echo "ok: CI Linux priority archive smoke checks passed"
+
+  test-shards:
+    name: Blood Test Partition (${{ matrix.arch_target.arch }} / p${{ matrix.partition }}/10)
+    runs-on: ${{ matrix.arch_target.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch_target:
+          - runner: ubuntu-24.04
+            arch: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            arch: linux-arm64
+        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    env:
+      BLOOD_CPU: "generic"
+      BLOOD_JOBS: ${{ vars.BLOOD_TEST_JOBS || '2' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Verify runner architecture matches canonical target
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch_target.arch }}
+        run: |
+          set -euo pipefail
+          mach="$(uname -m)"
+          case "$mach" in
+            x86_64|amd64)   actual="linux-x86_64" ;;
+            aarch64|arm64)  actual="linux-arm64" ;;
+            *)
+              echo "FAIL: unsupported runner uname -m: $mach" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$actual" != "$EXPECTED_ARCH" ]; then
+            echo "FAIL: runner arch mismatch: expected $EXPECTED_ARCH, got $actual (uname -m=$mach)" >&2
+            exit 1
+          fi
+          echo "ok: canonical runner arch=$actual (uname -m=$mach, BLOOD_CPU=$BLOOD_CPU)"
+
+      - name: Configure Blood cache paths
+        run: |
+          set -euo pipefail
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+      - name: Install system prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libssl-dev \
+            libcrypt-dev \
+            pkg-config \
+            binutils \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            python3
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-5e39bf1d
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify
+        run: |
+          set -euo pipefail
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          ver="$("$HOME/.blood/bin/blood" --version)"
+          echo "$ver"
+          if ! printf '%s\n' "$ver" | grep -Eq "(^|[^0-9.])${BLOOD_VERSION//./\\.}([^0-9.]|$)"; then
+            echo "FAIL: expected Blood $BLOOD_VERSION, got: $ver" >&2
+            exit 1
+          fi
+
+      - name: Restore Blood incremental store
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch locked test dependencies
+        run: blood pkg fetch
+
+      - name: Run Blood test partition (source-only, no EULA acceptance)
+        env:
+          PARTITION: ${{ matrix.partition }}
+          TARGET_ARCH: ${{ matrix.arch_target.arch }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          unset BLOOD_TEST_ALL_REACHING
+          work_dir="$RUNNER_TEMP/blood-partition"
+          rm -rf "$work_dir"
+          mkdir -p "$work_dir"
+          inv_path="$RUNNER_TEMP/blood-inventory.json"
+          python3 tools/blood_test_shards.py inventory \
+            --workspace \
+            --skip-tag vanilla \
+            --verify-source-coverage \
+            --timeout-sec "$BLOOD_TEST_COHORT_TIMEOUT_SEC" \
+            --out "$inv_path"
+          python3 tools/blood_test_shards.py run-partition \
+            "$inv_path" \
+            --workspace \
+            --skip-tag vanilla \
+            --verify-source-coverage \
+            --partitions "$BLOOD_TEST_PARTITIONS" \
+            --partition "$PARTITION" \
+            --server-max-tests "$BLOOD_TEST_SERVER_MAX_TESTS" \
+            --other-max-tests "$BLOOD_TEST_OTHER_MAX_TESTS" \
+            --max-files "$BLOOD_TEST_MAX_FILES" \
+            --selector-mode auto \
+            --arch "$TARGET_ARCH" \
+            --git-sha "$GIT_SHA" \
+            --timeout-sec "$BLOOD_TEST_COHORT_TIMEOUT_SEC" \
+            --out-dir "$work_dir"
+
+      - name: Upload partition receipts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-test-receipts-${{ matrix.arch_target.arch }}-p${{ matrix.partition }}
+          path: ${{ runner.temp }}/blood-partition
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-test-union:
+    name: Verify Exact Executed Test Union (${{ matrix.arch }})
+    needs:
+      - test-shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - linux-x86_64
+          - linux-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download partition receipts (${{ matrix.arch }})
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blood-test-receipts-${{ matrix.arch }}-p*
+          path: ${{ runner.temp }}/blood-receipts
+
+      - name: Verify exact executed test union (${{ matrix.arch }})
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/blood_test_shards.py verify-partitions \
+            --workspace \
+            --skip-tag vanilla \
+            --verify-source-coverage \
+            --partitions "$BLOOD_TEST_PARTITIONS" \
+            --server-max-tests "$BLOOD_TEST_SERVER_MAX_TESTS" \
+            --other-max-tests "$BLOOD_TEST_OTHER_MAX_TESTS" \
+            --max-files "$BLOOD_TEST_MAX_FILES" \
+            --selector-mode auto \
+            --expected-arch "$EXPECTED_ARCH" \
+            --expected-git-sha "$GIT_SHA" \
+            --receipts-root "$RUNNER_TEMP/blood-receipts"
 
   windows-priority-check:
     name: Build & Stage Priority (windows-latest / windows-x86_64)
@@ -823,3 +1036,42 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+  ci-gate:
+    name: CI Gate (fail-closed)
+    needs:
+      - hygiene-and-build
+      - test-shards
+      - verify-test-union
+      - windows-priority-check
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all upstream CI jobs to succeed
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene-and-build.result }}
+          TEST_SHARDS_RESULT: ${{ needs.test-shards.result }}
+          VERIFY_UNION_RESULT: ${{ needs.verify-test-union.result }}
+          WINDOWS_RESULT: ${{ needs.windows-priority-check.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "hygiene-and-build:${HYGIENE_RESULT:-}" \
+            "test-shards:${TEST_SHARDS_RESULT:-}" \
+            "verify-test-union:${VERIFY_UNION_RESULT:-}" \
+            "windows-priority-check:${WINDOWS_RESULT:-}"
+          do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "${job}: ${res:-<empty>}"
+            if [ "$res" != "success" ]; then
+              echo "FAIL: required job '${job}' did not succeed (result='${res:-<empty>}')" >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "ok: all required CI jobs succeeded"

@@ -176,6 +176,16 @@ pub fn eval_condition(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
+    eval_condition_with_weather(cond, ctx, false, false, mut rng)
+}
+
+pub fn eval_condition_with_weather(
+    cond: view LootCondition,
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
     match cond {
         .SurvivesExplosion => {
             if ctx.explosion_radius <= 0.0f32 {
@@ -213,16 +223,16 @@ pub fn eval_condition(
             true
         },
         .BlockStateProperty { block: _, prop, value } => prop.is_empty() || has_block_prop(ctx.block_props.view_of(), prop, value),
-        .Inverted(terms) => !eval_all_conditions(terms.view_of(), ctx, mut rng),
+        .Inverted(terms) => !eval_all_conditions_with_weather(terms.view_of(), ctx, raining, thundering, mut rng),
         .AnyOf(terms) => {
             for i in 0..terms.len() {
-                if eval_condition(terms[i], ctx, mut rng) {
+                if eval_condition_with_weather(terms[i], ctx, raining, thundering, mut rng) {
                     return true
                 }
             }
             false
         },
-        .AllOf(terms) => eval_all_conditions(terms.view_of(), ctx, mut rng),
+        .AllOf(terms) => eval_all_conditions_with_weather(terms.view_of(), ctx, raining, thundering, mut rng),
         .AlwaysTrue => true,
         .TableBonus { chances } => {
             if chances.is_empty() {
@@ -241,6 +251,17 @@ pub fn eval_condition(
             let norm = normalize_id(ctx.tool_name)
             norm == "minecraft:shears"
         },
+        .WeatherCheck { raining: want_rain, thundering: want_thunder } => {
+            let ok_rain = match want_rain {
+                .Some(r) => raining == r,
+                .None => true,
+            }
+            let ok_thunder = match want_thunder {
+                .Some(t) => thundering == t,
+                .None => true,
+            }
+            ok_rain && ok_thunder
+        },
         .Unsupported => false,
     }
 }
@@ -250,8 +271,18 @@ pub fn eval_all_conditions(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
+    eval_all_conditions_with_weather(conds, ctx, false, false, mut rng)
+}
+
+pub fn eval_all_conditions_with_weather(
+    conds: [LootCondition],
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
     for i in 0..conds.len() {
-        if !eval_condition(conds[i], ctx, mut rng) {
+        if !eval_condition_with_weather(conds[i], ctx, raining, thundering, mut rng) {
             return false
         }
     }
@@ -306,7 +337,7 @@ priv fn draft_transmute_book(mut drop: DraftDrop, reg: xb_menu.EnchantmentRegist
     drop.has_damage = false
     drop.potion_id = 0u8
     drop.enchants.clear()
-    drop.components = xb_nbt.NbtCompound.new()
+    let _ = drop.components.remove("minecraft:enchantments")
 }
 
 priv fn loot_option_candidates(reg: xb_menu.EnchantmentRegistry, options: view EnchantOptions) -> Vec<i32> {
@@ -411,14 +442,148 @@ priv fn apply_copy_components(
     }
 }
 
+const MAX_FUNCTION_DEPTH: u32 = 32u32
+
+priv fn draft_set_enchant(mut drop: DraftDrop, name: str, level: i32) {
+    let norm = normalize_id(name)
+    let found: i64 = -1i64
+    for i in 0..drop.enchants.len() {
+        if drop.enchants.get_view(i) is .Some(e) {
+            if e.name == norm {
+                found = i.to_i64()
+            }
+        }
+    }
+    if level <= 0 {
+        if found >= 0i64 {
+            let idx = found.to_u64()
+            let last = drop.enchants.len() - 1u64
+            if idx != last {
+                if drop.enchants.get_cloned(last) is .Some(le) {
+                    drop.enchants[idx] = le
+                }
+            }
+            let _ = drop.enchants.pop() catch { NotFound => xb_menu.EnchantEntry { name: "", level: 0u8 } }
+        }
+        return
+    }
+    let lv: u8 = if level > 255 { 255u8 } else { level.to_u8() }
+    if found >= 0i64 {
+        drop.enchants[found.to_u64()].level = lv
+    } else {
+        drop.enchants.push(xb_menu.EnchantEntry { name: norm, level: lv })
+    }
+}
+
+priv fn draft_enchant_level(drop: DraftDrop, name: str) -> i32 {
+    let norm = normalize_id(name)
+    for i in 0..drop.enchants.len() {
+        if drop.enchants.get_view(i) is .Some(e) {
+            if e.name == norm {
+                return e.level.to_i32()
+            }
+        }
+    }
+    0
+}
+
+priv fn draft_filter_matches(filter: LootItemFilter, drop: DraftDrop) -> bool {
+    if !filter.items.is_empty() {
+        let norm = normalize_id(drop.name)
+        let matched = false
+        for i in 0..filter.items.len() {
+            if filter.items[i] == norm {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    if filter.has_count {
+        if drop.count < filter.min_count || drop.count > filter.max_count {
+            return false
+        }
+    }
+    true
+}
+
+priv fn draft_extract_enchants(mut drop: DraftDrop, key: str) {
+    if drop.components.get_compound(key) is .Some(ec) {
+        let keys = ec.keys_view()
+        for i in 0..keys.len() {
+            if ec.get_view(keys[i]) is .Some(lt) {
+                if lt.as_f64() is .Some(v) {
+                    let lvl = round_i32(v.to_f32())
+                    if lvl > 0 { draft_set_enchant(mut drop, keys[i], lvl) }
+                }
+            }
+        }
+        let _ = drop.components.remove(key)
+    }
+}
+
+priv fn draft_from_item_compound(c: xb_nbt.NbtCompound) -> DraftDrop {
+    let name = normalize_id(c.get_str("id") ?? "")
+    let count = match c.get_view("count") {
+        .Some(t) => round_i32((t.as_f64() ?? 1.0).to_f32()),
+        .None => 1i32,
+    }
+    let components = match c.get_compound("components") {
+        .Some(cc) => move cc,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let drop = DraftDrop {
+        name,
+        item_id: 0u32,
+        count,
+        damage_frac: 1.0f32,
+        has_damage: false,
+        enchants: [],
+        potion_id: 0u8,
+        components,
+    }
+    draft_extract_enchants(mut drop, "minecraft:enchantments")
+    draft_extract_enchants(mut drop, "minecraft:stored_enchantments")
+    move drop
+}
+
+priv fn draft_to_item_compound(move drop: DraftDrop) -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    out.put_str("id", drop.name.clone())
+    out.put_int("count", drop.count)
+    let comps = drop.components
+    if !drop.enchants.is_empty() {
+        let levels = xb_nbt.NbtCompound.new()
+        for i in 0..drop.enchants.len() {
+            if drop.enchants.get_view(i) is .Some(e) {
+                levels.put_int(e.name.clone(), e.level.to_i32())
+            }
+        }
+        let ekey = if normalize_id(drop.name) == "minecraft:enchanted_book" {
+            "minecraft:stored_enchantments"
+        } else {
+            "minecraft:enchantments"
+        }
+        comps.put_compound(ekey, move levels)
+    }
+    if !comps.is_empty() {
+        out.put_compound("components", move comps)
+    }
+    out
+}
+
 priv fn apply_function(
     func: view LootFunction,
     mut drop: DraftDrop,
     reg: LootTableRegistry,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     mut rng: xb_rng.RandomSource,
     force_smelt: bool,
+    depth: u32,
 ) {
+    if depth >= MAX_FUNCTION_DEPTH { return }
     match func {
         .SetCount { count, add } => {
             let delta = count.get_int(mut rng)
@@ -575,9 +740,104 @@ priv fn apply_function(
         .CopyComponents { include } => {
             apply_copy_components(mut drop, ctx, include.view_of())
         },
+        .SetEnchantments { levels, add } => {
+            let resolved: Vec<(str, i32)> = Vec.with_capacity(levels.len())
+            let any_pos = false
+            for i in 0..levels.len() {
+                let (ename, np) = levels[i]
+                let delta = np.get_int(mut rng)
+                let next = if add { draft_enchant_level(drop, ename) + delta } else { delta }
+                if next > 0 { any_pos = true }
+                resolved.push((ename.clone(), next))
+            }
+            if normalize_id(drop.name) == "minecraft:book" {
+                if !any_pos { return }
+                draft_transmute_book(mut drop, reg.enchantments)
+            }
+            for i in 0..resolved.len() {
+                let (ename, next) = resolved[i]
+                draft_set_enchant(mut drop, ename, next)
+            }
+        },
+        .SetAttributes { mods, replace } => {
+            let out_list = xb_nbt.NbtList.new()
+            if !replace {
+                if drop.components.get_list("minecraft:attribute_modifiers") is .Some(existing) {
+                    for ei in 0..existing.len() {
+                        let .Some(.Compound(ec)) = existing.get_view(ei) else { continue }
+                        let eid = ec.get_str("id") ?? ""
+                        let etype = ec.get_str("type") ?? ""
+                        let overridden = false
+                        for mi in 0..mods.len() {
+                            if mods[mi].id == eid && mods[mi].attr == etype {
+                                overridden = true
+                                break
+                            }
+                        }
+                        if !overridden {
+                            out_list.push(.Compound(xb_nbt.clone_compound(ec)))
+                        }
+                    }
+                }
+            }
+            for mi in 0..mods.len() {
+                let m = mods[mi]
+                let entry = xb_nbt.NbtCompound.new()
+                entry.put_str("type", m.attr.clone())
+                entry.put_str("id", m.id.clone())
+                entry.put_double("amount", m.amount)
+                entry.put_str("operation", m.operation.clone())
+                entry.put_str("slot", m.slot.clone())
+                out_list.push(.Compound(move entry))
+            }
+            drop.components.put_list("minecraft:attribute_modifiers", move out_list)
+        },
+        .Filtered { filter, on_pass, on_fail } => {
+            let branch = if draft_filter_matches(filter, drop) { on_pass.view_of() } else { on_fail.view_of() }
+            if !branch.is_empty() {
+                apply_functions_inner(branch, mut drop, reg, ctx, raining, thundering, mut rng, force_smelt, depth + 1u32)
+            }
+        },
+        .ModifyContents { component, inner } => {
+            if drop.components.get_list(component) is .Some(list) {
+                let out_list = xb_nbt.NbtList.new()
+                if component == "minecraft:container" {
+                    for li in 0..list.len() {
+                        let .Some(.Compound(entry)) = list.get_view(li) else { continue }
+                        let .Some(item_comp) = entry.get_compound("item") else { continue }
+                        let child = draft_from_item_compound(item_comp)
+                        if child.count <= 0 || child.name == "minecraft:air" { continue }
+                        apply_functions_inner(inner.view_of(), mut child, reg, ctx, raining, thundering, mut rng, force_smelt, depth + 1u32)
+                        if child.count <= 0 || child.name == "minecraft:air" { continue }
+                        let next_entry = xb_nbt.NbtCompound.new()
+                        let slot_val = match entry.get_view("slot") {
+                            .Some(t) => round_i32((t.as_f64() ?? 0.0).to_f32()),
+                            .None => 0i32,
+                        }
+                        next_entry.put_int("slot", slot_val)
+                        next_entry.put_compound("item", draft_to_item_compound(move child))
+                        out_list.push(.Compound(move next_entry))
+                    }
+                } else {
+                    for li in 0..list.len() {
+                        let .Some(.Compound(item_comp)) = list.get_view(li) else { continue }
+                        let child = draft_from_item_compound(item_comp)
+                        if child.count <= 0 || child.name == "minecraft:air" { continue }
+                        apply_functions_inner(inner.view_of(), mut child, reg, ctx, raining, thundering, mut rng, force_smelt, depth + 1u32)
+                        if child.count <= 0 || child.name == "minecraft:air" { continue }
+                        out_list.push(.Compound(draft_to_item_compound(move child)))
+                    }
+                }
+                if out_list.is_empty() {
+                    let _ = drop.components.remove(component)
+                } else {
+                    drop.components.put_list(component.clone(), move out_list)
+                }
+            }
+        },
         .Conditional { conditions, inner } => {
-            if eval_all_conditions(conditions.view_of(), ctx, mut rng) {
-                apply_functions_inner(inner.view_of(), mut drop, reg, ctx, mut rng, true)
+            if eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+                apply_functions_inner(inner.view_of(), mut drop, reg, ctx, raining, thundering, mut rng, true, depth + 1u32)
             }
         },
     }
@@ -588,11 +848,15 @@ priv fn apply_functions_inner(
     mut drop: DraftDrop,
     reg: LootTableRegistry,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     mut rng: xb_rng.RandomSource,
     force_smelt: bool,
+    depth: u32,
 ) {
+    if depth >= MAX_FUNCTION_DEPTH { return }
     for i in 0..funcs.len() {
-        apply_function(funcs[i], mut drop, reg, ctx, mut rng, force_smelt)
+        apply_function(funcs[i], mut drop, reg, ctx, raining, thundering, mut rng, force_smelt, depth)
     }
 }
 
@@ -601,9 +865,11 @@ priv fn apply_functions(
     mut drop: DraftDrop,
     reg: LootTableRegistry,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     mut rng: xb_rng.RandomSource,
 ) {
-    apply_functions_inner(funcs, mut drop, reg, ctx, mut rng, false)
+    apply_functions_inner(funcs, mut drop, reg, ctx, raining, thundering, mut rng, false, 0u32)
 }
 
 priv fn clamp_count(v: i32) -> i32 {
@@ -699,60 +965,62 @@ priv fn leaf_weight(leaf: ExpandedLeaf, luck: f32) -> i32 {
 priv fn expand_entry(
     entry: view LootEntry,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     mut rng: xb_rng.RandomSource,
     mut out: Vec<ExpandedLeaf>,
 ) -> bool {
     match entry {
         .Item { conditions, .. } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             out.push(.Item(entry))
             true
         },
         .Empty { weight, quality, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             out.push(.Empty(weight, quality))
             true
         },
         .LootTableRef { conditions, .. } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             out.push(.TableRef(entry))
             true
         },
         .Alternatives { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, mut rng, mut out) {
+                if expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
                     return true
                 }
             }
             false
         },
         .Sequence { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             for i in 0..children.len() {
-                if !expand_entry(children[i], ctx, mut rng, mut out) {
+                if !expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
                     return false
                 }
             }
             true
         },
         .Group { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
                 return false
             }
             let any = false
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, mut rng, mut out) {
+                if expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
                     any = true
                 }
             }
@@ -766,6 +1034,8 @@ priv fn execute_pool_roll(
     table_funcs: [LootFunction],
     reg: LootTableRegistry,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     items: Option<view xb_data.ItemRegistry>,
     mut rng: xb_rng.RandomSource,
     mut out: Vec<xb_menu.ItemStack>,
@@ -775,7 +1045,7 @@ priv fn execute_pool_roll(
     let total_weight: i64 = 0
     for i in 0..pool.entries.len() {
         let before = expanded.len()
-        let _ = expand_entry(pool.entries[i], ctx, mut rng, mut expanded)
+        let _ = expand_entry(pool.entries[i], ctx, raining, thundering, mut rng, mut expanded)
         for j in before..expanded.len() {
             total_weight += leaf_weight(expanded[j], ctx.luck).to_i64()
         }
@@ -813,9 +1083,9 @@ priv fn execute_pool_roll(
                         potion_id: 0u8,
                         components: xb_nbt.NbtCompound.new(),
                     }
-                    apply_functions(functions.view_of(), mut drop, reg, ctx, mut rng)
-                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, mut rng)
-                    apply_functions(table_funcs, mut drop, reg, ctx, mut rng)
+                    apply_functions(functions.view_of(), mut drop, reg, ctx, raining, thundering, mut rng)
+                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, raining, thundering, mut rng)
+                    apply_functions(table_funcs, mut drop, reg, ctx, raining, thundering, mut rng)
                     emit_draft(move drop, items, mut out)
                 },
                 _ => {},
@@ -825,7 +1095,7 @@ priv fn execute_pool_roll(
             match e {
                 .LootTableRef { table_id, .. } => {
                     if depth < MAX_LOOT_DEPTH {
-                        roll_loot_table_depth(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32)
+                        roll_loot_table_depth(reg, table_id, ctx, raining, thundering, items, mut rng, mut out, depth + 1u32)
                     }
                 },
                 _ => {},
@@ -838,6 +1108,8 @@ priv fn roll_loot_table_depth(
     reg: LootTableRegistry,
     table_id: str,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
     items: Option<view xb_data.ItemRegistry>,
     mut rng: xb_rng.RandomSource,
     mut out: Vec<xb_menu.ItemStack>,
@@ -849,7 +1121,7 @@ priv fn roll_loot_table_depth(
     let .Some(table) = reg.get_view(table_id) else { return }
     for p in 0..table.pools.len() {
         let pool = table.pools[p]
-        if !eval_all_conditions(pool.conditions.view_of(), ctx, mut rng) {
+        if !eval_all_conditions_with_weather(pool.conditions.view_of(), ctx, raining, thundering, mut rng) {
             continue
         }
         let base_rolls = pool.rolls.get_int(mut rng)
@@ -857,7 +1129,7 @@ priv fn roll_loot_table_depth(
         let total_rolls = base_rolls + bonus
         let safe_rolls = if total_rolls < 0 { 0 } else if total_rolls > MAX_POOL_ROLLS { MAX_POOL_ROLLS } else { total_rolls }
         for _ in 0..safe_rolls {
-            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth)
+            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, raining, thundering, items, mut rng, mut out, depth)
         }
     }
 }
@@ -887,6 +1159,47 @@ priv fn named_sequence(name: str, world_seed: i64) -> xb_rng.RandomSource {
     .Xoroshiro(xb_rng.XoroshiroRandom.from_seed128(seed))
 }
 
+/// Evaluates a pre-parsed `LootTable` directly against `reg` (for sub-tables, smelting,
+/// and enchantments) using explicit weather state and the live `LootRandom` streams.
+pub fn roll_inline_loot_with_weather(
+    reg: LootTableRegistry,
+    table: view LootTable,
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: LootRandom,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    let sequence = table.random_sequence.clone()
+    let source: xb_rng.RandomSource = if sequence.is_empty() {
+        .Legacy(rng.level)
+    } else {
+        match rng.sequences.remove(sequence) {
+            .Some(s) => move s,
+            .None => named_sequence(sequence, rng.world_seed),
+        }
+    }
+    for p in 0..table.pools.len() {
+        let pool = table.pools[p]
+        if !eval_all_conditions_with_weather(pool.conditions.view_of(), ctx, raining, thundering, mut source) {
+            continue
+        }
+        let base_rolls = pool.rolls.get_int(mut source)
+        let bonus = floor_i32(pool.bonus_rolls.get_float(mut source) * ctx.luck)
+        let total_rolls = base_rolls + bonus
+        let safe_rolls = if total_rolls < 0 { 0 } else if total_rolls > MAX_POOL_ROLLS { MAX_POOL_ROLLS } else { total_rolls }
+        for _ in 0..safe_rolls {
+            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, raining, thundering, items, mut source, mut out, 0u32)
+        }
+    }
+    if sequence.is_empty() {
+        if source is .Legacy(after) { rng.level = after }
+    } else {
+        rng.sequences.insert(move sequence, move source)
+    }
+}
+
 /// Evaluates `table_id` with an explicit random stream (seeded containers), using exact vanilla
 /// pool roll, expansion, weighting, and function order.
 pub fn roll_loot_table(
@@ -897,8 +1210,22 @@ pub fn roll_loot_table(
     mut rng: xb_rng.LegacyRandom,
     mut out: Vec<xb_menu.ItemStack>,
 ) {
+    roll_loot_table_with_weather(reg, table_id, ctx, false, false, items, mut rng, mut out)
+}
+
+/// Evaluates `table_id` with explicit weather state for `weather_check` conditions.
+pub fn roll_loot_table_with_weather(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
     let source: xb_rng.RandomSource = .Legacy(rng)
-    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    roll_loot_table_depth(reg, table_id, ctx, raining, thundering, items, mut source, mut out, 0u32)
     if source is .Legacy(after) {
         rng = after
     }
@@ -913,18 +1240,32 @@ pub fn roll_loot(
     mut rng: LootRandom,
     mut out: Vec<xb_menu.ItemStack>,
 ) {
+    roll_loot_with_weather(reg, table_id, ctx, false, false, items, mut rng, mut out)
+}
+
+/// Evaluates `table_id` for live loot with explicit weather state for `weather_check` conditions.
+pub fn roll_loot_with_weather(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: LootRandom,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
     let sequence: str = match reg.get_view(table_id) {
         .Some(t) => t.random_sequence.clone(),
         .None => "",
     }
     if sequence.is_empty() {
-        roll_loot_table(reg, table_id, ctx, items, mut rng.level, mut out)
+        roll_loot_table_with_weather(reg, table_id, ctx, raining, thundering, items, mut rng.level, mut out)
         return
     }
     let source = match rng.sequences.remove(sequence) {
         .Some(s) => move s,
         .None => named_sequence(sequence, rng.world_seed),
     }
-    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    roll_loot_table_depth(reg, table_id, ctx, raining, thundering, items, mut source, mut out, 0u32)
     rng.sequences.insert(move sequence, move source)
 }

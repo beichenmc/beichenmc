@@ -1,0 +1,671 @@
+/// Consumer tests for inline SNBT predicates, loot tables, item modifiers,
+/// boolean-gated loot functions, compatibility filters, and numeric byte preservation.
+namespace xb_server
+
+priv fn islp_run(mut srv: ServerState, line: str) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd = xb_commands.parse_command(line) catch {
+        xb_commands.ParseError { message, cursor: _ } => return ("PARSE_ERR: $message", false, 0i32),
+    }
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, success, result) = exec_s7_parsed_result(mut srv, move cmd, ctx, mut budget)
+    (reply, success, result)
+}
+
+priv fn islp_run_rcon(mut srv: ServerState, line: str) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, _) = handle_rcon_command(mut srv, line)
+    reply
+}
+
+priv fn islp_item_reg() -> Option<xb_data.ItemRegistry> {
+    let json = """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":2,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},
+      {"id":3,"name":"minecraft:shulker_box","class":"BlockItem","max_stack_size":1,"components":"{}"},
+      {"id":4,"name":"minecraft:arrow","class":"ArrowItem","max_stack_size":64,"components":"{}"},
+      {"id":5,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":6,"name":"minecraft:enchanted_book","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":7,"name":"minecraft:bundle","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":8,"name":"minecraft:crossbow","class":"CrossbowItem","max_stack_size":1,"components":"{}"}
+    ]}
+    """
+    try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+}
+
+priv fn islp_enchant_reg() -> xb_menu.EnchantmentRegistry {
+    let r = xb_menu.EnchantmentRegistry.new()
+    let sharp = xb_menu.EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+    sharp.supported_ids.push(2u32)
+    sharp.supported_names.push("minecraft:diamond_sword")
+    let eff = xb_menu.EnchantDef.new("minecraft:efficiency", 5, 10, 1)
+    eff.supported_ids.push(99u32)
+    eff.supported_names.push("minecraft:diamond_pickaxe")
+    r.defs.push(move sharp)
+    r.defs.push(move eff)
+    r.by_name.insert("minecraft:sharpness", 0)
+    r.by_name.insert("minecraft:efficiency", 1)
+    move r
+}
+
+priv fn islp_assert_eq(label: str, got: str, want: str) {
+    if got != want {
+        dbg("$label: got='$got' want='$want'")
+        assert false
+    }
+}
+
+test "inline SNBT weather_check predicate evaluates raining and thundering states" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.weather.set_clear(6000)
+
+        let .Some((clear_r_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:true}", .None) else { assert false; return }
+        let .Some((clear_r_f, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:false}", .None) else { assert false; return }
+        let .Some((clear_t_t, _)) = handle_stage7_command(mut srv, "execute if predicate {type:\"minecraft:weather_check\",thundering:true}", .None) else { assert false; return }
+        let .Some((clear_t_f, _)) = handle_stage7_command(mut srv, "execute if predicate {type:\"minecraft:weather_check\",thundering:false}", .None) else { assert false; return }
+        let .Some((clear_both, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:false,thundering:false}", .None) else { assert false; return }
+        let .Some((missing_reg, _)) = handle_stage7_command(mut srv, "execute if predicate minecraft:missing", .None) else { assert false; return }
+
+        islp_assert_eq("clear raining:true", clear_r_t, "Test failed")
+        islp_assert_eq("clear raining:false", clear_r_f, "Test passed")
+        islp_assert_eq("clear thundering:true", clear_t_t, "Test failed")
+        islp_assert_eq("clear thundering:false", clear_t_f, "Test passed")
+        islp_assert_eq("clear both false", clear_both, "Test passed")
+        assert missing_reg.contains("not available")
+
+        srv.stage7.weather.set_rain(6000)
+        let .Some((rain_r_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:true}", .None) else { assert false; return }
+        let .Some((rain_r_f, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:false}", .None) else { assert false; return }
+        let .Some((rain_t_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:true}", .None) else { assert false; return }
+        let .Some((rain_t_f, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:false}", .None) else { assert false; return }
+
+        islp_assert_eq("rain raining:true", rain_r_t, "Test passed")
+        islp_assert_eq("rain raining:false", rain_r_f, "Test failed")
+        islp_assert_eq("rain thundering:true", rain_t_t, "Test failed")
+        islp_assert_eq("rain thundering:false", rain_t_f, "Test passed")
+
+        srv.stage7.weather.set_thunder(6000)
+        let .Some((th_r_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:true}", .None) else { assert false; return }
+        let .Some((th_t_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:true}", .None) else { assert false; return }
+        let .Some((th_t_f, _)) = handle_stage7_command(mut srv, "execute unless predicate {condition:\"minecraft:weather_check\",thundering:true}", .None) else { assert false; return }
+
+        islp_assert_eq("thunder raining:true", th_r_t, "Test passed")
+        islp_assert_eq("thunder thundering:true", th_t_t, "Test passed")
+        islp_assert_eq("thunder unless thundering:true", th_t_f, "Test failed")
+
+        let .Some((byte_r_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:1b}", .None) else { assert false; return }
+        let .Some((byte_r_f, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:0b}", .None) else { assert false; return }
+        let .Some((byte_t_t, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:1b}", .None) else { assert false; return }
+        let .Some((byte_t_f, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:0b}", .None) else { assert false; return }
+        islp_assert_eq("thunder raining:1b", byte_r_t, "Test passed")
+        islp_assert_eq("thunder raining:0b", byte_r_f, "Test failed")
+        islp_assert_eq("thunder thundering:1b", byte_t_t, "Test passed")
+        islp_assert_eq("thunder thundering:0b", byte_t_f, "Test failed")
+
+        let .Some((bad_r_b, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:2b}", .None) else { assert false; return }
+        let .Some((bad_t_b, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",thundering:2b}", .None) else { assert false; return }
+        let .Some((bad_r_i, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:1}", .None) else { assert false; return }
+        let .Some((bad_r_s, _)) = handle_stage7_command(mut srv, "execute if predicate {condition:\"minecraft:weather_check\",raining:\"true\"}", .None) else { assert false; return }
+        assert bad_r_b.contains("Invalid boolean field")
+        assert bad_t_b.contains("Invalid boolean field")
+        assert bad_r_i.contains("Invalid boolean field")
+        assert bad_r_s.contains("Invalid boolean field")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inline SNBT set_enchantments and set_attributes respect boolean add and replace flags" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let .Some(ireg) = islp_item_reg() else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let (_, ok_give, _) = islp_run(mut srv, "item replace entity Alice hotbar.0 with minecraft:diamond_sword 1")
+        assert ok_give
+
+        let (ench_rep, ench_ok1, ench_r1) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':2},add:false}")
+        if !ench_ok1 || ench_r1 != 1i32 {
+            dbg("set_enchantments add:false -> ok=$ench_ok1 r=$ench_r1 reply='$ench_rep'")
+            assert false
+        }
+        let (ench_rep2, ench_ok2, ench_r2) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:true}")
+        if !ench_ok2 || ench_r2 != 1i32 {
+            dbg("set_enchantments add:true -> ok=$ench_ok2 r=$ench_r2 reply='$ench_rep2'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let lvl = xb_menu.enchant_level_named(s.inventory.slots[36], "minecraft:sharpness")
+            assert lvl == 3u8
+        } else {
+            assert false
+        }
+
+        let (attr_rep1, attr_ok1, attr_r1) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:attack_damage',amount:5.0,operation:'add_value',id:'test:bonus',slot:'mainhand'}],replace:true}")
+        if !attr_ok1 || attr_r1 != 1i32 {
+            dbg("set_attributes replace:true -> ok=$attr_ok1 r=$attr_r1 reply='$attr_rep1'")
+            assert false
+        }
+        let (attr_rep2, attr_ok2, attr_r2) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:max_health',amount:2.0,operation:'add_value',id:'test:hp',slot:'mainhand'}],replace:false}")
+        if !attr_ok2 || attr_r2 != 1i32 {
+            dbg("set_attributes replace:false -> ok=$attr_ok2 r=$attr_r2 reply='$attr_rep2'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(mods) = s.inventory.slots[36].components.get_list("minecraft:attribute_modifiers") else { assert false; return }
+            assert mods.len() == 2u64
+        } else {
+            assert false
+        }
+        let (_, bad_add_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:2b}")
+        assert !bad_add_ok
+        let (_, bad_add_int, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:1}")
+        assert !bad_add_int
+        let (_, bad_rep_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:max_health',amount:1.0,operation:'add_value',id:'test:bad',slot:'mainhand'}],replace:2b}")
+        assert !bad_rep_ok
+        let (_, bad_rep_str, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:max_health',amount:1.0,operation:'add_value',id:'test:bad2',slot:'mainhand'}],replace:'true'}")
+        assert !bad_rep_str
+
+        let (_, byte_add1, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':2},add:1b}")
+        assert byte_add1
+        let (_, byte_add0, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:0b}")
+        assert byte_add0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.enchant_level_named(s.inventory.slots[36], "minecraft:sharpness") == 1u8
+        } else {
+            assert false
+        }
+        let (_, byte_rep0, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:armor',amount:1.0,operation:'add_value',id:'test:arm',slot:'mainhand'}],replace:0b}")
+        assert byte_rep0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(mods) = s.inventory.slots[36].components.get_list("minecraft:attribute_modifiers") else { assert false; return }
+            assert mods.len() == 3u64
+        } else {
+            assert false
+        }
+        let (_, byte_rep1, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:armor',amount:3.0,operation:'add_value',id:'test:arm',slot:'mainhand'}],replace:1b}")
+        assert byte_rep1
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(mods) = s.inventory.slots[36].components.get_list("minecraft:attribute_modifiers") else { assert false; return }
+            assert mods.len() == 1u64
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inline SNBT weather_check condition gates inline loot table drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let .Some(ireg) = islp_item_reg() else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let tbl_json = """
+        {"pools":[{"rolls":1,"conditions":[{"condition":"minecraft:weather_check","raining":true}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+        """
+        let .Some(parsed_tbl) = xb_loot.parse_loot_table_json("test:rain_only", std.bytes.of_str(tbl_json).view_of()) else {
+            dbg("parse_loot_table_json failed")
+            assert false
+            return
+        }
+        let tmp_reg = xb_loot.LootTableRegistry.new()
+        tmp_reg.insert(move parsed_tbl)
+        let rng1 = xb_rng.LegacyRandom.new(1i64)
+        let out_clear: Vec<xb_menu.ItemStack> = []
+        xb_loot.roll_loot_table(tmp_reg, "test:rain_only", xb_loot.LootContext.default(), .None, mut rng1, mut out_clear)
+        if !out_clear.is_empty() {
+            dbg("rain_only loot table dropped items during clear weather: len=${out_clear.len()}")
+            assert false
+        }
+
+        srv.stage7.weather.set_clear(6000)
+        let clear_reply = islp_run_rcon(mut srv, "loot give Alice loot {pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:true}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}")
+        dbg("inline loot clear reply: $clear_reply")
+        assert !clear_reply.contains("Can't find element")
+        assert !clear_reply.contains("Syntax error")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.is_empty(s.inventory.slots[36])
+        } else {
+            assert false
+        }
+
+        srv.stage7.weather.set_rain(6000)
+        let rain_reply = islp_run_rcon(mut srv, "loot give Alice loot {pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:true}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}")
+        dbg("inline loot rain reply: $rain_reply")
+        assert rain_reply.contains("Dropped 1")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[36].item_id == 1u32 && s.inventory.slots[36].count == 1u8
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inline SNBT filtered and modify_contents handle boolean flags and function arrays" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let .Some(ireg) = islp_item_reg() else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let (_, ok_arrow, _) = islp_run(mut srv, "item replace entity Alice hotbar.0 with minecraft:arrow 2")
+        assert ok_arrow
+
+        let (filt_rep, filt_ok, filt_r) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:filtered',item_filter:{items:'minecraft:arrow'},on_pass:[{type:'minecraft:set_count',count:3,add:true}],on_fail:{type:'minecraft:set_count',count:1,add:false}}")
+        if !filt_ok || filt_r != 1i32 {
+            dbg("filtered -> ok=$filt_ok r=$filt_r reply='$filt_rep'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[36].count == 5u8
+        } else {
+            assert false
+        }
+
+        let (_, ok_box, _) = islp_run(mut srv, "item replace entity Alice hotbar.1 with minecraft:shulker_box[minecraft:container=[{slot:0,item:{id:'minecraft:arrow',count:2}}]] 1")
+        assert ok_box
+        let (mod_rep, mod_ok, mod_r) = islp_run(mut srv, "item modify entity Alice hotbar.1 {type:'minecraft:modify_contents',component:'minecraft:container',modifier:{type:'minecraft:set_count',count:4,add:true}}")
+        if !mod_ok || mod_r != 1i32 {
+            dbg("modify_contents -> ok=$mod_ok r=$mod_r reply='$mod_rep'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(cont) = s.inventory.slots[37].components.get_list("minecraft:container") else { assert false; return }
+            assert cont.len() == 1u64
+            let .Some(e0) = cont.get_compound(0u64) else { assert false; return }
+            let .Some(ic) = e0.get_compound("item") else { assert false; return }
+            assert ic.get_int("count") == .Some(6i32)
+        } else {
+            assert false
+        }
+        let (_, ok_dia, _) = islp_run(mut srv, "item replace entity Alice hotbar.2 with minecraft:diamond 4")
+        assert ok_dia
+        let (_, fail_ok, fail_r) = islp_run(mut srv, "item modify entity Alice hotbar.2 {type:'minecraft:filtered',item_filter:{items:'minecraft:arrow'},on_pass:[{type:'minecraft:set_count',count:3,add:true}],on_fail:{type:'minecraft:set_count',count:1,add:false}}")
+        assert fail_ok && fail_r == 1i32
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[38].count == 1u8
+        } else {
+            assert false
+        }
+
+        let (_, bad_filt_add, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:filtered',item_filter:{items:'minecraft:arrow'},on_pass:[{type:'minecraft:set_count',count:1,add:2b}]}")
+        assert !bad_filt_add
+        let (_, bad_filt_missing, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:filtered',on_pass:[{type:'minecraft:set_count',count:1,add:true}]}")
+        assert !bad_filt_missing
+        let (_, filt_byte_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:filtered',item_filter:{items:'minecraft:arrow'},on_pass:[{type:'minecraft:set_count',count:2,add:1b}]}")
+        assert filt_byte_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[36].count == 7u8
+        } else {
+            assert false
+        }
+
+        let (_, ok_bundle, _) = islp_run(mut srv, "item replace entity Alice hotbar.3 with minecraft:bundle[minecraft:bundle_contents=[{id:'minecraft:arrow',count:2}]] 1")
+        assert ok_bundle
+        let (_, bun_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.3 {type:'minecraft:modify_contents',component:'minecraft:bundle_contents',modifier:[{type:'minecraft:set_count',count:2,add:true},{type:'minecraft:set_count',count:1,add:1b}]}")
+        assert bun_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(bc) = s.inventory.slots[39].components.get_list("minecraft:bundle_contents") else { assert false; return }
+            assert bc.len() == 1u64
+            let .Some(b0) = bc.get_compound(0u64) else { assert false; return }
+            assert b0.get_int("count") == .Some(5i32)
+        } else {
+            assert false
+        }
+
+        let (_, ok_xbow, _) = islp_run(mut srv, "item replace entity Alice hotbar.4 with minecraft:crossbow[minecraft:charged_projectiles=[{id:'minecraft:arrow',count:1}]] 1")
+        assert ok_xbow
+        let (_, xbow_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.4 {type:'minecraft:modify_contents',component:'minecraft:charged_projectiles',modifier:[{type:'minecraft:set_count',count:3,add:false}]}")
+        assert xbow_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let .Some(cp) = s.inventory.slots[40].components.get_list("minecraft:charged_projectiles") else { assert false; return }
+            assert cp.len() == 1u64
+            let .Some(c0) = cp.get_compound(0u64) else { assert false; return }
+            assert c0.get_int("count") == .Some(3i32)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inline SNBT enchant_randomly honors only_compatible true and false" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let .Some(ireg) = islp_item_reg() else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        // Verify loot table evaluator behavior directly for only_compatible:true vs false.
+        let reg = xb_loot.LootTableRegistry.new()
+        reg.enchantments = islp_enchant_reg()
+        let t_compat = """
+        {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:efficiency"],"only_compatible":true}]}]}]}
+        """
+        let t_any = """
+        {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:efficiency"],"only_compatible":false}]}]}]}
+        """
+        let .Some(pt1) = xb_loot.parse_loot_table_json("test:er_compat", std.bytes.of_str(t_compat).view_of()) else { assert false; return }
+        let .Some(pt2) = xb_loot.parse_loot_table_json("test:er_any", std.bytes.of_str(t_any).view_of()) else { assert false; return }
+        reg.insert(move pt1)
+        reg.insert(move pt2)
+        let .Some(ireg2) = islp_item_reg() else { assert false; return }
+        let rng_c = xb_rng.LegacyRandom.new(7i64)
+        let out_c: Vec<xb_menu.ItemStack> = []
+        xb_loot.roll_loot_table(reg, "test:er_compat", xb_loot.LootContext.default(), .Some(ireg2), mut rng_c, mut out_c)
+        assert out_c.len() == 1u64
+        assert xb_menu.enchant_level_named(out_c[0], "minecraft:efficiency") == 0u8
+        let rng_a = xb_rng.LegacyRandom.new(7i64)
+        let out_a: Vec<xb_menu.ItemStack> = []
+        xb_loot.roll_loot_table(reg, "test:er_any", xb_loot.LootContext.default(), .Some(ireg2), mut rng_a, mut out_a)
+        assert out_a.len() == 1u64
+        assert xb_menu.enchant_level_named(out_a[0], "minecraft:efficiency") > 0u8
+
+        srv.stage7.loot_reg.enchantments = islp_enchant_reg()
+        let (_, ok_give, _) = islp_run(mut srv, "item replace entity Alice hotbar.0 with minecraft:diamond_sword 1")
+        assert ok_give
+        let (er_rep1, er_ok1, er_r1) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:enchant_randomly',options:['minecraft:efficiency'],only_compatible:true}")
+        if !er_ok1 || er_r1 != 1i32 {
+            dbg("enchant_randomly only_compatible:true -> ok=$er_ok1 r=$er_r1 reply='$er_rep1'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.enchant_level_named(s.inventory.slots[36], "minecraft:efficiency") == 0u8
+        } else {
+            assert false
+        }
+        let (er_rep2, er_ok2, er_r2) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:enchant_randomly',options:['minecraft:efficiency'],only_compatible:false}")
+        if !er_ok2 || er_r2 != 1i32 {
+            dbg("enchant_randomly only_compatible:false -> ok=$er_ok2 r=$er_r2 reply='$er_rep2'")
+            assert false
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.enchant_level_named(s.inventory.slots[36], "minecraft:efficiency") > 0u8
+        } else {
+            assert false
+        }
+        let (_, bad_oc_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:enchant_randomly',options:['minecraft:efficiency'],only_compatible:2b}")
+        assert !bad_oc_ok
+        let (_, bad_oc_int, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:enchant_randomly',options:['minecraft:efficiency'],only_compatible:1}")
+        assert !bad_oc_int
+        let (_, bad_oc_str, _) = islp_run(mut srv, "item modify entity Alice hotbar.0 {type:'minecraft:enchant_randomly',options:['minecraft:efficiency'],only_compatible:'true'}")
+        assert !bad_oc_str
+
+        let (_, ok_sw2, _) = islp_run(mut srv, "item replace entity Alice hotbar.1 with minecraft:diamond_sword 1")
+        assert ok_sw2
+        let (_, oc_b1, _) = islp_run(mut srv, "item modify entity Alice hotbar.1 {type:'minecraft:enchant_randomly',options:['minecraft:does_not_exist','minecraft:efficiency'],only_compatible:1b}")
+        assert oc_b1
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.enchant_level_named(s.inventory.slots[37], "minecraft:efficiency") == 0u8
+        } else {
+            assert false
+        }
+        let (_, oc_b0, _) = islp_run(mut srv, "item modify entity Alice hotbar.1 {type:'minecraft:enchant_randomly',options:['minecraft:does_not_exist','minecraft:efficiency'],only_compatible:0b}")
+        assert oc_b0
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_menu.enchant_level_named(s.inventory.slots[37], "minecraft:efficiency") > 0u8
+        } else {
+            assert false
+        }
+
+        // All-unknown enchantment ids must leave plain book untouched (never emit empty enchanted_book).
+        let (_, ok_book1, _) = islp_run(mut srv, "item replace entity Alice hotbar.2 with minecraft:book 1")
+        assert ok_book1
+        let (_, unk_book_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.2 {type:'minecraft:enchant_randomly',options:['minecraft:does_not_exist'],only_compatible:false}")
+        assert unk_book_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[38].item_id == 5u32
+            assert s.inventory.slots[38].enchants.is_empty()
+        } else {
+            assert false
+        }
+        // Known enchantment transmutes plain book to enchanted_book with that enchantment
+        // while preserving unrelated components such as custom_name.
+        let (_, ok_named_book, _) = islp_run(mut srv, "item replace entity Alice hotbar.2 with minecraft:book[minecraft:custom_name='Tome'] 1")
+        assert ok_named_book
+        let (_, empty_se_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.2 {type:'minecraft:set_enchantments',enchantments:{},add:false}")
+        assert empty_se_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[38].item_id == 5u32
+        } else {
+            assert false
+        }
+        let (_, known_book_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.2 {type:'minecraft:enchant_randomly',options:['minecraft:sharpness'],only_compatible:false}")
+        assert known_book_ok
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[38].item_id == 6u32
+            assert xb_menu.enchant_level_named(s.inventory.slots[38], "minecraft:sharpness") > 0u8
+            assert s.inventory.slots[38].components.get_str("minecraft:custom_name") == .Some("Tome")
+        } else {
+            assert false
+        }
+
+        // Verify loot evaluator also leaves plain book untouched when all ids are unknown.
+        let t_unk = """
+        {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:book","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:does_not_exist"],"only_compatible":false}]}]}]}
+        """
+        let .Some(ptu) = xb_loot.parse_loot_table_json("test:er_unk_book", std.bytes.of_str(t_unk).view_of()) else { assert false; return }
+        reg.insert(move ptu)
+        let rng_u = xb_rng.LegacyRandom.new(11i64)
+        let out_u: Vec<xb_menu.ItemStack> = []
+        xb_loot.roll_loot_table(reg, "test:er_unk_book", xb_loot.LootContext.default(), .Some(ireg2), mut rng_u, mut out_u)
+        assert out_u.len() == 1u64
+        assert out_u[0].item_id == 5u32
+        assert out_u[0].enchants.is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "numeric byte SNBT fields remain TAG_Byte in server NBT paths and round-trips" {
+    let parsed = xb_nbt.parse_snbt_compound("{Slot:1b,NoAI:1b,Count:1b,Custom:7b,Flag:0b}") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert parsed.get_byte("Slot") == .Some(1i8)
+    assert parsed.get_byte("NoAI") == .Some(1i8)
+    assert parsed.get_byte("Count") == .Some(1i8)
+    assert parsed.get_byte("Custom") == .Some(7i8)
+    assert parsed.get_byte("Flag") == .Some(0i8)
+    let buf = std.bytes.Bytes.new()
+    xb_nbt.encode_network(parsed, mut buf) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let decoded = xb_nbt.decode_network(buf.view_of()) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert decoded.get_view("Slot") is .Some(xb_nbt.NbtTag.Byte(1i8))
+    assert decoded.get_view("NoAI") is .Some(xb_nbt.NbtTag.Byte(1i8))
+    assert decoded.get_view("Count") is .Some(xb_nbt.NbtTag.Byte(1i8))
+    assert decoded.get_view("Custom") is .Some(xb_nbt.NbtTag.Byte(7i8))
+    assert decoded.get_view("Flag") is .Some(xb_nbt.NbtTag.Byte(0i8))
+}
+
+test "xb_loot WeatherCheck and parse_loot_table_nbt evaluate weather and reject non-boolean bytes" {
+    let snbt = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:true}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}") catch {
+        _ => { assert false; return },
+    }
+    let .Ok(tbl) = xb_loot.parse_loot_table_nbt("test:nbt_rain", snbt) else { assert false; return }
+    let reg = xb_loot.LootTableRegistry.new()
+    reg.insert(move tbl)
+    let rng_c = xb_rng.LegacyRandom.new(1i64)
+    let out_c: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:nbt_rain", xb_loot.LootContext.default(), false, false, .None, mut rng_c, mut out_c)
+    assert out_c.is_empty()
+    let rng_r = xb_rng.LegacyRandom.new(1i64)
+    let out_r: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:nbt_rain", xb_loot.LootContext.default(), true, false, .None, mut rng_r, mut out_r)
+    assert out_r.len() == 1u64
+
+    let bad_byte = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:2b}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}") catch {
+        _ => { assert false; return },
+    }
+    assert xb_loot.parse_loot_table_nbt("test:bad_bool", bad_byte).is_err()
+    let bad_int = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:1}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}") catch {
+        _ => { assert false; return },
+    }
+    assert xb_loot.parse_loot_table_nbt("test:bad_int", bad_int).is_err()
+    let bad_str = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:'true'}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}") catch {
+        _ => { assert false; return },
+    }
+    assert xb_loot.parse_loot_table_nbt("test:bad_str", bad_str).is_err()
+
+    let byte_snbt = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,conditions:[{condition:'minecraft:weather_check',raining:1b,thundering:0b}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}") catch {
+        _ => { assert false; return },
+    }
+    let .Ok(bt) = xb_loot.parse_loot_table_nbt("test:byte_weather", byte_snbt) else { assert false; return }
+    reg.insert(move bt)
+    let rng_bw1 = xb_rng.LegacyRandom.new(3i64)
+    let out_bw1: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:byte_weather", xb_loot.LootContext.default(), true, false, .None, mut rng_bw1, mut out_bw1)
+    assert out_bw1.len() == 1u64
+    let rng_bw2 = xb_rng.LegacyRandom.new(3i64)
+    let out_bw2: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:byte_weather", xb_loot.LootContext.default(), true, true, .None, mut rng_bw2, mut out_bw2)
+    assert out_bw2.is_empty()
+
+    // Inline loot table supports set_enchantments, set_attributes, filtered, and modify_contents.
+    let .Some(ireg) = islp_item_reg() else { assert false; return }
+    let full_snbt = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword',functions:[{type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':2},add:false},{type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:true},{type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:attack_damage',amount:5.0,operation:'add_value',id:'test:bonus',slot:'mainhand'}],replace:true},{type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:max_health',amount:2.0,operation:'add_value',id:'test:hp',slot:'mainhand'}],replace:false},{type:'minecraft:filtered',item_filter:{items:'minecraft:diamond_sword'},on_pass:[{type:'minecraft:set_count',count:2,add:false}]}]}]}]}") catch {
+        _ => { assert false; return },
+    }
+    let .Ok(ftbl) = xb_loot.parse_loot_table_nbt("test:full_inline", full_snbt) else { assert false; return }
+    reg.insert(move ftbl)
+    let rng_f = xb_rng.LegacyRandom.new(5i64)
+    let out_f: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table(reg, "test:full_inline", xb_loot.LootContext.default(), .Some(ireg), mut rng_f, mut out_f)
+    assert out_f.len() == 2u64
+    assert xb_menu.enchant_level_named(out_f[0], "minecraft:sharpness") == 3u8
+    let .Some(fmods) = out_f[0].components.get_list("minecraft:attribute_modifiers") else { assert false; return }
+    assert fmods.len() == 2u64
+
+    let bad_inline_add = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword',functions:[{type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:2b}]}]}]}") catch {
+        _ => { assert false; return },
+    }
+    assert xb_loot.parse_loot_table_nbt("test:bad_inline_add", bad_inline_add).is_err()
+
+    let be = xb_nbt.NbtCompound.new()
+    let items = xb_nbt.NbtList.new()
+    let item0 = xb_nbt.NbtCompound.new()
+    item0.put_byte("Slot", 0i8)
+    item0.put_str("id", "minecraft:arrow")
+    item0.put_int("count", 2i32)
+    items.push(.Compound(move item0))
+    be.put_list("Items", move items)
+    let mc_ctx = xb_loot.LootContext.default()
+    mc_ctx.block_entity = .Some(move be)
+    let mc_snbt = xb_nbt.parse_snbt_compound("{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:shulker_box',functions:[{function:'minecraft:copy_components',source:'block_entity',include:['minecraft:container']},{type:'minecraft:modify_contents',component:'minecraft:container',modifier:[{type:'minecraft:set_count',count:3,add:true}]}]}]}]}") catch {
+        _ => { assert false; return },
+    }
+    let .Ok(mct) = xb_loot.parse_loot_table_nbt("test:mc_inline", mc_snbt) else { assert false; return }
+    reg.insert(move mct)
+    let rng_mc = xb_rng.LegacyRandom.new(6i64)
+    let out_mc: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table(reg, "test:mc_inline", mc_ctx, .Some(ireg), mut rng_mc, mut out_mc)
+    assert out_mc.len() == 1u64
+    let .Some(mc_list) = out_mc[0].components.get_list("minecraft:container") else { assert false; return }
+    assert mc_list.len() == 1u64
+    let .Some(mc0) = mc_list.get_compound(0u64) else { assert false; return }
+    let .Some(mc_item) = mc0.get_compound("item") else { assert false; return }
+    assert mc_item.get_int("count") == .Some(5i32)
+
+    // Deeply nested filtered modifiers must fail cleanly on depth guard.
+    let deep = "{type:'minecraft:set_count',count:1,add:false}"
+    for _ in 0..35 {
+        deep = "{type:'minecraft:filtered',item_filter:{items:'minecraft:diamond'},on_pass:$deep}"
+    }
+    let deep_tbl_str = "{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond',functions:[$deep]}]}]}"
+    let deep_snbt = xb_nbt.parse_snbt_compound(deep_tbl_str) catch {
+        _ => { assert false; return },
+    }
+    assert xb_loot.parse_loot_table_nbt("test:too_deep", deep_snbt).is_err()
+
+    let tbl_json = """
+    {"pools":[{"rolls":1,"conditions":[{"type":"minecraft:weather_check","thundering":true}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+    """
+    let .Some(jt) = xb_loot.parse_loot_table_json("test:json_thunder", std.bytes.of_str(tbl_json).view_of()) else { assert false; return }
+    reg.insert(move jt)
+    let rng_jt1 = xb_rng.LegacyRandom.new(2i64)
+    let out_jt1: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:json_thunder", xb_loot.LootContext.default(), true, false, .None, mut rng_jt1, mut out_jt1)
+    assert out_jt1.is_empty()
+    let rng_jt2 = xb_rng.LegacyRandom.new(2i64)
+    let out_jt2: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table_with_weather(reg, "test:json_thunder", xb_loot.LootContext.default(), true, true, .None, mut rng_jt2, mut out_jt2)
+    assert out_jt2.len() == 1u64
+}
+
+test "inline SNBT loot command executes item functions and rejects invalid modifiers" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let .Some(ireg) = islp_item_reg() else { assert false; return }
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let reply = islp_run_rcon(mut srv, "loot give Alice loot {pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword',functions:[{type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':2},add:false},{type:'minecraft:set_enchantments',enchantments:{'minecraft:sharpness':1},add:1b},{type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:attack_damage',amount:4.0,operation:'add_value',id:'test:loot_dmg',slot:'mainhand'}],replace:true},{type:'minecraft:filtered',item_filter:{items:'minecraft:diamond_sword'},on_pass:[{type:'minecraft:set_count',count:1,add:false}]}]}]}]}")
+        assert reply.contains("Dropped 1")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.inventory.slots[36].item_id == 2u32
+            assert xb_menu.enchant_level_named(s.inventory.slots[36], "minecraft:sharpness") == 3u8
+            let .Some(mods) = s.inventory.slots[36].components.get_list("minecraft:attribute_modifiers") else { assert false; return }
+            assert mods.len() == 1u64
+        } else {
+            assert false
+        }
+
+        let bad_loot_rep = islp_run_rcon(mut srv, "loot give Alice loot {pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword',functions:[{type:'minecraft:set_attributes',modifiers:[{attribute:'minecraft:max_health',amount:1.0,operation:'add_value',id:'test:x',slot:'mainhand'}],replace:2b}]}]}]}")
+        assert bad_loot_rep.contains("Failed to parse structure")
+        let bad_filt_loot = islp_run_rcon(mut srv, "loot give Alice loot {pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond',functions:[{type:'minecraft:filtered',on_pass:[{type:'minecraft:set_count',count:1,add:true}]}]}]}]}")
+        assert bad_filt_loot.contains("Failed to parse structure")
+
+        let (_, ok_dia, _) = islp_run(mut srv, "item replace entity Alice hotbar.1 with minecraft:diamond 1")
+        assert ok_dia
+        let deep = "{type:'minecraft:set_count',count:1,add:false}"
+        for _ in 0..35 {
+            deep = "{type:'minecraft:filtered',item_filter:{items:'minecraft:diamond'},on_pass:$deep}"
+        }
+        let (deep_rep, deep_ok, _) = islp_run(mut srv, "item modify entity Alice hotbar.1 $deep")
+        assert !deep_ok
+        assert deep_rep.contains("too complex")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

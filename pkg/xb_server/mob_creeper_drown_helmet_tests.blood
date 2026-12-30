@@ -1,0 +1,648 @@
+/// Regression tests for creeper swell/death safety, mob drowning parity,
+/// and mob helmet durability breaking and wire synchronization.
+namespace xb_server
+
+priv const MCDH_AIR: u32 = 0u32
+priv const MCDH_STONE: u32 = 1u32
+priv const MCDH_WATER: u32 = 2u32
+priv const MCDH_BUBBLE: u32 = 3u32
+
+priv fn mcdh_setup_server() -> (bool, ServerState) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.drowning_damage = true
+    srv.stage7.gamerules.mob_griefing = true
+    srv.stage7.world_time.day_time = 6000i64
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+    {"name":"minecraft:water","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},
+    {"name":"minecraft:bubble_column","id":3,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false}],
+    "states":[
+    [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+    [[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],
+    [[],100.0,100.0,0,1,false,false,false,false,false,true,true,2],
+    [[],0.0,0.0,0,0,false,false,false,false,false,true,true,3]]}
+    """
+    let items_json = """
+    {"items":[
+    {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+    {"id":1,"name":"minecraft:iron_helmet","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":165,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"},
+    {"id":2,"name":"minecraft:diamond_helmet","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":363,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"},
+    {"id":3,"name":"minecraft:diamond_chestplate","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":528,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"},
+    {"id":4,"name":"minecraft:iron_chestplate","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":240,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:mcdh_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:mcdh_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let bview: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(bview, 0i64)
+    srv.stage8.node_table = xb_ai.PathNodeTable.from_registry(breg)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    let cx: i32 = -3
+    while cx <= 3 {
+        let cz: i32 = -2
+        while cz <= 2 {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24u64, MCDH_AIR))
+            cz += 1
+        }
+        cx += 1
+    }
+    (true, move srv)
+}
+
+priv fn mcdh_set_hp(mut srv: ServerState, eid: u32, hp: f32, max_hp: f32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.hp[row] = hp
+        v.max_hp[row] = max_hp
+        v.on_ground[row] = true
+    }
+}
+
+priv fn mcdh_hp_of(srv: ServerState, eid: u32) -> f32 {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        return v.hp[row]
+    }
+    -1.0f32
+}
+
+priv fn mcdh_creeper_fuse(srv: ServerState, eid: u32) -> (u8, bool) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        return (v.fuse_ticks[row], v.fuse_active[row])
+    }
+    (0u8, false)
+}
+
+priv fn mcdh_equip_slot(
+    mut srv: ServerState,
+    eid: u32,
+    slot: str,
+    item_name: str,
+    dmg: u16,
+    custom_name: str,
+    unbreakable: bool,
+) -> bool {
+    let .Some(st) = new_item_stack_by_name(srv, item_name, 1u8) else { return false }
+    st.damage = dmg
+    if !custom_name.is_empty() {
+        st.components.put_str("minecraft:custom_name", custom_name.clone())
+    }
+    if unbreakable {
+        st.components.put_compound("minecraft:unbreakable", xb_nbt.NbtCompound.new())
+    }
+    let _ = s8_set_mob_equipment_stack(mut srv, eid, slot, st, -1.0f32)
+    true
+}
+
+priv fn mcdh_head_compound(srv: ServerState, eid: u32) -> Option<xb_nbt.NbtCompound> {
+    if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            return eq.get_compound("head")
+        }
+    }
+    .None
+}
+
+priv fn mcdh_saw_head_cleared(frames: [Vec<u8>], want_eid: i32) -> bool {
+    let found = false
+    for i in 0..frames.len() {
+        let res = try {
+            let hit = false
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_EQUIPMENT {
+                let eq = xb_proto.SetEquipment.decode(mut r)?
+                if eq.entity_id == want_eid {
+                    for j in 0..eq.entries.len() {
+                        let e = eq.entries[j]
+                        if e.slot == xb_proto.EQUIP_HEAD && xb_proto.WireItemStack.is_empty(e.stack) {
+                            hit = true
+                        }
+                    }
+                }
+            }
+            hit
+        } catch {
+            err => { let _ = err; false },
+        }
+        if res {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn mcdh_build_chamber(mut srv: ServerState, cx: i32, cz: i32, interior: u32) {
+    let x = cx - 2
+    while x <= cx + 2 {
+        let y: i32 = 201
+        while y <= 205 {
+            let z = cz - 2
+            while z <= cz + 2 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), MCDH_STONE)
+                z += 1
+            }
+            y += 1
+        }
+        x += 1
+    }
+    let ix = cx - 1
+    while ix <= cx + 1 {
+        let iy: i32 = 202
+        while iy <= 204 {
+            let iz = cz - 1
+            while iz <= cz + 1 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(ix, iy, iz), interior)
+                iz += 1
+            }
+            iy += 1
+        }
+        ix += 1
+    }
+}
+
+priv fn mcdh_run_drowning_matrix(parallel_fillers: u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let p = xb_net.client_connect(hub, "127.0.0.1:45201")
+        ir_test_attach_player(mut srv, p, "DrownObserver", 900, 0.5, 208.0, 0.5, .Creative)
+        for i in 0u64..parallel_fillers {
+            let fx = -24.5 + (i % 10u64).to_f64()
+            let fz = -18.5 + (i / 10u64).to_f64()
+            let f = srv.stage8.mobs.spawn_mob(.Sheep, fx, 201.0, fz)
+            srv.stage7.entity_no_ai.insert(f.cast_signed())
+        }
+        let kinds: [xb_mobs.MobKind; 8] = [
+            .Villager,
+            .Villager,
+            .Pig,
+            .Zombie,
+            .Husk,
+            .Skeleton,
+            .IronGolem,
+            .Pig,
+        ]
+        let should_drown: [bool; 8] = [true, true, true, false, false, false, false, false]
+        let eids: Vec<u32> = []
+        for idx in 0u64..8u64 {
+            let cx = -28 + idx.to_i32() * 7
+            let cz: i32 = 0
+            mcdh_build_chamber(mut srv, cx, cz, MCDH_WATER)
+            let eid = srv.stage8.mobs.spawn_mob(kinds[idx], cx.to_f64() + 0.5, 202.0, cz.to_f64() + 0.5)
+            srv.stage7.entity_no_ai.insert(eid.cast_signed())
+            mcdh_set_hp(mut srv, eid, 40.0f32, 40.0f32)
+            srv.stage8.mobs.air_supply.insert(eid, 0i32)
+            if idx == 1u64 {
+                assert mcdh_equip_slot(mut srv, eid, "head", "minecraft:diamond_helmet", 0u16, "", false)
+                assert mcdh_equip_slot(mut srv, eid, "chest", "minecraft:diamond_chestplate", 0u16, "", false)
+            }
+            if idx == 7u64 {
+                smp_apply_effect_to_mob(mut srv, eid.cast_signed(), .WaterBreathing, 0u8, 200)
+            }
+            eids.push(eid)
+        }
+        for _ in 0u64..65u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        for idx in 0u64..8u64 {
+            let hp = mcdh_hp_of(srv, eids[idx])
+            if should_drown[idx] {
+                if (hp - 34.0f32).abs() >= 0.01f32 {
+                    dbg("drown_matrix_fail_drown")
+                    dbg(parallel_fillers)
+                    dbg(idx)
+                    dbg(hp)
+                    assert false
+                }
+            } else {
+                if (hp - 40.0f32).abs() >= 0.01f32 {
+                    dbg("drown_matrix_fail_immune")
+                    dbg(parallel_fillers)
+                    dbg(idx)
+                    dbg(hp)
+                    assert false
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "drowning matrix matches vanilla in serial and high population modes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        mcdh_run_drowning_matrix(0u64)
+        mcdh_run_drowning_matrix(64u64)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "drowning respects gamerule, bubble columns, and air recovery" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        mcdh_build_chamber(mut srv, 0, 0, MCDH_WATER)
+        mcdh_build_chamber(mut srv, 7, 0, MCDH_BUBBLE)
+        let v_rule = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 202.0, 0.5)
+        let v_bubble = srv.stage8.mobs.spawn_mob(.Villager, 7.5, 202.0, 0.5)
+        let v_dry = srv.stage8.mobs.spawn_mob(.Villager, 14.5, 202.0, 0.5)
+        srv.stage7.entity_no_ai.insert(v_rule.cast_signed())
+        srv.stage7.entity_no_ai.insert(v_bubble.cast_signed())
+        srv.stage7.entity_no_ai.insert(v_dry.cast_signed())
+        mcdh_set_hp(mut srv, v_rule, 40.0f32, 40.0f32)
+        mcdh_set_hp(mut srv, v_bubble, 40.0f32, 40.0f32)
+        mcdh_set_hp(mut srv, v_dry, 40.0f32, 40.0f32)
+        srv.stage8.mobs.air_supply.insert(v_rule, 0i32)
+        srv.stage8.mobs.air_supply.insert(v_bubble, 0i32)
+        srv.stage7.gamerules.drowning_damage = false
+        for _ in 0u64..40u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        assert (mcdh_hp_of(srv, v_rule) - 40.0f32).abs() < 0.01f32
+        assert (mcdh_hp_of(srv, v_bubble) - 40.0f32).abs() < 0.01f32
+        assert (mcdh_hp_of(srv, v_dry) - 40.0f32).abs() < 0.01f32
+        assert srv.stage8.mobs.air_supply.lookup(v_dry).is_none()
+        let bubble_air = srv.stage8.mobs.air_supply.lookup(v_bubble) ?? -1i32
+        assert bubble_air > 0i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "creeper stops swelling when target turns spectator" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let x: i32 = -4
+        while x <= 8 {
+            let z: i32 = -4
+            while z <= 4 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x, 200, z), MCDH_STONE)
+                z += 1
+            }
+            x += 1
+        }
+        let cid = xb_net.client_connect(hub, "127.0.0.1:45202")
+        ir_test_attach_player(mut srv, cid, "TargetSpec", 901, 0.5, 201.0, 0.5, .Survival)
+        let cr = srv.stage8.mobs.spawn_mob(.Creeper, 1.8, 201.0, 0.5)
+        mcdh_set_hp(mut srv, cr, 20.0f32, 20.0f32)
+        let started = false
+        for _ in 0u64..15u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+            let (ft, fa) = mcdh_creeper_fuse(srv, cr)
+            if ft >= 5u8 && fa {
+                started = true
+                break
+            }
+        }
+        assert started
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(cid.raw, move s)
+        }
+        for _ in 0u64..35u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        assert srv.stage8.mobs.contains(cr)
+        let (ft2, fa2) = mcdh_creeper_fuse(srv, cr)
+        assert ft2 == 0u8 && !fa2
+        assert srv.stage8.mobs.creeper_swell_dir(cr) == -1i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "creeper stops swelling when target dies" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let x: i32 = -4
+        while x <= 8 {
+            let z: i32 = -4
+            while z <= 4 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x, 200, z), MCDH_STONE)
+                z += 1
+            }
+            x += 1
+        }
+        let cid = xb_net.client_connect(hub, "127.0.0.1:45203")
+        ir_test_attach_player(mut srv, cid, "TargetDead", 902, 0.5, 201.0, 0.5, .Survival)
+        let cr = srv.stage8.mobs.spawn_mob(.Creeper, 1.8, 201.0, 0.5)
+        mcdh_set_hp(mut srv, cr, 20.0f32, 20.0f32)
+        let started = false
+        for _ in 0u64..15u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+            let (ft, fa) = mcdh_creeper_fuse(srv, cr)
+            if ft >= 5u8 && fa {
+                started = true
+                break
+            }
+        }
+        assert started
+        if srv.sessions.remove(cid.raw) is .Some(s) {
+            s.vitals.dead = true
+            srv.sessions.insert(cid.raw, move s)
+        }
+        for _ in 0u64..35u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        assert srv.stage8.mobs.contains(cr)
+        let (ft2, fa2) = mcdh_creeper_fuse(srv, cr)
+        assert ft2 == 0u8 && !fa2
+        assert srv.stage8.mobs.creeper_swell_dir(cr) == -1i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dying ignited creeper cannot explode" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let _ = srv.world.set_block(xb_math.BlockPos.new(2, 200, 0), MCDH_STONE)
+        let cr = srv.stage8.mobs.spawn_mob(.Creeper, 2.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, cr, 0.0f32, 20.0f32)
+        if srv.stage8.mobs.row_of(cr) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.fuse_ticks[row] = 29u8
+            v.fuse_active[row] = true
+        }
+        let cs = srv.stage8.mobs.creeper_state_of(cr)
+        cs.ignited = true
+        srv.stage8.mobs.set_creeper_state(cr, cs)
+        for _ in 0u64..5u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        let st = srv.world.get_block(xb_math.BlockPos.new(2, 200, 0))
+        if st != MCDH_STONE {
+            dbg("dying_ignited_creeper_exploded")
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dying swelling creeper cannot explode" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let _ = srv.world.set_block(xb_math.BlockPos.new(2, 200, 0), MCDH_STONE)
+        let cid = xb_net.client_connect(hub, "127.0.0.1:45204")
+        ir_test_attach_player(mut srv, cid, "NearDying", 903, 1.5, 201.0, 0.5, .Survival)
+        let cr = srv.stage8.mobs.spawn_mob(.Creeper, 2.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, cr, 0.0f32, 20.0f32)
+        if srv.stage8.mobs.row_of(cr) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.fuse_ticks[row] = 29u8
+            v.fuse_active[row] = true
+        }
+        for _ in 0u64..5u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        let st = srv.world.get_block(xb_math.BlockPos.new(2, 200, 0))
+        if st != MCDH_STONE {
+            dbg("dying_swelling_creeper_exploded")
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "healthy creeper explodes near survival player" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let x: i32 = -2
+        while x <= 6 {
+            let z: i32 = -2
+            while z <= 2 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x, 200, z), MCDH_STONE)
+                z += 1
+            }
+            x += 1
+        }
+        let cid = xb_net.client_connect(hub, "127.0.0.1:45205")
+        ir_test_attach_player(mut srv, cid, "NearLive", 904, 1.5, 201.0, 0.5, .Survival)
+        let cr = srv.stage8.mobs.spawn_mob(.Creeper, 2.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, cr, 20.0f32, 20.0f32)
+        for _ in 0u64..35u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+        }
+        assert !srv.stage8.mobs.contains(cr)
+        assert srv.world.get_block(xb_math.BlockPos.new(2, 200, 0)) == MCDH_AIR
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "sun burning zombie and skeleton helmets break cleanly and sync empty slot" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let viewer = xb_net.client_connect(hub, "127.0.0.1:45206")
+        ir_test_attach_player(mut srv, viewer, "HelmWatch", 905, 0.5, 201.0, 0.5, .Creative)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(2, 200, 0), MCDH_STONE)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(4, 200, 0), MCDH_STONE)
+        let z = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, 201.0, 0.5)
+        let sk = srv.stage8.mobs.spawn_mob(.Skeleton, 4.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, z, 20.0f32, 20.0f32)
+        mcdh_set_hp(mut srv, sk, 20.0f32, 20.0f32)
+        assert mcdh_equip_slot(mut srv, z, "head", "minecraft:iron_helmet", 164u16, "NearZ", false)
+        assert mcdh_equip_slot(mut srv, sk, "head", "minecraft:iron_helmet", 164u16, "NearS", false)
+        srv.stage8.mobs.sun_protected.insert(z, true)
+        srv.stage8.mobs.sun_protected.insert(sk, true)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(viewer.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+        srv.streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(0, 0).pack_long()])
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+        srv.tick = 20u64
+        s8_smp_tick_mob_fire_support(mut srv)
+        let frames = drain_s2c(hub, viewer)
+        assert mcdh_head_compound(srv, z).is_none()
+        assert mcdh_head_compound(srv, sk).is_none()
+        let z_armor = srv.stage8.mobs.equipment_armor.lookup(z) ?? (99.0f32, 0.0f32)
+        let sk_armor = srv.stage8.mobs.equipment_armor.lookup(sk) ?? (99.0f32, 0.0f32)
+        if z_armor.0 != 0.0f32 || sk_armor.0 != 0.0f32 {
+            dbg("sun_helmet_break_stale_armor")
+            dbg(z_armor.0)
+            dbg(sk_armor.0)
+            assert false
+        }
+        if (srv.stage8.mobs.sun_protected.lookup(z) ?? false) || (srv.stage8.mobs.sun_protected.lookup(sk) ?? false) {
+            dbg("sun_helmet_break_stale_sun_protected")
+            assert false
+        }
+        if !mcdh_saw_head_cleared(frames.view_of(), z.cast_signed()) || !mcdh_saw_head_cleared(frames.view_of(), sk.cast_signed()) {
+            dbg("sun_helmet_break_missing_equipment_clear_packet")
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "sun burning zombie mid wear helmet preserves name and stays protected" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let _ = srv.world.set_block(xb_math.BlockPos.new(2, 200, 0), MCDH_STONE)
+        let z = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, 201.0, 0.5)
+        let z_unb = srv.stage8.mobs.spawn_mob(.Zombie, 4.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, z, 20.0f32, 20.0f32)
+        mcdh_set_hp(mut srv, z_unb, 20.0f32, 20.0f32)
+        assert mcdh_equip_slot(mut srv, z, "head", "minecraft:iron_helmet", 50u16, "MidSun", false)
+        assert mcdh_equip_slot(mut srv, z_unb, "head", "minecraft:iron_helmet", 164u16, "UnbSun", true)
+        srv.tick = 20u64
+        s8_smp_tick_mob_fire_support(mut srv)
+        let .Some(hc) = mcdh_head_compound(srv, z) else {
+            assert false
+            return
+        }
+        let st = s7_nbt_item_stack(srv, hc)
+        assert st.components.get_int("minecraft:damage") == .Some(51i32)
+        assert st.components.get_str("minecraft:custom_name") == .Some("MidSun")
+        assert srv.stage8.mobs.sun_protected.lookup(z) ?? false
+        let .Some(uc) = mcdh_head_compound(srv, z_unb) else {
+            assert false
+            return
+        }
+        let ust = s7_nbt_item_stack(srv, uc)
+        assert ust.components.get_int("minecraft:damage") == .Some(164i32)
+        assert srv.stage8.mobs.sun_protected.lookup(z_unb) ?? false
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "combat damage wears mid wear mob helmet and breaks near breaking helmet" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let viewer = xb_net.client_connect(hub, "127.0.0.1:45207")
+        ir_test_attach_player(mut srv, viewer, "DmgWatch", 906, 0.5, 201.0, 0.5, .Creative)
+        let z_mid = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, 201.0, 0.5)
+        let z_near = srv.stage8.mobs.spawn_mob(.Zombie, 4.5, 201.0, 0.5)
+        let z_unb = srv.stage8.mobs.spawn_mob(.Zombie, 6.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, z_mid, 40.0f32, 40.0f32)
+        mcdh_set_hp(mut srv, z_near, 40.0f32, 40.0f32)
+        mcdh_set_hp(mut srv, z_unb, 40.0f32, 40.0f32)
+        assert mcdh_equip_slot(mut srv, z_mid, "head", "minecraft:iron_helmet", 50u16, "MidHit", false)
+        assert mcdh_equip_slot(mut srv, z_near, "head", "minecraft:iron_helmet", 164u16, "NearHit", false)
+        assert mcdh_equip_slot(mut srv, z_unb, "head", "minecraft:iron_helmet", 164u16, "UnbHit", true)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(viewer.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+        srv.streamer.restore_loaded_keys(viewer.raw, [xb_math.ChunkPos.new(0, 0).pack_long()])
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+        let _ = hurt_mob(mut srv, z_mid, MobHit { amount: 8.0f32, kind: .PlayerAttack, from_x: 0.5, from_z: 0.5 })
+        let _ = hurt_mob(mut srv, z_near, MobHit { amount: 8.0f32, kind: .PlayerAttack, from_x: 0.5, from_z: 0.5 })
+        let _ = hurt_mob(mut srv, z_unb, MobHit { amount: 8.0f32, kind: .PlayerAttack, from_x: 0.5, from_z: 0.5 })
+        let frames = drain_s2c(hub, viewer)
+        let .Some(mid_hc) = mcdh_head_compound(srv, z_mid) else {
+            dbg("combat_mid_helmet_missing")
+            assert false
+            return
+        }
+        let mid_st = s7_nbt_item_stack(srv, mid_hc)
+        if mid_st.components.get_int("minecraft:damage") != .Some(52i32) {
+            dbg("combat_mid_helmet_wrong_damage")
+            dbg(mid_st.components.get_int("minecraft:damage"))
+            assert false
+        }
+        assert mid_st.components.get_str("minecraft:custom_name") == .Some("MidHit")
+        if mcdh_head_compound(srv, z_near).is_some() {
+            dbg("combat_near_helmet_did_not_break")
+            assert false
+        }
+        let near_armor = srv.stage8.mobs.equipment_armor.lookup(z_near) ?? (99.0f32, 0.0f32)
+        assert near_armor.0 == 0.0f32
+        assert mcdh_saw_head_cleared(frames.view_of(), z_near.cast_signed())
+        let .Some(unb_hc) = mcdh_head_compound(srv, z_unb) else {
+            assert false
+            return
+        }
+        let unb_st = s7_nbt_item_stack(srv, unb_hc)
+        assert unb_st.components.get_int("minecraft:damage") == .Some(164i32)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob iframe second hit delta applies resistance level and absorption cleanly" {
+    let (ok, srv) = mcdh_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let z = srv.stage8.mobs.spawn_mob(.Zombie, 2.5, 201.0, 0.5)
+        mcdh_set_hp(mut srv, z, 20.0f32, 20.0f32)
+        smp_apply_effect_to_mob(mut srv, z.cast_signed(), .Resistance, 1u8, 600)
+        smp_apply_effect_to_mob(mut srv, z.cast_signed(), .Absorption, 0u8, 600)
+        assert (srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32) == 4.0f32
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 5.0f32, kind: .Generic, from_x: 0.5, from_z: 0.5 })
+        assert (mcdh_hp_of(srv, z) - 20.0f32).abs() < 0.01f32
+        assert ((srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32) - 1.0f32).abs() < 0.01f32
+        let w1 = srv.stage8.mobs.hurt_window.lookup(z) ?? (0u8, 0.0f32)
+        assert w1.0 == 20u8 && (w1.1 - 5.0f32).abs() < 0.01f32
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 10.0f32, kind: .Generic, from_x: 0.5, from_z: 0.5 })
+        assert (mcdh_hp_of(srv, z) - 18.0f32).abs() < 0.01f32
+        assert (srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32) == 0.0f32
+        let w2 = srv.stage8.mobs.hurt_window.lookup(z) ?? (0u8, 0.0f32)
+        assert w2.0 == 20u8 && (w2.1 - 10.0f32).abs() < 0.01f32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

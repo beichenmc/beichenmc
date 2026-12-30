@@ -1,0 +1,538 @@
+/// Offline parity tests for projectile TNT ignition and Ender Dragon
+/// zero-crystal takeoff and perched arrow deflection.
+namespace xb_server
+
+priv fn ptd_make_tnt_server() -> ServerState {
+    let blocks = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:tnt","id":1,"item":"minecraft:tnt","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+    {"name":"minecraft:stone","id":2,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},
+    {"name":"minecraft:fire","id":3,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false}],
+    "states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],0.0,0.0,0,15,true,true,true,false,false,false,false,1],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.0,0.0,15,0,false,false,false,false,false,true,false,0]]}
+    """
+    let items = """
+    {"items":[
+    {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+    {"id":1,"name":"minecraft:tnt","class":"BlockItem","max_stack_size":64,"components":"{}"},
+    {"id":2,"name":"minecraft:arrow","class":"ArrowItem","max_stack_size":64,"components":"{}"},
+    {"id":3,"name":"minecraft:spectral_arrow","class":"SpectralArrowItem","max_stack_size":64,"components":"{}"},
+    {"id":4,"name":"minecraft:trident","class":"TridentItem","max_stack_size":1,"components":"{}"},
+    {"id":5,"name":"minecraft:snowball","class":"SnowballItem","max_stack_size":16,"components":"{}"},
+    {"id":6,"name":"minecraft:fire_charge","class":"FireChargeItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let srv = ServerState.minimal(ServerConfig.default())
+    let breg = xb_data.BlockRegistry.parse(std.bytes.of_str(blocks).view_of(), "mem:blocks.json") catch {
+        err => { let _ = err; assert false; return srv },
+    }
+    let ireg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:items.json") catch {
+        err => { let _ = err; assert false; return srv },
+    }
+    let view_reg: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(view_reg, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv
+}
+
+priv fn ptd_proj_nbt(vx: f64, vy: f64, vz: f64, fire_ticks: i16, owner_eid: i32) -> xb_nbt.NbtCompound {
+    let nbt = xb_nbt.NbtCompound.new()
+    let motion = xb_nbt.NbtList.new()
+    motion.push(.Double(vx))
+    motion.push(.Double(vy))
+    motion.push(.Double(vz))
+    nbt.put_list("Motion", move motion)
+    if fire_ticks > 0i16 {
+        nbt.put_short("Fire", fire_ticks)
+    }
+    if owner_eid > 0i32 {
+        nbt.put_int("User", owner_eid)
+    }
+    nbt
+}
+
+priv fn ptd_player_eid(srv: ServerState, conn: u64) -> i32 {
+    match srv.sessions.get_view(conn) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+}
+
+priv fn ptd_clear_extras(mut srv: ServerState) {
+    srv.stage8.extras.clear()
+    srv.stage8.extra_meta.clear()
+    srv.stage8.sent_extra_add.clear()
+    srv.stage8.last_sent_extra_pos.clear()
+}
+
+priv fn ptd_find_primed_tnt(srv: ServerState) -> Option<S8ExtraEntity> {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.kind == S8_EXTRA_TNT {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ptd_find_extra(srv: ServerState, eid: i32) -> Option<S8ExtraEntity> {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.entity_id == eid {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ptd_dragon_hp(srv: ServerState, eid: u32) -> f32 {
+    let .Some(row) = srv.stage8.mobs.row_of(eid) else {
+        return 0.0f32
+    }
+    srv.stage8.mobs.hot.view_of().hp[row]
+}
+
+priv fn ptd_run_tnt_shot(
+    mut srv: ServerState,
+    kind: str,
+    fire_ticks: i16,
+    owner_eid: i32,
+) -> (u32, Option<S8ExtraEntity>) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    ptd_clear_extras(mut srv)
+    let pos = xb_math.BlockPos.new(10, 64, 0)
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, -1))
+    let _ = srv.world.set_block(pos, 1u32)
+    let nbt = ptd_proj_nbt(0.0, 0.0, 1.4, fire_ticks, owner_eid)
+    let res = s8_summon_extra(mut srv, kind, 10.5, 64.5, -2.0, .Some(move nbt))
+    assert res.is_ok()
+    for _ in 0u64..8u64 {
+        s8_tick_extras(mut srv)
+    }
+    (srv.world.get_block(pos), ptd_find_primed_tnt(srv))
+}
+
+priv fn ptd_assert_ignited_with_credit(srv: ServerState, block_after: u32, tnt_opt: Option<S8ExtraEntity>, want_owner: i32) {
+    assert block_after == 0u32
+    let .Some(tnt) = tnt_opt else {
+        assert false
+        return
+    }
+    assert tnt.fuse >= 68 && tnt.fuse <= 80
+    assert s8_extra_meta_owner_eid(srv, tnt.entity_id) == want_owner
+}
+
+test "cold projectiles do not ignite tnt" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        for kind in ["minecraft:arrow", "minecraft:spectral_arrow", "minecraft:trident", "minecraft:snowball"] {
+            let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, kind, 0i16, peid)
+            assert blk == 1u32
+            assert tnt_opt.is_none()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "burning arrow ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, "minecraft:arrow", 100i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk, tnt_opt, peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "burning spectral arrow ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, "minecraft:spectral_arrow", 100i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk, tnt_opt, peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "burning trident ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, "minecraft:trident", 100i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk, tnt_opt, peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "burning snowball ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, "minecraft:snowball", 100i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk, tnt_opt, peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "one tick burning snowball ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let pos = xb_math.BlockPos.new(10, 64, 0)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(0, -1))
+        let _ = srv.world.set_block(pos, 1u32)
+        let nbt = ptd_proj_nbt(0.0, 0.0, 1.4, 1i16, peid)
+        let res = s8_summon_extra(mut srv, "minecraft:snowball", 10.5, 64.5, -0.5, .Some(move nbt))
+        assert res.is_ok()
+        s8_tick_extras(mut srv)
+        ptd_assert_ignited_with_credit(srv, srv.world.get_block(pos), ptd_find_primed_tnt(srv), peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "small fireball without fire ticks ignites tnt with player igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, "minecraft:small_fireball", 0i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk, tnt_opt, peid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "burning arrow and small fireball preserve mob igniter credit" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let mob_eid = srv.stage8.mobs.spawn_mob(.Blaze, 0.5, 64.0, 0.5).cast_signed()
+        let (blk1, tnt1) = ptd_run_tnt_shot(mut srv, "minecraft:arrow", 100i16, mob_eid)
+        ptd_assert_ignited_with_credit(srv, blk1, tnt1, mob_eid)
+        let (blk2, tnt2) = ptd_run_tnt_shot(mut srv, "minecraft:small_fireball", 0i16, mob_eid)
+        ptd_assert_ignited_with_credit(srv, blk2, tnt2, mob_eid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tnt_explodes false blocks projectile tnt ignition" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        srv.stage7.gamerules.tnt_explodes = false
+        for (kind, fire_t) in [
+            ("minecraft:arrow", 100i16),
+            ("minecraft:spectral_arrow", 100i16),
+            ("minecraft:trident", 100i16),
+            ("minecraft:snowball", 100i16),
+            ("minecraft:small_fireball", 0i16),
+        ] {
+            let (blk, tnt_opt) = ptd_run_tnt_shot(mut srv, kind, fire_t, peid)
+            assert blk == 1u32
+            assert tnt_opt.is_none()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_griefing false blocks mob projectile tnt ignition" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ptd_make_tnt_server()
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let mob_eid = srv.stage8.mobs.spawn_mob(.Blaze, 0.5, 64.0, 0.5).cast_signed()
+        srv.stage7.gamerules.mob_griefing = false
+        let (blk_mfb, tnt_mfb) = ptd_run_tnt_shot(mut srv, "minecraft:small_fireball", 0i16, mob_eid)
+        assert blk_mfb == 1u32
+        assert tnt_mfb.is_none()
+        let (blk_ma, tnt_ma) = ptd_run_tnt_shot(mut srv, "minecraft:arrow", 100i16, mob_eid)
+        assert blk_ma == 1u32
+        assert tnt_ma.is_none()
+        let (blk_pfb, tnt_pfb) = ptd_run_tnt_shot(mut srv, "minecraft:small_fireball", 0i16, peid)
+        ptd_assert_ignited_with_credit(srv, blk_pfb, tnt_pfb, peid)
+        let (blk_ofb, tnt_ofb) = ptd_run_tnt_shot(mut srv, "minecraft:small_fireball", 0i16, 0i32)
+        ptd_assert_ignited_with_credit(srv, blk_ofb, tnt_ofb, -1i32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn ptd_egg_y(srv: ServerState) -> f64 {
+    let .Some(column) = srv.world.get_chunk_view(xb_math.ChunkPos.new(0i32, 0i32)) else {
+        return srv.spawn_y
+    }
+    column.motion_blocking_no_leaves.first_available(0u64, 0u64).to_f64()
+}
+
+test "ender dragon takes off with zero crystals inside small worldborder" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        for cx in -4i32..=4i32 {
+            for cz in -4i32..=4i32 {
+                ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(cx, cz))
+            }
+        }
+        let _ = handle_rcon_command(mut srv, "worldborder center 0 0")
+        let _ = handle_rcon_command(mut srv, "worldborder set 60")
+        let egg_y = ptd_egg_y(srv)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, egg_y + 0.5, 0.5)
+        let state = xb_mobs.DragonState.new()
+        state.crystal_count = 0i32
+        state.fight = false
+        xb_mobs.dragon_begin(mut state, 4u8)
+        srv.stage8.mobs.dragon_state.insert(dragon, move state)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 4u8)
+        let start = srv.stage8.mobs.pos_of(dragon) ?? (0.5, egg_y + 0.5, 0.5)
+        let left_fountain = false
+        let reached_holding = false
+        for tick_i in 0u64..120u64 {
+            step_stage8_tick(mut srv)
+            if tick_i == 0u64 {
+                let has_target = match srv.stage8.mobs.dragon_state.get_view(dragon) {
+                    .Some(st) => st.has_target,
+                    .None => false,
+                }
+                assert has_target
+            }
+            let p = srv.stage8.mobs.pos_of(dragon) ?? start
+            let dx = p.0 - start.0
+            let dy = p.1 - start.1
+            let dz = p.2 - start.2
+            if (dx * dx + dy * dy + dz * dz).sqrt() > 10.0 {
+                left_fountain = true
+            }
+            if (srv.stage8.mobs.dragon_phase.lookup(dragon) ?? 4u8) == 0u8 {
+                reached_holding = true
+                break
+            }
+        }
+        assert left_fountain
+        assert reached_holding
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "ender dragon takeoff control with crystals inside small worldborder" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        for cx in -4i32..=4i32 {
+            for cz in -4i32..=4i32 {
+                ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(cx, cz))
+            }
+        }
+        let _ = handle_rcon_command(mut srv, "worldborder center 0 0")
+        let _ = handle_rcon_command(mut srv, "worldborder set 60")
+        let egg_y = ptd_egg_y(srv)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, egg_y + 0.5, 0.5)
+        let state = xb_mobs.DragonState.new()
+        state.crystal_count = 2i32
+        state.fight = true
+        xb_mobs.dragon_begin(mut state, 4u8)
+        srv.stage8.mobs.dragon_state.insert(dragon, move state)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 4u8)
+        let start = srv.stage8.mobs.pos_of(dragon) ?? (0.5, egg_y + 0.5, 0.5)
+        let left_fountain = false
+        let reached_holding = false
+        for _ in 0u64..120u64 {
+            step_stage8_tick(mut srv)
+            let p = srv.stage8.mobs.pos_of(dragon) ?? start
+            let dx = p.0 - start.0
+            let dy = p.1 - start.1
+            let dz = p.2 - start.2
+            if (dx * dx + dy * dy + dz * dz).sqrt() > 10.0 {
+                left_fountain = true
+            }
+            if (srv.stage8.mobs.dragon_phase.lookup(dragon) ?? 4u8) == 0u8 {
+                reached_holding = true
+                break
+            }
+        }
+        assert left_fountain
+        assert reached_holding
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "perched ender dragon cold arrow ignites deflects and deals zero damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, 66.0, 0.5)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 5u8)
+        let hp_before = ptd_dragon_hp(srv, dragon)
+        let nbt = ptd_proj_nbt(0.0, 0.0, -2.0, 0i16, peid)
+        let res = s8_summon_extra(mut srv, "minecraft:arrow", 0.5, 69.0, 10.0, .Some(move nbt))
+        assert res.is_ok()
+        let arrow_eid = srv.stage8.last_summon_eid
+        let saw_ignited = false
+        let saw_deflected = false
+        for _ in 0u64..12u64 {
+            s8_tick_extras(mut srv)
+            let m = s8_extra_meta_of(srv, arrow_eid, S8_EXTRA_ARROW)
+            if m.fire_ticks > 0i32 {
+                saw_ignited = true
+            }
+            if ptd_find_extra(srv, arrow_eid) is .Some(ae) {
+                if ae.vz > 0.0 {
+                    saw_deflected = true
+                }
+            }
+            if saw_ignited && saw_deflected {
+                break
+            }
+        }
+        assert ptd_dragon_hp(srv, dragon) == hp_before
+        assert ptd_find_extra(srv, arrow_eid).is_some()
+        assert saw_ignited
+        assert saw_deflected
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "perched ender dragon burning arrow stays lit deflects and deals zero damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, 66.0, 0.5)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 6u8)
+        let hp_before = ptd_dragon_hp(srv, dragon)
+        let nbt = ptd_proj_nbt(0.0, 0.0, -2.0, 100i16, peid)
+        let res = s8_summon_extra(mut srv, "minecraft:arrow", 0.5, 69.0, 10.0, .Some(move nbt))
+        assert res.is_ok()
+        let arrow_eid = srv.stage8.last_summon_eid
+        let saw_deflected = false
+        for _ in 0u64..12u64 {
+            s8_tick_extras(mut srv)
+            if ptd_find_extra(srv, arrow_eid) is .Some(ae) {
+                if ae.vz > 0.0 {
+                    saw_deflected = true
+                    break
+                }
+            }
+        }
+        assert ptd_dragon_hp(srv, dragon) == hp_before
+        assert ptd_find_extra(srv, arrow_eid).is_some()
+        assert s8_extra_meta_of(srv, arrow_eid, S8_EXTRA_ARROW).fire_ticks > 0i32
+        assert saw_deflected
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "perched ender dragon cold trident ignites deflects and deals zero damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, 66.0, 0.5)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 5u8)
+        let hp_before = ptd_dragon_hp(srv, dragon)
+        let nbt = ptd_proj_nbt(0.0, 0.0, -2.0, 0i16, peid)
+        let res = s8_summon_extra(mut srv, "minecraft:trident", 0.5, 69.0, 10.0, .Some(move nbt))
+        assert res.is_ok()
+        let trident_eid = srv.stage8.last_summon_eid
+        let saw_ignited = false
+        let saw_deflected = false
+        for _ in 0u64..12u64 {
+            s8_tick_extras(mut srv)
+            if s8_extra_meta_of(srv, trident_eid, S8_EXTRA_TRIDENT).fire_ticks > 0i32 {
+                saw_ignited = true
+            }
+            if ptd_find_extra(srv, trident_eid) is .Some(ae) {
+                if ae.vz > 0.0 {
+                    saw_deflected = true
+                }
+            }
+            if saw_ignited && saw_deflected {
+                break
+            }
+        }
+        assert ptd_dragon_hp(srv, dragon) == hp_before
+        assert ptd_find_extra(srv, trident_eid).is_some()
+        assert saw_ignited
+        assert saw_deflected
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "flying ender dragon cold arrow deals damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let peid = ptd_player_eid(srv, p.raw)
+        let dragon = srv.stage8.mobs.spawn_mob(.EnderDragon, 0.5, 66.0, 0.5)
+        srv.stage8.mobs.dragon_phase.insert(dragon, 0u8)
+        let hp_before = ptd_dragon_hp(srv, dragon)
+        let nbt = ptd_proj_nbt(0.0, 0.0, -2.0, 0i16, peid)
+        let res = s8_summon_extra(mut srv, "minecraft:arrow", 0.5, 69.0, 10.0, .Some(move nbt))
+        assert res.is_ok()
+        for _ in 0u64..12u64 {
+            s8_tick_extras(mut srv)
+        }
+        assert ptd_dragon_hp(srv, dragon) < hp_before
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

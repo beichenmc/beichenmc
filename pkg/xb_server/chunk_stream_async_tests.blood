@@ -119,6 +119,22 @@ priv fn csa_join_and_ack(
     id
 }
 
+priv fn csa_accept_gen_result(mut srv: ServerState, move res: GenPoolResult) {
+    match move res {
+        .Failed { job, reason } => dim_failed_job(mut srv, job, reason),
+        .Overworld { incarnation, prep } => {
+            let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
+        },
+        .OverworldDiskResult { incarnation, pos, outcome } => {
+            let _ = s9_accept_ow_disk_result(mut srv, incarnation, pos, move outcome)
+        },
+        .Dim(dprep) => {
+            let _ = dim_async_try_accept_result(mut srv, move dprep)
+        },
+    }
+    srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
+}
+
 priv fn csa_step_async_tick(
     mut srv: ServerState,
     gen_pool: GenPool,
@@ -128,31 +144,22 @@ priv fn csa_step_async_tick(
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let committed_before = srv.dim_async.committed_count
     pump_gen(mut srv, gen_pool)
+    let committed_this_tick = srv.dim_async.committed_count - committed_before
+    let ow_ready = srv.stage9.ready_gen_queue.len()
+    let dim_ready = srv.dim_async.ready_count()
     let total_in_flight = srv.stage9.in_flight_gen_set.len() + srv.dim_async.in_flight_count()
     assert total_in_flight <= CS_INFLIGHT_HARD_MAX
-    assert srv.dim_async.ready_count() <= DIM_ASYNC_MAX_READY
-    if srv.dim_async.committed_count == committed_before
-        && srv.stage9.ready_gen_queue.len() == 0u64
-        && srv.dim_async.ready_count() == 0u64
-        && total_in_flight > 0u64
-    {
-        // Park until at least one real GenPool worker completes a chunk, avoiding
-        // wall-clock spin races without bypassing pump_gen or step_tick semantics.
-        let res = gen_pool.results.recv() ?? { return }
-        match move res {
-            .Failed { job, reason } => dim_failed_job(mut srv, job, reason),
-            .Overworld { incarnation, prep } => {
-                let _ = s9_accept_ow_result(mut srv, incarnation, move prep)
-            },
-            .OverworldDiskResult { incarnation, pos, outcome } => {
-                let _ = s9_accept_ow_disk_result(mut srv, incarnation, pos, move outcome)
-            },
-            .Dim(dprep) => {
-                let _ = dim_async_try_accept_result(mut srv, move dprep)
-            },
+    assert dim_ready <= DIM_ASYNC_MAX_READY
+    let progress = committed_this_tick + ow_ready + dim_ready
+    if progress < CS_COMMIT_MAX_PER_TICK && total_in_flight > 0u64 {
+        // Deterministically wait for a bounded wave of real GenPool worker
+        // completions so simulated ticks do not depend on machine speed,
+        // without busy-waiting, sleeping, or bypassing pump_gen's commit cap.
+        let wait_n = std.num.min(total_in_flight, CS_COMMIT_MAX_PER_TICK - progress)
+        for _ in 0u64..wait_n {
+            let res = gen_pool.results.recv() ?? { break }
+            csa_accept_gen_result(mut srv, move res)
         }
-        srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
-        pump_gen(mut srv, gen_pool)
     }
     step_tick(mut srv, .Some(0u64))
     let frames = drain_s2c(hub, id)
@@ -718,9 +725,13 @@ test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Ov
             scope {
                 let t_gen = fork { gen_pool.run() }
                 pump_gen(mut srv, gen_pool)
+                assert srv.dim_async.active && srv.stage9.async_gen_active
 
                 // 1. Fresh 200-block Overworld spectator flight starting far from spawn (chunk x=40 -> 53).
+                let ow_start_cpos = xb_math.ChunkPos.new(40, 0)
+                assert !srv.world.contains_chunk(ow_start_cpos)
                 assert managed_transfer(mut srv, spec.raw, .Overworld, 648.5, 110.0, 8.5, 0.0f32, 0.0f32)
+                assert !srv.world.contains_chunk(ow_start_cpos)
                 chunk_pacing_confirm_position(srv, hub, spec)
                 drain_net_events(mut srv, .Some(0u64))
                 let _ = drain_s2c(hub, spec)
@@ -746,7 +757,10 @@ test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Ov
                 assert srv.streamer.has_chunk_loaded(spec.raw, final_ow_cpos)
 
                 // 2. Fresh 200-block Nether spectator flight (chunk x=100 -> 113).
+                let nw_start_cpos = xb_math.ChunkPos.new(100, 0)
+                assert !dim_has_chunk(srv, 1u8, nw_start_cpos)
                 assert managed_transfer(mut srv, spec.raw, .Nether, 1608.5, 72.0, 8.5, 0.0f32, 0.0f32)
+                assert !dim_has_chunk(srv, 1u8, nw_start_cpos)
                 chunk_pacing_confirm_position(srv, hub, spec)
                 drain_net_events(mut srv, .Some(0u64))
                 let _ = drain_s2c(hub, spec)
@@ -768,6 +782,73 @@ test "spectator 200-block fresh flight achieves >=90% view-distance=9 fill in Ov
                 let nw_loaded = tpw_ring_received_count(srv, spec.raw, .Nether, final_nw_cpos, 9i32)
                 assert nw_loaded >= 325u64
                 assert srv.stage10.dim_streamer.has_chunk_loaded(spec.raw, final_nw_cpos)
+
+                gen_pool.close()
+                std.tasks.Task.join_ok(move t_gen)
+            }
+            GenPool.release(move gen_pool)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "async barrier control loads center and delivers Overworld and Nether chunks without sync gen" {
+    let srv = csa_make_live_vanilla(2u8, 260426i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let flyer = csa_join_and_ack(mut srv, hub, "CtrlFlyer", 64.0f32)
+        let _ = drain_s2c(hub, flyer)
+
+        provide { std.tasks.PoolTasks } {
+            let gen_pool = GenPool.new(srv)
+            scope {
+                let t_gen = fork { gen_pool.run() }
+                pump_gen(mut srv, gen_pool)
+                assert srv.dim_async.active && srv.stage9.async_gen_active
+
+                let ow_center = xb_math.ChunkPos.new(60, 0)
+                assert !srv.world.contains_chunk(ow_center)
+                assert managed_transfer(mut srv, flyer.raw, .Overworld, 968.5, 110.0, 8.5, 0.0f32, 0.0f32)
+                assert !srv.world.contains_chunk(ow_center)
+                chunk_pacing_confirm_position(srv, hub, flyer)
+                drain_net_events(mut srv, .Some(0u64))
+                let ow_f0 = drain_s2c(hub, flyer)
+                assert csa_count_chunk_pkts(ow_f0.view_of()) == 0u64
+
+                let ow_ticks: u64 = 0u64
+                while ow_ticks < 64u64
+                    && (!srv.streamer.has_chunk_loaded(flyer.raw, ow_center)
+                        || tpw_ring_received_count(srv, flyer.raw, .Overworld, ow_center, 1i32) < 9u64)
+                {
+                    csa_step_async_tick(mut srv, gen_pool, hub, flyer, 64.0f32)
+                    ow_ticks += 1u64
+                }
+                assert srv.world.contains_chunk(ow_center)
+                assert srv.streamer.has_chunk_loaded(flyer.raw, ow_center)
+                assert tpw_ring_received_count(srv, flyer.raw, .Overworld, ow_center, 1i32) == 9u64
+
+                let nw_center = xb_math.ChunkPos.new(120, 0)
+                assert !dim_has_chunk(srv, 1u8, nw_center)
+                assert managed_transfer(mut srv, flyer.raw, .Nether, 1928.5, 72.0, 8.5, 0.0f32, 0.0f32)
+                assert !dim_has_chunk(srv, 1u8, nw_center)
+                chunk_pacing_confirm_position(srv, hub, flyer)
+                drain_net_events(mut srv, .Some(0u64))
+                let nw_f0 = drain_s2c(hub, flyer)
+                assert csa_count_chunk_pkts(nw_f0.view_of()) == 0u64
+
+                let nw_ticks: u64 = 0u64
+                while nw_ticks < 64u64
+                    && (!srv.stage10.dim_streamer.has_chunk_loaded(flyer.raw, nw_center)
+                        || tpw_ring_received_count(srv, flyer.raw, .Nether, nw_center, 1i32) < 9u64)
+                {
+                    csa_step_async_tick(mut srv, gen_pool, hub, flyer, 64.0f32)
+                    nw_ticks += 1u64
+                }
+                assert dim_has_chunk(srv, 1u8, nw_center)
+                assert srv.stage10.dim_streamer.has_chunk_loaded(flyer.raw, nw_center)
+                assert tpw_ring_received_count(srv, flyer.raw, .Nether, nw_center, 1i32) == 9u64
 
                 gen_pool.close()
                 std.tasks.Task.join_ok(move t_gen)

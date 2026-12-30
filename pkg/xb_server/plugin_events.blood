@@ -24,6 +24,9 @@ pub const PLUGIN_EVENTS_MAX_JSON_DEPTH: u64 = 32u64
 priv const PEVT_LOG_REASON_CAP: u64 = 160u64
 priv const PEVT_REJECT_LOG_INTERVAL: u64 = 64u64
 priv const PEVT_DROP_LOG_INTERVAL: u64 = 256u64
+priv const PEVT_TELEMETRY_LOG_CAP: u64 = 512u64
+priv const PEVT_TELEMETRY_DROP_LOG_INTERVAL: u64 = 256u64
+priv const PEVT_MAX_SHUTDOWN_FLUSH_BATCHES: u64 = 16u64
 
 priv struct PendingPluginEventLine {
     owner: str,
@@ -343,6 +346,93 @@ pub fn plugin_queue_event(mut srv: ServerState, owner: str, kind: str, payload_j
         owner: xb_api.own_str(owner),
         line: move line,
     })
+}
+
+priv fn plugin_log_text_allow_empty(raw: str, max_bytes: u64) -> str {
+    let limit = std.num.min(raw.len(), max_bytes)
+    let needs_clean = raw.len() > max_bytes
+    if !needs_clean {
+        for i in 0u64..limit {
+            let b = raw.byte(i)
+            if b < 32u8 || b == 127u8 {
+                needs_clean = true
+                break
+            }
+        }
+    }
+    if !needs_clean {
+        return xb_api.own_str(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn record_plugin_telemetry(mut srv: ServerState, stream: str, json_line: str) {
+    if stream == "perms.verbose" {
+        let clean = plugin_log_text_allow_empty(json_line, PEVT_TELEMETRY_LOG_CAP)
+        srv.log_line("[perms.verbose] $clean")
+    }
+    let entry = if stream.is_empty() {
+        xb_api.own_str(json_line)
+    } else {
+        "$stream\t$json_line"
+    }
+    if srv.plugin_telemetry.len() >= TELEMETRY_RING_CAP {
+        srv.plugin_telemetry_dropped += 1u64
+        let dropped = srv.plugin_telemetry_dropped
+        if dropped == 1u64 || (dropped % PEVT_TELEMETRY_DROP_LOG_INTERVAL) == 0u64 {
+            srv.log_line("[plugin-telemetry] dropped oldest telemetry entry (dropped=$dropped)")
+        }
+    }
+    push_ring_str(mut srv.plugin_telemetry, TELEMETRY_RING_CAP, entry)
+}
+
+priv fn format_plugin_telemetry_reply(srv: ServerState, trimmed: str) -> str {
+    let tokens = split_ws_tokens(trimmed)
+    let total = srv.plugin_telemetry.len()
+    let limit: u64 = if tokens.len() >= 2u64 {
+        parse_u64_safe(tokens[1]) ?? 20u64
+    } else {
+        20u64
+    }
+    let start = if total > limit { total - limit } else { 0u64 }
+    let dropped = srv.plugin_telemetry_dropped
+    let header = if dropped > 0u64 {
+        "telemetry count=$total dropped=$dropped"
+    } else {
+        "telemetry count=$total"
+    }
+    let lines: Vec<str> = [move header]
+    for i in start..total {
+        lines.push(srv.plugin_telemetry[i].clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Drains queued plugin events in bounded batches (for graceful shutdown).
+/// Does zero allocations and zero disk I/O when the queue is empty.
+pub fn plugin_events_flush_all(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.plugin_events.pending.is_empty() {
+        return
+    }
+    for _ in 0u64..PEVT_MAX_SHUTDOWN_FLUSH_BATCHES {
+        if srv.plugin_events.pending.is_empty() {
+            break
+        }
+        let before = srv.plugin_events.pending_len()
+        plugin_events_flush(mut srv)
+        if srv.plugin_events.pending_len() >= before {
+            break
+        }
+    }
 }
 
 /// Drains a bounded batch of queued plugin events, grouped per owner in FIFO order,

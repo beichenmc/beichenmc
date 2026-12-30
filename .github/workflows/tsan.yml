@@ -1,0 +1,211 @@
+name: TSan (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: "Bounded concurrency workload: core (xb_net + xb_ossl), net_only (xb_net), or workers (core + schematic worker pool)"
+        required: false
+        default: core
+        type: choice
+        options:
+          - core
+          - net_only
+          - workers
+      test_timeout_sec:
+        description: "Per-test timeout in seconds (integer, 10-300)"
+        required: false
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tsan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+  BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+  BLOOD_CPU: "generic"
+  BLOOD_JOBS: ${{ vars.BLOOD_JOBS || '4' }}
+  BLOOD_CACHE_MAX_GB: ${{ vars.BLOOD_CACHE_MAX_GB || '40' }}
+
+jobs:
+  tsan-concurrency:
+    name: Blood TSan (${{ inputs.workload || 'core' }} / linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:exitcode=66"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify runner architecture matches canonical target
+        run: |
+          set -euo pipefail
+          mach="$(uname -m)"
+          case "$mach" in
+            x86_64|amd64) actual="linux-x86_64" ;;
+            *)
+              echo "FAIL: unsupported runner uname -m for TSan job: $mach (expected linux-x86_64)" >&2
+              exit 1
+              ;;
+          esac
+          echo "ok: canonical runner arch=$actual (uname -m=$mach, BLOOD_CPU=$BLOOD_CPU)"
+
+      - name: Validate manual inputs
+        id: select
+        env:
+          INPUT_WORKLOAD: ${{ inputs.workload }}
+          INPUT_TEST_TIMEOUT_SEC: ${{ inputs.test_timeout_sec }}
+        run: |
+          set -euo pipefail
+          workload="${INPUT_WORKLOAD:-core}"
+          timeout_sec="${INPUT_TEST_TIMEOUT_SEC:-120}"
+          case "$workload" in
+            core|net_only|workers) ;;
+            *)
+              echo "FAIL: invalid workload input: $workload (expected core, net_only, or workers)" >&2
+              exit 1
+              ;;
+          esac
+          if ! [[ "$timeout_sec" =~ ^[1-9][0-9]{1,2}$ ]] || [ "$timeout_sec" -gt 300 ]; then
+            echo "FAIL: invalid test_timeout_sec input: $timeout_sec (expected integer 10-300)" >&2
+            exit 1
+          fi
+          echo "workload=$workload" >> "$GITHUB_OUTPUT"
+          echo "test_timeout_sec=$timeout_sec" >> "$GITHUB_OUTPUT"
+          echo "ok: workload=$workload test_timeout_sec=$timeout_sec"
+
+      - name: Configure Blood cache paths
+        run: |
+          set -euo pipefail
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+      - name: Install system prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libssl-dev \
+            libcrypt-dev \
+            pkg-config \
+            binutils \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            python3
+
+      - name: Verify Clang and TSan runtime availability
+        run: |
+          set -euo pipefail
+          cc_bin="$(command -v clang)"
+          "$cc_bin" --version
+          echo "BLOOD_CC=$cc_bin" >> "$GITHUB_ENV"
+          probe="$(mktemp "$RUNNER_TEMP/tsan-probe.XXXXXX")"
+          trap 'rm -f "$probe"' EXIT
+          if ! printf 'int main(void) { return 0; }\n' | "$cc_bin" -fsanitize=thread -x c - -o "$probe"; then
+            echo "FAIL: Clang cannot link -fsanitize=thread (ensure the matching libclang-rt-*-dev package is installed)" >&2
+            exit 1
+          fi
+          echo "ok: Clang TSan link probe passed ($cc_bin)"
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-5e39bf1d
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify version and --tsan support
+        run: |
+          set -euo pipefail
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          blood_bin="$HOME/.blood/bin/blood"
+          ver="$("$blood_bin" --version)"
+          echo "$ver"
+          case "$ver" in
+            *"$BLOOD_VERSION"*) ;;
+            *)
+              echo "FAIL: expected Blood $BLOOD_VERSION, got: $ver" >&2
+              exit 1
+              ;;
+          esac
+          if ! help_text="$("$blood_bin" test --help-all 2>&1)"; then
+            help_text="$("$blood_bin" test -h 2>&1 || true)"
+          fi
+          if ! grep -Fq -- '--tsan' <<< "$help_text"; then
+            echo "FAIL: installed blood test does not advertise --tsan; refusing uninstrumented run" >&2
+            exit 1
+          fi
+          echo "ok: blood $BLOOD_VERSION advertises --tsan"
+
+      - name: Cache Blood incremental store (TSan-isolated)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch locked test dependencies
+        run: blood pkg fetch
+
+      - name: Run bounded concurrency workload under --tsan
+        env:
+          SELECTED_WORKLOAD: ${{ steps.select.outputs.workload }}
+          TEST_TIMEOUT_SEC: ${{ steps.select.outputs.test_timeout_sec }}
+        run: |
+          set -euo pipefail
+          case "$SELECTED_WORKLOAD" in
+            net_only)
+              targets=(
+                "pkg/xb_net"
+              )
+              ;;
+            core)
+              targets=(
+                "pkg/xb_net"
+                "pkg/xb_ossl"
+              )
+              ;;
+            workers)
+              targets=(
+                "pkg/xb_net"
+                "pkg/xb_ossl"
+                "pkg/xb_server/schematic_worker_roundtrip_tests.blood"
+              )
+              ;;
+            *)
+              echo "FAIL: unexpected validated workload: $SELECTED_WORKLOAD" >&2
+              exit 1
+              ;;
+          esac
+          for target in "${targets[@]}"; do
+            echo "::group::blood test --tsan $target (timeout=${TEST_TIMEOUT_SEC}s)"
+            blood test --tsan --skip-tag vanilla --timeout "$TEST_TIMEOUT_SEC" "$target"
+            echo "::endgroup::"
+          done
+          echo "ok: TSan workload '$SELECTED_WORKLOAD' completed cleanly (${#targets[@]} target(s))"

@@ -105,6 +105,7 @@ priv struct MrBorderState {
 priv struct MrPlayerCandidate {
     cid: u64,
     slot: u16,
+    uuid: xb_proto.Uuid,
     dim_code: u8,
     rdim: u8,
     cell16_x: i32,
@@ -133,17 +134,19 @@ priv struct MrPlayerCandidate {
     selected: u8,
     food: i32,
     xp_level: i32,
+    calm_skip: bool,
 }
 
 priv struct MrPlayerShadow {
     slot: u16,
+    has_uuid: bool,
+    last_uuid: xb_proto.Uuid,
     spectating: bool,
     has_state: bool,
     last_hp: f32,
     last_abs: f32,
     last_dead: bool,
     last_hurt_invuln: u8,
-    last_ticks_since_attack: u32,
     has_pose: bool,
     last_pose_tick: u32,
     last_rdim: u8,
@@ -169,16 +172,18 @@ priv struct MrPlayerShadow {
 
 priv struct MrShadowSection {
     sy: i8,
+    uniform_state: u16,
     voxels: Vec<u16>,
 }
 
 priv struct MrShadowChunk {
-    key: str,
     dim_code: u8,
     cx: i32,
     cz: i32,
     sections: Vec<MrShadowSection>,
     last_scan_tick: u64,
+    last_scan_epoch: u64,
+    truncated_mask: u64,
 }
 
 priv struct MrCapturedArenaChunk {
@@ -264,9 +269,12 @@ priv struct MrActiveRecording {
     participant_filter: bool,
     participants: Set<str>,
     blocked_participants: Set<str>,
+    participant_cache: Map<str, bool>,
     roster: Vec<xb_replay.BcRosterEntry>,
     slot_by_uuid: Map<str, u16>,
     player_shadows: Map<u64, MrPlayerShadow>,
+    last_tsa_by_slot: Vec<u32>,
+    last_visited_key_by_slot: Vec<u64>,
     deltas: Vec<xb_replay.BcBlockDelta>,
     poses: Vec<xb_replay.BcPoseSample>,
     events: Vec<xb_replay.BcReplayEvent>,
@@ -285,26 +293,30 @@ priv struct MrActiveRecording {
     visited_chunks: Set<u64>,
     visited_chunk_list: Vec<(u8, i32, i32)>,
     arena_chunks: Vec<MrCapturedArenaChunk>,
-    captured_chunk_keys: Set<str>,
+    captured_chunk_keys: Set<u64>,
     arena_section_count: u64,
     arena_incomplete: bool,
     arena_dropped_chunks: u64,
     arena_gap_recorded: bool,
-    shadow_chunks: Map<str, MrShadowChunk>,
-    shadow_order: Vec<str>,
+    shadow_chunks: Map<u64, MrShadowChunk>,
+    shadow_order: Vec<u64>,
     shadow_section_count: u64,
     last_mutation_epoch: u64,
     scan_epoch_target: u64,
     scan_cursor: u64,
     chunk_baseline_captured: bool,
+    player_chunks_shadowed: bool,
     has_sampled: bool,
     last_sample_tick: u64,
     max_recorded_tick: u32,
     cap_warned_poses: bool,
     cap_warned_events: bool,
     scratch_near_cells: Set<u64>,
+    scratch_last_near_centers: Vec<(u8, i32, i32)>,
+    scratch_cur_near_centers: Vec<(u8, i32, i32)>,
     scratch_combat_cells: Set<u64>,
     scratch_player_pos: Vec<(u8, f32, f32, f32)>,
+    scratch_player_chunks: Vec<(u8, i32, i32)>,
     scratch_candidates: Vec<MrPlayerCandidate>,
 }
 
@@ -470,11 +482,19 @@ priv fn mr_rel_tick(rec: MrActiveRecording, server_tick: u64) -> u32 {
 }
 
 priv fn mr_participant_key(raw: str) -> str {
-    let clean = mr_clamp_marker_str(raw.trim())
-    if clean.is_empty() {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
         return ""
     }
-    ascii_lower_str(clean.trim())
+    if trimmed.len() <= MR_MAX_MARKER_STR_LEN {
+        return ascii_lower_str(trimmed)
+    }
+    let end = trimmed.floor_char_boundary(MR_MAX_MARKER_STR_LEN)
+    let cut = trimmed[0..end].trim()
+    if cut.is_empty() {
+        return ""
+    }
+    ascii_lower_str(cut)
 }
 
 priv fn mr_json_field_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
@@ -525,6 +545,15 @@ priv fn mr_parse_roster_names(raw: str) -> Option<Vec<str>> {
 }
 
 priv fn mr_participant_allowed(rec: MrActiveRecording, name: str) -> bool {
+    if !rec.participant_filter && rec.blocked_participants.is_empty() {
+        return true
+    }
+    if name.is_empty() {
+        return true
+    }
+    if rec.participant_cache.lookup(name) is .Some(cached) {
+        return cached
+    }
     let key = mr_participant_key(name)
     if key.is_empty() {
         return true
@@ -534,6 +563,30 @@ priv fn mr_participant_allowed(rec: MrActiveRecording, name: str) -> bool {
     } else {
         !rec.blocked_participants.contains(key)
     }
+}
+
+priv fn mr_participant_allowed_cached(mut rec: MrActiveRecording, name: str) -> bool {
+    if !rec.participant_filter && rec.blocked_participants.is_empty() {
+        return true
+    }
+    if name.is_empty() {
+        return true
+    }
+    if rec.participant_cache.lookup(name) is .Some(cached) {
+        return cached
+    }
+    let key = mr_participant_key(name)
+    let allowed = if key.is_empty() {
+        true
+    } else if rec.participant_filter {
+        rec.participants.contains(key)
+    } else {
+        !rec.blocked_participants.contains(key)
+    }
+    if rec.participant_cache.len() < MR_MAX_ROSTER {
+        rec.participant_cache.insert(xb_api.own_str(name), allowed)
+    }
+    allowed
 }
 
 priv fn mr_shadow_keys_snapshot(rec: MrActiveRecording) -> Vec<u64> {
@@ -572,6 +625,7 @@ priv fn mr_apply_participant_marker(mut rec: MrActiveRecording, kind: str, label
     if key.is_empty() {
         return
     }
+    rec.participant_cache.clear()
     if kind == "participant.spectator" {
         if rec.blocked_participants.len() < MR_MAX_ROSTER {
             let _ = rec.blocked_participants.insert(key.clone())
@@ -633,6 +687,21 @@ priv fn mr_push_marker(mut rec: MrActiveRecording, tick: u32, kind: str, label: 
 }
 
 priv fn mr_rec_world_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<view MrRecordedWorld> {
+    let n = rec.worlds.len()
+    if n == 1u64 {
+        if rec.worlds[0u64].dim_code == dim_code {
+            return rec.worlds.get_view(0u64)
+        }
+        return .None
+    }
+    if n <= MR_MAX_RECORDED_WORLDS {
+        for i in 0u64..n {
+            if rec.worlds[i].dim_code == dim_code {
+                return rec.worlds.get_view(i)
+            }
+        }
+        return .None
+    }
     let .Some(idx) = rec.world_index_by_dim.lookup(dim_code) else {
         return .None
     }
@@ -640,6 +709,22 @@ priv fn mr_rec_world_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<vie
 }
 
 priv fn mr_rec_rdim_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<u8> {
+    let n = rec.worlds.len()
+    if n == 1u64 {
+        return if rec.worlds[0u64].dim_code == dim_code {
+            .Some(rec.worlds[0u64].rdim)
+        } else {
+            .None
+        }
+    }
+    if n <= MR_MAX_RECORDED_WORLDS {
+        for i in 0u64..n {
+            if rec.worlds[i].dim_code == dim_code {
+                return .Some(rec.worlds[i].rdim)
+            }
+        }
+        return .None
+    }
     if mr_rec_world_for_dim(rec, dim_code) is .Some(w) {
         .Some(w.rdim)
     } else {
@@ -648,6 +733,18 @@ priv fn mr_rec_rdim_for_dim(rec: MrActiveRecording, dim_code: u8) -> Option<u8> 
 }
 
 priv fn mr_rec_contains_dim(rec: MrActiveRecording, dim_code: u8) -> bool {
+    let n = rec.worlds.len()
+    if n == 1u64 {
+        return rec.worlds[0u64].dim_code == dim_code
+    }
+    if n <= MR_MAX_RECORDED_WORLDS {
+        for i in 0u64..n {
+            if rec.worlds[i].dim_code == dim_code {
+                return true
+            }
+        }
+        return false
+    }
     rec.world_index_by_dim.contains(dim_code)
 }
 
@@ -799,9 +896,12 @@ priv fn mr_new_active(
         participant_filter,
         participants,
         blocked_participants: Set.new(),
+        participant_cache: Map.new(),
         roster: [],
         slot_by_uuid: Map.new(),
         player_shadows: Map.new(),
+        last_tsa_by_slot: [],
+        last_visited_key_by_slot: [],
         deltas: [],
         poses: [],
         events: [],
@@ -832,14 +932,18 @@ priv fn mr_new_active(
         scan_epoch_target: srv.block_mutation_epoch,
         scan_cursor: 0u64,
         chunk_baseline_captured: false,
+        player_chunks_shadowed: false,
         has_sampled: false,
         last_sample_tick: 0u64,
         max_recorded_tick: 0u32,
         cap_warned_poses: false,
         cap_warned_events: false,
         scratch_near_cells: Set.new(),
+        scratch_last_near_centers: [],
+        scratch_cur_near_centers: [],
         scratch_combat_cells: Set.new(),
         scratch_player_pos: [],
+        scratch_player_chunks: [],
         scratch_candidates: [],
     }
 }

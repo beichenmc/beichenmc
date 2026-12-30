@@ -1,0 +1,212 @@
+/// Villager job-site ticking helpers and live-block POI reconciliation.
+/// Keeps workstation validation, stale-POI self-healing, and NoAI guards
+/// decoupled from `mob_smp.blood` and `blocks_state_sync.blood`.
+namespace xb_server
+
+/// Reconciles the active dimension's POI record at `pos` against `live_state`.
+/// Preserves existing `free_tickets` whenever the stored and live POI codes match,
+/// removes stale records/tickets when they differ, and marks dirty chunks on change.
+pub fn vp_reconcile_poi_at(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    live_state: u32,
+) {
+    if srv.stage6.poi_lut.is_empty() {
+        return
+    }
+    let live_code = pl_poi_lookup_state(srv, live_state)
+    if live_code == 0u8 && srv.stage6.poi_records.is_empty() {
+        return
+    }
+    let ckey = pos.chunk_pos().pack_long()
+    let stored_code = match srv.stage6.poi_records.get_view(ckey) {
+        .Some(m) => m.lookup(pos.pack_long()) ?? 0u8,
+        .None => 0u8,
+    }
+    if stored_code != live_code {
+        pl_poi_set_record(mut srv, pos, live_code, false)
+    }
+}
+
+/// Reads `pos`'s live block state in `dim` if its chunk is loaded, reconciling any
+/// mismatched POI entry in that dimension's `poi_records` against live state.
+/// Returns `.None` when the target chunk is unloaded or unavailable so callers
+/// never discard persisted POIs or villager bindings across unloaded borders.
+pub fn vp_heal_and_read_block(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+) -> Option<u32> {
+    if srv.active_dim == dim {
+        if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+            return .None
+        }
+        let st = srv.world.get_block(pos)
+        vp_reconcile_poi_at(mut srv, pos, st)
+        return .Some(st)
+    }
+    let prev = dim_suspend(mut srv)
+    if dim != 0u8 && !dim_enter(mut srv, dim_of_code(dim)) {
+        dim_resume(mut srv, prev)
+        return .None
+    }
+    let out: Option<u32> = if srv.world.get_chunk_view(pos.chunk_pos()).is_some() {
+        let st = srv.world.get_block(pos)
+        vp_reconcile_poi_at(mut srv, pos, st)
+        .Some(st)
+    } else {
+        .None
+    }
+    let _ = dim_suspend(mut srv)
+    dim_resume(mut srv, prev)
+    out
+}
+
+/// Runs one villager's job-site validation, stale-POI self-healing, acquisition,
+/// restocking, reset-profession check, and pending trade gossip update.
+pub fn vp_tick_villager_job_site(
+    mut srv: ServerState,
+    ueid: u32,
+    row: u64,
+    dim: u8,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    is_work_time: bool,
+) needs { xb_net.NetTransport } {
+    let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
+    let .Some(vd) = vd_opt else { return }
+    let no_ai = srv.stage7.entity_no_ai.contains(ueid.cast_signed())
+    let previous_profession = vd.profession
+    let newly_acquired = false
+    let did_restock = false
+
+    if !no_ai {
+        // Validate existing job site against live block state and heal stale POI records.
+        let job_valid = match vd.job_site {
+            .Some(jp) => match vp_heal_and_read_block(mut srv, dim, jp) {
+                .Some(st) => {
+                    let prof = smp_profession_for_block(smp_state_block_name(srv, st))
+                    vd.profession != .None && prof == vd.profession
+                },
+                // Leave loaded-boundary bindings intact when the chunk is unloaded.
+                .None => true,
+            },
+            .None => false,
+        }
+        if !job_valid && vd.job_site.is_some() {
+            vd.job_site = .None
+        }
+
+        // Validate potential job site against live block state and heal stale POI records.
+        match vd.potential_job_site {
+            .Some(pp) => {
+                if vp_heal_and_read_block(mut srv, dim, pp) is .Some(pst) {
+                    if !smp_block_is_job_site(srv, pst) {
+                        vd.potential_job_site = .None
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        // Claim the nearest free job site this villager accepts.
+        if vd.job_site.is_none() && vd.potential_job_site.is_none()
+            && (srv.tick + ueid.to_u64()) % 20u64 == 0u64
+        {
+            if smp_scan_job_site(srv, dim, cx, cy, cz, vd.profession)
+                is .Some((jp, _))
+            {
+                vd.potential_job_site = .Some(jp)
+            }
+        }
+
+        // Walk to the potential job site and claim it within 2.0 blocks.
+        match vd.potential_job_site {
+            .Some(pp) => {
+                let dx = mx - (pp.x.to_f64() + 0.5)
+                let dy = my - (pp.y.to_f64() + 0.5)
+                let dz = mz - (pp.z.to_f64() + 0.5)
+                if dx * dx + dy * dy + dz * dz < 4.0 {
+                    vd.potential_job_site = .None
+                    vd.job_site = .Some(pp)
+                    if vd.profession == .None {
+                        let pst = s8_dim_block(srv, dim, pp)
+                        let prof = smp_profession_for_block(smp_state_block_name(srv, pst))
+                        if prof != .None {
+                            vd.profession = prof
+                            vd.level = 1u8
+                            let vr = tr_villager_variant(srv, ueid)
+                            let rng_v = trading_seed_rng(mut srv)
+                            vd.offers = trading_generate_level_offers(srv, prof, 1u8, vr, mut rng_v)
+                        }
+                    }
+                    newly_acquired = true
+                } else {
+                    smp_villager_move_toward(
+                        mut srv, row, pp.x.to_f64() + 0.5, pp.z.to_f64() + 0.5, 0.25,
+                    )
+                }
+            },
+            .None => {},
+        }
+
+        if vd.profession != .None && vd.profession != .Nitwit && vd.offers.is_empty() {
+            let lvl = if vd.level == 0u8 { 1u8 } else { vd.level }
+            let vr = tr_villager_variant(srv, ueid)
+            let rng_v = trading_seed_rng(mut srv)
+            vd.offers = trading_generate_level_offers(srv, vd.profession, lvl, vr, mut rng_v)
+        }
+
+        if vd.profession != .None && vd.job_site.is_some() && is_work_time {
+            let near_site = match vd.job_site {
+                .Some(jp) => {
+                    let sx = mx - (jp.x.to_f64() + 0.5)
+                    let sy = my - (jp.y.to_f64() + 0.5)
+                    let sz = mz - (jp.z.to_f64() + 0.5)
+                    sx * sx + sy * sy + sz * sz < 3.0
+                },
+                .None => false,
+            }
+            let can_try = near_site && (newly_acquired || vd.restocks_today == 0u8
+                || srv.tick > vd.last_restock_tick + 2400u64)
+            if can_try {
+                if xb_mobs.restock_villager(mut vd, srv.tick) {
+                    did_restock = true
+                }
+            }
+        }
+
+        // Novice villagers with no job site, no XP, and no used offers drop their profession.
+        let has_used_offer = false
+        for oi in 0..vd.offers.len() {
+            if vd.offers[oi].uses > 0u32 {
+                has_used_offer = true
+                break
+            }
+        }
+        if vd.job_site.is_none() && vd.profession != .None && vd.profession != .Nitwit
+            && vd.xp == 0u32 && vd.level <= 1u8 && !has_used_offer
+        {
+            vd.profession = .None
+            vd.offers.clear()
+        }
+    }
+
+    let traded_tick = false
+    if std.mem.replace(mut vd.pending_trade_player, .None) is .Some(tpid) {
+        xb_mobs.add_villager_trading_gossip(mut vd, tpid, 2)
+        traded_tick = true
+    }
+    let changed_job = vd.profession != previous_profession
+    srv.stage8.mobs.villagers.insert(ueid, move vd)
+    if changed_job {
+        s8_sync_villager_data(mut srv, ueid)
+    }
+    if did_restock || traded_tick {
+        trading_after_villager_restock(mut srv, ueid)
+    }
+}

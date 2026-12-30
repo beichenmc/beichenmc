@@ -114,15 +114,38 @@ static int xb_hot_call_abi_guarded(xb_hot_abi_fn fn, uint32_t *out_ver) {
     return xb_w32_call_abi_guarded(fn, out_ver, g_xb_hot_last_error, sizeof(g_xb_hot_last_error));
 }
 
+static int xb_trap_pin_lib(void) {
+    return 0;
+}
+
+static void xb_trap_unpin_lib(void) {
+}
+
 #else
 
 #define XB_TRAP_MAX_DEPTH 16
+
+#if defined(SA_RESTORER)
+#define XB_SIGACTION_IGNORED_FLAGS ((unsigned int)SA_RESTORER)
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+/* glibc's x86/x86_64 <signal.h> omits SA_RESTORER, while Linux UAPI
+ * <asm/signal.h> defines SA_RESTORER as 0x04000000 and glibc sets it on
+ * sigaction() installs so queries/oldact carry this bit. */
+#define XB_SIGACTION_IGNORED_FLAGS 0x04000000u
+#else
+#define XB_SIGACTION_IGNORED_FLAGS 0u
+#endif
 
 typedef struct {
     sigjmp_buf jmp;
     volatile sig_atomic_t active;
     volatile sig_atomic_t caught_sig;
 } xb_trap_frame_t;
+
+typedef struct {
+    struct sigaction sa;
+    int has_mask;
+} xb_trap_prev_slot_t;
 
 static _Thread_local xb_trap_frame_t g_xb_trap_frames[XB_TRAP_MAX_DEPTH];
 static _Thread_local volatile sig_atomic_t g_xb_trap_depth = 0;
@@ -136,12 +159,16 @@ static const int g_xb_trap_sigs[] = {
 };
 #define XB_TRAP_SIG_COUNT (sizeof(g_xb_trap_sigs) / sizeof(g_xb_trap_sigs[0]))
 
+/* Lock ordering: whenever both locks are needed, acquire g_lib_mu before
+ * g_xb_trap_mu. */
 static pthread_mutex_t g_xb_trap_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_xb_trap_refcount = 0;
+static size_t g_xb_trap_lib_pins = 0;
 static int g_xb_trap_installed[XB_TRAP_SIG_COUNT];
+static struct sigaction g_xb_trap_expected[XB_TRAP_SIG_COUNT];
 /* Double-buffered previous sigaction slots published with release/acquire so
  * xb_hot_trap_handler can chain without locking. */
-static struct sigaction g_xb_trap_prev[XB_TRAP_SIG_COUNT][2];
+static xb_trap_prev_slot_t g_xb_trap_prev[XB_TRAP_SIG_COUNT][2];
 static atomic_int g_xb_trap_prev_idx[XB_TRAP_SIG_COUNT];
 static atomic_int g_xb_trap_prev_ready[XB_TRAP_SIG_COUNT];
 
@@ -165,22 +192,137 @@ static int xb_trap_sig_index(int sig) {
     return -1;
 }
 
-static int xb_sigaction_same_handler(const struct sigaction *a, const struct sigaction *b) {
-    int a_info = (a->sa_flags & SA_SIGINFO) != 0;
-    int b_info = (b->sa_flags & SA_SIGINFO) != 0;
-    if (a_info != b_info) {
+static int xb_sigset_limit(void) {
+#if defined(NSIG)
+    int limit = NSIG;
+#elif defined(_NSIG)
+    int limit = _NSIG;
+#else
+    int limit = 65;
+#endif
+#ifdef SIGRTMAX
+    int rtmax = SIGRTMAX;
+    if (rtmax > 0 && rtmax < INT_MAX && rtmax + 1 > limit) {
+        limit = rtmax + 1;
+    }
+#endif
+    return limit;
+}
+
+static int xb_sigset_is_empty(const sigset_t *set) {
+#if defined(__linux__) && defined(__GLIBC__)
+    return sigisemptyset(set) != 0;
+#else
+    int limit = xb_sigset_limit();
+    for (int sig = 1; sig < limit; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) {
+            continue;
+        }
+        if (sigismember(set, sig) > 0) {
+            return 0;
+        }
+    }
+    return 1;
+#endif
+}
+
+static int xb_sigset_equal(const sigset_t *a, const sigset_t *b) {
+#if defined(__linux__) && defined(__GLIBC__)
+    if (sigisemptyset(a) && sigisemptyset(b)) {
+        return 1;
+    }
+#endif
+    int limit = xb_sigset_limit();
+    for (int sig = 1; sig < limit; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) {
+            continue;
+        }
+        int ma = sigismember(a, sig);
+        int mb = sigismember(b, sig);
+        if (ma < 0 || mb < 0) {
+            continue;
+        }
+        if (ma != mb) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int xb_sigaction_equal_semantic(const struct sigaction *a, const struct sigaction *b) {
+    unsigned int a_flags = (unsigned int)a->sa_flags & ~XB_SIGACTION_IGNORED_FLAGS;
+    unsigned int b_flags = (unsigned int)b->sa_flags & ~XB_SIGACTION_IGNORED_FLAGS;
+    if (a_flags != b_flags) {
         return 0;
     }
-    if (a_info) {
-        return a->sa_sigaction == b->sa_sigaction;
+    if ((a_flags & (unsigned int)SA_SIGINFO) != 0u) {
+        if (a->sa_sigaction != b->sa_sigaction) {
+            return 0;
+        }
+    } else {
+        if (a->sa_handler != b->sa_handler) {
+            return 0;
+        }
     }
-    return a->sa_handler == b->sa_handler;
+    return xb_sigset_equal(&a->sa_mask, &b->sa_mask);
 }
 
 static void xb_hot_trap_handler(int sig, siginfo_t *info, void *ucontext);
 
-static int xb_sigaction_is_self(const struct sigaction *a) {
+static int xb_sigaction_is_self_fn(const struct sigaction *a) {
     return (a->sa_flags & SA_SIGINFO) != 0 && a->sa_sigaction == xb_hot_trap_handler;
+}
+
+static void xb_trap_publish_prev_locked(size_t i, const struct sigaction *prev) {
+    int cur_idx = atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1;
+    int next_idx = 1 - cur_idx;
+    g_xb_trap_prev[i][next_idx].sa = *prev;
+    g_xb_trap_prev[i][next_idx].has_mask = !xb_sigset_is_empty(&prev->sa_mask);
+    atomic_store_explicit(&g_xb_trap_prev_idx[i], next_idx, memory_order_release);
+    atomic_store_explicit(&g_xb_trap_prev_ready[i], 1, memory_order_release);
+}
+
+static void xb_trap_restore_locked(void) {
+    for (size_t i = 0; i < XB_TRAP_SIG_COUNT; i++) {
+        if (!g_xb_trap_installed[i]) {
+            continue;
+        }
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction(g_xb_trap_sigs[i], NULL, &cur) == 0 &&
+            xb_sigaction_equal_semantic(&cur, &g_xb_trap_expected[i])) {
+            int cur_idx = atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1;
+            if (atomic_load_explicit(&g_xb_trap_prev_ready[i], memory_order_acquire) &&
+                !xb_sigaction_is_self_fn(&g_xb_trap_prev[i][cur_idx].sa)) {
+                (void)sigaction(g_xb_trap_sigs[i], &g_xb_trap_prev[i][cur_idx].sa, NULL);
+            }
+        }
+        /* Keep g_xb_trap_prev_ready[i] intact so a signal already entering
+         * xb_hot_trap_handler can still chain safely after uninstall. */
+        g_xb_trap_installed[i] = 0;
+    }
+}
+
+static int xb_trap_pin_lib(void) {
+    pthread_mutex_lock(&g_xb_trap_mu);
+    if (g_xb_trap_lib_pins == SIZE_MAX) {
+        pthread_mutex_unlock(&g_xb_trap_mu);
+        return -1;
+    }
+    g_xb_trap_lib_pins++;
+    pthread_mutex_unlock(&g_xb_trap_mu);
+    return 0;
+}
+
+static void xb_trap_unpin_lib(void) {
+    pthread_mutex_lock(&g_xb_trap_mu);
+    if (g_xb_trap_lib_pins > 0) {
+        g_xb_trap_lib_pins--;
+    }
+    if (g_xb_trap_lib_pins == 0 && g_xb_trap_refcount == 0) {
+        xb_trap_restore_locked();
+    }
+    pthread_mutex_unlock(&g_xb_trap_mu);
 }
 
 static void xb_chain_prev_handler(int sig, siginfo_t *info, void *ucontext) {
@@ -188,16 +330,22 @@ static void xb_chain_prev_handler(int sig, siginfo_t *info, void *ucontext) {
     int idx = xb_trap_sig_index(sig);
     if (idx >= 0 && atomic_load_explicit(&g_xb_trap_prev_ready[idx], memory_order_acquire)) {
         int slot_idx = atomic_load_explicit(&g_xb_trap_prev_idx[idx], memory_order_acquire);
-        const struct sigaction *prev = &g_xb_trap_prev[idx][slot_idx & 1];
+        const xb_trap_prev_slot_t *prev_slot = &g_xb_trap_prev[idx][slot_idx & 1];
+        const struct sigaction *prev = &prev_slot->sa;
         if ((prev->sa_flags & SA_SIGINFO) != 0) {
             if (prev->sa_sigaction != NULL && prev->sa_sigaction != xb_hot_trap_handler) {
-                sigset_t old_mask;
-                pthread_sigmask(SIG_BLOCK, &prev->sa_mask, &old_mask);
-                errno = saved_errno;
-                prev->sa_sigaction(sig, info, ucontext);
-                int post_errno = errno;
-                pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-                errno = post_errno;
+                if (prev_slot->has_mask) {
+                    sigset_t old_mask;
+                    pthread_sigmask(SIG_BLOCK, &prev->sa_mask, &old_mask);
+                    errno = saved_errno;
+                    prev->sa_sigaction(sig, info, ucontext);
+                    int post_errno = errno;
+                    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+                    errno = post_errno;
+                } else {
+                    errno = saved_errno;
+                    prev->sa_sigaction(sig, info, ucontext);
+                }
                 return;
             }
         } else {
@@ -206,13 +354,18 @@ static void xb_chain_prev_handler(int sig, siginfo_t *info, void *ucontext) {
                 return;
             }
             if (prev->sa_handler != SIG_DFL && prev->sa_handler != NULL) {
-                sigset_t old_mask;
-                pthread_sigmask(SIG_BLOCK, &prev->sa_mask, &old_mask);
-                errno = saved_errno;
-                prev->sa_handler(sig);
-                int post_errno = errno;
-                pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-                errno = post_errno;
+                if (prev_slot->has_mask) {
+                    sigset_t old_mask;
+                    pthread_sigmask(SIG_BLOCK, &prev->sa_mask, &old_mask);
+                    errno = saved_errno;
+                    prev->sa_handler(sig);
+                    int post_errno = errno;
+                    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+                    errno = post_errno;
+                } else {
+                    errno = saved_errno;
+                    prev->sa_handler(sig);
+                }
                 return;
             }
         }
@@ -260,34 +413,48 @@ static int xb_trap_acquire_handlers(void) {
         return -1;
     }
     if (g_xb_trap_refcount == 0) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = xb_hot_trap_handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_SIGINFO;
-
         for (size_t i = 0; i < XB_TRAP_SIG_COUNT; i++) {
-            struct sigaction query;
-            memset(&query, 0, sizeof(query));
-            if (sigaction(g_xb_trap_sigs[i], NULL, &query) == 0 && !xb_sigaction_is_self(&query)) {
-                int next_idx = 1 - (atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1);
-                g_xb_trap_prev[i][next_idx] = query;
-                atomic_store_explicit(&g_xb_trap_prev_idx[i], next_idx, memory_order_release);
-                atomic_store_explicit(&g_xb_trap_prev_ready[i], 1, memory_order_release);
+            struct sigaction cur;
+            memset(&cur, 0, sizeof(cur));
+            if (sigaction(g_xb_trap_sigs[i], NULL, &cur) != 0) {
+                g_xb_trap_installed[i] = 0;
+                continue;
             }
+            if (g_xb_trap_installed[i] &&
+                xb_sigaction_equal_semantic(&cur, &g_xb_trap_expected[i])) {
+                continue;
+            }
+            if (xb_sigaction_is_self_fn(&cur)) {
+                /* Never store xb_hot_trap_handler as prev, and release ownership
+                 * so external flag/mask edits to our handler are not blunted. */
+                g_xb_trap_installed[i] = 0;
+                continue;
+            }
+
+            /* Publish cur before installing so an unguarded thread faulting
+             * in the install-to-publish window chains to the right handler. */
+            xb_trap_publish_prev_locked(i, &cur);
+
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = xb_hot_trap_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_SIGINFO;
+#ifdef SA_ONSTACK
+            sa.sa_flags = (int)((unsigned int)sa.sa_flags |
+                                ((unsigned int)cur.sa_flags & (unsigned int)SA_ONSTACK));
+#endif
 
             struct sigaction actual_prev;
             memset(&actual_prev, 0, sizeof(actual_prev));
             if (sigaction(g_xb_trap_sigs[i], &sa, &actual_prev) == 0) {
+                g_xb_trap_expected[i] = sa;
                 g_xb_trap_installed[i] = 1;
-                if (!xb_sigaction_is_self(&actual_prev)) {
-                    int cur_idx = atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1;
+                if (!xb_sigaction_is_self_fn(&actual_prev)) {
+                    int prev_idx = atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1;
                     if (!atomic_load_explicit(&g_xb_trap_prev_ready[i], memory_order_relaxed) ||
-                        !xb_sigaction_same_handler(&actual_prev, &g_xb_trap_prev[i][cur_idx])) {
-                        int next_idx = 1 - cur_idx;
-                        g_xb_trap_prev[i][next_idx] = actual_prev;
-                        atomic_store_explicit(&g_xb_trap_prev_idx[i], next_idx, memory_order_release);
-                        atomic_store_explicit(&g_xb_trap_prev_ready[i], 1, memory_order_release);
+                        !xb_sigaction_equal_semantic(&actual_prev, &g_xb_trap_prev[i][prev_idx].sa)) {
+                        xb_trap_publish_prev_locked(i, &actual_prev);
                     }
                 }
             } else {
@@ -307,21 +474,8 @@ static void xb_trap_release_handlers(void) {
         return;
     }
     g_xb_trap_refcount--;
-    if (g_xb_trap_refcount == 0) {
-        for (size_t i = 0; i < XB_TRAP_SIG_COUNT; i++) {
-            if (g_xb_trap_installed[i]) {
-                struct sigaction cur;
-                memset(&cur, 0, sizeof(cur));
-                if (sigaction(g_xb_trap_sigs[i], NULL, &cur) == 0 && xb_sigaction_is_self(&cur)) {
-                    int cur_idx = atomic_load_explicit(&g_xb_trap_prev_idx[i], memory_order_relaxed) & 1;
-                    if (atomic_load_explicit(&g_xb_trap_prev_ready[i], memory_order_acquire) &&
-                        !xb_sigaction_is_self(&g_xb_trap_prev[i][cur_idx])) {
-                        (void)sigaction(g_xb_trap_sigs[i], &g_xb_trap_prev[i][cur_idx], NULL);
-                    }
-                }
-                g_xb_trap_installed[i] = 0;
-            }
-        }
+    if (g_xb_trap_refcount == 0 && g_xb_trap_lib_pins == 0) {
+        xb_trap_restore_locked();
     }
     pthread_mutex_unlock(&g_xb_trap_mu);
 }
@@ -555,6 +709,12 @@ static uint64_t xb_lib_register_raw(void *raw) {
         g_lib_cap = new_cap;
     }
 
+    if (xb_trap_pin_lib() != 0) {
+        xb_lib_unlock();
+        xb_hot_set_error("trap handler library pin count overflow");
+        return 0;
+    }
+
     uint64_t gen = g_lib_next_gen;
     g_lib_next_gen = gen + 1ULL;
     uint32_t slot_id = (uint32_t)(idx + 1u);
@@ -708,6 +868,7 @@ static void xb_lib_release(size_t idx) {
     xb_lib_slot_t *slot = &g_lib_slots[idx];
     if (--slot->in_flight == 0 && slot->closing) {
         memset(slot, 0, sizeof(*slot));
+        xb_trap_unpin_lib();
     }
     xb_lib_unlock();
 }
@@ -901,6 +1062,7 @@ int32_t xb_hot_close(uint64_t lib_handle) {
     if (--slot->open_refs == 0) {
         if (slot->in_flight == 0) {
             memset(slot, 0, sizeof(*slot));
+            xb_trap_unpin_lib();
         } else {
             slot->closing = 1;
         }

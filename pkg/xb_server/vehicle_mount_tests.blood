@@ -30,19 +30,6 @@ priv fn vm_last_set_pax(frames: [Vec<u8>], vehicle_eid: i32) -> Option<Vec<i32>>
     out
 }
 
-priv fn vm_first_empty_set_pax_idx(frames: [Vec<u8>], vehicle_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
-    for i in 0..frames.len() {
-        let (pid, r) = read_pkt_id(frames[i].view_of())?
-        if pid == xb_proto.PLAY_CB_SET_PASSENGERS {
-            let sp = xb_proto.SetPassengers.decode(mut r)?
-            if sp.vehicle_id == vehicle_eid && sp.passenger_ids.is_empty() {
-                return .Some(i)
-            }
-        }
-    }
-    .None
-}
-
 priv fn vm_first_remove_idx(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fails { xb_proto.ProtoError } {
     for i in 0..frames.len() {
         let (pid, r) = read_pkt_id(frames[i].view_of())?
@@ -56,6 +43,17 @@ priv fn vm_first_remove_idx(frames: [Vec<u8>], want_eid: i32) -> Option<u64> fai
         }
     }
     .None
+}
+
+priv fn vm_count_player_pos(frames: [Vec<u8>]) -> u64 fails { xb_proto.ProtoError } {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let (pid, _) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_PLAYER_POSITION {
+            count += 1u64
+        }
+    }
+    count
 }
 
 priv fn vm_mark_chunk_sent(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
@@ -125,7 +123,7 @@ test "rejected switch mount keeps rider seated with no unsolicited packets" {
     std.sync.Shared.release_mutex(move hub)
 }
 
-test "cart destroy and nested tree removal clear passengers before entity removal for two observers" {
+test "cart destroy and nested tree removal unlink passengers without SetPassengers on removed vehicles" {
     let cfg = ServerConfig.default()
     cfg.compression_threshold = -1
     cfg.view_distance = 6u8
@@ -158,18 +156,19 @@ test "cart destroy and nested tree removal clear passengers before entity remova
         let _ = drain_s2c(hub, watch_a)
         let _ = drain_s2c(hub, watch_b)
 
-        // Destroy notifies rider and both observers with SetPassengers([]) before removal.
+        // Direct cart destroy unlinks and relocates rider once without SetPassengers on the cart.
         s8_cart_destroy_drops(mut srv, cart_u, 0.5, 64.0, 0.5, false)
         assert !srv.stage8.rider_vehicle.contains(rider_eid)
         assert !srv.stage8.vehicle_passengers.contains(cart_u)
         let r_dest = drain_s2c(hub, rider)
         let a_dest = drain_s2c(hub, watch_a)
         let b_dest = drain_s2c(hub, watch_b)
-        assert vm_last_set_pax(r_dest.view_of(), cart_eid)?.is_some()
-        assert (vm_last_set_pax(a_dest.view_of(), cart_eid)? ?? [1i32]).is_empty()
-        assert (vm_last_set_pax(b_dest.view_of(), cart_eid)? ?? [1i32]).is_empty()
+        assert vm_count_player_pos(r_dest.view_of())? == 1u64
+        assert vm_count_set_pax(r_dest.view_of(), cart_eid)? == 0u64
+        assert vm_count_set_pax(a_dest.view_of(), cart_eid)? == 0u64
+        assert vm_count_set_pax(b_dest.view_of(), cart_eid)? == 0u64
 
-        // Nested [cart2 -> pig] removal detaches child before root on both observers.
+        // Nested [cart2 -> pig] tree removal removes child before root with zero SetPassengers on cart2.
         let cart2_u = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
         let cart2_eid = cart2_u.cast_signed()
         let pig_u = srv.stage8.mobs.spawn_mob(.Pig, 2.5, 64.0, 0.5)
@@ -188,14 +187,273 @@ test "cart destroy and nested tree removal clear passengers before entity remova
         assert !srv.stage8.vehicle_passengers.contains(cart2_u)
         let a_tree = drain_s2c(hub, watch_a)
         let b_tree = drain_s2c(hub, watch_b)
-        let a_sp = vm_first_empty_set_pax_idx(a_tree.view_of(), cart2_eid)? ?? 999u64
+        assert vm_count_set_pax(a_tree.view_of(), cart2_eid)? == 0u64
+        assert vm_count_set_pax(b_tree.view_of(), cart2_eid)? == 0u64
         let a_pig = vm_first_remove_idx(a_tree.view_of(), pig_eid)? ?? 999u64
         let a_cart = vm_first_remove_idx(a_tree.view_of(), cart2_eid)? ?? 999u64
-        assert a_sp < a_pig && a_pig < a_cart
-        let b_sp = vm_first_empty_set_pax_idx(b_tree.view_of(), cart2_eid)? ?? 999u64
+        assert a_pig < a_cart
         let b_pig = vm_first_remove_idx(b_tree.view_of(), pig_eid)? ?? 999u64
         let b_cart = vm_first_remove_idx(b_tree.view_of(), cart2_eid)? ?? 999u64
-        assert b_sp < b_pig && b_pig < b_cart
+        assert b_pig < b_cart
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "whole-tree removal on three-tier and player-mounted stacks omits SetPassengers on removed vehicles" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/vm_tree_stacks"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider = join_offline_player(mut srv, hub, "VmTreeRider")
+        let watch_a = join_offline_player(mut srv, hub, "VmTreeWatchA")
+        let watch_b = join_offline_player(mut srv, hub, "VmTreeWatchB")
+        let rider_eid = match srv.sessions.get_view(rider.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        vm_set_pos(mut srv, rider.raw, 0.5, 64.0, 2.5)
+        vm_set_pos(mut srv, watch_a.raw, 0.5, 64.0, 4.5)
+        vm_set_pos(mut srv, watch_b.raw, 0.5, 64.0, 6.5)
+        vm_mark_chunk_sent(mut srv, rider.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_a.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_b.raw, 0, 0)
+
+        // 3-tier [boat -> cart -> pig] tree removal: child-first removes, zero SetPassengers.
+        let boat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let boat_eid = boat_u.cast_signed()
+        let cart_u = srv.stage8.mobs.spawn_mob(.Minecart, 0.5, 64.0, 0.5)
+        let cart_eid = cart_u.cast_signed()
+        let pig_u = srv.stage8.mobs.spawn_mob(.Pig, 0.5, 64.0, 0.5)
+        let pig_eid = pig_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(boat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_kinds.insert(cart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(cart_u, s8_veh_default_state(.Minecart))
+        assert s8_mount_entity(mut srv, cart_eid, boat_eid)
+        assert s8_mount_entity(mut srv, pig_eid, cart_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        s8_remove_entity_tree(mut srv, boat_u)
+        assert !srv.stage8.mobs.contains(boat_u)
+        assert !srv.stage8.mobs.contains(cart_u)
+        assert !srv.stage8.mobs.contains(pig_u)
+        assert !srv.stage8.rider_vehicle.contains(cart_eid)
+        assert !srv.stage8.rider_vehicle.contains(pig_eid)
+        assert !srv.stage8.vehicle_passengers.contains(boat_u)
+        assert !srv.stage8.vehicle_passengers.contains(cart_u)
+        let a_3 = drain_s2c(hub, watch_a)
+        let b_3 = drain_s2c(hub, watch_b)
+        assert vm_count_set_pax(a_3.view_of(), boat_eid)? == 0u64
+        assert vm_count_set_pax(a_3.view_of(), cart_eid)? == 0u64
+        assert vm_count_set_pax(b_3.view_of(), boat_eid)? == 0u64
+        assert vm_count_set_pax(b_3.view_of(), cart_eid)? == 0u64
+        let a_p = vm_first_remove_idx(a_3.view_of(), pig_eid)? ?? 999u64
+        let a_c = vm_first_remove_idx(a_3.view_of(), cart_eid)? ?? 999u64
+        let a_b = vm_first_remove_idx(a_3.view_of(), boat_eid)? ?? 999u64
+        assert a_p < a_c && a_c < a_b
+        let b_p = vm_first_remove_idx(b_3.view_of(), pig_eid)? ?? 999u64
+        let b_c = vm_first_remove_idx(b_3.view_of(), cart_eid)? ?? 999u64
+        let b_b = vm_first_remove_idx(b_3.view_of(), boat_eid)? ?? 999u64
+        assert b_p < b_c && b_c < b_b
+
+        // [boat -> cart -> player] tree removal keeps player alive and omits SetPassengers on boat/cart.
+        let pb_u = srv.stage8.mobs.spawn_mob(.Boat, 2.5, 64.0, 0.5)
+        let pb_eid = pb_u.cast_signed()
+        let pc_u = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
+        let pc_eid = pc_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(pb_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(pb_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_kinds.insert(pc_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(pc_u, s8_veh_default_state(.Minecart))
+        assert s8_mount_entity(mut srv, pc_eid, pb_eid)
+        assert s8_mount_entity(mut srv, rider_eid, pc_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, rider)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        s8_remove_entity_tree(mut srv, pb_u)
+        assert !srv.stage8.mobs.contains(pb_u)
+        assert !srv.stage8.mobs.contains(pc_u)
+        assert s8_entity_alive(srv, rider_eid)
+        assert !srv.stage8.rider_vehicle.contains(rider_eid)
+        assert !srv.stage8.rider_vehicle.contains(pc_eid)
+        assert !srv.stage8.vehicle_passengers.contains(pb_u)
+        assert !srv.stage8.vehicle_passengers.contains(pc_u)
+        let r_pt = drain_s2c(hub, rider)
+        let a_pt = drain_s2c(hub, watch_a)
+        let b_pt = drain_s2c(hub, watch_b)
+        assert vm_count_set_pax(r_pt.view_of(), pb_eid)? == 0u64
+        assert vm_count_set_pax(r_pt.view_of(), pc_eid)? == 0u64
+        assert vm_count_set_pax(a_pt.view_of(), pb_eid)? == 0u64
+        assert vm_count_set_pax(a_pt.view_of(), pc_eid)? == 0u64
+        assert vm_count_set_pax(b_pt.view_of(), pb_eid)? == 0u64
+        assert vm_count_set_pax(b_pt.view_of(), pc_eid)? == 0u64
+        let a_pc = vm_first_remove_idx(a_pt.view_of(), pc_eid)? ?? 999u64
+        let a_pb = vm_first_remove_idx(a_pt.view_of(), pb_eid)? ?? 999u64
+        assert a_pc < a_pb
+        let b_pc = vm_first_remove_idx(b_pt.view_of(), pc_eid)? ?? 999u64
+        let b_pb = vm_first_remove_idx(b_pt.view_of(), pb_eid)? ?? 999u64
+        assert b_pc < b_pb
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "middle-node removal updates surviving parent while ordinary dismount sends passenger updates" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    cfg.work_dir = "/vm_middle_and_dismount"
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let rider_a = join_offline_player(mut srv, hub, "VmDisA")
+        let rider_b = join_offline_player(mut srv, hub, "VmDisB")
+        let watch_a = join_offline_player(mut srv, hub, "VmMidWatchA")
+        let watch_b = join_offline_player(mut srv, hub, "VmMidWatchB")
+        let rider_a_eid = match srv.sessions.get_view(rider_a.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let rider_b_eid = match srv.sessions.get_view(rider_b.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        vm_set_pos(mut srv, rider_a.raw, 0.5, 64.0, 2.5)
+        vm_set_pos(mut srv, rider_b.raw, 1.5, 64.0, 2.5)
+        vm_set_pos(mut srv, watch_a.raw, 0.5, 64.0, 4.5)
+        vm_set_pos(mut srv, watch_b.raw, 0.5, 64.0, 6.5)
+        vm_mark_chunk_sent(mut srv, rider_a.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, rider_b.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_a.raw, 0, 0)
+        vm_mark_chunk_sent(mut srv, watch_b.raw, 0, 0)
+
+        // Ordinary dismount on a two-seat boat sends remaining rider then empty list.
+        let dboat_u = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        let dboat_eid = dboat_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(dboat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(dboat_u, s8_veh_default_state(.Boat))
+        assert s8_mount_entity(mut srv, rider_a_eid, dboat_eid)
+        assert s8_mount_entity(mut srv, rider_b_eid, dboat_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, rider_a)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        assert s8_dismount_entity(mut srv, rider_a_eid, true, true)
+        assert vm_last_set_pax(drain_s2c(hub, watch_a).view_of(), dboat_eid)? == .Some([rider_b_eid])
+        assert vm_last_set_pax(drain_s2c(hub, watch_b).view_of(), dboat_eid)? == .Some([rider_b_eid])
+        assert s8_dismount_entity(mut srv, rider_b_eid, true, true)
+        assert vm_last_set_pax(drain_s2c(hub, watch_a).view_of(), dboat_eid)? == .Some([])
+        assert vm_last_set_pax(drain_s2c(hub, watch_b).view_of(), dboat_eid)? == .Some([])
+
+        // Destroying a player-carrying cart via hurt_mob relocates once and sends zero SetPassengers for it.
+        let hcart_u = srv.stage8.mobs.spawn_mob(.Minecart, 2.5, 64.0, 0.5)
+        let hcart_eid = hcart_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(hcart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(hcart_u, s8_veh_default_state(.Minecart))
+        assert s8_mount_entity(mut srv, rider_a_eid, hcart_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, rider_a)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+        let hres = hurt_mob(mut srv, hcart_u, MobHit { amount: 100000.0f32, kind: .Generic, from_x: 2.5, from_z: 0.5 })
+        assert hres.died
+        assert !srv.stage8.mobs.contains(hcart_u)
+        assert !srv.stage8.rider_vehicle.contains(rider_a_eid)
+        assert !srv.stage8.vehicle_passengers.contains(hcart_u)
+        let ra_h = drain_s2c(hub, rider_a)
+        let wa_h = drain_s2c(hub, watch_a)
+        let wb_h = drain_s2c(hub, watch_b)
+        assert vm_count_player_pos(ra_h.view_of())? == 1u64
+        assert vm_count_set_pax(ra_h.view_of(), hcart_eid)? == 0u64
+        assert vm_count_set_pax(wa_h.view_of(), hcart_eid)? == 0u64
+        assert vm_count_set_pax(wb_h.view_of(), hcart_eid)? == 0u64
+        assert vm_first_remove_idx(wa_h.view_of(), hcart_eid)?.is_some()
+        assert vm_first_remove_idx(wb_h.view_of(), hcart_eid)?.is_some()
+
+        // Subtree removal of middle cart in [boat -> cart -> pig] updates surviving boat, not cart.
+        let sboat_u = srv.stage8.mobs.spawn_mob(.Boat, 4.5, 64.0, 0.5)
+        let sboat_eid = sboat_u.cast_signed()
+        let scart_u = srv.stage8.mobs.spawn_mob(.Minecart, 4.5, 64.0, 0.5)
+        let scart_eid = scart_u.cast_signed()
+        let spig_u = srv.stage8.mobs.spawn_mob(.Pig, 4.5, 64.0, 0.5)
+        let spig_eid = spig_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(sboat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(sboat_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_kinds.insert(scart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(scart_u, s8_veh_default_state(.Minecart))
+        assert s8_mount_entity(mut srv, scart_eid, sboat_eid)
+        assert s8_mount_entity(mut srv, spig_eid, scart_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        s8_remove_entity_tree(mut srv, scart_u)
+        assert srv.stage8.mobs.contains(sboat_u)
+        assert !srv.stage8.mobs.contains(scart_u)
+        assert !srv.stage8.mobs.contains(spig_u)
+        assert !srv.stage8.vehicle_passengers.contains(sboat_u)
+        assert !srv.stage8.vehicle_passengers.contains(scart_u)
+        assert !srv.stage8.rider_vehicle.contains(scart_eid)
+        assert !srv.stage8.rider_vehicle.contains(spig_eid)
+        let wa_sub = drain_s2c(hub, watch_a)
+        let wb_sub = drain_s2c(hub, watch_b)
+        assert vm_last_set_pax(wa_sub.view_of(), sboat_eid)? == .Some([])
+        assert vm_last_set_pax(wb_sub.view_of(), sboat_eid)? == .Some([])
+        assert vm_count_set_pax(wa_sub.view_of(), scart_eid)? == 0u64
+        assert vm_count_set_pax(wb_sub.view_of(), scart_eid)? == 0u64
+        assert (vm_first_remove_idx(wa_sub.view_of(), spig_eid)? ?? 999u64) < (vm_first_remove_idx(wa_sub.view_of(), scart_eid)? ?? 999u64)
+        assert (vm_first_remove_idx(wb_sub.view_of(), spig_eid)? ?? 999u64) < (vm_first_remove_idx(wb_sub.view_of(), scart_eid)? ?? 999u64)
+
+        // Lethal hit on middle cart in [boat -> cart -> pig] updates surviving boat and skips cart.
+        let mboat_u = srv.stage8.mobs.spawn_mob(.Boat, 6.5, 64.0, 0.5)
+        let mboat_eid = mboat_u.cast_signed()
+        let mcart_u = srv.stage8.mobs.spawn_mob(.Minecart, 6.5, 64.0, 0.5)
+        let mcart_eid = mcart_u.cast_signed()
+        let mpig_u = srv.stage8.mobs.spawn_mob(.Pig, 6.5, 64.0, 0.5)
+        let mpig_eid = mpig_u.cast_signed()
+        srv.stage8.vehicle_kinds.insert(mboat_u, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(mboat_u, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_kinds.insert(mcart_u, "minecraft:minecart")
+        srv.stage8.vehicle_state.insert(mcart_u, s8_veh_default_state(.Minecart))
+        assert s8_mount_entity(mut srv, mcart_eid, mboat_eid)
+        assert s8_mount_entity(mut srv, mpig_eid, mcart_eid)
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, watch_a)
+        let _ = drain_s2c(hub, watch_b)
+
+        let mres = hurt_mob(mut srv, mcart_u, MobHit { amount: 100000.0f32, kind: .Generic, from_x: 6.5, from_z: 0.5 })
+        assert mres.died
+        assert srv.stage8.mobs.contains(mboat_u)
+        assert !srv.stage8.mobs.contains(mcart_u)
+        assert srv.stage8.mobs.contains(mpig_u)
+        assert !srv.stage8.vehicle_passengers.contains(mboat_u)
+        assert !srv.stage8.vehicle_passengers.contains(mcart_u)
+        assert !srv.stage8.rider_vehicle.contains(mcart_eid)
+        assert !srv.stage8.rider_vehicle.contains(mpig_eid)
+        let wa_mid = drain_s2c(hub, watch_a)
+        let wb_mid = drain_s2c(hub, watch_b)
+        assert vm_last_set_pax(wa_mid.view_of(), mboat_eid)? == .Some([])
+        assert vm_last_set_pax(wb_mid.view_of(), mboat_eid)? == .Some([])
+        assert vm_count_set_pax(wa_mid.view_of(), mcart_eid)? == 0u64
+        assert vm_count_set_pax(wb_mid.view_of(), mcart_eid)? == 0u64
+        assert vm_first_remove_idx(wa_mid.view_of(), mcart_eid)?.is_some()
+        assert vm_first_remove_idx(wb_mid.view_of(), mcart_eid)?.is_some()
       } catch {
           err => { let _ = err; err_seen = true },
       }

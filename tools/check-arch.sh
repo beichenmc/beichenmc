@@ -1070,6 +1070,7 @@ TIER_MAP = {
     "xb_probe": 5,
     "xb_replay_fixtures": 5,
     "xb_seedmap": 5,
+    "fuzz_codecs": 5,
 }
 
 # Packages allowed to declare native FFI symbols or platform Link blocks.

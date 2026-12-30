@@ -12,11 +12,11 @@
 
 **A Minecraft server, rewritten in Rust, now re-rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.7) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
+[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.8) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
 
 This Blood alpha targets **Minecraft: Java Edition 26.4.1** (protocol `779`). Use a disposable local world. It is not a production or migration build, and full Vanilla parity is not established. The standalone launcher generates a protocol `779` proxy configuration; a separately configured proxy may have a different backend default.
 
-The Linux x86_64 playtest archive contains `xbeichen`, `xbeichen_proxy`, `xb_pregen`, the `beichenmc` and `beichenmc-geyser` launchers and 14 optional MIT plugins. Linux and Windows staging scripts support both the priority (14) and full (27) plugin sets. The archive header lists the actual contents. Do not mix native plugins from different releases or load Rust-era WASM binaries.
+The Linux x86_64 and ARM64 playtest archives each contain `xbeichen`, `xbeichen_proxy`, `xb_pregen`, the `beichenmc` and `beichenmc-geyser` launchers and 14 optional MIT plugins. Linux and Windows staging scripts support both the priority (14) and full (27) plugin sets. The archive header lists the actual contents. Do not mix native plugins from different releases or CPU architectures, or load Rust-era WASM binaries.
 
 > **One archive, three launch modes:** `./beichenmc --standalone` (default unless `BEICHEN_EDGE_GATE=0`) supervises `xbeichen_proxy` and a loopback-only `xbeichen`. Use `./beichenmc --proxy` and `./beichenmc --backend` to `exec` either binary directly with its native CLI.
 
@@ -71,18 +71,24 @@ python3 tools/perf_v2_bench.py --self-test
 
 ## Quickstart
 
-Download the Linux x86_64 archive and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.7). The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction. Run as an unprivileged user in a new private directory.
+Download the matching archive and checksum from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.8) into a new private directory. Use an unprivileged account. The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction.
 
 > **Explicit Preexisting Agreement Required:** Before extracting Mojang data or starting BeichenMC, you must **already** have read and agreed to the [Minecraft EULA](https://aka.ms/MinecraftEULA). Nothing in this repository, the launchers, or the release archive auto-accepts it. On first run without `eula=true` in `<work-dir>/eula.txt` (or explicit `--accept-eula`), `./beichenmc --standalone` writes `eula=false` and exits `2` without generating `forwarding.secret`/`proxy.toml` or starting either process. `xbeichen` and `xbeichen_proxy` enforce their own `eula.txt` gates independently when run directly (or via `--backend` / `--proxy`).
 
 ### Unified Local Launch (`./beichenmc --standalone`, default)
 
-Unpack the archive and keep runtime files in the default work directory (`.` — pass `--work-dir DIR` to relocate `eula.txt`, `forwarding.secret`, `proxy.toml`, and default `vanilla-data/` together under `DIR`):
+Verify the archive before unpacking it. Use `--work-dir DIR` to relocate `eula.txt`, `forwarding.secret`, `proxy.toml`, and the default `vanilla-data/` together; otherwise they live in the current directory.
 
 ```sh
-sha256sum -c SHA256SUMS &&
-tar -xzf beichenmc-v1.0.0-alpha.7-linux-x86_64.tar.gz &&
-cd beichenmc-v1.0.0-alpha.7-linux-x86_64 || exit 1
+case "$(uname -m)" in
+  x86_64)  arch=linux-x86_64; sums=SHA256SUMS ;;
+  aarch64) arch=linux-arm64;  sums=SHA256SUMS-linux-arm64 ;;
+  *) echo "Unsupported CPU" >&2; exit 1 ;;
+esac
+bundle="beichenmc-v1.0.0-alpha.8-$arch"
+sha256sum --strict --check "$sums" &&
+tar -xzf "$bundle.tar.gz" &&
+cd "$bundle" || exit 1
 ./xbeichen --version
 
 # 1. Record your preexisting agreement (do this ONLY if you agree to https://aka.ms/MinecraftEULA):

@@ -252,6 +252,7 @@ priv fn smp_apply_effect_to_mob(
     let inst = xb_player.EffectInstance.new(kind, amp, duration)
     xb_player.apply(mut es, inst)
     srv.stage8.mob_effects.insert(ueid, move es)
+    smp_mob_sync_effect_applied(mut srv, ueid, kind, amp)
 }
 
 priv fn smp_daylight(srv: ServerState) -> bool {
@@ -288,22 +289,13 @@ priv fn smp_state_is_waterlike(srv: ServerState, st: u32) -> bool {
                 || smp_state_prop_is(srv, st, "level", "3")))
 }
 
-priv fn smp_mob_in_waterlike(
-    srv: ServerState,
-    dim: u8,
-    x: f64,
-    y: f64,
-    z: f64,
-    width: f64,
-    height: f64,
-) -> bool {
+priv fn smp_mob_in_waterlike(srv: ServerState, rider_eid: u32, dim: u8, x: f64, y: f64, z: f64, width: f64, height: f64) -> bool {
     let half = width * 0.5
-    let x0 = xb_math.floor_f64(x - half)
-    let x1 = xb_math.floor_f64(x + half - 1.0e-7)
-    let y0 = xb_math.floor_f64(y)
-    let y1 = xb_math.floor_f64(y + height - 1.0e-7)
-    let z0 = xb_math.floor_f64(z - half)
-    let z1 = xb_math.floor_f64(z + half - 1.0e-7)
+    let (x0, x1) = (xb_math.floor_f64(x - half), xb_math.floor_f64(x + half - 1.0e-7))
+    let (y0, y1) = (xb_math.floor_f64(y), xb_math.floor_f64(y + height - 1.0e-7))
+    let (z0, z1) = (xb_math.floor_f64(z - half), xb_math.floor_f64(z + half - 1.0e-7))
+    let rim: Option<f64> = .None
+    let rim_ok = false
     let bx = x0
     while bx <= x1 {
         let by = y0
@@ -312,7 +304,20 @@ priv fn smp_mob_in_waterlike(
             while bz <= z1 {
                 let st = s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
                 if smp_state_is_waterlike(srv, st) {
-                    return true
+                    if !s6_state_name_is(srv, st, "minecraft:water") {
+                        return true
+                    }
+                    let top = by.to_f64() + s8_fluid_height_in_dim(srv, dim, bx, by, bz)
+                    if y < top {
+                        if !rim_ok {
+                            rim = s8_boat_sheltered_water_rim_for(srv, rider_eid, dim, x, y, z)
+                            rim_ok = true
+                        }
+                        let dry = match rim { .Some(r) => top <= r, .None => false }
+                        if !dry {
+                            return true
+                        }
+                    }
                 }
                 bz += 1
             }
@@ -357,48 +362,10 @@ priv fn smp_mob_head_id(srv: ServerState, ueid: u32) -> str {
     ""
 }
 
-priv fn smp_wear_mob_head(mut srv: ServerState, ueid: u32) {
-    let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
-        .Some(e) => e,
-        .None => return,
+priv fn smp_wear_mob_head(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        let _ = s8_wear_mob_equipment_slot(mut srv, ueid, kind, "head", 1u16)
     }
-    let eq_opt = extra.get_compound("equipment")
-    let .Some(eq) = eq_opt else {
-        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
-        return
-    }
-    let head_opt = eq.get_compound("head")
-    let .Some(head_comp) = head_opt else {
-        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
-        return
-    }
-    let st = s7_nbt_item_stack(srv, head_comp)
-    if xb_menu.is_empty(st) {
-        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
-        return
-    }
-    if st.components.get_int("minecraft:damage") is .Some(d) {
-        st.damage = d.to_u16()
-    }
-    let _ = st.components.remove("minecraft:damage")
-    let broke = apply_item_damage(mut srv, mut st, 1u16)
-    let new_eq = xb_nbt.NbtCompound.new()
-    let keys = eq.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        if k == "head" {
-            continue
-        }
-        if eq.get_cloned(k) is .Some(tag) {
-            new_eq.insert(k.clone(), move tag)
-        }
-    }
-    if !broke {
-        let hc2 = s7_item_stack_compound(srv, st)
-        new_eq.put_compound("head", move hc2)
-    }
-    extra.put_compound("equipment", move new_eq)
-    srv.stage8.mob_nbt_extra.insert(ueid, move extra)
 }
 
 priv fn s8_smp_tick_mob_fire_support(mut srv: ServerState) needs { xb_net.NetTransport } {
@@ -425,7 +392,7 @@ priv fn s8_smp_tick_mob_fire_support(mut srv: ServerState) needs { xb_net.NetTra
         let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
         let head_id = smp_mob_head_id(srv, ueid)
         let helmeted = !head_id.is_empty()
-        let wet_block = smp_mob_in_waterlike(srv, dim, mx, my, mz, spec.width, spec.height)
+        let wet_block = smp_mob_in_waterlike(srv, ueid, dim, mx, my, mz, spec.width, spec.height)
         let raining = smp_mob_in_rain(srv, dim, mx, my, mz, spec.height)
         let protected = helmeted || wet_block || raining
         let was = srv.stage8.mobs.sun_protected.lookup(ueid) ?? false
@@ -448,9 +415,12 @@ priv fn s8_smp_tick_mob_fire_support(mut srv: ServerState) needs { xb_net.NetTra
             let by = floor_to_i32(my)
             let bz = floor_to_i32(mz)
             if smp_sky_exposed(srv, dim, bx, by, bz) {
-                smp_wear_mob_head(mut srv, ueid)
+                if s8_wear_mob_equipment_slot(mut srv, ueid, kind, "head", 1u16) {
+                    let _ = srv.stage8.mobs.sun_protected.remove(ueid)
+                }
             }
         }
+        fm_tick_mob_soul_fire(mut srv, ueid, spec, dim, mx, my, mz, wet_block)
     }
     buf.clear()
     srv.stage8.smp_ids_buf = move buf
@@ -695,101 +665,7 @@ priv fn smp_eye_in_bubble(srv: ServerState, dim: u8, x: f64, y: f64, z: f64, eye
 }
 
 priv fn s8_smp_tick_air_supply(mut srv: ServerState) needs { xb_net.NetTransport } {
-    if srv.stage8.mobs.is_empty() {
-        return
-    }
-    let buf = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
-    buf.clear()
-    {
-        let n = srv.stage8.mobs.hot.len()
-        let v = srv.stage8.mobs.hot.view_of()
-        for i in 0..n {
-            if !v.alive[i] {
-                continue
-            }
-            let .Some(k) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
-            if k == .Turtle || k == .Dolphin || k == .Axolotl {
-                buf.push(v.entity_id[i])
-            }
-        }
-    }
-    for i in 0..buf.len() {
-        let ueid = buf[i]
-        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
-        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
-        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
-        if srv.stage7.entity_no_ai.contains(ueid.cast_signed()) {
-            continue
-        }
-        let eye_h = xb_mobs.mob_eye_height(kind)
-        let mut_air = srv.stage8.mobs.air_supply.lookup(ueid)
-        let max_air = if kind == .Turtle { SMP_TURTLE_MAX_AIR } else if kind == .Dolphin { SMP_DOLPHIN_MAX_AIR } else { SMP_AXOLOTL_MAX_AIR }
-        let air0 = match mut_air {
-            .Some(a) => a,
-            .None => max_air,
-        }
-        let air: i32 = air0
-        let drown = false
-        if kind == .Dolphin {
-            let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h)
-            let bubble = smp_eye_in_bubble(srv, dim, mx, my, mz, eye_h)
-            let in_water = eye_w && !bubble
-            let wb = match srv.stage8.mob_effects.get_view(ueid) {
-                .Some(es) => xb_player.has(es, .WaterBreathing),
-                .None => false,
-            }
-            if in_water && !wb {
-                if air - 1 <= -20 {
-                    air = 0
-                    drown = true
-                } else {
-                    air = air - 1
-                }
-            } else {
-                air = SMP_DOLPHIN_MAX_AIR
-            }
-        } else if kind == .Axolotl {
-            let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h)
-            let feet_st = s8_dim_block(srv, dim, xb_math.BlockPos.new(floor_to_i32(mx), floor_to_i32(my), floor_to_i32(mz)))
-            let feet_w = s6_state_name_is(srv, feet_st, "minecraft:water")
-            let rain_w = smp_mob_in_rain(srv, dim, mx, my, mz, 0.7)
-            let wet = eye_w || feet_w || rain_w
-            if !wet {
-                air = air - 1
-                if air <= -20 {
-                    air = 0
-                    drown = true
-                }
-            } else {
-                air = SMP_AXOLOTL_MAX_AIR
-            }
-        } else {
-            let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h) && !smp_eye_in_bubble(srv, dim, mx, my, mz, eye_h)
-            let wb = match srv.stage8.mob_effects.get_view(ueid) {
-                .Some(es) => xb_player.has(es, .WaterBreathing),
-                .None => false,
-            }
-            if eye_w && !wb {
-                if air - 1 <= -20 {
-                    air = 0
-                    drown = true
-                } else {
-                    air = air - 1
-                }
-            } else if air < SMP_TURTLE_MAX_AIR {
-                air = air + 4
-                if air > SMP_TURTLE_MAX_AIR {
-                    air = SMP_TURTLE_MAX_AIR
-                }
-            }
-        }
-        srv.stage8.mobs.air_supply.insert(ueid, air)
-        if drown {
-            let _ = smp_hurt_mob(mut srv, ueid, 2.0f32, .Generic)
-        }
-    }
-    buf.clear()
-    srv.stage8.smp_ids_buf = move buf
+    s8_smp_tick_air_supply_impl(mut srv)
 }
 
 priv fn smp_puffer_scary_player_near(srv: ServerState, mx: f64, my: f64, mz: f64, half: f64, height: f64) -> bool {
@@ -1069,6 +945,7 @@ priv fn smp_is_undead(kind: xb_mobs.MobKind) -> bool {
 }
 
 priv fn s8_smp_tick_mob_effects(mut srv: ServerState) needs { xb_net.NetTransport } {
+    smp_mob_prune_expired_absorption(mut srv)
     if srv.stage8.mob_effects.is_empty() {
         return
     }
@@ -1471,124 +1348,7 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
 
         // Job-site acquisition / validation (nitwits never take jobs).
         if !nitwit {
-            let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
-            if vd_opt is .Some(vd) {
-                let previous_profession = vd.profession
-                let newly_acquired = false
-                let did_restock = false
-                let job_valid = match vd.job_site {
-                    .Some(jp) => {
-                        let st = s8_dim_block(srv, dim, jp)
-                        let prof = smp_profession_for_block(smp_state_block_name(srv, st))
-                        vd.profession != .None && prof == vd.profession
-                    },
-                    .None => false,
-                }
-                if !job_valid && vd.job_site.is_some() {
-                    vd.job_site = .None
-                }
-                // A potential job site must still be a live job-site block.
-                match vd.potential_job_site {
-                    .Some(pp) => {
-                        let pst = s8_dim_block(srv, dim, pp)
-                        if !smp_block_is_job_site(srv, pst) {
-                            vd.potential_job_site = .None
-                        }
-                    },
-                    .None => {},
-                }
-                // Claim the nearest free job site this villager accepts.
-                if vd.job_site.is_none() && vd.potential_job_site.is_none()
-                    && (srv.tick + ueid.to_u64()) % 20u64 == 0u64
-                {
-                    if smp_scan_job_site(srv, dim, cx, cy, cz, vd.profession)
-                        is .Some((jp, _))
-                    {
-                        vd.potential_job_site = .Some(jp)
-                    }
-                }
-                // Walk to the potential job site and claim it within 2.0 blocks.
-                match vd.potential_job_site {
-                    .Some(pp) => {
-                        let dx = mx - (pp.x.to_f64() + 0.5)
-                        let dy = my - (pp.y.to_f64() + 0.5)
-                        let dz = mz - (pp.z.to_f64() + 0.5)
-                        if dx * dx + dy * dy + dz * dz < 4.0 {
-                            vd.potential_job_site = .None
-                            vd.job_site = .Some(pp)
-                            if vd.profession == .None {
-                                let pst = s8_dim_block(srv, dim, pp)
-                                let prof = smp_profession_for_block(smp_state_block_name(srv, pst))
-                                if prof != .None {
-                                    vd.profession = prof
-                                    vd.level = 1u8
-                                    let vr = tr_villager_variant(srv, ueid)
-                                    let rng_v = trading_seed_rng(mut srv)
-                                    vd.offers = trading_generate_level_offers(srv, prof, 1u8, vr, mut rng_v)
-                                }
-                            }
-                            newly_acquired = true
-                        } else {
-                            smp_villager_move_toward(
-                                mut srv, row, pp.x.to_f64() + 0.5, pp.z.to_f64() + 0.5, 0.25,
-                            )
-                        }
-                    },
-                    .None => {},
-                }
-                if vd.profession != .None && vd.profession != .Nitwit && vd.offers.is_empty() {
-                    let lvl = if vd.level == 0u8 { 1u8 } else { vd.level }
-                    let vr = tr_villager_variant(srv, ueid)
-                    let rng_v = trading_seed_rng(mut srv)
-                    vd.offers = trading_generate_level_offers(srv, vd.profession, lvl, vr, mut rng_v)
-                }
-                if vd.profession != .None && vd.job_site.is_some() && is_work_time {
-                    let near_site = match vd.job_site {
-                        .Some(jp) => {
-                            let sx = mx - (jp.x.to_f64() + 0.5)
-                            let sy = my - (jp.y.to_f64() + 0.5)
-                            let sz = mz - (jp.z.to_f64() + 0.5)
-                            sx * sx + sy * sy + sz * sz < 3.0
-                        },
-                        .None => false,
-                    }
-                    let can_try = near_site && (newly_acquired || vd.restocks_today == 0u8
-                        || srv.tick > vd.last_restock_tick + 2400u64)
-                    if can_try {
-                        if xb_mobs.restock_villager(mut vd, srv.tick) {
-                            did_restock = true
-                        }
-                    }
-                }
-                // `ResetProfession`: no job site, non-nitwit, no XP, level <= 1, and no used offers drops the profession.
-                let has_used_offer = false
-                for oi in 0..vd.offers.len() {
-                    if vd.offers[oi].uses > 0u32 {
-                        has_used_offer = true
-                        break
-                    }
-                }
-                if vd.job_site.is_none() && vd.profession != .None && vd.profession != .Nitwit
-                    && vd.xp == 0u32 && vd.level <= 1u8 && !has_used_offer
-                    && !srv.stage7.entity_no_ai.contains(ueid.cast_signed())
-                {
-                    vd.profession = .None
-                    vd.offers.clear()
-                }
-                let traded_tick = false
-                if std.mem.replace(mut vd.pending_trade_player, .None) is .Some(tpid) {
-                    xb_mobs.add_villager_trading_gossip(mut vd, tpid, 2)
-                    traded_tick = true
-                }
-                let changed_job = vd.profession != previous_profession
-                srv.stage8.mobs.villagers.insert(ueid, move vd)
-                if changed_job {
-                    s8_sync_villager_data(mut srv, ueid)
-                }
-                if did_restock || traded_tick {
-                    trading_after_villager_restock(mut srv, ueid)
-                }
-            }
+            vp_tick_villager_job_site(mut srv, ueid, row, dim, mx, my, mz, cx, cy, cz, is_work_time)
         }
 
         // Farmer crop harvesting/replanting.
@@ -1966,19 +1726,15 @@ priv fn smp_tick_mob_pickup(mut srv: ServerState) needs { xb_net.NetTransport } 
             let ix: f64 = 0.0
             let iy: f64 = 0.0
             let iz: f64 = 0.0
-            let ok = false
+            if !s8_item_row_pickup_ready(srv, ri) {
+                continue
+            }
             {
                 let v = srv.entities.rows.view_of()
-                if v.alive[ri] && v.kind[ri] == xb_entity.EntityKind.DroppedItem && v.pickup_delay[ri] == 0u16 {
-                    i_eid = v.entity_id[ri]
-                    ix = v.x[ri]
-                    iy = v.y[ri]
-                    iz = v.z[ri]
-                    ok = true
-                }
-            }
-            if !ok {
-                continue
+                i_eid = v.entity_id[ri]
+                ix = v.x[ri]
+                iy = v.y[ri]
+                iz = v.z[ri]
             }
             let gold = match srv.ground_stacks.get_view(i_eid) {
                 .Some(st) => item_name_by_id(srv, st.item_id) == "minecraft:gold_ingot",
@@ -2023,11 +1779,9 @@ priv fn smp_tick_mob_pickup(mut srv: ServerState) needs { xb_net.NetTransport } 
         let iy: f64 = 0.0
         let iz: f64 = 0.0
         let thrower_eid: i32 = 0
+        if !s8_item_row_pickup_ready(srv, idx) { continue }
         {
             let v = srv.entities.rows.view_of()
-            if !v.alive[idx] || v.kind[idx] != xb_entity.EntityKind.DroppedItem || v.pickup_delay[idx] > 0u16 {
-                continue
-            }
             item_eid = v.entity_id[idx]
             ix = v.x[idx]
             iy = v.y[idx]
@@ -2455,6 +2209,7 @@ priv fn s8_smp_tick_zombie_villager(mut srv: ServerState) needs { xb_net.NetTran
         let _ = srv.stage8.mobs.effect_speed.remove(ueid)
         let _ = srv.stage8.mobs.effect_damage.remove(ueid)
         let _ = srv.stage8.mobs.effect_resist.remove(ueid)
+        let _ = srv.stage8.mobs.absorption.remove(ueid)
         srv.stage8.mobs.villagers.insert(ueid, move vd)
         s8_convert_mob_kind(mut srv, ueid, .Villager, true)
         if srv.stage7.adv_cure_cause.remove(ueid) is .Some(cook) {

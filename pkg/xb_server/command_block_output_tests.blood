@@ -1,0 +1,525 @@
+/// Parity tests for command block and command block minecart execution output,
+/// success counts, conditional chain gating, and output/feedback controls.
+namespace xb_server
+
+priv fn cbo_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:redstone_block","id":2,"item":"minecraft:redstone_block","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:activator_rail","id":3,"item":"minecraft:activator_rail","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.7,"bounce_restitution":0.0,"property_keys":["powered","shape"],"property_values":[["false","true"],["north_south","east_west"]],"state_min":3,"state_max":6,"default_state":3,"has_block_entity":false},{"name":"minecraft:command_block","id":4,"item":"minecraft:command_block","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":["conditional","facing"],"property_values":[["false","true"],["east","west"]],"state_min":7,"state_max":10,"default_state":7,"has_block_entity":true},{"name":"minecraft:repeating_command_block","id":5,"item":"minecraft:repeating_command_block","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":["conditional","facing"],"property_values":[["false","true"],["east","west"]],"state_min":11,"state_max":14,"default_state":11,"has_block_entity":true},{"name":"minecraft:chain_command_block","id":6,"item":"minecraft:chain_command_block","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3600000.0,"bounce_restitution":0.0,"property_keys":["conditional","facing"],"property_values":[["false","true"],["east","west"]],"state_min":15,"state_max":18,"default_state":15,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],5.0,6.0,0,15,true,true,true,false,false,false,false,2],[["false","north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,3],[["false","east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,3],[["true","north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,3],[["true","east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,3],[["false","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,4],[["false","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,4],[["true","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,4],[["true","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,4],[["false","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,5],[["false","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,5],[["true","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,5],[["true","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,5],[["false","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,6],[["false","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,6],[["true","east"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,6],[["true","west"],-1.0,3600000.0,0,15,true,true,true,false,false,false,false,6]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    (true, move srv)
+}
+
+priv fn cbo_state_of(srv: ServerState, name: str, props: Map<str, str>) -> u32 {
+    match srv.block_registry {
+        .Some(reg) => xb_data.BlockRegistry.state_from_name_and_props(reg, name, props) ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn cbo_place_powered_rail(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let floor_props: Map<str, str> = Map.new()
+    let _ = srv.world.set_block(pos.offset(0, -1, 0), cbo_state_of(srv, "minecraft:stone", floor_props))
+    let rail_props: Map<str, str> = Map.new()
+    rail_props.insert("powered", "true")
+    rail_props.insert("shape", "north_south")
+    let _ = srv.world.set_block(pos, cbo_state_of(srv, "minecraft:activator_rail", rail_props))
+}
+
+priv fn cbo_place_cmd_block(mut srv: ServerState, pos: xb_math.BlockPos, name: str, facing: str, conditional: bool) {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    props.insert("conditional", if conditional { "true" } else { "false" })
+    let _ = srv.world.set_block(pos, cbo_state_of(srv, name, props))
+}
+
+priv fn cbo_tick_world(mut srv: ServerState, ticks: u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    for _ in 0u64..ticks {
+        srv.tick += 1u64
+        s8_tick_vehicles(mut srv)
+        step_stage6_tick(mut srv)
+    }
+}
+
+priv fn cbo_summon_cmd_cart(mut srv: ServerState, x: f64, y: f64, z: f64, cmd: str, track: bool) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let track_s = if track { "1b" } else { "0b" }
+    let (reply, _) = handle_rcon_command(
+        mut srv,
+        "summon minecraft:command_block_minecart $x $y $z {Command:\"$cmd\",TrackOutput:$track_s}",
+    )
+    let _ = reply
+    let eid = srv.stage8.last_summon_eid
+    assert(eid > 0i32)
+    entity_uuid(srv, eid.cast_unsigned()).to_dashed_str()
+}
+
+test "command block minecart tracks success output for valid command" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let rail = xb_math.BlockPos.new(0, 64, 0)
+        cbo_place_powered_rail(mut srv, rail)
+        let uuid = cbo_summon_cmd_cart(mut srv, 0.5, 64.0625, 0.5, "list", true)
+        cbo_tick_world(mut srv, 5u64)
+        let (sc, _) = handle_rcon_command(mut srv, "data get entity $uuid SuccessCount")
+        let (lo, _) = handle_rcon_command(mut srv, "data get entity $uuid LastOutput")
+        assert(sc.ends_with(": 1"))
+        assert(!lo.starts_with("Found no elements") && !lo.ends_with(": \"\""))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block minecart sets zero success count on failing command" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let rail = xb_math.BlockPos.new(2, 64, 0)
+        cbo_place_powered_rail(mut srv, rail)
+        let uuid = cbo_summon_cmd_cart(mut srv, 2.5, 64.0625, 0.5, "tp @e[name=missing_target] 0 64 0", true)
+        cbo_tick_world(mut srv, 5u64)
+        let (sc, _) = handle_rcon_command(mut srv, "data get entity $uuid SuccessCount")
+        assert(sc.ends_with(": 0"))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block minecart omits empty last output and gates feedback" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let rail_a = xb_math.BlockPos.new(4, 64, 0)
+        cbo_place_powered_rail(mut srv, rail_a)
+        let uuid_a = cbo_summon_cmd_cart(mut srv, 4.5, 64.0625, 0.5, "say silent", true)
+        cbo_tick_world(mut srv, 5u64)
+        let (sc_a, _) = handle_rcon_command(mut srv, "data get entity $uuid_a SuccessCount")
+        let (lo_a, _) = handle_rcon_command(mut srv, "data get entity $uuid_a LastOutput")
+        assert(sc_a.ends_with(": 1"))
+        assert(!lo_a.ends_with(": \"\""))
+
+        let rail_b = xb_math.BlockPos.new(6, 64, 0)
+        cbo_place_powered_rail(mut srv, rail_b)
+        let uuid_b = cbo_summon_cmd_cart(mut srv, 6.5, 64.0625, 0.5, "list", false)
+        cbo_tick_world(mut srv, 5u64)
+        let (sc_b, _) = handle_rcon_command(mut srv, "data get entity $uuid_b SuccessCount")
+        let (lo_b, _) = handle_rcon_command(mut srv, "data get entity $uuid_b LastOutput")
+        assert(sc_b.ends_with(": 1"))
+        assert(lo_b.starts_with("Found no elements"))
+
+        srv.stage7.gamerules.send_command_feedback = false
+        let rail_c = xb_math.BlockPos.new(8, 64, 0)
+        cbo_place_powered_rail(mut srv, rail_c)
+        let uuid_c = cbo_summon_cmd_cart(mut srv, 8.5, 64.0625, 0.5, "list", true)
+        cbo_tick_world(mut srv, 5u64)
+        let (sc_c, _) = handle_rcon_command(mut srv, "data get entity $uuid_c SuccessCount")
+        let (lo_c, _) = handle_rcon_command(mut srv, "data get entity $uuid_c LastOutput")
+        assert(sc_c.ends_with(": 1"))
+        assert(lo_c.starts_with("Found no elements"))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block stores command and updates success count and last output" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let op = join_offline_player(mut srv, hub, "Builder")
+        if srv.sessions.remove(op.raw) is .Some(s) {
+            s.op_level = 4u8
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(op.raw, move s)
+        }
+        let pos = xb_math.BlockPos.new(0, 64, 4)
+        cbo_place_cmd_block(mut srv, pos, "minecraft:command_block", "east", false)
+        play_set_command_block(
+            mut srv,
+            op.raw,
+            xb_proto.SbSetCommandBlock {
+                pos,
+                command: "list",
+                mode: 2,
+                track_output: true,
+                conditional: false,
+                automatic: false,
+            },
+        )
+        let (cmd_tag, _) = handle_rcon_command(mut srv, "data get block 0 64 4 Command")
+        assert(cmd_tag.ends_with(": \"list\""))
+        let rb_props: Map<str, str> = Map.new()
+        let _ = set_block_and_propagate(mut srv, pos.offset(0, 1, 0), cbo_state_of(srv, "minecraft:redstone_block", rb_props))
+        cbo_tick_world(mut srv, 4u64)
+        let (sc, _) = handle_rcon_command(mut srv, "data get block 0 64 4 SuccessCount")
+        let (lo, _) = handle_rcon_command(mut srv, "data get block 0 64 4 LastOutput")
+        assert(sc.ends_with(": 1"))
+        assert(!lo.starts_with("Found no elements") && !lo.ends_with(": \"\""))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "failing command block sets zero success count and skips conditional chain" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let imp = xb_math.BlockPos.new(0, 64, 8)
+        let chn = xb_math.BlockPos.new(1, 64, 8)
+        let marker = xb_math.BlockPos.new(5, 64, 8)
+        cbo_place_cmd_block(mut srv, imp, "minecraft:command_block", "east", false)
+        cbo_place_cmd_block(mut srv, chn, "minecraft:chain_command_block", "east", true)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 8 {Command:\"tp @e[name=missing_target] 0 64 0\",TrackOutput:1b}")
+        let _ = handle_rcon_command(mut srv, "data merge block 1 64 8 {Command:\"setblock 5 64 8 minecraft:stone\",auto:1b,TrackOutput:1b}")
+        let rb_props: Map<str, str> = Map.new()
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), cbo_state_of(srv, "minecraft:redstone_block", rb_props))
+        cbo_tick_world(mut srv, 4u64)
+        let (sc, _) = handle_rcon_command(mut srv, "data get block 0 64 8 SuccessCount")
+        assert(sc.ends_with(": 0"))
+        assert(s6_block_name_for_state(srv, srv.world.get_block(marker)) == "minecraft:air")
+
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), 0u32)
+        cbo_tick_world(mut srv, 2u64)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 8 {Command:\"list\",TrackOutput:1b}")
+        let rb_props2: Map<str, str> = Map.new()
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), cbo_state_of(srv, "minecraft:redstone_block", rb_props2))
+        cbo_tick_world(mut srv, 4u64)
+        let (sc2, _) = handle_rcon_command(mut srv, "data get block 0 64 8 SuccessCount")
+        assert(sc2.ends_with(": 1"))
+        assert(s6_block_name_for_state(srv, srv.world.get_block(marker)) == "minecraft:stone")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block empty output and feedback gating behave consistently" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let p_empty = xb_math.BlockPos.new(0, 64, 12)
+        cbo_place_cmd_block(mut srv, p_empty, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 12 {Command:\"say quiet\",auto:1b,TrackOutput:1b}")
+        cbo_tick_world(mut srv, 2u64)
+        let (sc_e, _) = handle_rcon_command(mut srv, "data get block 0 64 12 SuccessCount")
+        let (lo_e, _) = handle_rcon_command(mut srv, "data get block 0 64 12 LastOutput")
+        assert(sc_e.ends_with(": 1"))
+        assert(!lo_e.ends_with(": \"\""))
+
+        let p_notrack = xb_math.BlockPos.new(2, 64, 12)
+        cbo_place_cmd_block(mut srv, p_notrack, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 2 64 12 {Command:\"list\",auto:1b,TrackOutput:0b}")
+        cbo_tick_world(mut srv, 2u64)
+        let (sc_t, _) = handle_rcon_command(mut srv, "data get block 2 64 12 SuccessCount")
+        let (lo_t, _) = handle_rcon_command(mut srv, "data get block 2 64 12 LastOutput")
+        assert(sc_t.ends_with(": 1"))
+        assert(lo_t.starts_with("Found no elements"))
+
+        srv.stage7.gamerules.send_command_feedback = false
+        let p_nofb = xb_math.BlockPos.new(4, 64, 12)
+        cbo_place_cmd_block(mut srv, p_nofb, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 4 64 12 {Command:\"list\",auto:1b,TrackOutput:1b}")
+        cbo_tick_world(mut srv, 2u64)
+        let (sc_f, _) = handle_rcon_command(mut srv, "data get block 4 64 12 SuccessCount")
+        let (lo_f, _) = handle_rcon_command(mut srv, "data get block 4 64 12 LastOutput")
+        assert(sc_f.ends_with(": 1"))
+        assert(lo_f.starts_with("Found no elements"))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block and minecart packets enforce op and creative permissions" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let p = join_offline_player(mut srv, hub, "Editor")
+        let pos = xb_math.BlockPos.new(0, 64, 16)
+        cbo_place_cmd_block(mut srv, pos, "minecraft:command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 16 {Command:\"say old\",LastOutput:\"prev\",TrackOutput:1b}")
+        let rail = xb_math.BlockPos.new(10, 64, 0)
+        cbo_place_powered_rail(mut srv, rail)
+        let uuid = cbo_summon_cmd_cart(mut srv, 10.5, 64.0625, 0.5, "say old", true)
+        let cart_eid = srv.stage8.last_summon_eid
+        let _ = handle_rcon_command(mut srv, "data merge entity $uuid {LastOutput:\"prev\"}")
+
+        let cases: Vec<(u8, xb_player.GameMode)> = [
+            (0u8, .Survival),
+            (2u8, .Survival),
+            (1u8, .Creative),
+        ]
+        for i in 0..cases.len() {
+            let (lvl, gm) = cases[i]
+            if srv.sessions.remove(p.raw) is .Some(s) {
+                s.op_level = lvl
+                s.vitals.gamemode = gm
+                srv.sessions.insert(p.raw, move s)
+            }
+            play_set_command_block(
+                mut srv,
+                p.raw,
+                xb_proto.SbSetCommandBlock {
+                    pos,
+                    command: "say denied",
+                    mode: 1,
+                    track_output: false,
+                    conditional: true,
+                    automatic: true,
+                },
+            )
+            cb_play_set_command_minecart(
+                mut srv,
+                p.raw,
+                xb_proto.SbSetCommandMinecart {
+                    entity_id: cart_eid,
+                    command: "say denied",
+                    track_output: false,
+                },
+            )
+            let (cb_cmd, _) = handle_rcon_command(mut srv, "data get block 0 64 16 Command")
+            let (mc_cmd, _) = handle_rcon_command(mut srv, "data get entity $uuid Command")
+            assert(cb_cmd.ends_with(": \"say old\""))
+            assert(mc_cmd.ends_with(": \"say old\""))
+        }
+
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.op_level = 2u8
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(p.raw, move s)
+        }
+        play_set_command_block(
+            mut srv,
+            p.raw,
+            xb_proto.SbSetCommandBlock {
+                pos,
+                command: "list",
+                mode: 1,
+                track_output: false,
+                conditional: false,
+                automatic: true,
+            },
+        )
+        cb_play_set_command_minecart(
+            mut srv,
+            p.raw,
+            xb_proto.SbSetCommandMinecart {
+                entity_id: cart_eid,
+                command: "list",
+                track_output: false,
+            },
+        )
+        let (cb_cmd2, _) = handle_rcon_command(mut srv, "data get block 0 64 16 Command")
+        let (cb_auto2, _) = handle_rcon_command(mut srv, "data get block 0 64 16 auto")
+        let (cb_lo2, _) = handle_rcon_command(mut srv, "data get block 0 64 16 LastOutput")
+        assert(cb_cmd2.ends_with(": \"list\""))
+        assert(cb_auto2.ends_with(": 1b"))
+        assert(cb_lo2.starts_with("Found no elements"))
+        assert(s6_block_name_for_state(srv, srv.world.get_block(pos)) == "minecraft:repeating_command_block")
+
+        let (mc_cmd2, _) = handle_rcon_command(mut srv, "data get entity $uuid Command")
+        let (mc_lo2, _) = handle_rcon_command(mut srv, "data get entity $uuid LastOutput")
+        assert(mc_cmd2.ends_with(": \"list\""))
+        assert(mc_lo2.starts_with("Found no elements"))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block comparator signal clamps and nbt roundtrips with clean unload" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let pos = xb_math.BlockPos.new(0, 64, 16)
+        cbo_place_cmd_block(mut srv, pos, "minecraft:command_block", "east", false)
+        assert(cb_comparator_signal_at(srv, pos) == 0u8)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 16 {Command:\"list\",SuccessCount:7,TrackOutput:1b,LastOutput:\"ok\",powered:1b,auto:1b,conditionMet:1b,UpdateLastExecution:0b,LastExecution:12L,CustomName:\"Runner\"}")
+        assert(cb_comparator_signal_at(srv, pos) == 7u8)
+        assert(s6_analog_signal_at(srv, pos) == 7u8)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 16 {SuccessCount:42}")
+        assert(cb_comparator_signal_at(srv, pos) == 15u8)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 16 {SuccessCount:-3}")
+        assert(cb_comparator_signal_at(srv, pos) == 0u8)
+
+        let cb = xb_block_entities.CommandBlockBe.new()
+        cb.command = "say hi"
+        cb.success_count = 9i32
+        cb.track_output = false
+        cb.last_output = .Some("should drop")
+        cb.powered = true
+        cb.auto = true
+        cb.condition_met = true
+        cb.update_last_execution = false
+        cb.last_execution = 25i64
+        cb.custom_name = "Node"
+        let enc = xb_block_entities.encode_block_entity_nbt(pos, xb_block_entities.BlockEntity.CommandBlock(move cb), .None)
+        assert(enc.get_str("LastOutput").is_none())
+        let dec = xb_block_entities.decode_block_entity_nbt(enc, .None)
+        let .Some((dpos, .CommandBlock(cb2))) = dec else { assert(false); return }
+        assert(dpos == pos)
+        assert(cb2.command == "say hi")
+        assert(cb2.success_count == 9i32)
+        assert(!cb2.track_output)
+        assert(cb2.last_output.is_none())
+        assert(cb2.powered && cb2.auto && cb2.condition_met)
+        assert(!cb2.update_last_execution && cb2.last_execution == 25i64)
+        assert(cb2.custom_name == "Node")
+
+        stage6_unload_chunk(mut srv, pos.chunk_pos())
+        assert(srv.stage6.block_entities.get_view(pos).is_none())
+        assert(cb_comparator_signal_at(srv, pos) == 0u8)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block impulse rising edge repeating powered update last exec and op cap" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let rb: Map<str, str> = Map.new()
+        let rb_st = cbo_state_of(srv, "minecraft:redstone_block", rb)
+
+        // Impulse rising edge: fires once per low->high transition.
+        let imp = xb_math.BlockPos.new(0, 64, 20)
+        let imp_marker = xb_math.BlockPos.new(5, 64, 20)
+        cbo_place_cmd_block(mut srv, imp, "minecraft:command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 20 {Command:\"setblock 5 64 20 minecraft:stone\"}")
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), rb_st)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(imp_marker)) == "minecraft:stone")
+        let _ = srv.world.set_block(imp_marker, 0u32)
+        cbo_tick_world(mut srv, 3u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(imp_marker)) == "minecraft:air")
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), 0u32)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(imp_marker)) == "minecraft:air")
+        let _ = set_block_and_propagate(mut srv, imp.offset(0, 1, 0), rb_st)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(imp_marker)) == "minecraft:stone")
+
+        // Repeating block powered without auto runs every tick while powered only.
+        let rep = xb_math.BlockPos.new(0, 64, 24)
+        let rep_marker = xb_math.BlockPos.new(5, 64, 24)
+        cbo_place_cmd_block(mut srv, rep, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 24 {Command:\"setblock 5 64 24 minecraft:stone\",auto:0b}")
+        cbo_tick_world(mut srv, 2u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(rep_marker)) == "minecraft:air")
+        let _ = set_block_and_propagate(mut srv, rep.offset(0, 1, 0), rb_st)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(rep_marker)) == "minecraft:stone")
+        let _ = srv.world.set_block(rep_marker, 0u32)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(rep_marker)) == "minecraft:stone")
+        let _ = set_block_and_propagate(mut srv, rep.offset(0, 1, 0), 0u32)
+        let _ = srv.world.set_block(rep_marker, 0u32)
+        cbo_tick_world(mut srv, 1u64)
+        assert(s6_block_name_for_state(srv, srv.world.get_block(rep_marker)) == "minecraft:air")
+
+        // UpdateLastExecution:0b ignores and preserves LastExecution.
+        let ule = xb_math.BlockPos.new(0, 64, 28)
+        cbo_place_cmd_block(mut srv, ule, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 28 {Command:\"list\",auto:1b,UpdateLastExecution:0b,LastExecution:999L}")
+        cbo_tick_world(mut srv, 1u64)
+        let (ule_sc, _) = handle_rcon_command(mut srv, "data get block 0 64 28 SuccessCount")
+        let (ule_le, _) = handle_rcon_command(mut srv, "data get block 0 64 28 LastExecution")
+        assert(ule_sc.ends_with(": 1"))
+        assert(ule_le.ends_with(": 999L"))
+
+        // OP 4 command is rejected inside command block execution (OP 2 non-RCON).
+        let priv_cb = xb_math.BlockPos.new(2, 64, 28)
+        cbo_place_cmd_block(mut srv, priv_cb, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 2 64 28 {Command:\"stop\",auto:1b,TrackOutput:1b}")
+        cbo_tick_world(mut srv, 1u64)
+        let (priv_sc, _) = handle_rcon_command(mut srv, "data get block 2 64 28 SuccessCount")
+        assert(priv_sc.ends_with(": 0"))
+        assert(!srv.should_stop)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "command block and minecart failure feedback empty output and self kill hygiene" {
+    let (ok, srv) = cbo_setup_server()
+    assert(ok)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        // Strict empty LastOutput check for `say` on both minecart and block.
+        let rail_s = xb_math.BlockPos.new(12, 64, 0)
+        cbo_place_powered_rail(mut srv, rail_s)
+        let uuid_s = cbo_summon_cmd_cart(mut srv, 12.5, 64.0625, 0.5, "say silent", true)
+        let p_say = xb_math.BlockPos.new(0, 64, 32)
+        cbo_place_cmd_block(mut srv, p_say, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 0 64 32 {Command:\"say quiet\",auto:1b,TrackOutput:1b}")
+
+        // Failing block with TrackOutput:0b suppresses LastOutput.
+        let p_fail_nt = xb_math.BlockPos.new(2, 64, 32)
+        cbo_place_cmd_block(mut srv, p_fail_nt, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 2 64 32 {Command:\"tp @e[name=missing_target] 0 64 0\",auto:1b,TrackOutput:0b}")
+
+        // Failing block with send_command_feedback:false and TrackOutput:1b still records error.
+        srv.stage7.gamerules.send_command_feedback = false
+        let p_fail_fb = xb_math.BlockPos.new(4, 64, 32)
+        cbo_place_cmd_block(mut srv, p_fail_fb, "minecraft:repeating_command_block", "east", false)
+        let _ = handle_rcon_command(mut srv, "data merge block 4 64 32 {Command:\"tp @e[name=missing_target] 0 64 0\",auto:1b,TrackOutput:1b}")
+
+        cbo_tick_world(mut srv, 1u64)
+
+        let (lo_s, _) = handle_rcon_command(mut srv, "data get entity $uuid_s LastOutput")
+        let (lo_say, _) = handle_rcon_command(mut srv, "data get block 0 64 32 LastOutput")
+        assert(lo_s.starts_with("Found no elements"))
+        assert(lo_say.starts_with("Found no elements"))
+
+        let (sc_nt, _) = handle_rcon_command(mut srv, "data get block 2 64 32 SuccessCount")
+        let (lo_nt, _) = handle_rcon_command(mut srv, "data get block 2 64 32 LastOutput")
+        assert(sc_nt.ends_with(": 0"))
+        assert(lo_nt.starts_with("Found no elements"))
+
+        let (sc_fb, _) = handle_rcon_command(mut srv, "data get block 4 64 32 SuccessCount")
+        let (lo_fb, _) = handle_rcon_command(mut srv, "data get block 4 64 32 LastOutput")
+        assert(sc_fb.ends_with(": 0"))
+        assert(!lo_fb.starts_with("Found no elements") && !lo_fb.ends_with(": \"\""))
+
+        // Self-kill minecart must not leave a ghost entry in mob_nbt_extra.
+        let rail_k = xb_math.BlockPos.new(14, 64, 0)
+        cbo_place_powered_rail(mut srv, rail_k)
+        let _uuid_k = cbo_summon_cmd_cart(mut srv, 14.5, 64.0625, 0.5, "kill @s", true)
+        let kill_eid = srv.stage8.last_summon_eid.cast_unsigned()
+        cbo_tick_world(mut srv, 2u64)
+        assert(srv.stage8.mobs.row_of(kill_eid).is_none())
+        assert(srv.stage8.mob_nbt_extra.get_view(kill_eid).is_none())
+
+        // Stale BE whose world block was replaced with air is removed on tick.
+        let _ = srv.world.set_block(p_say, 0u32)
+        cbo_tick_world(mut srv, 1u64)
+        assert(srv.stage6.block_entities.get_view(p_say).is_none())
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

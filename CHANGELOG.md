@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.0.0-alpha.8] — Linux Java playtest
+
+- Offer separate generic Linux x86_64 and ARM64 archives. Both use the system OpenSSL 3 libraries.
+- Reduce recording work on the game thread and capture block edits across larger groups of players. The server now warns when no replay receiver is configured. Local recording does not require a receiver.
+- Correct soul fire damage, extinguish effects, projectile ignition of TNT and border checks on melee attacks and entity interactions.
+- Prevent pickup of removed items. Let players board drifting boats and protect mounted striders from water inside boat hulls. Keep passenger positions and removal packets consistent for nested vehicles.
+- Fix player head skins and packet ordering, respect item-based container locks, and merge matching enchanted items even when their enchantments are listed in a different order.
+- Fix damage absorption, helmet breakage, drowning, creeper explosions after death and the dragon's takeoff and perched arrow behavior.
+- Keep villagers with disabled AI from taking new jobs, repair stale workstation claims, and prefer a nearby eligible trial spawner when drinking an ominous bottle in a village.
+- Respect tool component overrides and Java version differences when using a hoe with an offhand shield. Correct translated smithing displays and duplicate armor stand interactions.
+- Respect boolean options in inline weather predicates and loot functions without changing numeric NBT fields. Command blocks and command minecarts now distinguish a failed command from a successful one with no output.
+- Report plugin storage and telemetry failures, drain queued events on shutdown, and allow large, targeted cleanups of loaded entities without walking unloaded chunks.
+
 ## [v1.0.0-alpha.7] — Linux Java playtest
 
 - Record matches as segmented BCRP v8 archives. The server captures calm poses at 4 Hz, switches to 20 Hz around combat and writes recordings outside the game loop.

@@ -1,0 +1,310 @@
+/// Offline `MemFs` observability tests for plugin event appending, telemetry logging,
+/// plugin KV persistence, and shutdown flushing.
+namespace xb_server
+
+priv struct TelObsLoaderState {
+    unload_calls: u64,
+}
+
+priv layer TelObsNoopLoader: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 0u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 0u64 }
+    fn invoke_on_event(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+priv layer TelObsFailUnloadLoader(
+    st: std.sync.Shared<std.sync.Mutex<TelObsLoaderState>>,
+): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        if path == "failing.so" { 201u64 } else { 0u64 }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(lib: u64) -> u64 { lib }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+                std.sync.Shared.with_mutex(st) { mut s =>
+                    s.unload_calls += 1u64
+                }
+                ctx.actions.push(.SavePluginData {
+                    plugin_name: "failing",
+                    key: "unsaved",
+                    value: "blocked",
+                })
+                return -1i32
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "simulated unload error" }
+}
+
+priv fn telobs_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    ServerState.minimal(move cfg)
+}
+
+priv fn telobs_logs_contain(srv: ServerState, needle: str) -> bool {
+    for i in 0u64..srv.logs.len() {
+        if srv.logs.get(i) is .Some(line) {
+            if line.contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn telobs_repeat(ch: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(ch.len() * count)
+    for _ in 0u64..count {
+        out.push_str(ch)
+    }
+    out.into_str_lossy()
+}
+
+priv fn telobs_log_at(srv: ServerState, idx: u64) -> str {
+    srv.logs.get(idx) ?? ""
+}
+
+test "telemetry observability: AppendEvent rejects, drops, and storage errors log redacted receipts" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let fs_err = ""
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), TelObsNoopLoader } {
+        let srv = telobs_server("/telobs_ev_err")
+        srv.unix_millis = 4000i64
+
+        apply_plugin_actions(mut srv, [
+            .AppendEvent {
+                owner: "alpha",
+                kind: "bad\nkind",
+                payload_json: "{\"secret\":\"sample-secret-value\"}",
+            },
+            .AppendEvent {
+                owner: "../bad\nowner",
+                kind: "ev",
+                payload_json: "{\"secret\":\"sample-secret-value\"}",
+            },
+        ])
+        assert srv.plugin_events.rejected_events == 2u64
+        assert srv.plugin_events.pending_len() == 0u64
+        assert telobs_logs_contain(srv, "[plugin-events] rejected event")
+        assert !telobs_logs_contain(srv, "sample-secret-value")
+        assert !telobs_logs_contain(srv, "\n")
+
+        for i in 0u64..(PLUGIN_EVENTS_MAX_QUEUE + 1u64) {
+            plugin_queue_event(mut srv, "alpha", "tick", "{\"i\":$i}")
+        }
+        assert srv.plugin_events.dropped_events == 1u64
+        assert telobs_logs_contain(srv, "[plugin-events] dropped event owner=alpha")
+
+        let setup_res: Result<(), str> = try {
+            std.sys.Fs.make_dir_all("/telobs_ev_err/outside")?
+            std.sys.Fs.write("/telobs_ev_err/outside/keep.txt", std.bytes.of_str("SAFE"))?
+            std.sys.Fs.make_dir_all("/telobs_ev_err/plugins/blocked_dir/events.jsonl")?
+            std.sys.Fs.make_dir_all("/telobs_ev_err/plugins/blocked_rot")?
+            std.sys.Fs.write("/telobs_ev_err/plugins/blocked_rot/events.jsonl", std.bytes.of_str("${telobs_repeat("x", 150u64)}\n"))?
+            std.sys.Fs.symlink("/telobs_ev_err/outside/keep.txt", "/telobs_ev_err/plugins/blocked_rot/events.jsonl.1")?
+            .Ok(())
+        } catch {
+            err => .Err(wimp_format_io_error("setup", err)),
+        }
+        if setup_res is .Err(msg) {
+            fs_err = msg
+        } else {
+            srv.plugin_events = PluginEvents.new()
+            pevt_set_rotation_limits(mut srv.plugin_events, 120u64, 5u64)
+            srv.logs.clear()
+            plugin_queue_event(mut srv, "blocked_dir", "ev", "{\"k\":1}")
+            plugin_queue_event(mut srv, "blocked_rot", "ev", "{\"k\":2}")
+            plugin_queue_event(mut srv, "healthy", "ev", "{\"k\":3}")
+            plugin_events_flush(mut srv)
+
+            assert srv.plugin_events.failed_writes == 2u64
+            assert srv.plugin_events.written_events == 1u64
+            let keep_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.read_text("/telobs_ev_err/outside/keep.txt")?)
+            } catch {
+                std.Malformed { .. } => .Err("bad utf8"),
+                err => .Err(wimp_format_io_error("read keep", err)),
+            }
+            assert keep_res is .Ok(keep) && keep == "SAFE"
+            assert telobs_logs_contain(srv, "owner=blocked_dir failed to append events.jsonl")
+            assert telobs_logs_contain(srv, "owner=blocked_rot failed to append events.jsonl")
+            assert !telobs_logs_contain(srv, "/telobs_ev_err")
+        }
+    }
+    std.sync.Shared.release_mutex(move hub)
+    assert fs_err.is_empty()
+}
+
+test "telemetry observability: SavePluginData and DeletePluginData flush failures retain dirty state without paths" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let fs_err = ""
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), TelObsNoopLoader } {
+        let srv = telobs_server("/telobs_kv_err")
+        let data_dir = "/telobs_kv_err/plugins_data"
+        let setup_res: Result<(), str> = try {
+            std.sys.Fs.make_dir_all("/telobs_kv_err/outside")?
+            std.sys.Fs.write("/telobs_kv_err/outside/keep.txt", std.bytes.of_str("SAFE"))?
+            std.sys.Fs.make_dir_all(data_dir)?
+            std.sys.Fs.symlink("/telobs_kv_err/outside/keep.txt", "$data_dir/sym.kv")?
+            std.sys.Fs.make_dir_all("$data_dir/dirblk.kv")?
+            .Ok(())
+        } catch {
+            err => .Err(wimp_format_io_error("setup", err)),
+        }
+        if setup_res is .Err(msg) {
+            fs_err = msg
+        } else {
+            apply_plugin_actions(mut srv, [
+                .SavePluginData { plugin_name: "sym", key: "k", value: "v" },
+                .SavePluginData { plugin_name: "dirblk", key: "a", value: "1" },
+                .DeletePluginData { plugin_name: "dirblk", key: "missing" },
+                .SavePluginData { plugin_name: "good", key: "ok", value: "yes" },
+            ])
+            flush_dirty_plugin_data(mut srv)
+
+            assert srv.hot_plugins.dirty_persisted_plugins.contains("sym")
+            assert srv.hot_plugins.dirty_persisted_plugins.contains("dirblk")
+            assert !srv.hot_plugins.dirty_persisted_plugins.contains("good")
+            let keep_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.read_text("/telobs_kv_err/outside/keep.txt")?)
+            } catch {
+                std.Malformed { .. } => .Err("bad utf8"),
+                err => .Err(wimp_format_io_error("read keep", err)),
+            }
+            assert keep_res is .Ok(keep) && keep == "SAFE"
+            assert srv.logs.len() == 1u64
+            assert telobs_logs_contain(srv, "plugin KV flush failed for 2 plugins")
+            assert !telobs_logs_contain(srv, "/telobs_kv_err")
+            let good_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.read_text("$data_dir/good.kv")?)
+            } catch {
+                std.Malformed { .. } => .Err("bad utf8"),
+                err => .Err(wimp_format_io_error("read good", err)),
+            }
+            assert good_res is .Ok(good) && good == "ok=yes\n"
+        }
+    }
+    std.sync.Shared.release_mutex(move hub)
+    assert fs_err.is_empty()
+}
+
+test "telemetry observability: shutdown_plugins flushes pending AppendEvent queue" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let raw_opt: Option<str> = .None
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), TelObsNoopLoader } {
+        let srv = telobs_server("/telobs_shutdown_ev")
+        srv.unix_millis = 9000i64
+        apply_plugin_actions(mut srv, [
+            .AppendEvent { owner: "alpha", kind: "final_one", payload_json: "{\"n\":1}" },
+            .AppendEvent { owner: "alpha", kind: "final_two", payload_json: "{\"n\":2}" },
+        ])
+        assert srv.plugin_events.pending_len() == 2u64
+        shutdown_plugins(mut srv)
+
+        assert srv.plugin_events.is_empty()
+        assert srv.plugin_events.written_events == 2u64
+        raw_opt = try {
+            .Some(std.sys.Fs.read_text("/telobs_shutdown_ev/plugins/alpha/events.jsonl")?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub)
+    assert raw_opt is .Some(raw) && raw.contains("\"type\":\"final_one\"") && raw.contains("\"type\":\"final_two\"")
+}
+
+test "telemetry observability: LogTelemetry perms.verbose sanitizes control chars and bounds length" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    provide { xb_net.NetTransport.Loopback(hub), TelObsNoopLoader } {
+        let srv = telobs_server("/telobs_log_clean")
+        let huge = telobs_repeat("a", 1024u64)
+        apply_plugin_actions(mut srv, [
+            .LogTelemetry { stream: "perms.verbose", json_line: "{\"operation\":\"check\",\"result\":\"ALLOW\"}" },
+            .LogTelemetry { stream: "perms.verbose", json_line: "ok\nforged-entry\r\t" },
+            .LogTelemetry { stream: "perms.verbose", json_line: huge },
+        ])
+        assert srv.logs.len() == 3u64
+        assert telobs_log_at(srv, 0u64) == "[perms.verbose] {\"operation\":\"check\",\"result\":\"ALLOW\"}"
+        let line1 = telobs_log_at(srv, 1u64)
+        let line2 = telobs_log_at(srv, 2u64)
+        assert !line1.contains("\n")
+        assert !line1.contains("\r")
+        assert line2.len() <= 560u64
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "telemetry observability: LogTelemetry ring overflow exposes dropped count" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub), TelObsNoopLoader } {
+        let srv = telobs_server("/telobs_ring_drop")
+        let total = TELEMETRY_RING_CAP + 5u64
+        for i in 0u64..total {
+            apply_plugin_actions(mut srv, [
+                .LogTelemetry { stream: "metrics", json_line: "{\"i\":$i}" },
+            ])
+        }
+        assert srv.plugin_telemetry.len() == TELEMETRY_RING_CAP
+        let .Some(reply) = handle_plugin_rcon_command(mut srv, "xtelemetry 5") else {
+            assert false
+            return
+        }
+        assert reply.contains("dropped=5") || telobs_logs_contain(srv, "dropped=5")
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "telemetry observability: flush_dirty_plugin_data logs skipped unsafe dirty plugin name" {
+    provide { std.sys.MemFs } {
+        let srv = telobs_server("/telobs_unsafe_kv")
+        let _ = srv.hot_plugins.dirty_persisted_plugins.insert("../bad")
+        flush_dirty_plugin_data(mut srv)
+        assert srv.logs.len() >= 1u64
+        assert telobs_logs_contain(srv, "unsafe")
+    }
+}
+
+test "telemetry observability: preload_plugin_data_from_disk diagnoses unreadable and malformed KV files" {
+    provide { std.sys.MemFs } {
+        let srv = telobs_server("/telobs_preload_err")
+        let data_dir = "/telobs_preload_err/plugins_data"
+        std.sys.Fs.make_dir_all(data_dir)?
+        let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8, 0x61u8]
+        std.sys.Fs.write("$data_dir/bad_utf8.kv", bad_bytes)?
+        std.sys.Fs.make_dir_all("$data_dir/dir_kv.kv")?
+
+        preload_plugin_data_from_disk(mut srv, "bad_utf8")
+        preload_plugin_data_from_disk(mut srv, "dir_kv")
+
+        assert telobs_logs_contain(srv, "bad_utf8")
+        assert telobs_logs_contain(srv, "dir_kv")
+        assert !telobs_logs_contain(srv, "/telobs_preload_err")
+    }
+}
+
+test "telemetry observability: shutdown_plugins diagnoses failed HOT_EVENT_UNLOAD" {
+    let st = std.sync.Shared.new_mutex(TelObsLoaderState { unload_calls: 0u64 })
+    let st_lay = st.share()
+    provide { std.sys.MemFs, TelObsFailUnloadLoader(st_lay) } {
+        let srv = telobs_server("/telobs_unload_fail")
+        assert srv.hot_plugins.load_plugin("failing", "failing.so", 1u64, 0u64) is .Ok(_)
+        shutdown_plugins(mut srv)
+        assert srv.hot_plugins.is_empty()
+        assert telobs_logs_contain(srv, "failing")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.unload_calls == 1u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

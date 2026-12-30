@@ -2,6 +2,21 @@ name: Native ARM64 acceptance
 on: workflow_dispatch
 permissions:
   contents: read
+env:
+  RELEASE_VERSION: 'v1.0.0-alpha.8'
+  EXPECTED_CLI_VERSION: '1.0.0-alpha.8'
+  TARGET_ARCH: 'linux-arm64'
+  PLUGIN_SET: 'priority'
+  EXPECTED_PLUGIN_COUNT: '14'
+  MAX_GLIBC: '2.38'
+  BLOOD_VERSION: '0.0.26'
+  BLOOD_INSTALLER_REF: '5e39bf1df33b6f948a10ad29dc8060682bf0233d'
+  BLOOD_INSTALLER_SHA256: '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3'
+  BLOOD_TOOLCHAIN_AUTO: '0'
+  BLOOD_OBJ_CACHE: '0'
+  BLOOD_JOBS: '3'
+  BLOOD_CACHE_MAX_GB: '0'
+  BLOOD_THREADS: '2'
 jobs:
   acceptance:
     runs-on: ubuntu-24.04-arm
@@ -12,12 +27,6 @@ jobs:
         profile: [default, generic]
     env:
       PROFILE: ${{ matrix.profile }}
-      BLOOD_VERSION: '0.0.26'
-      BLOOD_TOOLCHAIN_AUTO: '0'
-      BLOOD_OBJ_CACHE: '0'
-      BLOOD_JOBS: '3'
-      BLOOD_CACHE_MAX_GB: '0'
-      BLOOD_THREADS: '2'
     defaults:
       run:
         shell: bash
@@ -36,21 +45,32 @@ jobs:
           sudo apt-get update
           # The native smoke below is authoritative. Blood 0.0.26 additionally
           # requires its own CPU probe under qemu, even on an AArch64 runner.
-          sudo apt-get install -y --no-install-recommends clang libssl-dev libcrypt-dev pkg-config binutils qemu-user
+          sudo apt-get install -y --no-install-recommends clang libssl-dev libcrypt-dev pkg-config binutils qemu-user python3
           qemu-aarch64 --version
           installer="$RUNNER_TEMP/install.sh"
-          curl -fsSL https://github.com/anomalyco/blood/raw/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh -o "$installer"
-          echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  $installer" | sha256sum -c -
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
           sh "$installer" --version "$BLOOD_VERSION"
           tc="$HOME/.blood/toolchains/v$BLOOD_VERSION"
           "$tc/blood" --version | tee "$RUNNER_TEMP/toolchain.txt"
-          grep -F 'blood 0.0.26 (' "$RUNNER_TEMP/toolchain.txt"
+          grep -F "blood ${BLOOD_VERSION} (" "$RUNNER_TEMP/toolchain.txt"
+          PATH="$tc:$HOME/.blood/bin:$PATH" command -v blood-dev >> "$RUNNER_TEMP/toolchain.txt"
           printf '%s\n' "$tc" "$HOME/.blood/bin" >> "$GITHUB_PATH"
           printf 'BLOOD_DB=%s\nBLOOD_CACHE_DIR=%s\nBLOOD_PKG_CACHE=%s\n' \
             "$RUNNER_TEMP/$PROFILE/db" "$RUNNER_TEMP/$PROFILE/cache" "$RUNNER_TEMP/$PROFILE/pkgs" >> "$GITHUB_ENV"
+      - name: Fetch dependencies and run repo hygiene, arch, and plugin-pin gates
+        run: |
+          blood pkg fetch
+          python3 tools/plugin_sources.py verify
+          ./tools/check-arch.sh --self-test
+          ./tools/check-arch.sh
+          ./tools/check-eula.sh
       - name: C11 and native release binaries
         run: |
-          for src in pkg/*/*.c pkg/*/c_shim/*.c; do
+          shopt -s nullglob
+          c_sources=(pkg/*/*.c pkg/*/c_shim/*.c)
+          test "${#c_sources[@]}" -gt 0
+          for src in "${c_sources[@]}"; do
             clang -std=c11 -D_POSIX_C_SOURCE=200809L -fsyntax-only "$src"
           done
           # Match the Linux release link policy, not Ubuntu's packed-relocation
@@ -68,63 +88,114 @@ jobs:
           DRIVER
           chmod 700 "$BLOOD_CC"
           unset BLOOD_CPU
-          if [[ $PROFILE = generic ]]; then export BLOOD_CPU=generic; fi
-          printf 'profile=%s BLOOD_CPU=%s\n' "$PROFILE" "${BLOOD_CPU:-unset}" >> "$RUNNER_TEMP/toolchain.txt"
+          cpu_label='armv8.2-a (default)'
+          if [[ "$PROFILE" = generic ]]; then
+            export BLOOD_CPU=generic
+            cpu_label='generic'
+          fi
+          printf 'profile=%s BLOOD_CPU=%s cpu_label=%s\n' "$PROFILE" "${BLOOD_CPU:-unset}" "$cpu_label" >> "$RUNNER_TEMP/toolchain.txt"
           out="$RUNNER_TEMP/bin"
-          mkdir -p "$out/plugins"
-          blood pkg fetch
+          mkdir -p -- "$out/plugins"
           blood build --release --export-rt xbeichen.main -o "$out/xbeichen"
           blood build --release xbeichen_proxy.main -o "$out/xbeichen_proxy"
           blood build --release xb_pregen.main -o "$out/xb_pregen"
           blood build --release --export-rt xb_plugin_smoke.main -o "$out/loader"
+          first_abi=""
+          built_plugins=0
           for mod in xb_anvilcolors xb_blocklog xb_builder xb_chat xb_chatcolor xb_cmdhide xb_feather xb_invrollback xb_invwatch xb_perms xb_sit xb_startcommands xb_vanish xb_voice; do
             blood build --release --emit dylib --state-type xb_api.HotPluginContext "$mod.on_event" -o "$out/plugins/$mod.so"
             test -s "$out/plugins/$mod.so.state-abi.json"
+            if [[ -z "$first_abi" ]]; then
+              first_abi="$out/plugins/$mod.so.state-abi.json"
+            else
+              cmp -s -- "$first_abi" "$out/plugins/$mod.so.state-abi.json"
+            fi
+            built_plugins=$((built_plugins + 1))
           done
-      - name: Verify the actual packaged binaries, refusal path and loader cycles
+          test "$built_plugins" = "$EXPECTED_PLUGIN_COUNT"
+      - name: Stage and verify versioned bundle, ELF/no-RELR, EULA refusal, and loader cycles
         run: |
           dist="$RUNNER_TEMP/dist"
-          name=beichenmc-native-linux-arm64
-          ./tools/stage_release.sh --version native --arch linux-arm64 --plugin-set priority --out "$dist" --skip-build --bin-dir "$RUNNER_TEMP/bin"
+          bundle_name="beichenmc-${RELEASE_VERSION}-${TARGET_ARCH}"
+          test "$bundle_name" = "beichenmc-v1.0.0-alpha.8-linux-arm64"
+          [[ "$bundle_name" != *native* ]]
+          ./tools/stage_release.sh \
+            --version "$RELEASE_VERSION" \
+            --arch "$TARGET_ARCH" \
+            --plugin-set "$PLUGIN_SET" \
+            --out "$dist" \
+            --skip-build \
+            --bin-dir "$RUNNER_TEMP/bin"
           (cd "$dist" && sha256sum --strict -c SHA256SUMS)
-          python3 tools/test_release_archive.py --archive "$dist/$name.tar.gz" --sums "$dist/SHA256SUMS" --plugin-set priority
-          mkdir "$RUNNER_TEMP/native" "$RUNNER_TEMP/refusal"
-          tar xzf "$dist/$name.tar.gz" -C "$RUNNER_TEMP/native"
-          cd "$RUNNER_TEMP/native/$name"
+          python3 tools/test_release_archive.py \
+            --archive "$dist/${bundle_name}.tar.gz" \
+            --sums "$dist/SHA256SUMS" \
+            --plugin-set "$PLUGIN_SET"
+          mkdir -p -- "$RUNNER_TEMP/extracted" "$RUNNER_TEMP/refusal"
+          tar xzf "$dist/${bundle_name}.tar.gz" -C "$RUNNER_TEMP/extracted"
+          cd -- "$RUNNER_TEMP/extracted/$bundle_name"
           modules=("$PWD"/plugins/*.so)
-          test "${#modules[@]}" = 14
+          test "${#modules[@]}" = "$EXPECTED_PLUGIN_COUNT"
           for file in xbeichen xbeichen_proxy xb_pregen "${modules[@]}"; do
-            readelf -h "$file" | grep 'Machine:.*AArch64'
+            hdr="$(readelf -h -- "$file")"
+            grep -q 'Machine:.*AArch64' <<< "$hdr"
+            dyn="$(readelf -d -- "$file")"
+            if grep -Eq '\((RELR|RELRSZ|RELRENT|RELRCOUNT)\)|DT_RELR' <<< "$dyn"; then
+              echo "FAIL: packed relative relocation tag (DT_RELR) in $file" >&2
+              exit 1
+            fi
+            secs="$(readelf -S --wide -- "$file")"
+            if grep -Eq '\] +[^ ]+ +RELR([[:space:]]|$)' <<< "$secs"; then
+              echo "FAIL: packed relative relocation section (SHT_RELR) in $file" >&2
+              exit 1
+            fi
+            vers="$(LC_ALL=C readelf --version-info -- "$file")"
+            if grep -Fq 'GLIBC_ABI_DT_RELR' <<< "$vers"; then
+              echo "FAIL: GLIBC_ABI_DT_RELR version requirement in $file" >&2
+              exit 1
+            fi
           done
           for app in xbeichen xbeichen_proxy xb_pregen; do
-            ./"$app" --version | grep -Fx "$app 1.0.0-alpha.7"
+            ./"$app" --version | grep -Fx "$app ${EXPECTED_CLI_VERSION}"
           done
-          rc=0; ./xbeichen --work-dir "$RUNNER_TEMP/refusal" --threads 2 || rc=$?
+          rc=0; ./xbeichen --work-dir "$RUNNER_TEMP/refusal" --threads "$BLOOD_THREADS" || rc=$?
           test "$rc" = 2
-          grep -Fx eula=false "$RUNNER_TEMP/refusal/eula.txt"
+          grep -Fx 'eula=false' "$RUNNER_TEMP/refusal/eula.txt"
           "$RUNNER_TEMP/bin/loader" "${modules[@]}" | tee "$RUNNER_TEMP/loader.txt"
-          grep -Fx 'ok: 14 plugin(s) passed loader smoke check (cycles=2)' "$RUNNER_TEMP/loader.txt"
-      # release-check runs executable probes. DSOs have no process entry point;
-      # verify their ELF headers above and exercise them through the real loader.
-      - name: Require strict portability on all three apps
+          grep -Fx "ok: ${EXPECTED_PLUGIN_COUNT} plugin(s) passed loader smoke check (cycles=2)" "$RUNNER_TEMP/loader.txt"
+      # Strict project release check validates all 3 executables with unmodified
+      # blood-dev (including raw-byte Mojang profiles proof for xbeichen_proxy),
+      # inspects plugins/*.so separately as ELF DSOs, and runs plugin_guard.sh.
+      - name: Require strict release portability (3 apps + separate plugin ELF check)
         run: |
-          rc=0
-          for app in xbeichen xbeichen_proxy xb_pregen; do
-            blood-dev release-check --strict --target linux-arm64 --max-glibc 2.38 --aarch64-sysroot / \
-              "$RUNNER_TEMP/native/beichenmc-native-linux-arm64/$app" 2>&1 | tee "$RUNNER_TEMP/strict-$app.txt" || rc=1
-          done
-          exit "$rc"
-      - name: Check the release's bundled plugin pins independently
-        if: always()
-        run: python3 tools/plugin_sources.py verify
-      - name: Retain evidence only
+          bundle_name="beichenmc-${RELEASE_VERSION}-${TARGET_ARCH}"
+          reports="$RUNNER_TEMP/portable-reports"
+          mkdir -p -- "$reports"
+          ./tools/release_check_candidate.sh \
+            --target "$TARGET_ARCH" \
+            --profile shared-openssl3 \
+            --max-glibc "$MAX_GLIBC" \
+            --aarch64-sysroot / \
+            --plugin-set "$PLUGIN_SET" \
+            "$RUNNER_TEMP/extracted/$bundle_name" \
+            "$reports"
+      - name: Retain verification evidence (logs and checksums only)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-arm64-${{ matrix.profile }}-${{ github.run_id }}
+          name: arm64-evidence-${{ env.RELEASE_VERSION }}-${{ matrix.profile }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/commit.txt
             ${{ runner.temp }}/toolchain.txt
             ${{ runner.temp }}/loader.txt
-            ${{ runner.temp }}/strict-*.txt
+            ${{ runner.temp }}/portable-reports/**
+            ${{ runner.temp }}/dist/SHA256SUMS
+      - name: Upload versioned generic Linux ARM64 archive artifact
+        if: success() && matrix.profile == 'generic'
+        uses: actions/upload-artifact@v4
+        with:
+          name: beichenmc-${{ env.RELEASE_VERSION }}-${{ env.TARGET_ARCH }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/dist/beichenmc-${{ env.RELEASE_VERSION }}-${{ env.TARGET_ARCH }}.tar.gz
             ${{ runner.temp }}/dist/SHA256SUMS

@@ -233,6 +233,8 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
     let saw_on_fire = false
     let other_entity_pred = false
     let empty_entity_pred = false
+    let want_rain: Option<bool> = .None
+    let want_thunder: Option<bool> = .None
 
     loop {
         let key_opt = p.next_field_key()?
@@ -327,6 +329,10 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
             } else {
                 p.skip_value()?
             }
+        } else if xb_data.key_eq(key, "raining") {
+            want_rain = .Some(p.read_bool()?)
+        } else if xb_data.key_eq(key, "thundering") {
+            want_thunder = .Some(p.read_bool()?)
         } else if xb_data.key_eq(key, "predicate") {
             let norm_ct = normalize_id(ctype)
             if norm_ct == "minecraft:entity_properties" {
@@ -406,6 +412,9 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
             return .OnFire
         }
         return .Unsupported
+    }
+    if norm == "minecraft:weather_check" {
+        return .WeatherCheck { raining: want_rain, thundering: want_thunder }
     }
     .Unsupported
 }
@@ -804,6 +813,526 @@ pub fn parse_loot_table_json(id: str, bytes: [u8]) -> Option<LootTable> {
         return .None
     }
     .Some(LootTable { id: normalize_id(id), pools, functions, random_sequence })
+}
+
+const NBT_MAX_DEPTH: u32 = 32u32
+const NBT_MAX_NODES: u32 = 4096u32
+
+priv fn nbt_take_node(depth: u32, mut nodes_left: u32) -> Result<(), str> {
+    if depth >= NBT_MAX_DEPTH || nodes_left == 0u32 {
+        return .Err("Inline loot table too complex")
+    }
+    nodes_left -= 1u32
+    .Ok(())
+}
+
+priv fn nbt_opt_bool(c: xb_nbt.NbtCompound, key: str) -> Result<Option<bool>, str> {
+    let .Some(tag) = c.get_view(key) else { return .Ok(.None) }
+    match tag {
+        .Byte(0i8) => .Ok(.Some(false)),
+        .Byte(1i8) => .Ok(.Some(true)),
+        _ => .Err("Invalid boolean field '$key'"),
+    }
+}
+
+priv fn nbt_num_provider(tag: view xb_nbt.NbtTag) -> NumberProvider {
+    if tag.as_f64() is .Some(v) {
+        return .Constant(v.to_f32())
+    }
+    let .Some(c) = tag.as_compound_view() else { return .Constant(1.0f32) }
+    let norm = normalize_id(c.get_str("type") ?? "minecraft:constant")
+    if norm == "minecraft:uniform" {
+        let min_v = match c.get_view("min") { .Some(t) => t.as_f64() ?? 0.0, .None => 0.0 }.to_f32()
+        let max_v = match c.get_view("max") { .Some(t) => t.as_f64() ?? min_v.to_f64(), .None => min_v.to_f64() }.to_f32()
+        return .Uniform { min: min_v, max: max_v }
+    }
+    if norm == "minecraft:binomial" {
+        let n_v = round_i32(match c.get_view("n") { .Some(t) => t.as_f64() ?? 0.0, .None => 0.0 }.to_f32())
+        let p_v = match c.get_view("p") { .Some(t) => t.as_f64() ?? 0.0, .None => 0.0 }.to_f32()
+        return .Binomial { n: n_v, p: p_v }
+    }
+    let const_v = match c.get_view("value") { .Some(t) => t.as_f64() ?? 1.0, .None => 1.0 }.to_f32()
+    .Constant(const_v)
+}
+
+priv fn nbt_parse_item_filter(c: xb_nbt.NbtCompound) -> Result<LootItemFilter, str> {
+    let items: Vec<str> = []
+    if c.get_view("items") is .Some(itag) {
+        match itag {
+            .String(s) => {
+                let raw = s.clone()
+                items.push(if raw.contains(":") { raw } else { "minecraft:$raw" })
+            },
+            .List(list) => {
+                for i in 0..list.len() {
+                    let .Some(.String(s)) = list.get_view(i) else { return .Err("Invalid item filter entry") }
+                    let raw = s.clone()
+                    items.push(if raw.contains(":") { raw } else { "minecraft:$raw" })
+                }
+            },
+            _ => return .Err("Invalid item filter items"),
+        }
+    }
+    let has_count = false
+    let min_count = 0i32
+    let max_count = std.i32.MAX
+    if c.get_view("count") is .Some(ctag) {
+        has_count = true
+        match ctag {
+            .Compound(cc) => {
+                min_count = match cc.get_view("min") { .Some(t) => round_i32((t.as_f64() ?? 0.0).to_f32()), .None => 0i32 }
+                max_count = match cc.get_view("max") { .Some(t) => round_i32((t.as_f64() ?? std.i32.MAX.to_f64()).to_f32()), .None => std.i32.MAX }
+            },
+            other => {
+                let .Some(n) = other.as_f64() else { return .Err("Invalid item filter count") }
+                let ni = round_i32(n.to_f32())
+                min_count = ni
+                max_count = ni
+            },
+        }
+    }
+    .Ok(LootItemFilter { items, has_count, min_count, max_count })
+}
+
+priv fn nbt_parse_attr_mods(c: xb_nbt.NbtCompound) -> Result<Vec<LootAttributeMod>, str> {
+    let .Some(.List(list)) = c.get_view("modifiers") else { return .Err("Expected attribute modifiers list") }
+    let mods: Vec<LootAttributeMod> = []
+    for i in 0..list.len() {
+        let .Some(.Compound(mc)) = list.get_view(i) else { return .Err("Invalid attribute modifier entry") }
+        let .Some(attr) = mc.get_str("attribute") else { return .Err("Expected modifier attribute") }
+        let .Some(id) = mc.get_str("id") else { return .Err("Expected modifier id") }
+        let .Some(amount_tag) = mc.get_view("amount") else { return .Err("Expected numeric modifier amount") }
+        let .Some(amount) = amount_tag.as_f64() else { return .Err("Expected numeric modifier amount") }
+        let op = mc.get_str("operation") ?? "add_value"
+        let slots: Vec<str> = []
+        match mc.get_view("slot") {
+            .Some(.String(s)) => slots.push(s.clone()),
+            .Some(.List(sl)) => {
+                for si in 0..sl.len() {
+                    let .Some(.String(s)) = sl.get_view(si) else { return .Err("Invalid modifier slot") }
+                    slots.push(s.clone())
+                }
+            },
+            .None => slots.push("any"),
+            _ => return .Err("Invalid modifier slot"),
+        }
+        if slots.is_empty() { return .Err("Expected modifier slot") }
+        for si in 0..slots.len() {
+            mods.push(LootAttributeMod {
+                attr: normalize_id(attr),
+                id: normalize_id(id),
+                amount,
+                operation: op.clone(),
+                slot: slots[si].clone(),
+            })
+        }
+    }
+    .Ok(move mods)
+}
+
+priv fn nbt_parse_condition(
+    tag: view xb_nbt.NbtTag,
+    depth: u32,
+    mut nodes_left: u32,
+) -> Result<LootCondition, str> {
+    if nbt_take_node(depth, mut nodes_left) is .Err(e) { return .Err(e) }
+    if tag.as_str_view() is .Some(s) {
+        return .Ok(parse_cond_str(s))
+    }
+    let .Some(c) = tag.as_compound_view() else { return .Err("Expected condition compound") }
+    let raw_type = match c.get_str("type") {
+        .Some(s) => s,
+        .None => c.get_str("condition") ?? "",
+    }
+    let norm = normalize_id(raw_type)
+    if norm == "minecraft:weather_check" {
+        let raining = match nbt_opt_bool(c, "raining") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let thundering = match nbt_opt_bool(c, "thundering") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.WeatherCheck { raining, thundering })
+    }
+    if norm == "minecraft:survives_explosion" { return .Ok(.SurvivesExplosion) }
+    if norm == "minecraft:killed_by_player" { return .Ok(.KilledByPlayer) }
+    if norm == "minecraft:random_chance" {
+        let ch = match c.get_view("chance") { .Some(t) => t.as_f64() ?? 1.0, .None => 1.0 }.to_f32()
+        return .Ok(.RandomChance(ch))
+    }
+    if norm == "minecraft:inverted" {
+        let terms: Vec<LootCondition> = []
+        if c.get_view("term") is .Some(t) {
+            match nbt_parse_condition(t, depth + 1u32, mut nodes_left) {
+                .Ok(cond) => terms.push(move cond),
+                .Err(e) => return .Err(e),
+            }
+        }
+        return .Ok(.Inverted(terms))
+    }
+    if norm == "minecraft:any_of" || norm == "minecraft:alternative" || norm == "minecraft:all_of" {
+        let terms: Vec<LootCondition> = []
+        if c.get_view("terms") is .Some(.List(list)) {
+            for i in 0..list.len() {
+                if list.get_view(i) is .Some(t) {
+                    match nbt_parse_condition(t, depth + 1u32, mut nodes_left) {
+                        .Ok(cond) => terms.push(move cond),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+        }
+        return if norm == "minecraft:all_of" { .Ok(.AllOf(terms)) } else { .Ok(.AnyOf(terms)) }
+    }
+    .Ok(.Unsupported)
+}
+
+priv fn nbt_parse_conditions(
+    c: xb_nbt.NbtCompound,
+    depth: u32,
+    mut nodes_left: u32,
+    mut out: Vec<LootCondition>,
+) -> Result<(), str> {
+    let key = if c.get_view("conditions").is_some() { "conditions" } else if c.get_view("condition").is_some() { "condition" } else { return .Ok(()) }
+    let .Some(tag) = c.get_view(key) else { return .Ok(()) }
+    match tag {
+        .List(list) => {
+            for i in 0..list.len() {
+                if list.get_view(i) is .Some(t) {
+                    match nbt_parse_condition(t, depth + 1u32, mut nodes_left) {
+                        .Ok(cond) => out.push(move cond),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+        },
+        other => {
+            match nbt_parse_condition(other, depth + 1u32, mut nodes_left) {
+                .Ok(cond) => out.push(move cond),
+                .Err(e) => return .Err(e),
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn nbt_enchant_options(c: xb_nbt.NbtCompound) -> EnchantOptions {
+    let .Some(tag) = c.get_view("options") else { return .All }
+    match tag {
+        .String(s) => {
+            if s.starts_with("#") {
+                .Tag(s[1..s.len()].clone())
+            } else {
+                .Names([s.clone()])
+            }
+        },
+        .List(list) => {
+            let names: Vec<str> = []
+            for i in 0..list.len() {
+                if list.get_view(i) is .Some(.String(s)) {
+                    names.push(s.clone())
+                }
+            }
+            .Names(move names)
+        },
+        _ => .All,
+    }
+}
+
+priv fn nbt_parse_functions(
+    tag: view xb_nbt.NbtTag,
+    depth: u32,
+    mut nodes_left: u32,
+    mut out: Vec<LootFunction>,
+) -> Result<(), str> {
+    if nbt_take_node(depth, mut nodes_left) is .Err(e) { return .Err(e) }
+    match tag {
+        .List(list) => {
+            for i in 0..list.len() {
+                if list.get_view(i) is .Some(ch) {
+                    match nbt_parse_functions(ch, depth + 1u32, mut nodes_left, mut out) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+            .Ok(())
+        },
+        .Compound(c) => {
+            let raw_type = match c.get_str("type") {
+                .Some(s) => s,
+                .None => c.get_str("function") ?? "",
+            }
+            let norm = normalize_id(raw_type)
+            let conds: Vec<LootCondition> = []
+            match nbt_parse_conditions(c, depth, mut nodes_left, mut conds) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let parsed: Option<LootFunction> = if norm == "minecraft:set_count" {
+                let add = match nbt_opt_bool(c, "add") {
+                    .Ok(v) => v ?? false,
+                    .Err(e) => return .Err(e),
+                }
+                let count = match c.get_view("count") { .Some(t) => nbt_num_provider(t), .None => NumberProvider.Constant(1.0f32) }
+                Option.Some(LootFunction.SetCount { count, add })
+            } else if norm == "minecraft:set_damage" {
+                let dmg = match c.get_view("damage") { .Some(t) => nbt_num_provider(t), .None => NumberProvider.Constant(1.0f32) }
+                let (lo, hi) = match dmg {
+                    .Constant(v) => (v, v),
+                    .Uniform { min, max } => (min, max),
+                    .Binomial { n, p } => (n.to_f32() * p, n.to_f32() * p),
+                }
+                Option.Some(LootFunction.SetDamage { min: lo, max: hi })
+            } else if norm == "minecraft:set_potion" {
+                let pid = match c.get_str("id") { .Some(s) => potion_name_to_id(s), .None => 0u8 }
+                Option.Some(LootFunction.SetPotion { potion_id: pid })
+            } else if norm == "minecraft:limit_count" {
+                let lim_min = 0i32
+                let lim_max = -1i32
+                if c.get_view("limit") is .Some(.Compound(lc)) {
+                    lim_min = match lc.get_view("min") { .Some(t) => round_i32((t.as_f64() ?? 0.0).to_f32()), .None => 0i32 }
+                    lim_max = match lc.get_view("max") { .Some(t) => round_i32((t.as_f64() ?? -1.0).to_f32()), .None => -1i32 }
+                } else if c.get_view("limit") is .Some(lt) {
+                    let n = round_i32((lt.as_f64() ?? 0.0).to_f32())
+                    lim_min = n
+                    lim_max = n
+                }
+                .Some(.LimitCount { min: lim_min, max: lim_max })
+            } else if norm == "minecraft:furnace_smelt" {
+                .Some(.FurnaceSmelt)
+            } else if norm == "minecraft:explosion_decay" {
+                .Some(.ExplosionDecay)
+            } else if norm == "minecraft:enchant_randomly" {
+                let only_compat = match nbt_opt_bool(c, "only_compatible") {
+                    .Ok(v) => v ?? true,
+                    .Err(e) => return .Err(e),
+                }
+                let inc_cost = match nbt_opt_bool(c, "include_additional_cost_component") {
+                    .Ok(v) => v ?? false,
+                    .Err(e) => return .Err(e),
+                }
+                .Some(.EnchantRandomly { options: nbt_enchant_options(c), only_compatible: only_compat, include_additional_cost: inc_cost })
+            } else if norm == "minecraft:enchant_with_levels" {
+                let inc_cost = match nbt_opt_bool(c, "include_additional_cost_component") {
+                    .Ok(v) => v ?? false,
+                    .Err(e) => return .Err(e),
+                }
+                let levels = match c.get_view("levels") { .Some(t) => nbt_num_provider(t), .None => NumberProvider.Constant(1.0f32) }
+                Option.Some(LootFunction.EnchantWithLevels { levels, options: nbt_enchant_options(c), include_additional_cost: inc_cost })
+            } else if norm == "minecraft:set_enchantments" {
+                let add = match nbt_opt_bool(c, "add") {
+                    .Ok(v) => v ?? false,
+                    .Err(e) => return .Err(e),
+                }
+                let .Some(.Compound(entries)) = c.get_view("enchantments") else { return .Err("Expected enchantments") }
+                let keys = entries.keys_view()
+                let levels: Vec<(str, NumberProvider)> = Vec.with_capacity(keys.len())
+                for i in 0..keys.len() {
+                    let .Some(lt) = entries.get_view(keys[i]) else { continue }
+                    let valid = lt.as_f64().is_some() || lt.as_compound_view().is_some()
+                    if !valid { return .Err("Expected numeric enchantment level") }
+                    let raw_key = keys[i].clone()
+                    levels.push((if raw_key.contains(":") { raw_key } else { "minecraft:$raw_key" }, nbt_num_provider(lt)))
+                }
+                Option.Some(LootFunction.SetEnchantments { levels: move levels, add })
+            } else if norm == "minecraft:set_attributes" {
+                let replace = match nbt_opt_bool(c, "replace") {
+                    .Ok(v) => v ?? true,
+                    .Err(e) => return .Err(e),
+                }
+                let mods = match nbt_parse_attr_mods(c) {
+                    .Ok(m) => move m,
+                    .Err(e) => return .Err(e),
+                }
+                Option.Some(LootFunction.SetAttributes { mods: move mods, replace })
+            } else if norm == "minecraft:filtered" {
+                let .Some(.Compound(fcomp)) = c.get_view("item_filter") else { return .Err("Expected item_filter") }
+                let filter = match nbt_parse_item_filter(fcomp) {
+                    .Ok(f) => move f,
+                    .Err(e) => return .Err(e),
+                }
+                let on_pass: Vec<LootFunction> = []
+                if c.get_view("on_pass") is .Some(ptag) {
+                    match nbt_parse_functions(ptag, depth + 1u32, mut nodes_left, mut on_pass) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                let on_fail: Vec<LootFunction> = []
+                if c.get_view("on_fail") is .Some(ftag) {
+                    match nbt_parse_functions(ftag, depth + 1u32, mut nodes_left, mut on_fail) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                Option.Some(LootFunction.Filtered { filter: move filter, on_pass: move on_pass, on_fail: move on_fail })
+            } else if norm == "minecraft:modify_contents" {
+                let .Some(raw_comp) = c.get_str("component") else { return .Err("Expected component") }
+                let comp_id = normalize_id(raw_comp)
+                if comp_id != "minecraft:container" && comp_id != "minecraft:bundle_contents" && comp_id != "minecraft:charged_projectiles" {
+                    return .Err("Unsupported modify_contents component '$comp_id'")
+                }
+                let .Some(mtag) = c.get_view("modifier") else { return .Err("Expected modifier") }
+                let inner: Vec<LootFunction> = []
+                match nbt_parse_functions(mtag, depth + 1u32, mut nodes_left, mut inner) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+                Option.Some(LootFunction.ModifyContents { component: move comp_id, inner: move inner })
+            } else if norm == "minecraft:copy_components" {
+                let include: Vec<str> = []
+                if c.get_view("include") is .Some(.List(list)) {
+                    for i in 0..list.len() {
+                        if list.get_view(i) is .Some(.String(s)) {
+                            let raw_inc = s.clone()
+                            include.push(if raw_inc.contains(":") { raw_inc } else { "minecraft:$raw_inc" })
+                        }
+                    }
+                }
+                Option.Some(LootFunction.CopyComponents { include: move include })
+            } else if norm == "minecraft:sequence" {
+                if c.get_view("functions") is .Some(ft) {
+                    if conds.is_empty() {
+                        return nbt_parse_functions(ft, depth + 1u32, mut nodes_left, mut out)
+                    }
+                    let seq_funcs: Vec<LootFunction> = []
+                    match nbt_parse_functions(ft, depth + 1u32, mut nodes_left, mut seq_funcs) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                    if !seq_funcs.is_empty() {
+                        out.push(.Conditional { conditions: conds, inner: move seq_funcs })
+                    }
+                    return .Ok(())
+                }
+                .None
+            } else {
+                .None
+            }
+            if parsed is .Some(func) {
+                if !conds.is_empty() {
+                    out.push(.Conditional { conditions: conds, inner: [move func] })
+                } else {
+                    out.push(move func)
+                }
+            }
+            .Ok(())
+        },
+        _ => .Err("Expected loot function compound or list"),
+    }
+}
+
+priv fn nbt_parse_opt_functions(
+    c: xb_nbt.NbtCompound,
+    depth: u32,
+    mut nodes_left: u32,
+    mut out: Vec<LootFunction>,
+) -> Result<(), str> {
+    if c.get_view("functions") is .Some(ft) {
+        return nbt_parse_functions(ft, depth + 1u32, mut nodes_left, mut out)
+    }
+    if c.get_view("modifiers") is .Some(ft) {
+        return nbt_parse_functions(ft, depth + 1u32, mut nodes_left, mut out)
+    }
+    if c.get_view("modifier") is .Some(ft) {
+        return nbt_parse_functions(ft, depth + 1u32, mut nodes_left, mut out)
+    }
+    .Ok(())
+}
+
+priv fn nbt_parse_entry(
+    c: xb_nbt.NbtCompound,
+    depth: u32,
+    mut nodes_left: u32,
+) -> Result<Option<LootEntry>, str> {
+    if nbt_take_node(depth, mut nodes_left) is .Err(e) { return .Err(e) }
+    let norm = normalize_id(c.get_str("type") ?? "")
+    let weight = match c.get_view("weight") { .Some(t) => round_i32((t.as_f64() ?? 1.0).to_f32()), .None => 1i32 }
+    let quality = match c.get_view("quality") { .Some(t) => round_i32((t.as_f64() ?? 0.0).to_f32()), .None => 0i32 }
+    let conds: Vec<LootCondition> = []
+    match nbt_parse_conditions(c, depth, mut nodes_left, mut conds) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let funcs: Vec<LootFunction> = []
+    match nbt_parse_opt_functions(c, depth, mut nodes_left, mut funcs) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let children: Vec<LootEntry> = []
+    if c.get_view("children") is .Some(.List(list)) {
+        for i in 0..list.len() {
+            if list.get_view(i) is .Some(.Compound(cc)) {
+                match nbt_parse_entry(cc, depth + 1u32, mut nodes_left) {
+                    .Ok(.Some(ch)) => children.push(move ch),
+                    .Ok(.None) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    if norm == "minecraft:item" {
+        let name = c.get_str("name") ?? ""
+        return .Ok(.Some(.Item { name, weight, quality, conditions: conds, functions: funcs }))
+    }
+    if norm == "minecraft:empty" {
+        return .Ok(.Some(.Empty { weight, quality, conditions: conds }))
+    }
+    if norm == "minecraft:alternatives" {
+        return .Ok(.Some(.Alternatives { children, conditions: conds }))
+    }
+    if norm == "minecraft:sequence" {
+        return .Ok(.Some(.Sequence { children, conditions: conds }))
+    }
+    if norm == "minecraft:group" {
+        return .Ok(.Some(.Group { children, conditions: conds }))
+    }
+    if norm == "minecraft:loot_table" {
+        let tid = match c.get_str("value") {
+            .Some(v) => v,
+            .None => c.get_str("name") ?? "",
+        }
+        if tid.is_empty() { return .Ok(.None) }
+        return .Ok(.Some(.LootTableRef { table_id: normalize_id(tid), weight, quality, conditions: conds }))
+    }
+    .Ok(.None)
+}
+
+/// Parses an inline SNBT loot table directly from an `NbtCompound`, avoiding JSON conversion.
+pub fn parse_loot_table_nbt(id: str, root: xb_nbt.NbtCompound) -> Result<LootTable, str> {
+    let nodes_left = NBT_MAX_NODES
+    let pools: Vec<LootPool> = []
+    if root.get_view("pools") is .Some(.List(plist)) {
+        for i in 0..plist.len() {
+            let .Some(.Compound(pc)) = plist.get_view(i) else { continue }
+            let rolls = match pc.get_view("rolls") { .Some(t) => nbt_num_provider(t), .None => NumberProvider.Constant(1.0f32) }
+            let bonus_rolls = match pc.get_view("bonus_rolls") { .Some(t) => nbt_num_provider(t), .None => NumberProvider.Constant(0.0f32) }
+            let conds: Vec<LootCondition> = []
+            match nbt_parse_conditions(pc, 0u32, mut nodes_left, mut conds) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            let funcs: Vec<LootFunction> = []
+            match nbt_parse_opt_functions(pc, 0u32, mut nodes_left, mut funcs) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            let entries: Vec<LootEntry> = []
+            if pc.get_view("entries") is .Some(.List(elist)) {
+                for j in 0..elist.len() {
+                    if elist.get_view(j) is .Some(.Compound(ec)) {
+                        match nbt_parse_entry(ec, 1u32, mut nodes_left) {
+                            .Ok(.Some(e)) => entries.push(move e),
+                            .Ok(.None) => {},
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                }
+            }
+            pools.push(LootPool { rolls, bonus_rolls, entries, conditions: conds, functions: funcs })
+        }
+    }
+    let functions: Vec<LootFunction> = []
+    match nbt_parse_opt_functions(root, 0u32, mut nodes_left, mut functions) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let random_sequence = root.get_str("random_sequence") ?? ""
+    .Ok(LootTable { id: normalize_id(id), pools, functions, random_sequence })
 }
 
 priv fn load_smelting_json(path: str, mut reg: LootTableRegistry) needs { std.sys.Fs } {

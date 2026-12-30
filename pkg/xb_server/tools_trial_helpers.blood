@@ -1,0 +1,150 @@
+/// Helper routines for `block_transformer` item component overrides/removal,
+/// protocol-aware offhand shield precedence with block-transforming tools, and
+/// deferring Bad Omen raid conversion when a trial spawner can detect the player.
+namespace xb_server
+
+/// First Java protocol version where hoes defer to an offhand shield while standing.
+priv const PROTO_26_3: i32 = 777
+
+priv fn uo_default_transformer_kind(bare: str) -> str {
+    if bare.ends_with("_hoe") {
+        "hoe"
+    } else if bare.ends_with("_axe") {
+        "axe"
+    } else if bare.ends_with("_shovel") {
+        "shovel"
+    } else {
+        ""
+    }
+}
+
+priv fn uo_resolve_transformer_name(raw: str) -> str {
+    let bare = uo_strip_mc(raw)
+    if bare == "hoe" || bare == "axe" || bare == "shovel" {
+        bare
+    } else {
+        ""
+    }
+}
+
+priv fn uo_block_transformer_kind(srv: ServerState, stack: xb_menu.ItemStack, bare: str) -> str {
+    if stack.components.contains("!minecraft:block_transformer") {
+        return ""
+    }
+    if item_component_tag(srv, stack, "minecraft:block_transformer") is .Some(tag) {
+        return match tag {
+            .String(name) => uo_resolve_transformer_name(name),
+            .Int(id) => uo_block_transformer_by_id(srv, id),
+            .Short(id) => uo_block_transformer_by_id(srv, id.to_i32()),
+            .Byte(id) => uo_block_transformer_by_id(srv, id.to_i32()),
+            _ => uo_default_transformer_kind(bare),
+        }
+    }
+    uo_default_transformer_kind(bare)
+}
+
+priv fn uo_block_transformer_by_id(srv: ServerState, id: i32) -> str {
+    if id < 0 {
+        return ""
+    }
+    let .Some(ridx) = srv.synced_registries.find_registry("minecraft:block_transformer") else {
+        return ""
+    }
+    let idx = id.to_u64()
+    if idx >= srv.synced_registries.registries[ridx].entries.len() {
+        return ""
+    }
+    uo_resolve_transformer_name(srv.synced_registries.registries[ridx].entries[idx].id)
+}
+
+/// Returns `true` when standing right-click with a mainhand transforming tool
+/// should defer to an offhand item that has `minecraft:blocks_attacks`.
+/// Pre-26.3 Java clients allow hoes to till while standing with an offhand
+/// shield, whereas axes still defer. Bedrock/Geyser metadata is not wired into
+/// `xb_server` sessions, so Bedrock-specific bypass is not modeled here.
+priv fn uo_offhand_shield_blocks_transform(
+    srv: ServerState,
+    s: Session,
+    hand: i32,
+    xform_kind: str,
+) -> bool {
+    if hand != 0 || s.sneaking {
+        return false
+    }
+    if xb_menu.SLOT_OFFHAND >= s.inventory.slots.len() {
+        return false
+    }
+    let off = s.inventory.slots[xb_menu.SLOT_OFFHAND]
+    if xb_menu.is_empty(off) || blocks_attacks_of(srv, off).is_none() {
+        return false
+    }
+    if xform_kind == "axe" {
+        return true
+    }
+    if xform_kind == "hoe" {
+        return s.protocol_version == 0 || s.protocol_version >= PROTO_26_3
+    }
+    false
+}
+
+/// Returns `true` when a loaded Overworld non-ominous trial spawner can detect
+/// a Survival/Adventure player at `(x, y, z)` and convert Bad Omen to Trial Omen.
+priv fn s10_bad_omen_near_trial_spawner(
+    srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    gamemode: xb_player.GameMode,
+) -> bool {
+    if gamemode == .Creative || gamemode == .Spectator {
+        return false
+    }
+    if !s10_trial_can_spawn_in_level(srv) {
+        return false
+    }
+    if srv.stage10.trial_spawners.is_empty() {
+        return false
+    }
+    for i in 0..srv.stage10.trial_spawners.len() {
+        let pos = srv.stage10.trial_spawners[i].pos
+        if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+            continue
+        }
+        let st = srv.world.get_block(pos)
+        if !s6_state_name_is(srv, st, "minecraft:trial_spawner") {
+            continue
+        }
+        if s6_prop_bool(srv, st, "ominous") {
+            continue
+        }
+        let key = S10DimKey { dim: 0u8, pos: pos.pack_long() }
+        let phase = s10_phase_from_name(s6_prop_value(srv, st, "trial_spawner_state") ?? "inactive")
+        if phase == 3u8 || phase == 4u8 {
+            continue
+        }
+        if phase == 0u8 {
+            let has_next = match srv.stage10.trial_next_spawn.get_view(key) {
+                .Some(sd) => !sd.kind.is_empty(),
+                .None => false,
+            }
+            if !has_next && !s10_trial_potentials_nonempty(srv, key, false) {
+                continue
+            }
+        }
+        let range = match srv.stage10.trial_data.get_view(key) {
+            .Some(d) => d.required_player_range.to_f64(),
+            .None => 14.0,
+        }
+        let r2 = range * range
+        let dx = (xb_math.floor_f64(x) - pos.x).to_f64()
+        let dy = (xb_math.floor_f64(y) - pos.y).to_f64()
+        let dz = (xb_math.floor_f64(z) - pos.z).to_f64()
+        if dx * dx + dy * dy + dz * dz >= r2 {
+            continue
+        }
+        if s10_trial_has_los(srv, pos, x, y + 1.62, z) {
+            return true
+        }
+    }
+    false
+}

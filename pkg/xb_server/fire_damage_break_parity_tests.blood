@@ -1,0 +1,784 @@
+/// Focused offline tests for fire and soul fire contact damage, fire resistance
+/// and immunity, hand-extinguish level events, and support-loss break events.
+namespace xb_server
+
+priv fn fdbp_blocks_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:soul_sand","id":2,"item":"minecraft:soul_sand","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:netherrack","id":3,"item":"minecraft:netherrack","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.4,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},{"name":"minecraft:fire","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":["age"],"property_values":[["0"]],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false},{"name":"minecraft:soul_fire","id":5,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":false},{"name":"minecraft:water","id":6,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0"]],"state_min":6,"state_max":6,"default_state":6,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],0.5,0.5,0,15,true,true,true,false,false,false,false,2],[[],0.4,0.4,0,15,true,true,true,false,false,false,false,3],[["0"],0.0,0.0,15,0,false,false,false,true,false,true,false,4],[[],0.0,0.0,10,0,false,false,false,false,false,true,false,5],[["0"],100.0,100.0,0,1,false,false,false,true,false,true,true,6]]}
+    """
+}
+
+priv const FDBP_STATE_AIR: u32 = 0u32
+priv const FDBP_STATE_STONE: u32 = 1u32
+priv const FDBP_STATE_SOUL_SAND: u32 = 2u32
+priv const FDBP_STATE_NETHERRACK: u32 = 3u32
+priv const FDBP_STATE_FIRE: u32 = 4u32
+priv const FDBP_STATE_SOUL_FIRE: u32 = 5u32
+
+priv fn fdbp_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(fdbp_blocks_json()).view_of(), "mem:fdbp_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8.node_table = xb_ai.PathNodeTable.from_registry(breg)
+    srv.block_registry = .Some(move breg)
+
+    let block_tags: Map<str, xb_data.TagEntry> = Map.new()
+    block_tags.insert(
+        "minecraft:soul_fire_base_blocks",
+        xb_data.TagEntry {
+            name: "minecraft:soul_fire_base_blocks",
+            ids: [2u32],
+            sorted_ids: [2u32],
+        },
+    )
+    let by_registry: Map<str, Map<str, xb_data.TagEntry>> = Map.new()
+    by_registry.insert("minecraft:block", move block_tags)
+    srv.tags = .Some(xb_data.TagRegistry {
+        by_registry,
+        total_tags: 1u64,
+        total_members: 1u64,
+    })
+
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.do_fire_tick = false
+    srv.stage7.gamerules.fire_damage = true
+    srv.stage7.gamerules.natural_regeneration = false
+    (true, move srv)
+}
+
+priv fn fdbp_stage_player(
+    mut srv: ServerState,
+    cid: u64,
+    mode: xb_player.GameMode,
+    x: f64,
+    y: f64,
+    z: f64,
+    fire_ticks: i32,
+) -> i32 {
+    let eid = 0
+    if srv.sessions.remove(cid) is .Some(s) {
+        eid = s.entity_id
+        s.vitals.gamemode = mode
+        s.vitals.dead = false
+        s.vitals.health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        s.vitals.fire_ticks = fire_ticks
+        s.vitals.effects = xb_player.EffectSet.new()
+        s.x = x
+        s.y = y
+        s.z = z
+        s.on_ground = true
+        s.sprinting = false
+        s.sneaking = false
+        s.flying = false
+        s.fall_distance = 0.0
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        srv.sessions.insert(cid, move s)
+    }
+    eid
+}
+
+priv fn fdbp_spawn_mob(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let next_u = srv.next_entity_id.cast_unsigned()
+    if srv.stage8.mobs.next_entity_id < next_u {
+        srv.stage8.mobs.next_entity_id = next_u
+    }
+    let ueid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    let after = srv.stage8.mobs.next_entity_id.cast_signed()
+    if after > srv.next_entity_id {
+        srv.next_entity_id = after
+    }
+    let _ = srv.stage7.entity_no_ai.insert(ueid.cast_signed())
+    ueid
+}
+
+priv fn fdbp_collect_level_events(frames: [Vec<u8>]) -> Vec<xb_proto.LevelEvent> {
+    let out: Vec<xb_proto.LevelEvent> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.LevelEvent> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_LEVEL_EVENT {
+                .Some(xb_proto.LevelEvent.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+priv fn fdbp_collect_damage_events(frames: [Vec<u8>]) -> Vec<xb_proto.DamageEvent> {
+    let out: Vec<xb_proto.DamageEvent> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.DamageEvent> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_DAMAGE_EVENT {
+                .Some(xb_proto.DamageEvent.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+priv fn fdbp_last_set_health(frames: [Vec<u8>]) -> Option<f32> {
+    let out: Option<f32> = .None
+    for i in 0..frames.len() {
+        let res: Option<f32> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_HEALTH {
+                .Some(r.read_f32_be()?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(hp) {
+            out = .Some(hp)
+        }
+    }
+    out
+}
+
+priv fn fdbp_last_entity_flags(frames: [Vec<u8>], entity_id: i32) -> Option<u8> {
+    let found: Option<u8> = .None
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.SetEntityData> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                .Some(xb_proto.SetEntityData.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pkt) && pkt.entity_id == entity_id {
+            let raw = pkt.raw_entries.view_of()
+            if raw.len() >= 3u64 && raw[0] == xb_proto.META_ENTITY_FLAGS && raw[1] == 0u8 {
+                found = .Some(raw[2])
+            }
+        }
+    }
+    found
+}
+
+priv fn fdbp_count_level_event_at(
+    events: [xb_proto.LevelEvent],
+    event_type: i32,
+    pos: xb_math.BlockPos,
+) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.event_type == event_type
+            && ev.pos.x == pos.x
+            && ev.pos.y == pos.y
+            && ev.pos.z == pos.z
+        {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn fdbp_assert_extinguish_only_1009(
+    events: [xb_proto.LevelEvent],
+    pos: xb_math.BlockPos,
+) {
+    let count_1009: u64 = 0u64
+    let count_2001: u64 = 0u64
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.pos.x == pos.x && ev.pos.y == pos.y && ev.pos.z == pos.z {
+            if ev.event_type == 1009 {
+                assert(ev.data == 0)
+                assert(!ev.global)
+                count_1009 += 1u64
+            } else if ev.event_type == 2001 {
+                count_2001 += 1u64
+            }
+        }
+    }
+    assert(count_1009 == 1u64)
+    assert(count_2001 == 0u64)
+}
+
+priv fn fdbp_count_damage_for(events: [xb_proto.DamageEvent], eid: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..events.len() {
+        if events[i].entity_id == eid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn fdbp_has_add_entity(frames: [Vec<u8>], eid: i32) -> bool {
+    for i in 0..frames.len() {
+        let res: Option<i32> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                .Some(xb_proto.AddEntity.decode(mut r)?.id)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(id) && id == eid {
+            return true
+        }
+    }
+    false
+}
+
+test "player_normal_fire_contact_deals_one_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+
+        let eid = fdbp_stage_player(mut srv, alice.raw, .Survival, 4.5, -59.0, 0.5, 0)
+        let _ = drain_s2c(hub, alice)
+        fp_tick_players(mut srv)
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 19.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+        let frames = drain_s2c(hub, alice)
+        let dmg_evs = fdbp_collect_damage_events(frames.view_of())
+        assert(fdbp_count_damage_for(dmg_evs.view_of(), eid) == 1u64)
+        if fdbp_last_set_health(frames.view_of()) is .Some(hp) {
+            assert((hp - 19.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+        if fdbp_last_entity_flags(frames.view_of(), eid) is .Some(flags) {
+            assert((flags & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_soul_fire_contact_deals_two_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let spos = xb_math.BlockPos.new(8, -59, 0)
+        ensure_chunk_loaded(mut srv, spos.chunk_pos())
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+
+        let eid = fdbp_stage_player(mut srv, alice.raw, .Survival, 8.5, -59.0, 0.5, 0)
+        let _ = drain_s2c(hub, alice)
+        fp_tick_players(mut srv)
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 18.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+        let frames = drain_s2c(hub, alice)
+        let dmg_evs = fdbp_collect_damage_events(frames.view_of())
+        assert(fdbp_count_damage_for(dmg_evs.view_of(), eid) == 1u64)
+        if fdbp_last_set_health(frames.view_of()) is .Some(hp) {
+            assert((hp - 18.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+        if fdbp_last_entity_flags(frames.view_of(), eid) is .Some(flags) {
+            assert((flags & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_fire_and_soul_fire_overlap_deals_two_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        let spos = xb_math.BlockPos.new(5, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 5.0, -59.0, 0.5, 0)
+        let _ = drain_s2c(hub, alice)
+        fp_tick_players(mut srv)
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 18.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_fire_resistance_blocks_normal_and_soul_fire_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        let spos = xb_math.BlockPos.new(8, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+
+        let eid = fdbp_stage_player(mut srv, alice.raw, .Survival, 8.5, -59.0, 0.5, 0)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(.FireResistance, 0u8, 400))
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+        for _ in 0..5 {
+            fp_tick_players(mut srv)
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 20.0f32).abs() < 0.001f32)
+            assert(s.vitals.fire_ticks > 0)
+        } else {
+            assert(false)
+        }
+        let soul_frames = drain_s2c(hub, alice)
+        assert(fdbp_count_damage_for(fdbp_collect_damage_events(soul_frames.view_of()).view_of(), eid) == 0u64)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -59.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        for _ in 0..5 {
+            fp_tick_players(mut srv)
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 20.0f32).abs() < 0.001f32)
+        } else {
+            assert(false)
+        }
+        let fire_frames = drain_s2c(hub, alice)
+        assert(fdbp_count_damage_for(fdbp_collect_damage_events(fire_frames.view_of()).view_of(), eid) == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_periodic_burn_after_soul_fire_deals_one_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        ensure_chunk_loaded(mut srv, xb_math.BlockPos.new(0, -59, 0).chunk_pos())
+
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 0.5, -59.0, 0.5, 20)
+        let _ = drain_s2c(hub, alice)
+        fp_tick_players(mut srv)
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert((s.vitals.health - 19.0f32).abs() < 0.001f32)
+            assert(s.vitals.fire_ticks == 19)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_normal_fire_contact_deals_one_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 4.5, -59.0, 2.5, 0)
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+
+        let pig = fdbp_spawn_mob(mut srv, .Pig, 4.5, -59.0, 0.5)
+        assert(((srv.stage8.mobs.hp_of(pig) ?? -1.0f32) - 10.0f32).abs() < 0.001f32)
+        tr_reconcile_all_now(mut srv)
+        assert(fdbp_has_add_entity(drain_s2c(hub, alice).view_of(), pig.cast_signed()))
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+        let hp = srv.stage8.mobs.hp_of(pig) ?? -1.0f32
+        assert((hp - 9.0f32).abs() < 0.001f32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_soul_fire_contact_deals_two_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 8.5, -59.0, 2.5, 0)
+        let spos = xb_math.BlockPos.new(8, -59, 0)
+        ensure_chunk_loaded(mut srv, spos.chunk_pos())
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+
+        let pig = fdbp_spawn_mob(mut srv, .Pig, 8.5, -59.0, 0.5)
+        assert(((srv.stage8.mobs.hp_of(pig) ?? -1.0f32) - 10.0f32).abs() < 0.001f32)
+        tr_reconcile_all_now(mut srv)
+        assert(fdbp_has_add_entity(drain_s2c(hub, alice).view_of(), pig.cast_signed()))
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+        let hp = srv.stage8.mobs.hp_of(pig) ?? -1.0f32
+        assert((hp - 8.0f32).abs() < 0.001f32)
+        let frames = drain_s2c(hub, alice)
+        assert(fdbp_count_damage_for(fdbp_collect_damage_events(frames.view_of()).view_of(), pig.cast_signed()) == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_fire_resistance_and_immunity_block_fire_and_soul_fire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 6.5, -59.0, 2.5, 0)
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        let spos = xb_math.BlockPos.new(8, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+
+        let pig_soul_res = fdbp_spawn_mob(mut srv, .Pig, 8.5, -59.0, 0.5)
+        let pig_fire_res = fdbp_spawn_mob(mut srv, .Pig, 4.5, -59.0, 0.5)
+        let blaze_soul = fdbp_spawn_mob(mut srv, .Blaze, 8.5, -59.0, 0.5)
+        smp_apply_effect_to_mob(mut srv, pig_soul_res.cast_signed(), .FireResistance, 0u8, 400)
+        smp_apply_effect_to_mob(mut srv, pig_fire_res.cast_signed(), .FireResistance, 0u8, 400)
+        tr_reconcile_all_now(mut srv)
+        let pair_frames = drain_s2c(hub, alice)
+        assert(fdbp_has_add_entity(pair_frames.view_of(), pig_soul_res.cast_signed()))
+        assert(fdbp_has_add_entity(pair_frames.view_of(), pig_fire_res.cast_signed()))
+        assert(fdbp_has_add_entity(pair_frames.view_of(), blaze_soul.cast_signed()))
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+        assert(((srv.stage8.mobs.hp_of(pig_soul_res) ?? -1.0f32) - 10.0f32).abs() < 0.001f32)
+        assert(((srv.stage8.mobs.hp_of(pig_fire_res) ?? -1.0f32) - 10.0f32).abs() < 0.001f32)
+        assert(((srv.stage8.mobs.hp_of(blaze_soul) ?? -1.0f32) - 20.0f32).abs() < 0.001f32)
+        assert(srv.stage8.mobs.fire_ticks_of(blaze_soul) == 0)
+        assert(srv.stage8.mobs.fire_ticks_of(pig_soul_res) > 0)
+        let frames = drain_s2c(hub, alice)
+        let dmg_evs = fdbp_collect_damage_events(frames.view_of())
+        assert(fdbp_count_damage_for(dmg_evs.view_of(), pig_soul_res.cast_signed()) == 0u64)
+        assert(fdbp_count_damage_for(dmg_evs.view_of(), pig_fire_res.cast_signed()) == 0u64)
+        assert(fdbp_count_damage_for(dmg_evs.view_of(), blaze_soul.cast_signed()) == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "hand_extinguish_fire_emits_1009_without_2001" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        assert(srv.world.set_block_checked(fpos.offset(0, -1, 0), FDBP_STATE_NETHERRACK))
+
+        for mi in 0..2 {
+            let mode: xb_player.GameMode = if mi == 0 { .Survival } else { .Creative }
+            let seq = if mi == 0 { 1 } else { 2 }
+            let _ = fdbp_stage_player(mut srv, alice.raw, mode, 2.5, -59.0, 0.5, 0)
+            let _ = fdbp_stage_player(mut srv, bob.raw, .Survival, 6.5, -59.0, 0.5, 0)
+            assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+            let _ = drain_s2c(hub, alice)
+            let _ = drain_s2c(hub, bob)
+
+            handle_player_dig_action(
+                mut srv,
+                alice.raw,
+                xb_proto.PlayerAction {
+                    action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+                    pos: fpos,
+                    direction: 1u8,
+                    sequence: seq,
+                },
+            )
+            assert(srv.world.get_block(fpos) == FDBP_STATE_AIR)
+            let alice_evs = fdbp_collect_level_events(drain_s2c(hub, alice).view_of())
+            let bob_evs = fdbp_collect_level_events(drain_s2c(hub, bob).view_of())
+            fdbp_assert_extinguish_only_1009(alice_evs.view_of(), fpos)
+            fdbp_assert_extinguish_only_1009(bob_evs.view_of(), fpos)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "hand_extinguish_soul_fire_emits_1009_without_2001" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let spos = xb_math.BlockPos.new(4, -59, 0)
+        ensure_chunk_loaded(mut srv, spos.chunk_pos())
+        assert(srv.world.set_block_checked(spos.offset(0, -1, 0), FDBP_STATE_SOUL_SAND))
+
+        for mi in 0..2 {
+            let mode: xb_player.GameMode = if mi == 0 { .Survival } else { .Creative }
+            let seq = if mi == 0 { 1 } else { 2 }
+            let _ = fdbp_stage_player(mut srv, alice.raw, mode, 2.5, -59.0, 0.5, 0)
+            let _ = fdbp_stage_player(mut srv, bob.raw, .Survival, 6.5, -59.0, 0.5, 0)
+            assert(srv.world.set_block_checked(spos, FDBP_STATE_SOUL_FIRE))
+            let _ = drain_s2c(hub, alice)
+            let _ = drain_s2c(hub, bob)
+
+            handle_player_dig_action(
+                mut srv,
+                alice.raw,
+                xb_proto.PlayerAction {
+                    action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+                    pos: spos,
+                    direction: 1u8,
+                    sequence: seq,
+                },
+            )
+            assert(srv.world.get_block(spos) == FDBP_STATE_AIR)
+            let alice_evs = fdbp_collect_level_events(drain_s2c(hub, alice).view_of())
+            let bob_evs = fdbp_collect_level_events(drain_s2c(hub, bob).view_of())
+            fdbp_assert_extinguish_only_1009(alice_evs.view_of(), spos)
+            fdbp_assert_extinguish_only_1009(bob_evs.view_of(), spos)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "hand_extinguish_controls_stop_destroy_and_stone_break" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let fpos = xb_math.BlockPos.new(4, -59, 0)
+        ensure_chunk_loaded(mut srv, fpos.chunk_pos())
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Survival, 2.5, -59.0, 0.5, 0)
+        let _ = fdbp_stage_player(mut srv, bob.raw, .Survival, 6.5, -59.0, 0.5, 0)
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_FIRE))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        handle_player_dig_action(
+            mut srv,
+            alice.raw,
+            xb_proto.PlayerAction {
+                action: xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK,
+                pos: fpos,
+                direction: 1u8,
+                sequence: 1,
+            },
+        )
+        assert(srv.world.get_block(fpos) == FDBP_STATE_FIRE)
+        assert(fdbp_collect_level_events(drain_s2c(hub, alice).view_of()).is_empty())
+        assert(fdbp_collect_level_events(drain_s2c(hub, bob).view_of()).is_empty())
+
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Creative, 2.5, -59.0, 0.5, 0)
+        assert(srv.world.set_block_checked(fpos, FDBP_STATE_STONE))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        handle_player_dig_action(
+            mut srv,
+            alice.raw,
+            xb_proto.PlayerAction {
+                action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+                pos: fpos,
+                direction: 1u8,
+                sequence: 2,
+            },
+        )
+        assert(srv.world.get_block(fpos) == FDBP_STATE_AIR)
+        assert(fdbp_collect_level_events(drain_s2c(hub, alice).view_of()).is_empty())
+        let bob_evs = fdbp_collect_level_events(drain_s2c(hub, bob).view_of())
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 2001, fpos) == 1u64)
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 1009, fpos) == 0u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "support_break_under_fire_emits_no_2001_at_fire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        assert(s6_live_ensure(mut srv))
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Creative, 2.5, -59.0, 0.5, 0)
+        let _ = fdbp_stage_player(mut srv, bob.raw, .Survival, 6.5, -59.0, 0.5, 0)
+        let support = xb_math.BlockPos.new(4, -59, 0)
+        let fire_pos = support.offset(0, 1, 0)
+        ensure_chunk_loaded(mut srv, support.chunk_pos())
+        assert(srv.world.set_block_checked(support, FDBP_STATE_NETHERRACK))
+        assert(srv.world.set_block_checked(fire_pos, FDBP_STATE_FIRE))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        handle_player_dig_action(
+            mut srv,
+            alice.raw,
+            xb_proto.PlayerAction {
+                action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+                pos: support,
+                direction: 1u8,
+                sequence: 1,
+            },
+        )
+        assert(srv.world.get_block(support) == FDBP_STATE_AIR)
+        assert(srv.world.get_block(fire_pos) == FDBP_STATE_AIR)
+        let alice_evs = fdbp_collect_level_events(drain_s2c(hub, alice).view_of())
+        let bob_evs = fdbp_collect_level_events(drain_s2c(hub, bob).view_of())
+        assert(fdbp_count_level_event_at(alice_evs.view_of(), 2001, fire_pos) == 0u64)
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 2001, fire_pos) == 0u64)
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 2001, support) == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "support_break_under_soul_fire_emits_no_2001_at_fire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = fdbp_setup_server()
+        assert(ok)
+        assert(s6_live_ensure(mut srv))
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = fdbp_stage_player(mut srv, alice.raw, .Creative, 2.5, -59.0, 0.5, 0)
+        let _ = fdbp_stage_player(mut srv, bob.raw, .Survival, 6.5, -59.0, 0.5, 0)
+        let support = xb_math.BlockPos.new(4, -59, 0)
+        let soul_fire_pos = support.offset(0, 1, 0)
+        ensure_chunk_loaded(mut srv, support.chunk_pos())
+        assert(srv.world.set_block_checked(support, FDBP_STATE_SOUL_SAND))
+        assert(srv.world.set_block_checked(soul_fire_pos, FDBP_STATE_SOUL_FIRE))
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        handle_player_dig_action(
+            mut srv,
+            alice.raw,
+            xb_proto.PlayerAction {
+                action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+                pos: support,
+                direction: 1u8,
+                sequence: 2,
+            },
+        )
+        assert(srv.world.get_block(support) == FDBP_STATE_AIR)
+        assert(srv.world.get_block(soul_fire_pos) == FDBP_STATE_AIR)
+        let alice_evs = fdbp_collect_level_events(drain_s2c(hub, alice).view_of())
+        let bob_evs = fdbp_collect_level_events(drain_s2c(hub, bob).view_of())
+        assert(fdbp_count_level_event_at(alice_evs.view_of(), 2001, soul_fire_pos) == 0u64)
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 2001, soul_fire_pos) == 0u64)
+        assert(fdbp_count_level_event_at(bob_evs.view_of(), 2001, support) == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

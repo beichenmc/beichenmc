@@ -1,0 +1,287 @@
+/// Extracted SMP mob helpers: air supply drowning matrix, equipment durability
+/// wear and break synchronization, and mob absorption/resistance effect sync.
+namespace xb_server
+
+pub const SMP_DEFAULT_MAX_AIR: i32 = 300i32
+
+/// True for living mob kinds that lose air underwater and take drowning damage.
+pub fn smp_mob_can_drown(kind: xb_mobs.MobKind) -> bool {
+    if smp_is_undead(kind) {
+        return false
+    }
+    match kind {
+        .CamelHusk | .Giant | .Zoglin | .ZombieNautilus | .Frostbite
+        | .IronGolem | .SnowGolem | .CopperGolem
+        | .Squid | .GlowSquid | .Cod | .Salmon | .Pufferfish | .TropicalFish
+        | .Tadpole | .Guardian | .ElderGuardian | .Nautilus | .Frog
+        | .Warden | .EnderDragon | .Boat | .Minecart
+        | .Turtle | .Dolphin | .Axolotl => false,
+        _ => true,
+    }
+}
+
+priv fn smp_mob_has_water_breathing(srv: ServerState, ueid: u32) -> bool {
+    match srv.stage8.mob_effects.get_view(ueid) {
+        .Some(es) => xb_player.has(es, .WaterBreathing),
+        .None => false,
+    }
+}
+
+/// Ticks air supply for aquatic/amphibious mobs (existing Turtle/Dolphin/Axolotl rules)
+/// and for air-breathing living mobs. Zero map writes for dry mobs at full air.
+pub fn s8_smp_tick_air_supply_impl(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let buf = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    buf.clear()
+    {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let .Some(k) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if k == .Turtle || k == .Dolphin || k == .Axolotl || smp_mob_can_drown(k) {
+                buf.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..buf.len() {
+        let ueid = buf[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        let eye_h = xb_mobs.mob_eye_height(kind)
+        if kind == .Turtle || kind == .Dolphin || kind == .Axolotl {
+            if srv.stage7.entity_no_ai.contains(ueid.cast_signed()) {
+                continue
+            }
+            let max_air = if kind == .Turtle { SMP_TURTLE_MAX_AIR } else if kind == .Dolphin { SMP_DOLPHIN_MAX_AIR } else { SMP_AXOLOTL_MAX_AIR }
+            let air: i32 = srv.stage8.mobs.air_supply.lookup(ueid) ?? max_air
+            let drown = false
+            if kind == .Dolphin {
+                let in_water = smp_eye_in_water(srv, dim, mx, my, mz, eye_h) && !smp_eye_in_bubble(srv, dim, mx, my, mz, eye_h)
+                let wb = smp_mob_has_water_breathing(srv, ueid)
+                if in_water && !wb {
+                    if air - 1 <= -20 {
+                        air = 0
+                        drown = true
+                    } else {
+                        air = air - 1
+                    }
+                } else {
+                    air = SMP_DOLPHIN_MAX_AIR
+                }
+            } else if kind == .Axolotl {
+                let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h)
+                let feet_st = s8_dim_block(srv, dim, xb_math.BlockPos.new(floor_to_i32(mx), floor_to_i32(my), floor_to_i32(mz)))
+                let feet_w = s6_state_name_is(srv, feet_st, "minecraft:water")
+                let rain_w = smp_mob_in_rain(srv, dim, mx, my, mz, 0.7)
+                if !(eye_w || feet_w || rain_w) {
+                    air = air - 1
+                    if air <= -20 {
+                        air = 0
+                        drown = true
+                    }
+                } else {
+                    air = SMP_AXOLOTL_MAX_AIR
+                }
+            } else {
+                let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h) && !smp_eye_in_bubble(srv, dim, mx, my, mz, eye_h)
+                let wb = smp_mob_has_water_breathing(srv, ueid)
+                if eye_w && !wb {
+                    if air - 1 <= -20 {
+                        air = 0
+                        drown = true
+                    } else {
+                        air = air - 1
+                    }
+                } else if air < SMP_TURTLE_MAX_AIR {
+                    air = air + 4
+                    if air > SMP_TURTLE_MAX_AIR {
+                        air = SMP_TURTLE_MAX_AIR
+                    }
+                }
+            }
+            srv.stage8.mobs.air_supply.insert(ueid, air)
+            if drown && srv.stage7.gamerules.drowning_damage {
+                let _ = smp_hurt_mob(mut srv, ueid, 2.0f32, .Generic)
+            }
+            continue
+        }
+        // Standard air-breathing living mobs lose air even when NoAI is set.
+        let eye_w = smp_eye_in_water(srv, dim, mx, my, mz, eye_h) && !smp_eye_in_bubble(srv, dim, mx, my, mz, eye_h)
+        let air_opt = srv.stage8.mobs.air_supply.lookup(ueid)
+        if !eye_w && air_opt.is_none() {
+            continue
+        }
+        let wb = smp_mob_has_water_breathing(srv, ueid)
+        let air0: i32 = air_opt ?? SMP_DEFAULT_MAX_AIR
+        if eye_w && !wb {
+            let next_air = air0 - 1
+            if next_air <= -20 {
+                srv.stage8.mobs.air_supply.insert(ueid, 0)
+                if srv.stage7.gamerules.drowning_damage {
+                    let _ = smp_hurt_mob(mut srv, ueid, 2.0f32, .Generic)
+                }
+            } else {
+                srv.stage8.mobs.air_supply.insert(ueid, next_air)
+            }
+        } else if air0 < SMP_DEFAULT_MAX_AIR {
+            let refill = air0 + 4
+            if refill >= SMP_DEFAULT_MAX_AIR {
+                let _ = srv.stage8.mobs.air_supply.remove(ueid)
+            } else {
+                srv.stage8.mobs.air_supply.insert(ueid, refill)
+            }
+        }
+    }
+    buf.clear()
+    srv.stage8.smp_ids_buf = move buf
+}
+
+/// Applies `amount` durability damage to a mob's equipped item in `slot`.
+/// Refreshes derived combat stats and broadcasts an empty `SetEquipment` entry when it breaks.
+/// Returns `true` if the item broke and was removed.
+pub fn s8_wear_mob_equipment_slot(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    slot: str,
+    amount: u16,
+) -> bool needs { xb_net.NetTransport } {
+    if amount == 0u16 {
+        return false
+    }
+    let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    let .Some(eq) = extra.get_compound("equipment") else {
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        return false
+    }
+    let .Some(item_comp) = eq.get_compound(slot) else {
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        return false
+    }
+    let st = s7_nbt_item_stack(srv, item_comp)
+    if xb_menu.is_empty(st) {
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        return false
+    }
+    if st.components.get_int("minecraft:max_damage") is .Some(md) {
+        if md > 0i32 {
+            st.max_damage = if md > 65535i32 { 65535u16 } else { md.to_u16() }
+        }
+    }
+    if st.components.get_int("minecraft:damage") is .Some(d) {
+        st.damage = if d <= 0i32 { 0u16 } else if d > 65535i32 { 65535u16 } else { d.to_u16() }
+    }
+    let dmg_before = st.damage
+    let _ = st.components.remove("minecraft:damage")
+    let broke = apply_item_damage(mut srv, mut st, amount)
+    if !broke && st.damage == dmg_before {
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        return false
+    }
+    let new_eq = xb_nbt.NbtCompound.new()
+    let keys = eq.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == slot {
+            continue
+        }
+        if eq.get_cloned(k) is .Some(tag) {
+            new_eq.insert(k.clone(), move tag)
+        }
+    }
+    if !broke {
+        let updated = s7_item_stack_compound(srv, st)
+        new_eq.put_compound(slot.clone(), move updated)
+    }
+    if new_eq.is_empty() {
+        let _ = extra.remove("equipment")
+    } else {
+        extra.put_compound("equipment", move new_eq)
+    }
+    if !extra.is_empty() {
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+    }
+    if broke {
+        s8_refresh_mob_equipment_stats(mut srv, ueid)
+        s8_broadcast_equipment(mut srv, ueid, kind, slot)
+    }
+    broke
+}
+
+/// Wears equipped mob armor slots on armor-mitigable incoming damage.
+pub fn s8_damage_mob_armor(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    dmg_kind: xb_combat.DamageKind,
+    raw_damage: f32,
+) needs { xb_net.NetTransport } {
+    if dmg_kind.bypasses_armor() || !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 {
+        return
+    }
+    if !srv.stage8.mob_nbt_extra.contains(ueid) {
+        return
+    }
+    let scaled = xb_math.floor_f32(raw_damage / 4.0f32)
+    let wear: u16 = if scaled < 1i32 { 1u16 } else if scaled > 65535i32 { 65535u16 } else { scaled.to_u16() }
+    let slots: [str; 4] = ["head", "chest", "legs", "feet"]
+    for i in 0..4u64 {
+        let _ = s8_wear_mob_equipment_slot(mut srv, ueid, kind, slots[i], wear)
+    }
+}
+
+/// Syncs immediate absorption grant and resistance factor when an effect is applied to a mob.
+pub fn smp_mob_sync_effect_applied(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_player.EffectKind,
+    amp: u8,
+) {
+    if kind == .Absorption {
+        let grant = 4.0f32 * (amp.to_u32() + 1u32).to_f32()
+        let cur = srv.stage8.mobs.absorption.lookup(ueid) ?? 0.0f32
+        if grant > cur {
+            srv.stage8.mobs.absorption.insert(ueid, grant)
+        }
+    } else if kind == .Resistance {
+        if srv.stage8.mob_effects.get_view(ueid) is .Some(es) {
+            let resist = xb_player.resistance_factor(es)
+            if resist != 1.0f32 {
+                srv.stage8.mobs.effect_resist.insert(ueid, resist)
+            } else {
+                let _ = srv.stage8.mobs.effect_resist.remove(ueid)
+            }
+        }
+    }
+}
+
+/// Drops stale mob absorption values once the entity despawns or its Absorption effect expires.
+pub fn smp_mob_prune_expired_absorption(mut srv: ServerState) {
+    if srv.stage8.mobs.absorption.is_empty() {
+        return
+    }
+    let drop_ids: Vec<u32> = []
+    let keys = srv.stage8.mobs.absorption.keys_view()
+    for i in 0..keys.len() {
+        let ueid = keys[i]
+        let active = srv.stage8.mobs.contains(ueid) && match srv.stage8.mob_effects.get_view(ueid) {
+            .Some(es) => xb_player.has(es, .Absorption),
+            .None => false,
+        }
+        if !active {
+            drop_ids.push(ueid)
+        }
+    }
+    for i in 0..drop_ids.len() {
+        let _ = srv.stage8.mobs.absorption.remove(drop_ids[i])
+    }
+}

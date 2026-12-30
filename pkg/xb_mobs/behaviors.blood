@@ -510,6 +510,15 @@ priv fn knockback_resistance(kind: MobKind) -> f64 {
     }
 }
 
+/// Converts a Resistance damage multiplier (`1.0 - 0.2 * level`) back to its integer level.
+pub fn mob_resistance_level(eff_resist: f32) -> u8 {
+    if eff_resist >= 1.0f32 {
+        return 0u8
+    }
+    let lvl = ((1.0f32 - eff_resist) * 5.0f32 + 0.5f32).to_i32()
+    if lvl < 0 { 0u8 } else if lvl > 5 { 5u8 } else { lvl.to_u8() }
+}
+
 /// Applies damage to `entity_id` with armor mitigation, hurt i-frames, knockback,
 /// neutral provocation, Warden anger, and `xb_loot` death drops + XP.
 pub fn damage_mob(
@@ -596,10 +605,11 @@ pub fn damage_mob(
         .Some(win) => win.1,
         .None => 0.0f32,
     }
+    let abs0 = mobs.absorption.lookup(entity_id) ?? 0.0f32
     let hurt_state = xb_combat.HurtState {
         health: hp,
         max_health: max_hp,
-        absorption: 0.0f32,
+        absorption: abs0,
         invuln_ticks,
         last_hurt_raw,
         has_totem: false,
@@ -609,15 +619,21 @@ pub fn damage_mob(
     }
     let armor = mob_armor_profile(mobs, entity_id, spec)
     let eff_resist = mobs.effect_resist.lookup(entity_id) ?? 1.0f32
+    armor.resistance_level = mob_resistance_level(eff_resist)
     let freeze_mul: f32 = if kind == .Freeze && (mob_kind == .Strider || mob_kind == .Blaze || mob_kind == .MagmaCube) {
         5.0f32
     } else {
         1.0f32
     }
-    let adj_raw = std.f32.max(0.0f32, raw_damage * freeze_mul * eff_resist)
+    let adj_raw = std.f32.max(0.0f32, raw_damage * freeze_mul)
     let res = xb_combat.apply_hurt_with_iframes(hurt_state, adj_raw, kind, armor, .None)
     if !res.applied {
         return ignored_damage(hp)
+    }
+    if res.new_absorption > 0.0f32 {
+        mobs.absorption.insert(entity_id, res.new_absorption)
+    } else if abs0 > 0.0f32 {
+        let _ = mobs.absorption.remove(entity_id)
     }
     mobs.hurt_window.insert(entity_id, (res.new_invuln_ticks, res.new_last_hurt_raw))
 
@@ -2086,6 +2102,18 @@ priv fn mob_tick_creeper(
     mx: f64, my: f64, mz: f64, fuse_ticks: u8, fuse_active: bool, eff_speed: f64,
     current_tick: u64, mut to_explode: Vec<(u32, f64, f64, f64, f32, bool)>, mut out: MobTickEvents,
 ) {
+    let creeper_hp = {
+        let v = mobs.hot.view_of()
+        v.hp[row]
+    }
+    if creeper_hp <= 0.0f32 {
+        if fuse_active {
+            out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: false })
+        }
+        let v = mobs.hot.view_of_mut()
+        v.fuse_active[row] = false
+        return
+    }
     let cs = mobs.creeper_state_of(eid)
     let power = cs.explosion_radius.to_f32() * (if cs.powered { 2.0f32 } else { 1.0f32 })
     let target_opt = find_nearest_player(players, mx, my, mz, mob_follow_range(mobs, eid, kind))
@@ -2645,6 +2673,18 @@ pub fn step_mobs_tick_with_nav_no_ai_dim_suppressed(
             continue
         }
         if kind == .Creeper {
+            let creeper_hp = {
+                let v = mobs.hot.view_of()
+                v.hp[i]
+            }
+            if creeper_hp <= 0.0f32 {
+                if fuse_active {
+                    out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: false })
+                }
+                let v = mobs.hot.view_of_mut()
+                v.fuse_active[i] = false
+                continue
+            }
             let cs = mobs.creeper_state_of(eid)
             if cs.ignited {
                 let next_fuse = if fuse_ticks < 255u8 { fuse_ticks + 1u8 } else { 255u8 }

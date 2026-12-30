@@ -1384,6 +1384,7 @@ priv fn exec_s7_parsed_result(
                     }
                     xb_player.apply(mut es, inst)
                     srv.stage8.mob_effects.insert(ueid, move es)
+                    smp_mob_sync_effect_applied(mut srv, ueid, kind, amplifier)
                     applied += 1u64
                 }
             }
@@ -1513,6 +1514,11 @@ priv fn exec_s7_parsed_result(
                         }
                         if xb_player.EffectSet.len(es) > 0u64 {
                             srv.stage8.mob_effects.insert(ueid, move es)
+                        }
+                        if n > 0u64 && kind_opt == .Some(.Absorption) {
+                            let _ = srv.stage8.mobs.absorption.remove(ueid)
+                        } else if n > 0u64 && kind_opt == .Some(.Resistance) {
+                            let _ = srv.stage8.mobs.effect_resist.remove(ueid)
                         }
                         if n > 0u64 {
                             removed_entities += 1u64
@@ -1778,6 +1784,62 @@ pub fn s7_resolve_selector_ctx(
     resolve_selector_entities(mut srv, sel, ctx)
 }
 
+/// Executes one Stage 7 command string inside an explicit `/execute` context
+/// with explicit caller privilege (`is_rcon`, `op_level`), returning `(reply, ok, result)`.
+pub fn s7_exec_command_result_with_op(
+    mut srv: ServerState,
+    raw: str,
+    dim: xb_survival.SurvivalDim,
+    origin_id: i32,
+    origin_name: str,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw: f32,
+    pitch: f32,
+    is_rcon: bool,
+    op_level: u8,
+) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if !exec_dim_is_loaded(srv, dim) {
+        return ("Unknown dimension", false, 0i32)
+    }
+    // `dim` says where the command runs.
+    let resume = dim_suspend(mut srv)
+    let out = s7_exec_command_result_with_ctx_inner(
+        mut srv,
+        raw,
+        dim,
+        origin_id,
+        origin_name,
+        ox,
+        oy,
+        oz,
+        yaw,
+        pitch,
+        is_rcon,
+        op_level,
+    )
+    dim_resume(mut srv, resume)
+    out
+}
+
+/// Executes one Stage 7 command string inside an explicit `/execute` context,
+/// returning `(reply, ok, result)`.
+pub fn s7_exec_command_result_with_ctx(
+    mut srv: ServerState,
+    raw: str,
+    dim: xb_survival.SurvivalDim,
+    origin_id: i32,
+    origin_name: str,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw: f32,
+    pitch: f32,
+) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    s7_exec_command_result_with_op(mut srv, raw, dim, origin_id, origin_name, ox, oy, oz, yaw, pitch, true, 4u8)
+}
+
 /// Executes one Stage 7 command string inside an explicit `/execute` context.
 pub fn s7_exec_command_with_ctx(
     mut srv: ServerState,
@@ -1791,31 +1853,29 @@ pub fn s7_exec_command_with_ctx(
     yaw: f32,
     pitch: f32,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
-    if !exec_dim_is_loaded(srv, dim) {
-        return "Unknown dimension"
-    }
-    // `dim` says where the command runs.
-    let resume = dim_suspend(mut srv)
-    let reply = s7_exec_command_with_ctx_inner(mut srv, raw, dim, origin_id, origin_name, ox, oy, oz, yaw, pitch)
-    dim_resume(mut srv, resume)
+    let (reply, _, _) = s7_exec_command_result_with_ctx(mut srv, raw, dim, origin_id, origin_name, ox, oy, oz, yaw, pitch)
     reply
 }
 
 /// Validates `raw` through the shared verified Brigadier engine (`xb_commands.ocm_validate_command`).
 /// Returns `.None` when valid, or `.Some(error_text)` with UTF-8-safe `<--[HERE]` context.
-priv fn s7_validate_command_line(srv: ServerState, raw: str) -> Option<str> {
+priv fn s7_validate_command_line_op(srv: ServerState, raw: str, op_level: u8) -> Option<str> {
     let val = xb_commands.ocm_validate_command(
         raw,
         srv.stage7.cmd_tree,
         srv.stage7.cmd_regs,
-        4u8,
+        op_level,
         srv.stage7.cmd_lang,
     )
-    if val.ok || exec_validate_fallback_missing(srv, raw, val, 4u8, 0u32) {
+    if val.ok || exec_validate_fallback_missing(srv, raw, val, op_level, 0u32) {
         .None
     } else {
         .Some(val.error_text)
     }
+}
+
+priv fn s7_validate_command_line(srv: ServerState, raw: str) -> Option<str> {
+    s7_validate_command_line_op(srv, raw, 4u8)
 }
 
 /// Returns verified Brigadier suggestions using the server's loaded tree, registries, and lang table.
@@ -1829,7 +1889,7 @@ pub fn s7_suggest_completions(srv: ServerState, partial: str, op: u8) -> Vec<str
     )
 }
 
-priv fn s7_exec_command_with_ctx_inner(
+priv fn s7_exec_command_result_with_ctx_inner(
     mut srv: ServerState,
     raw: str,
     dim: xb_survival.SurvivalDim,
@@ -1840,9 +1900,11 @@ priv fn s7_exec_command_with_ctx_inner(
     oz: f64,
     yaw: f32,
     pitch: f32,
-) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
-    if s7_validate_command_line(srv, raw) is .Some(err) {
-        return err
+    is_rcon: bool,
+    op_level: u8,
+) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if s7_validate_command_line_op(srv, raw, op_level) is .Some(err) {
+        return (err, false, 0i32)
     }
     let ctx = CmdExecCtx {
         origin_id: origin_id,
@@ -1852,30 +1914,30 @@ priv fn s7_exec_command_with_ctx_inner(
         oz: oz,
         yaw: yaw,
         pitch: pitch,
-        is_rcon: true,
-        op_level: 4u8,
+        is_rcon: is_rcon,
+        op_level: op_level,
         depth: 0u32,
         dim: dim,
     }
     if adv_is_command(raw) {
-        return adv_handle_command(mut srv, raw, ctx)
+        return adv_handle_command_result(mut srv, raw, ctx)
     }
     if exec_is_execute_command(raw) {
         let budget = s7_initial_execute_budget(srv)
-        let (reply, _) = exec_handle_raw_execute(mut srv, raw, ctx, mut budget)
-        return reply
+        let (reply, _, ok, result) = exec_handle_raw_execute_result(mut srv, raw, ctx, mut budget)
+        return (reply, ok, result)
     }
     let parsed_opt: Option<xb_commands.ParsedCommand> = try {
         .Some(xb_commands.parse_command(raw)?)
     } catch {
         xb_commands.ParseError { message, cursor } => {
-            return s7_error_reply(raw, message, cursor)
+            return (s7_error_reply(raw, message, cursor), false, 0i32)
         },
     }
-    let .Some(parsed) = parsed_opt else { return "Syntax error" }
+    let .Some(parsed) = parsed_opt else { return ("Syntax error", false, 0i32) }
     let budget = s7_initial_execute_budget(srv)
-    let (reply, _) = exec_s7_parsed_with_budget(mut srv, move parsed, ctx, mut budget)
-    reply
+    let (reply, _, ok, result) = exec_s7_parsed_result(mut srv, move parsed, ctx, mut budget)
+    (reply, ok, result)
 }
 
 /// Unified Stage 7 Brigadier command executor for BOTH RCON (`caller_conn = .None`)

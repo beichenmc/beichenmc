@@ -32,10 +32,6 @@ priv fn mr_record_visited_chunk(mut rec: MrActiveRecording, dim_code: u8, cx: i3
     }
 }
 
-priv fn mr_chunk_key(dim_code: u8, cx: i32, cz: i32) -> str {
-    "$dim_code:$cx:$cz"
-}
-
 priv fn mr_chunk_in_region(rec: MrActiveRecording, cx: i32, cz: i32) -> bool {
     let min_cx = rec.min_x >> 4
     let max_cx = rec.max_x >> 4
@@ -303,9 +299,14 @@ priv fn mr_section_layer_all_solid(
     if sec.non_empty_block_count < 256u16 {
         return false
     }
+    if sec.blocks is .SingleValue { state } {
+        return mr_opaque_cached(mr_u32_to_u16_clamped(state), reg_opt, mut opaque_cache)
+    }
+    let y_off = (y_layer & 15u64) << 8u64
     for z in 0u64..16u64 {
+        let row_off = y_off | (z << 4u64)
         for x in 0u64..16u64 {
-            let st = mr_u32_to_u16_clamped(sec.get_block(x, y_layer, z))
+            let st = mr_u32_to_u16_clamped(sec.blocks.get_at(row_off | x))
             if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
                 return false
             }
@@ -323,9 +324,14 @@ priv fn mr_section_side_x_all_solid(
     if sec.non_empty_block_count < 256u16 {
         return false
     }
+    if sec.blocks is .SingleValue { state } {
+        return mr_opaque_cached(mr_u32_to_u16_clamped(state), reg_opt, mut opaque_cache)
+    }
+    let x_off = x_layer & 15u64
     for y in 0u64..16u64 {
+        let y_off = (y << 8u64) | x_off
         for z in 0u64..16u64 {
-            let st = mr_u32_to_u16_clamped(sec.get_block(x_layer, y, z))
+            let st = mr_u32_to_u16_clamped(sec.blocks.get_at(y_off | (z << 4u64)))
             if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
                 return false
             }
@@ -343,9 +349,14 @@ priv fn mr_section_side_z_all_solid(
     if sec.non_empty_block_count < 256u16 {
         return false
     }
+    if sec.blocks is .SingleValue { state } {
+        return mr_opaque_cached(mr_u32_to_u16_clamped(state), reg_opt, mut opaque_cache)
+    }
+    let z_off = (z_layer & 15u64) << 4u64
     for y in 0u64..16u64 {
+        let y_off = (y << 8u64) | z_off
         for x in 0u64..16u64 {
-            let st = mr_u32_to_u16_clamped(sec.get_block(x, y, z_layer))
+            let st = mr_u32_to_u16_clamped(sec.blocks.get_at(y_off | x))
             if !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
                 return false
             }
@@ -446,7 +457,239 @@ priv fn mr_build_arena_section_with_canon(
     if sec.non_empty_block_count == 0u16 {
         return .None
     }
-    let first = mr_canon_cached(mr_u32_to_u16_clamped(sec.get_block(0u64, 0u64, 0u64)), reg_opt, mut canon_cache)
+    if sec.blocks is .SingleValue { state } {
+        let st = mr_canon_cached(mr_u32_to_u16_clamped(state), reg_opt, mut canon_cache)
+        if st == 0u16 {
+            return .None
+        }
+        return .Some(xb_replay.BcArenaSection {
+            sy,
+            palette: [st],
+            indices: [],
+        })
+    }
+    if sec.blocks is .Indirect { bits, palette: src_pal, data } {
+        let pview = src_pal.view_of()
+        let plen = pview.len()
+        if plen == 0u64 {
+            return .None
+        }
+        if plen == 1u64 {
+            let st = mr_canon_cached(mr_u32_to_u16_clamped(pview[0u64]), reg_opt, mut canon_cache)
+            if st == 0u16 {
+                return .None
+            }
+            return .Some(xb_replay.BcArenaSection {
+                sy,
+                palette: [st],
+                indices: [],
+            })
+        }
+        // Pre-canonicalize and classify each raw palette entry once instead of 4096 Map lookups.
+        let canon_pal: Vec<u16> = Vec.with_capacity(plen)
+        let opaque_pal: Vec<bool> = Vec.with_capacity(plen)
+        let pal_to_out: Vec<u16> = Vec.with_capacity(plen)
+        for pi in 0u64..plen {
+            let cst = mr_canon_cached(mr_u32_to_u16_clamped(pview[pi]), reg_opt, mut canon_cache)
+            canon_pal.push(cst)
+            opaque_pal.push(mr_opaque_cached(cst, reg_opt, mut opaque_cache))
+            pal_to_out.push(65535u16)
+        }
+        let first: u16 = 0u16
+        let has_first = false
+        let uniform = true
+        let all_air = true
+        let all_opaque = true
+        let palette: Vec<u16> = []
+        let pal_counts: Vec<u32> = []
+        let pal_map: Map<u16, u16> = Map.new()
+        let indices: Vec<u16> = Vec.with_capacity(4096u64)
+        let src = data.view_of()
+        let b64 = bits.to_u64()
+        if bits == 4u8 && src.len() >= 256u64 {
+            for w in 0u64..256u64 {
+                let word = src[w]
+                let shift: u64 = 0u64
+                for _ in 0u64..16u64 {
+                    let pid = (word >> shift) & 0xFu64
+                    let in_range = pid < plen
+                    let cached_idx = if in_range { pal_to_out[pid] } else { 65535u16 }
+                    let idx: u16 = if cached_idx != 65535u16 {
+                        pal_counts[cached_idx.to_u64()] += 1u32
+                        if all_opaque && !opaque_pal[pid] {
+                            all_opaque = false
+                        }
+                        if cached_idx != 0u16 {
+                            uniform = false
+                        }
+                        if all_air && canon_pal[pid] != 0u16 {
+                            all_air = false
+                        }
+                        cached_idx
+                    } else {
+                        let st = if in_range { canon_pal[pid] } else { 0u16 }
+                        let op = if in_range { opaque_pal[pid] } else { false }
+                        if !has_first {
+                            first = st
+                            has_first = true
+                        } else if st != first {
+                            uniform = false
+                        }
+                        if st != 0u16 {
+                            all_air = false
+                        }
+                        if all_opaque && !op {
+                            all_opaque = false
+                        }
+                        let resolved = match pal_map.lookup(st) {
+                            .Some(existing) => {
+                                pal_counts[existing.to_u64()] += 1u32
+                                existing
+                            },
+                            .None => {
+                                let next = palette.len().to_u16()
+                                palette.push(st)
+                                pal_counts.push(1u32)
+                                pal_map.insert(st, next)
+                                next
+                            },
+                        }
+                        if in_range && resolved < 65535u16 {
+                            pal_to_out[pid] = resolved
+                        }
+                        resolved
+                    }
+                    indices.push(idx)
+                    shift += 4u64
+                }
+            }
+        } else if b64 > 0u64 && b64 <= 32u64 {
+            let vpl = 64u64 / b64
+            let mask = (1u64 << b64) - 1u64
+            let count_idx: u64 = 0u64
+            for w in 0u64..src.len() {
+                if count_idx >= 4096u64 {
+                    break
+                }
+                let word = src[w]
+                let shift: u64 = 0u64
+                for _ in 0u64..vpl {
+                    if count_idx >= 4096u64 {
+                        break
+                    }
+                    let pid = (word >> shift) & mask
+                    let in_range = pid < plen
+                    let cached_idx = if in_range { pal_to_out[pid] } else { 65535u16 }
+                    let idx: u16 = if cached_idx != 65535u16 {
+                        pal_counts[cached_idx.to_u64()] += 1u32
+                        if all_opaque && !opaque_pal[pid] {
+                            all_opaque = false
+                        }
+                        if cached_idx != 0u16 {
+                            uniform = false
+                        }
+                        if all_air && canon_pal[pid] != 0u16 {
+                            all_air = false
+                        }
+                        cached_idx
+                    } else {
+                        let st = if in_range { canon_pal[pid] } else { 0u16 }
+                        let op = if in_range { opaque_pal[pid] } else { false }
+                        if !has_first {
+                            first = st
+                            has_first = true
+                        } else if st != first {
+                            uniform = false
+                        }
+                        if st != 0u16 {
+                            all_air = false
+                        }
+                        if all_opaque && !op {
+                            all_opaque = false
+                        }
+                        let resolved = match pal_map.lookup(st) {
+                            .Some(existing) => {
+                                pal_counts[existing.to_u64()] += 1u32
+                                existing
+                            },
+                            .None => {
+                                let next = palette.len().to_u16()
+                                palette.push(st)
+                                pal_counts.push(1u32)
+                                pal_map.insert(st, next)
+                                next
+                            },
+                        }
+                        if in_range && resolved < 65535u16 {
+                            pal_to_out[pid] = resolved
+                        }
+                        resolved
+                    }
+                    indices.push(idx)
+                    count_idx += 1u64
+                    shift += b64
+                }
+            }
+            while count_idx < 4096u64 {
+                if !has_first {
+                    first = 0u16
+                    has_first = true
+                } else if first != 0u16 {
+                    uniform = false
+                }
+                all_opaque = false
+                let idx = match pal_map.lookup(0u16) {
+                    .Some(existing) => {
+                        pal_counts[existing.to_u64()] += 1u32
+                        existing
+                    },
+                    .None => {
+                        let next = palette.len().to_u16()
+                        palette.push(0u16)
+                        pal_counts.push(1u32)
+                        pal_map.insert(0u16, next)
+                        next
+                    },
+                }
+                indices.push(idx)
+                count_idx += 1u64
+            }
+        } else {
+            return .None
+        }
+        if all_air {
+            return .None
+        }
+        if uniform {
+            return .Some(xb_replay.BcArenaSection {
+                sy,
+                palette: [first],
+                indices: [],
+            })
+        }
+        if try_collapse_buried && all_opaque && !palette.is_empty() {
+            let best_idx: u64 = 0u64
+            let best_count: u32 = pal_counts[0u64]
+            for pi in 1u64..palette.len() {
+                if pal_counts[pi] > best_count {
+                    best_count = pal_counts[pi]
+                    best_idx = pi
+                }
+            }
+            return .Some(xb_replay.BcArenaSection {
+                sy,
+                palette: [palette[best_idx]],
+                indices: [],
+            })
+        }
+        return .Some(xb_replay.BcArenaSection {
+            sy,
+            palette: move palette,
+            indices: move indices,
+        })
+    }
+
+    let first = mr_canon_cached(mr_u32_to_u16_clamped(sec.blocks.get_at(0u64)), reg_opt, mut canon_cache)
     let uniform = true
     let all_air = first == 0u16
     let all_opaque = mr_opaque_cached(first, reg_opt, mut opaque_cache)
@@ -455,36 +698,32 @@ priv fn mr_build_arena_section_with_canon(
     let pal_map: Map<u16, u16> = Map.new()
     let indices: Vec<u16> = Vec.with_capacity(4096u64)
 
-    for y in 0u64..16u64 {
-        for z in 0u64..16u64 {
-            for x in 0u64..16u64 {
-                let raw_st = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                let st = mr_canon_cached(raw_st, reg_opt, mut canon_cache)
-                if st != 0u16 {
-                    all_air = false
-                }
-                if st != first {
-                    uniform = false
-                }
-                if all_opaque && !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
-                    all_opaque = false
-                }
-                let idx = match pal_map.lookup(st) {
-                    .Some(existing) => {
-                        pal_counts[existing.to_u64()] += 1u32
-                        existing
-                    },
-                    .None => {
-                        let next = palette.len().to_u16()
-                        palette.push(st)
-                        pal_counts.push(1u32)
-                        pal_map.insert(st, next)
-                        next
-                    },
-                }
-                indices.push(idx)
-            }
+    for cell in 0u64..4096u64 {
+        let raw_st = mr_u32_to_u16_clamped(sec.blocks.get_at(cell))
+        let st = mr_canon_cached(raw_st, reg_opt, mut canon_cache)
+        if st != 0u16 {
+            all_air = false
         }
+        if st != first {
+            uniform = false
+        }
+        if all_opaque && !mr_opaque_cached(st, reg_opt, mut opaque_cache) {
+            all_opaque = false
+        }
+        let idx = match pal_map.lookup(st) {
+            .Some(existing) => {
+                pal_counts[existing.to_u64()] += 1u32
+                existing
+            },
+            .None => {
+                let next = palette.len().to_u16()
+                palette.push(st)
+                pal_counts.push(1u32)
+                pal_map.insert(st, next)
+                next
+            },
+        }
+        indices.push(idx)
     }
     if all_air {
         return .None
@@ -670,7 +909,7 @@ priv fn mr_capture_arena_chunk_if_room(
     let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else {
         return
     }
-    let key = mr_chunk_key(dim_code, col.pos.x, col.pos.z)
+    let key = mr_pack_visited_chunk_key(dim_code, col.pos.x, col.pos.z)
     if rec.captured_chunk_keys.contains(key) {
         return
     }
@@ -703,7 +942,7 @@ priv fn mr_capture_arena_chunk_if_room(
         chunk: move ac,
         captured_delta_seq: rec.deltas.len(),
     })
-    let _ = rec.captured_chunk_keys.insert(move key)
+    let _ = rec.captured_chunk_keys.insert(key)
 }
 
 @derive(Copy)
@@ -803,7 +1042,7 @@ priv fn mr_capture_arena_prioritized(srv: ServerState, mut rec: MrActiveRecordin
             if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
                 continue
             }
-            let ckey = mr_chunk_key(dim_code, cpos.x, cpos.z)
+            let ckey = mr_pack_visited_chunk_key(dim_code, cpos.x, cpos.z)
             if rec.captured_chunk_keys.contains(ckey) {
                 continue
             }
@@ -907,7 +1146,7 @@ priv fn mr_capture_arena_prioritized(srv: ServerState, mut rec: MrActiveRecordin
                 chunk: move ac,
                 captured_delta_seq: rec.deltas.len(),
             })
-            let _ = rec.captured_chunk_keys.insert(mr_chunk_key(cand.dim_code, cand.cx, cand.cz))
+            let _ = rec.captured_chunk_keys.insert(mr_pack_visited_chunk_key(cand.dim_code, cand.cx, cand.cz))
         }
         cursors[wi] = idx
     }
@@ -951,7 +1190,7 @@ priv fn mr_capture_arena_prioritized(srv: ServerState, mut rec: MrActiveRecordin
                 chunk: move ac,
                 captured_delta_seq: rec.deltas.len(),
             })
-            let _ = rec.captured_chunk_keys.insert(mr_chunk_key(cand.dim_code, cand.cx, cand.cz))
+            let _ = rec.captured_chunk_keys.insert(mr_pack_visited_chunk_key(cand.dim_code, cand.cx, cand.cz))
             progressed = true
         }
     }

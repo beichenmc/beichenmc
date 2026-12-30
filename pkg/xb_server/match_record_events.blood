@@ -93,39 +93,61 @@ priv fn mr_hex_digit(b: u8) -> Option<u32> {
     }
 }
 
+priv fn mr_named_team_color_rgb(s: str) -> Option<u32> {
+    match s {
+        "black" => .Some(0x000000u32),
+        "dark_blue" => .Some(0x0000aau32),
+        "dark_green" => .Some(0x00aa00u32),
+        "dark_aqua" => .Some(0x00aaaau32),
+        "dark_red" => .Some(0xaa0000u32),
+        "dark_purple" => .Some(0xaa00aau32),
+        "gold" => .Some(0xffaa00u32),
+        "gray" => .Some(0xaaaaaau32),
+        "dark_gray" => .Some(0x555555u32),
+        "blue" => .Some(0x5555ffu32),
+        "green" => .Some(0x55ff55u32),
+        "aqua" => .Some(0x55ffffu32),
+        "red" => .Some(0xff5555u32),
+        "light_purple" => .Some(0xff55ffu32),
+        "yellow" => .Some(0xffff55u32),
+        "white" => .Some(0xffffffu32),
+        _ => .None,
+    }
+}
+
 priv fn mr_parse_team_color_rgb(raw: str) -> u32 {
-    let low = ascii_lower_str(raw.trim())
-    if low.starts_with("#") && low.len() == 7u64 {
+    if raw.is_empty() || raw == "reset" {
+        return 0x38bdf8u32
+    }
+    if mr_named_team_color_rgb(raw) is .Some(rgb) {
+        return rgb
+    }
+    if raw.starts_with("#") && raw.len() == 7u64 {
         let acc: u32 = 0u32
         for i in 1u64..7u64 {
-            let .Some(d) = mr_hex_digit(low.byte(i)) else { return 0x38bdf8u32 }
+            let .Some(d) = mr_hex_digit(raw.byte(i)) else { return 0x38bdf8u32 }
             acc = (acc << 4u32) | d
         }
         return if acc == 0u32 { 0x38bdf8u32 } else { acc }
     }
-    match low {
-        "black" => 0x000000u32,
-        "dark_blue" => 0x0000aau32,
-        "dark_green" => 0x00aa00u32,
-        "dark_aqua" => 0x00aaaau32,
-        "dark_red" => 0xaa0000u32,
-        "dark_purple" => 0xaa00aau32,
-        "gold" => 0xffaa00u32,
-        "gray" => 0xaaaaaau32,
-        "dark_gray" => 0x555555u32,
-        "blue" => 0x5555ffu32,
-        "green" => 0x55ff55u32,
-        "aqua" => 0x55ffffu32,
-        "red" => 0xff5555u32,
-        "light_purple" => 0xff55ffu32,
-        "yellow" => 0xffff55u32,
-        "white" => 0xffffffu32,
-        _ => 0x38bdf8u32,
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "reset" {
+        return 0x38bdf8u32
     }
+    if trimmed.starts_with("#") && trimmed.len() == 7u64 {
+        let acc: u32 = 0u32
+        for i in 1u64..7u64 {
+            let .Some(d) = mr_hex_digit(trimmed.byte(i)) else { return 0x38bdf8u32 }
+            acc = (acc << 4u32) | d
+        }
+        return if acc == 0u32 { 0x38bdf8u32 } else { acc }
+    }
+    let low = ascii_lower_str(trimmed)
+    mr_named_team_color_rgb(low) ?? 0x38bdf8u32
 }
 
 priv fn mr_team_color_rgb(srv: ServerState, player_name: str) -> u32 {
-    if player_name.is_empty() {
+    if player_name.is_empty() || srv.stage7.scoreboard.member_to_team.is_empty() {
         return 0x38bdf8u32
     }
     let .Some(team_name) = srv.stage7.scoreboard.member_to_team.get_view(player_name) else {
@@ -158,10 +180,12 @@ priv fn mr_intern_player(
     if rec.slot_by_uuid.lookup(key) is .Some(slot) {
         let idx = slot.to_u64()
         if idx < rec.roster.len() {
-            if !name.is_empty() {
+            if !name.is_empty() && rec.roster[idx].name != name {
                 rec.roster[idx].name = xb_api.own_str(name)
             }
-            rec.roster[idx].team_color_rgb = team_color_rgb
+            if rec.roster[idx].team_color_rgb != team_color_rgb {
+                rec.roster[idx].team_color_rgb = team_color_rgb
+            }
         }
         return .Some(slot)
     }
@@ -508,13 +532,14 @@ priv fn mr_compute_player_flags(
 priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
     MrPlayerShadow {
         slot,
+        has_uuid: false,
+        last_uuid: xb_proto.Uuid.nil(),
         spectating: false,
         has_state: false,
         last_hp: 20.0f32,
         last_abs: 0.0f32,
         last_dead: false,
         last_hurt_invuln: 0u8,
-        last_ticks_since_attack: 100u32,
         has_pose: false,
         last_pose_tick: 0u32,
         last_rdim: 0u8,
@@ -545,39 +570,54 @@ priv fn mr_new_player_shadow(slot: u16) -> MrPlayerShadow {
 
 priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick: u32) {
     let near_cells = std.mem.replace(mut rec.scratch_near_cells, Set.new())
-    near_cells.clear()
+    let last_near_centers = std.mem.replace(mut rec.scratch_last_near_centers, [])
+    let cur_near_centers = std.mem.replace(mut rec.scratch_cur_near_centers, [])
+    cur_near_centers.clear()
     let combat_cells = std.mem.replace(mut rec.scratch_combat_cells, Set.new())
     combat_cells.clear()
-    let player_pos = std.mem.replace(mut rec.scratch_player_pos, [])
-    player_pos.clear()
+    let player_chunks = std.mem.replace(mut rec.scratch_player_chunks, [])
+    player_chunks.clear()
     let cands = std.mem.replace(mut rec.scratch_candidates, [])
     cands.clear()
 
     let ids = srv.play_conns.items_view()
     let limit = if ids.len() < MR_MAX_PLAYERS_PER_TICK { ids.len() } else { MR_MAX_PLAYERS_PER_TICK }
+    let has_filter_or_block = rec.participant_filter || !rec.blocked_participants.is_empty()
+    let has_mounted = !srv.mounted_seats.is_empty()
+    let has_riders = !srv.stage8.rider_vehicle.is_empty()
 
-    // Pass 1 (O(players)): filter active participants, rebuild proximity and active-combat
-    // spatial grids, record visited chunks, and snapshot scalar fields without cloning strings.
+    // Pass 1 (O(players)): filter active participants, collect proximity centers and active-combat
+    // spatial grid, record visited chunks, and compute calm_skip in a single shadow lookup.
     for i in 0u64..limit {
         let cid = ids[i]
         let .Some(s) = srv.sessions.get_view(cid) else { continue }
         let dim = stage10_player_dim(srv.stage10, cid)
         let dim_code = s8_dim_to_u8(dim)
         let rdim_opt = mr_rec_rdim_for_dim(rec, dim_code)
-        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) || rdim_opt.is_none() {
+        let allowed = if has_filter_or_block {
+            mr_participant_allowed_cached(mut rec, s.name)
+        } else {
+            true
+        }
+        if s.vitals.gamemode == .Spectator || !allowed || rdim_opt.is_none() {
             // Spectators, spectator-role participants, lobby/unrecorded worlds stay out
             // of the archive roster, poses and events while a prior shadow slot is kept so
             // reactivation/return resumes the same actor.
-            if rec.player_shadows.remove(cid) is .Some(prev) {
-                prev.spectating = true
-                rec.player_shadows.insert(cid, move prev)
+            let needs_pause = match rec.player_shadows.get_view(cid) {
+                .Some(prev_v) => !prev_v.spectating,
+                .None => false,
+            }
+            if needs_pause {
+                if rec.player_shadows.remove(cid) is .Some(prev) {
+                    prev.spectating = true
+                    rec.player_shadows.insert(cid, move prev)
+                }
             }
             continue
         }
         let .Some(rdim) = rdim_opt else { continue }
-        let uuid_bytes = s.uuid.to_bytes()
+        let p_uuid = s.uuid
         let team_rgb = mr_team_color_rgb(srv, s.name)
-        let .Some(slot) = mr_intern_player(mut rec, uuid_bytes, s.name, team_rgb) else { continue }
         let bx = floor_to_i32(s.x)
         let bz = floor_to_i32(s.z)
         let px = mr_f64_to_f32(s.x)
@@ -598,47 +638,218 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
         let sneaking = s.sneaking
         let sprinting = s.sprinting
         let tsa = s.ticks_since_attack
-        let is_riding = srv.mounted_seats.contains(cid) || srv.stage8.rider_vehicle.contains(s.entity_id)
+        let is_riding = (has_mounted && srv.mounted_seats.contains(cid))
+            || (has_riders && srv.stage8.rider_vehicle.contains(s.entity_id))
         let inv_state_id = s.inventory.state_id
         let selected = s.inventory.selected
         let food = s.vitals.food.food
         let xp_level = s.xp_level
-
-        mr_mark_near_cells(mut near_cells, rdim, bx, bz)
-        player_pos.push((rdim, px, py, pz))
-        mr_record_visited_chunk(mut rec, dim_code, bx >> 4i32, bz >> 4i32)
-
-        let is_primary_fighter = false
-        if rec.player_shadows.get_view(cid) is .Some(shv) {
-            if !shv.spectating {
-                let active_primary = shv.has_combat && rel_tick <= shv.combat_until_tick
-                let swung_p = shv.has_state && tsa < shv.last_ticks_since_attack
-                let hp_drop_p = shv.has_state && (shv.last_hp + shv.last_abs > hp + abs + 0.01f32)
-                let blocked_p = shv.has_state && shield_blocking && hurt_invuln > shv.last_hurt_invuln && last_hurt_raw > 0.01f32
-                let died_p = shv.has_state && !shv.last_dead && dead
-                let ddmg_p = shv.has_direct_damage && shv.last_direct_damage_tick == rel_tick
-                let ddeath_p = shv.has_direct_death && shv.last_direct_death_tick == rel_tick
-                let dswing_p = shv.has_direct_swing && shv.last_direct_swing_tick == rel_tick
-                is_primary_fighter = active_primary
-                    || swung_p
-                    || hp_drop_p
-                    || blocked_p
-                    || died_p
-                    || hurt_invuln > 0u8
-                    || ddmg_p
-                    || ddeath_p
-                    || dswing_p
-            }
-        } else if hurt_invuln > 0u8 {
-            is_primary_fighter = true
+        let sel_hb = if selected > 8u8 { 8u8 } else { selected }
+        let food_clamped = if food < 0 {
+            0u8
+        } else if food > 20 {
+            20u8
+        } else {
+            food.to_u8()
         }
-        if is_primary_fighter {
-            mr_mark_combat_cells(mut combat_cells, rdim, bx, bz)
+        let hud = xb_replay.BcHudState {
+            selected_hotbar: sel_hb,
+            food: food_clamped,
+            xp_level: mr_i32_to_u16_clamped(xp_level),
+        }
+
+        // Single shadow lookup per admitted player in Pass 1 (also precomputes calm_skip).
+        let sh_found = false
+        let sh_spectating = false
+        let sh_has_uuid = false
+        let sh_uuid = xb_proto.Uuid.nil()
+        let sh_slot: u16 = 0u16
+        let sh_has_state = false
+        let sh_has_combat = false
+        let sh_combat_until: u32 = 0u32
+        let sh_last_hp = 0.0f32
+        let sh_last_abs = 0.0f32
+        let sh_last_dead = false
+        let sh_last_hurt_invuln = 0u8
+        let sh_has_ddmg = false
+        let sh_last_ddmg_tick: u32 = 0u32
+        let sh_has_ddeath = false
+        let sh_last_ddeath_tick: u32 = 0u32
+        let sh_has_dswing = false
+        let sh_last_dswing_tick: u32 = 0u32
+        let calm_skip = false
+        if rec.player_shadows.get_view(cid) is .Some(shv) {
+            sh_found = true
+            sh_spectating = shv.spectating
+            sh_has_uuid = shv.has_uuid
+            sh_uuid = shv.last_uuid
+            sh_slot = shv.slot
+            sh_has_state = shv.has_state
+            sh_has_combat = shv.has_combat
+            sh_combat_until = shv.combat_until_tick
+            sh_last_hp = shv.last_hp
+            sh_last_abs = shv.last_abs
+            sh_last_dead = shv.last_dead
+            sh_last_hurt_invuln = shv.last_hurt_invuln
+            sh_has_ddmg = shv.has_direct_damage
+            sh_last_ddmg_tick = shv.last_direct_damage_tick
+            sh_has_ddeath = shv.has_direct_death
+            sh_last_ddeath_tick = shv.last_direct_death_tick
+            sh_has_dswing = shv.has_direct_swing
+            sh_last_dswing_tick = shv.last_direct_swing_tick
+            let sh_slot_idx = sh_slot.to_u64()
+            if sh_slot_idx < rec.last_tsa_by_slot.len()
+                && !sh_spectating
+                && sh_has_state
+                && sh_has_uuid
+                && sh_uuid == p_uuid
+                && shv.has_inv
+                && shv.last_inv_state_id == inv_state_id
+                && shv.has_hud
+                && mr_hud_eq(shv.last_hud, hud)
+                && hp == sh_last_hp
+                && abs == sh_last_abs
+                && dead == sh_last_dead
+                && hurt_invuln == sh_last_hurt_invuln
+                && hurt_invuln == 0u8
+                && tsa >= rec.last_tsa_by_slot[sh_slot_idx]
+                && !(sh_has_ddmg && sh_last_ddmg_tick == rel_tick)
+                && !(sh_has_ddeath && sh_last_ddeath_tick == rel_tick)
+                && !(sh_has_dswing && sh_last_dswing_tick == rel_tick)
+                && !(sh_has_combat && rel_tick <= sh_combat_until)
+            {
+                let flags_s = mr_compute_player_flags(
+                    dead,
+                    false,
+                    sneaking,
+                    sprinting,
+                    false,
+                    is_using_item,
+                    shield_blocking,
+                    use_offhand,
+                    on_fire,
+                    on_ground,
+                    hurt_invuln,
+                    is_riding,
+                    rdim,
+                )
+                let held_s = shv.last_inv[sel_hb.to_u64()].item_id
+                let off_s = shv.last_inv[40u64].item_id
+                let armor_s: [u16; 4] = [
+                    shv.last_inv[36u64].item_id,
+                    shv.last_inv[37u64].item_id,
+                    shv.last_inv[38u64].item_id,
+                    shv.last_inv[39u64].item_id,
+                ]
+                if !mr_should_emit_pose(shv, rel_tick, rdim, flags_s, held_s, off_s, armor_s, false, false) {
+                    calm_skip = true
+                }
+            }
+        }
+
+        let slot: u16 = if sh_found && sh_has_uuid && sh_uuid == p_uuid {
+            let r_idx = sh_slot.to_u64()
+            if r_idx < rec.roster.len() {
+                if !s.name.is_empty() && rec.roster[r_idx].name != s.name {
+                    rec.roster[r_idx].name = xb_api.own_str(s.name)
+                }
+                if rec.roster[r_idx].team_color_rgb != team_rgb {
+                    rec.roster[r_idx].team_color_rgb = team_rgb
+                }
+            }
+            sh_slot
+        } else {
+            let uuid_bytes = p_uuid.to_bytes()
+            let .Some(new_slot) = mr_intern_player(mut rec, uuid_bytes, s.name, team_rgb) else { continue }
+            new_slot
+        }
+
+        let c32_x = bx >> MR_PROXIMITY_CELL_SHIFT
+        let c32_z = bz >> MR_PROXIMITY_CELL_SHIFT
+        let dup_center = false
+        let nc_len = cur_near_centers.len()
+        if nc_len <= 16u64 {
+            for nci in 0u64..nc_len {
+                let nc = cur_near_centers[nci]
+                if nc.0 == rdim && nc.1 == c32_x && nc.2 == c32_z {
+                    dup_center = true
+                    break
+                }
+            }
+        }
+        if !dup_center {
+            cur_near_centers.push((rdim, c32_x, c32_z))
+        }
+
+        let cx = bx >> 4i32
+        let cz = bz >> 4i32
+        let vkey = mr_pack_visited_chunk_key(dim_code, cx, cz)
+        let slot_u64 = slot.to_u64()
+        let visited_same = slot_u64 < rec.last_visited_key_by_slot.len()
+            && rec.last_visited_key_by_slot[slot_u64] == vkey
+            && vkey != std.u64.MAX
+        if !visited_same {
+            rec.player_chunks_shadowed = false
+            mr_record_visited_chunk(mut rec, dim_code, cx, cz)
+            while rec.last_visited_key_by_slot.len() <= slot_u64 {
+                rec.last_visited_key_by_slot.push(std.u64.MAX)
+            }
+            rec.last_visited_key_by_slot[slot_u64] = vkey
+        }
+        let dup_chunk = false
+        let pc_len = player_chunks.len()
+        if pc_len <= 32u64 {
+            for pci in 0u64..pc_len {
+                let pc = player_chunks[pci]
+                if pc.0 == dim_code && pc.1 == cx && pc.2 == cz {
+                    dup_chunk = true
+                    break
+                }
+            }
+        }
+        if !dup_chunk {
+            player_chunks.push((dim_code, cx, cz))
+        }
+
+        if !calm_skip {
+            let is_primary_fighter = false
+            if sh_found {
+                if !sh_spectating {
+                    let prev_tsa_p = if sh_slot.to_u64() < rec.last_tsa_by_slot.len() {
+                        rec.last_tsa_by_slot[sh_slot.to_u64()]
+                    } else {
+                        100u32
+                    }
+                    let active_primary = sh_has_combat && rel_tick <= sh_combat_until
+                    let swung_p = sh_has_state && tsa < prev_tsa_p
+                    let hp_drop_p = sh_has_state && (sh_last_hp + sh_last_abs > hp + abs + 0.01f32)
+                    let blocked_p = sh_has_state && shield_blocking && hurt_invuln > sh_last_hurt_invuln && last_hurt_raw > 0.01f32
+                    let died_p = sh_has_state && !sh_last_dead && dead
+                    let ddmg_p = sh_has_ddmg && sh_last_ddmg_tick == rel_tick
+                    let ddeath_p = sh_has_ddeath && sh_last_ddeath_tick == rel_tick
+                    let dswing_p = sh_has_dswing && sh_last_dswing_tick == rel_tick
+                    is_primary_fighter = active_primary
+                        || swung_p
+                        || hp_drop_p
+                        || blocked_p
+                        || died_p
+                        || hurt_invuln > 0u8
+                        || ddmg_p
+                        || ddeath_p
+                        || dswing_p
+                }
+            } else if hurt_invuln > 0u8 {
+                is_primary_fighter = true
+            }
+            if is_primary_fighter {
+                mr_mark_combat_cells(mut combat_cells, rdim, bx, bz)
+            }
         }
 
         cands.push(MrPlayerCandidate {
             cid,
             slot,
+            uuid: p_uuid,
             dim_code,
             rdim,
             cell16_x: bx >> MR_COMBAT_CELL_SHIFT,
@@ -667,13 +878,72 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             selected,
             food,
             xp_level,
+            calm_skip,
         })
     }
+
+    // Rebuild scratch_near_cells only when deduplicated 32x32 player cell centers change.
+    let near_same = cur_near_centers.len() == last_near_centers.len()
+    if near_same {
+        for nci in 0u64..cur_near_centers.len() {
+            let a = cur_near_centers[nci]
+            let b = last_near_centers[nci]
+            if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 {
+                near_same = false
+                break
+            }
+        }
+    }
+    if !near_same {
+        near_cells.clear()
+        for nci in 0u64..cur_near_centers.len() {
+            let nc = cur_near_centers[nci]
+            mr_mark_near_cells(mut near_cells, nc.0, nc.1 * 32i32, nc.2 * 32i32)
+        }
+        rec.scratch_last_near_centers = move cur_near_centers
+        rec.scratch_cur_near_centers = move last_near_centers
+    } else {
+        rec.scratch_last_near_centers = move last_near_centers
+        rec.scratch_cur_near_centers = move cur_near_centers
+    }
+
+    let has_combat_cells = !combat_cells.is_empty()
 
     // Pass 2 (O(players)): deduplicate direct hooks, update combat burst windows, emit
     // adaptive poses (4 Hz calm / 20 Hz combat / immediate on change), and track inv/HUD deltas.
     for i in 0u64..cands.len() {
         let cand = cands[i]
+        let slot_idx = cand.slot.to_u64()
+
+        // Fast path precomputed during Pass 1's single shadow lookup: zero Map ops in Pass 2.
+        if cand.calm_skip {
+            let near_combat = has_combat_cells
+                && combat_cells.contains(mr_pack_cell(cand.rdim, cand.cell16_x, cand.cell16_z))
+            if !near_combat {
+                rec.last_tsa_by_slot[slot_idx] = cand.tsa
+                continue
+            }
+        }
+
+        let prev_tsa = if slot_idx < rec.last_tsa_by_slot.len() {
+            rec.last_tsa_by_slot[slot_idx]
+        } else {
+            100u32
+        }
+        let sel_hb = if cand.selected > 8u8 { 8u8 } else { cand.selected }
+        let food_clamped = if cand.food < 0 {
+            0u8
+        } else if cand.food > 20 {
+            20u8
+        } else {
+            cand.food.to_u8()
+        }
+        let hud = xb_replay.BcHudState {
+            selected_hotbar: sel_hb,
+            food: food_clamped,
+            xp_level: mr_i32_to_u16_clamped(cand.xp_level),
+        }
+
         let sh = match rec.player_shadows.remove(cand.cid) {
             .Some(prev) => move prev,
             .None => mr_new_player_shadow(cand.slot),
@@ -694,8 +964,10 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             sh.last_inv_state_id = -1
         }
         sh.slot = cand.slot
+        sh.has_uuid = true
+        sh.last_uuid = cand.uuid
 
-        let swung = sh.has_state && cand.tsa < sh.last_ticks_since_attack
+        let swung = sh.has_state && cand.tsa < prev_tsa
         let took_hp_drop = sh.has_state && (sh.last_hp + sh.last_abs > cand.hp + cand.abs + 0.01f32)
         let blocked_hit = sh.has_state
             && cand.shield_blocking
@@ -769,7 +1041,10 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
         sh.last_abs = cand.abs
         sh.last_dead = cand.dead
         sh.last_hurt_invuln = cand.hurt_invuln
-        sh.last_ticks_since_attack = cand.tsa
+        while rec.last_tsa_by_slot.len() <= slot_idx {
+            rec.last_tsa_by_slot.push(100u32)
+        }
+        rec.last_tsa_by_slot[slot_idx] = cand.tsa
 
         let flags = mr_compute_player_flags(
             cand.dead,
@@ -813,7 +1088,6 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             }
         }
 
-        let sel_hb = if cand.selected > 8u8 { 8u8 } else { cand.selected }
         let held_item = sh.last_inv[sel_hb.to_u64()].item_id
         let off_hand = sh.last_inv[40u64].item_id
         let armor: [u16; 4] = [
@@ -824,7 +1098,7 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
         ]
 
         let immediate_event = swung || direct_dmg_now || direct_death_now || direct_swing_now
-            || combat_cells.contains(mr_pack_cell(cand.rdim, cand.cell16_x, cand.cell16_z))
+            || (has_combat_cells && combat_cells.contains(mr_pack_cell(cand.rdim, cand.cell16_x, cand.cell16_z)))
         if mr_should_emit_pose(sh, rel_tick, cand.rdim, flags, held_item, off_hand, armor, vitals_changed, immediate_event) {
             mr_push_pose(mut rec, xb_replay.BcPoseSample {
                 tick: rel_tick,
@@ -850,18 +1124,6 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
             sh.last_armor = armor
         }
 
-        let food_clamped = if cand.food < 0 {
-            0u8
-        } else if cand.food > 20 {
-            20u8
-        } else {
-            cand.food.to_u8()
-        }
-        let hud = xb_replay.BcHudState {
-            selected_hotbar: sel_hb,
-            food: food_clamped,
-            xp_level: mr_i32_to_u16_clamped(cand.xp_level),
-        }
         if !sh.has_hud || !mr_hud_eq(sh.last_hud, hud) {
             let old_hud = if sh.has_hud {
                 sh.last_hud
@@ -886,7 +1148,7 @@ priv fn mr_sample_players(srv: ServerState, mut rec: MrActiveRecording, rel_tick
 
     rec.scratch_near_cells = move near_cells
     rec.scratch_combat_cells = move combat_cells
-    rec.scratch_player_pos = move player_pos
+    rec.scratch_player_chunks = move player_chunks
     rec.scratch_candidates = move cands
 }
 
@@ -928,8 +1190,8 @@ priv fn mr_sample_projectiles(srv: ServerState, mut rec: MrActiveRecording, rel_
         }
         let ex = srv.stage8.extras[i]
         if !ex.alive { continue }
-        let .Some(rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
         let .Some(pk) = mr_projectile_kind_of_extra(ex.kind) else { continue }
+        let .Some(rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
         if !mr_is_near_any_player(rec, rdim, ex.x, ex.z) { continue }
         mr_record_max_tick(mut rec, rel_tick)
         rec.projectiles.push(xb_replay.BcProjectileSample {
@@ -1004,73 +1266,84 @@ priv fn mr_boat_kind_of_name(raw: str) -> u16 {
     }
 }
 
-priv fn mr_mob_kind_of_name(raw: str) -> Option<u16> {
-    let s = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
-    match s {
-        "piglin" => .Some(1u16),
-        "piglin_brute" => .Some(2u16),
-        "hoglin" | "zoglin" => .Some(3u16),
-        "zombified_piglin" => .Some(4u16),
-        "magma_cube" => .Some(5u16),
-        "blaze" => .Some(6u16),
-        "wither_skeleton" => .Some(7u16),
-        "skeleton" => .Some(8u16),
-        "ghast" => .Some(9u16),
-        "guardian" => .Some(10u16),
-        "elder_guardian" => .Some(11u16),
-        "warden" => .Some(12u16),
-        "breeze" => .Some(13u16),
-        "bogged" => .Some(14u16),
-        "zombie" | "zombie_villager" => .Some(15u16),
-        "husk" => .Some(16u16),
-        "stray" => .Some(17u16),
-        "spider" => .Some(18u16),
-        "cave_spider" => .Some(19u16),
-        "silverfish" => .Some(20u16),
-        "shulker" => .Some(21u16),
-        "enderman" => .Some(22u16),
-        "ender_dragon" => .Some(23u16),
-        "endermite" => .Some(24u16),
-        "iron_golem" => .Some(25u16),
-        "villager" | "wandering_trader" => .Some(26u16),
-        "slime" => .Some(27u16),
-        "creeper" => .Some(28u16),
-        "pillager" => .Some(29u16),
-        "vindicator" | "ravager" => .Some(30u16),
-        "evoker" | "vex" | "illusioner" => .Some(31u16),
-        "witch" => .Some(32u16),
-        "cow" => .Some(33u16),
-        "pig" => .Some(34u16),
-        "sheep" => .Some(35u16),
-        "chicken" => .Some(36u16),
-        "horse" | "skeleton_horse" | "zombie_horse" => .Some(37u16),
-        "donkey" => .Some(38u16),
-        "mule" => .Some(39u16),
-        "wolf" => .Some(40u16),
-        "fox" => .Some(41u16),
-        "rabbit" => .Some(42u16),
-        "squid" => .Some(43u16),
-        "glow_squid" => .Some(44u16),
-        "bat" => .Some(45u16),
-        "bee" => .Some(46u16),
-        "goat" => .Some(47u16),
-        "llama" | "trader_llama" => .Some(48u16),
-        "cat" => .Some(49u16),
-        "ocelot" => .Some(50u16),
-        "turtle" => .Some(51u16),
-        "dolphin" => .Some(52u16),
-        "cod" => .Some(53u16),
-        "salmon" => .Some(54u16),
-        "frog" => .Some(55u16),
-        "polar_bear" => .Some(56u16),
-        "panda" => .Some(57u16),
-        "mooshroom" => .Some(58u16),
-        "drowned" => .Some(59u16),
-        "phantom" => .Some(60u16),
-        "camel" => .Some(61u16),
-        "armadillo" => .Some(62u16),
-        "parrot" => .Some(63u16),
-        "strider" => .Some(64u16),
+/// Direct `xb_mobs.MobKind` numeric ID -> replay mob kind ID table, avoiding
+/// `MobKind.from_id` + `mob_spec` struct construction + string matching per mob per tick.
+/// Mirrors `pkg/xb_mobs/catalog.blood` (`MobKind.from_id` + `mob_spec`).
+priv fn mr_mob_kind_u16_of_id(kind_id: u8) -> Option<u16> {
+    match kind_id {
+        0u8 => .Some(33u16), // cow
+        1u8 => .Some(34u16), // pig
+        2u8 => .Some(35u16), // sheep
+        3u8 => .Some(36u16), // chicken
+        4u8 => .Some(26u16), // villager
+        5u8 => .Some(37u16), // horse
+        6u8 => .Some(49u16), // cat
+        7u8 => .Some(46u16), // bee
+        9u8 => .Some(43u16), // squid
+        10u8 => .Some(53u16), // cod
+        11u8 => .Some(40u16), // wolf
+        12u8 => .Some(25u16), // iron_golem
+        13u8 => .Some(18u16), // spider
+        14u8 => .Some(22u16), // enderman
+        15u8 => .Some(1u16), // piglin
+        16u8 => .Some(4u16), // zombified_piglin
+        17u8 => .Some(15u16), // zombie
+        18u8 => .Some(8u16), // skeleton
+        19u8 => .Some(28u16), // creeper
+        20u8 => .Some(32u16), // witch
+        21u8 => .Some(29u16), // pillager
+        22u8 => .Some(30u16), // ravager
+        23u8 => .Some(60u16), // phantom
+        24u8 => .Some(59u16), // drowned
+        25u8 => .Some(10u16), // guardian
+        26u8 => .Some(6u16), // blaze
+        27u8 => .Some(9u16), // ghast
+        28u8 => .Some(7u16), // wither_skeleton
+        29u8 => .Some(3u16), // hoglin
+        30u8 => .Some(2u16), // piglin_brute
+        31u8 => .Some(21u16), // shulker
+        32u8 => .Some(13u16), // breeze
+        34u8 => .Some(23u16), // ender_dragon
+        35u8 => .Some(12u16), // warden
+        38u8 => .Some(17u16), // stray
+        39u8 => .Some(15u16), // zombie_villager
+        40u8 => .Some(48u16), // trader_llama
+        41u8 => .Some(27u16), // slime
+        42u8 => .Some(11u16), // elder_guardian
+        43u8 => .Some(30u16), // vindicator
+        44u8 => .Some(31u16), // evoker
+        46u8 => .Some(62u16), // armadillo
+        47u8 => .Some(45u16), // bat
+        48u8 => .Some(14u16), // bogged
+        49u8 => .Some(61u16), // camel
+        51u8 => .Some(19u16), // cave_spider
+        54u8 => .Some(52u16), // dolphin
+        55u8 => .Some(38u16), // donkey
+        56u8 => .Some(24u16), // endermite
+        57u8 => .Some(41u16), // fox
+        58u8 => .Some(55u16), // frog
+        61u8 => .Some(44u16), // glow_squid
+        62u8 => .Some(47u16), // goat
+        64u8 => .Some(16u16), // husk
+        65u8 => .Some(31u16), // illusioner
+        66u8 => .Some(48u16), // llama
+        67u8 => .Some(5u16), // magma_cube
+        68u8 => .Some(58u16), // mooshroom
+        69u8 => .Some(39u16), // mule
+        71u8 => .Some(50u16), // ocelot
+        72u8 => .Some(57u16), // panda
+        74u8 => .Some(63u16), // parrot
+        75u8 => .Some(56u16), // polar_bear
+        77u8 => .Some(42u16), // rabbit
+        78u8 => .Some(54u16), // salmon
+        79u8 => .Some(20u16), // silverfish
+        80u8 => .Some(37u16), // skeleton_horse
+        83u8 => .Some(64u16), // strider
+        87u8 => .Some(51u16), // turtle
+        88u8 => .Some(31u16), // vex
+        89u8 => .Some(26u16), // wandering_trader
+        90u8 => .Some(3u16), // zoglin
+        91u8 => .Some(37u16), // zombie_horse
         _ => .None,
     }
 }
@@ -1087,25 +1360,31 @@ priv fn mr_sample_mobs(
     let taken: u64 = 0u64
     let v = srv.stage8.mobs.hot.view_of()
     let n = srv.stage8.mobs.hot.len()
+    let has_entity_dims = !srv.stage8.entity_dims.is_empty()
+    let has_fire_ticks = !srv.stage8.mobs.fire_ticks.is_empty()
     for i in 0u64..n {
         if taken >= MR_MAX_MOBS_PER_TICK || rec.mobs.len() >= MR_MAX_MOBS {
             break
         }
         if !v.alive[i] { continue }
-        let is_dying = v.hp[i] <= 0.0f32
-        let hurt_or_dying = v.hurt_time[i] > 0u8 || is_dying
+        let ht = v.hurt_time[i]
+        let hp = v.hp[i]
+        let is_dying = hp <= 0.0f32
+        let hurt_or_dying = ht > 0u8 || is_dying
         if !include_calm && !hurt_or_dying { continue }
-        let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
-        let spec = xb_mobs.mob_spec(mk)
-        let .Some(kind_u16) = mr_mob_kind_of_name(spec.registry_name) else { continue }
+        let .Some(kind_u16) = mr_mob_kind_u16_of_id(v.kind_id[i]) else { continue }
         let eid = v.entity_id[i]
-        let dim_code = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? srv.active_dim
+        let dim_code = if has_entity_dims {
+            srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? srv.active_dim
+        } else {
+            srv.active_dim
+        }
         let .Some(rdim) = mr_rec_rdim_for_dim(rec, dim_code) else { continue }
         if !mr_is_near_any_player(rec, rdim, v.x[i], v.z[i]) { continue }
         let flags: u8 = 0u8
-        if v.hurt_time[i] > 0u8 { flags |= MR_MOB_HURT }
+        if ht > 0u8 { flags |= MR_MOB_HURT }
         if v.age_ticks[i] < 0 { flags |= MR_MOB_BABY }
-        if srv.stage8.mobs.fire_ticks_of(eid) > 0 { flags |= MR_MOB_ON_FIRE }
+        if has_fire_ticks && srv.stage8.mobs.fire_ticks_of(eid) > 0 { flags |= MR_MOB_ON_FIRE }
         if is_dying { flags |= MR_MOB_DEAD }
         mr_record_max_tick(mut rec, rel_tick)
         rec.mobs.push(xb_replay.BcMobSample {
@@ -1117,7 +1396,7 @@ priv fn mr_sample_mobs(
             y: mr_f64_to_f32(v.y[i]),
             z: mr_f64_to_f32(v.z[i]),
             yaw: mr_finite_f32(v.yaw[i]),
-            hp_half: mr_hp_to_half(v.hp[i]),
+            hp_half: mr_hp_to_half(hp),
             max_hp_half: mr_hp_to_half(v.max_hp[i]),
             flags,
         })
@@ -1127,12 +1406,20 @@ priv fn mr_sample_mobs(
         return
     }
     // Include live slimes, magma cubes, and boat vehicles tracked in Stage8 extras (10 Hz).
-    for i in 0u64..srv.stage8.extras.len() {
+    let has_vehicle_kinds = !srv.stage8.vehicle_kinds.is_empty()
+    let has_vehicle_state = !srv.stage8.vehicle_state.is_empty()
+    let en = srv.stage8.extras.len()
+    for i in 0u64..en {
         if taken >= MR_MAX_MOBS_PER_TICK || rec.mobs.len() >= MR_MAX_MOBS {
             break
         }
         let ex = srv.stage8.extras[i]
         if !ex.alive { continue }
+        if ex.kind != S8_EXTRA_SLIME && ex.kind != S8_EXTRA_MAGMA_CUBE {
+            if !has_vehicle_kinds || mr_projectile_kind_of_extra(ex.kind).is_some() {
+                continue
+            }
+        }
         let .Some(ex_rdim) = mr_rec_rdim_for_dim(rec, ex.dim) else { continue }
         if !mr_is_near_any_player(rec, ex_rdim, ex.x, ex.z) { continue }
         let eid_u = ex.entity_id.cast_unsigned()
@@ -1151,9 +1438,11 @@ priv fn mr_sample_mobs(
         }
         let .Some(kind_u16) = kind_opt else { continue }
         let flags: u8 = 0u8
-        if srv.stage8.vehicle_state.get_view(eid_u) is .Some(vs) {
-            if vs.paddle_left { flags |= MR_MOB_PADDLE_LEFT }
-            if vs.paddle_right { flags |= MR_MOB_PADDLE_RIGHT }
+        if has_vehicle_state {
+            if srv.stage8.vehicle_state.get_view(eid_u) is .Some(vs) {
+                if vs.paddle_left { flags |= MR_MOB_PADDLE_LEFT }
+                if vs.paddle_right { flags |= MR_MOB_PADDLE_RIGHT }
+            }
         }
         mr_record_max_tick(mut rec, rel_tick)
         rec.mobs.push(xb_replay.BcMobSample {

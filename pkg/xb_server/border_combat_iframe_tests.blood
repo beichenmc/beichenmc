@@ -1,0 +1,486 @@
+/// Reproduction and regression tests for world-border entity melee/interact
+/// enforcement across Survival and Creative modes, and invulnerability-frame
+/// second-hit delta calculation with Resistance and Absorption active.
+namespace xb_server
+
+priv fn bci_approx(a: f32, b: f32) -> bool {
+    let d = a - b
+    (if d < 0.0f32 { 0.0f32 - d } else { d }) < 1.0e-4f32
+}
+
+priv fn bci_set_pos_and_mode(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        s.loaded = true
+        s.ticks_since_attack = 100u32
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn bci_set_border(mut srv: ServerState, cx: f64, cz: f64, size: f64) {
+    let wb = xb_rules.WorldBorder.with_center_and_size(cx, cz, size)
+    wb_store_dim(mut srv, .Overworld, wb)
+}
+
+priv fn bci_mob_hp(srv: ServerState, ueid: u32) -> f32 {
+    match srv.stage8.mobs.row_of(ueid) {
+        .Some(row) => srv.stage8.mobs.hot.view_of().hp[row],
+        .None => -1.0f32,
+    }
+}
+
+priv fn bci_push_armor_stand(mut srv: ServerState, eid: i32, x: f64, y: f64, z: f64) -> u64 {
+    let idx = srv.stage8.extras.len()
+    srv.stage8.extras.push(S8ExtraEntity {
+        entity_id: eid,
+        kind: S8_EXTRA_ARMOR_STAND,
+        dim: 0u8,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 0u32,
+        fuse: 0,
+        size: 0,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    })
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_float("Health", 20.0f32)
+    srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), move nbt)
+    idx
+}
+
+priv fn bci_stand_head_name(srv: ServerState, eid: i32) -> str {
+    let nbt = decor_get_nbt(srv, eid)
+    let .Some(eq) = nbt.get_compound("equipment") else { return "" }
+    let .Some(head) = eq.get_compound("head") else { return "" }
+    head.get_str("id") ?? ""
+}
+
+priv fn bci_stand_hp(srv: ServerState, eid: i32) -> f32 {
+    let nbt = decor_get_nbt(srv, eid)
+    nbt.get_float("Health") ?? -1.0f32
+}
+
+priv fn bci_open_menu_kind(srv: ServerState, conn_raw: u64) -> u8 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => if s.open_container_id != 0 { s.open_container_kind } else { OPEN_CONT_NONE },
+        .None => OPEN_CONT_NONE,
+    }
+}
+
+priv fn bci_close_menu(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        wi_close_open_container(mut srv, mut s, true)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn bci_count_swings(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+) -> u64 {
+    let frames = drain_s2c(hub, conn)
+    let count = 0u64
+    for i in 0..frames.len() {
+        let parsed: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            err => {
+                dbg("bci_count_swings decode failed: ${std.text.show(err)}")
+                assert false
+                .None
+            },
+        }
+        if parsed == .Some(xb_proto.PLAY_CB_SWING_ANIMATION) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "worldborder blocks melee attack on mobs in survival and creative" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "BorderMobAtk")
+        bci_set_border(mut srv, 0.0, 0.0, 4.0)
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+
+        let pig_out = srv.stage8.mobs.spawn_mob_persistent(.Pig, 3.2, 201.0, 0.5)
+        let pig_in = srv.stage8.mobs.spawn_mob_persistent(.Pig, 1.5, 201.0, 0.5)
+        let hp_out0 = bci_mob_hp(srv, pig_out)
+        let hp_in0 = bci_mob_hp(srv, pig_in)
+        assert hp_out0 > 0.0f32 && hp_in0 > 0.0f32
+
+        handle_attack_pkt(mut srv, p.raw, pig_out.cast_signed())
+        assert bci_approx(bci_mob_hp(srv, pig_out), hp_out0)
+
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Creative)
+        handle_attack_pkt(mut srv, p.raw, pig_out.cast_signed())
+        assert bci_approx(bci_mob_hp(srv, pig_out), hp_out0)
+
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+        handle_attack_pkt(mut srv, p.raw, pig_in.cast_signed())
+        assert bci_mob_hp(srv, pig_in) < hp_in0
+
+        // Negative border edge: [-2, 2) means x = -2.1 (block -3) is outside, x = -2.0 (block -2) is inside.
+        bci_set_pos_and_mode(mut srv, p.raw, -1.0, 201.0, 0.5, .Survival)
+        let pig_neg_out = srv.stage8.mobs.spawn_mob_persistent(.Pig, -2.1, 201.0, 0.5)
+        let pig_neg_in = srv.stage8.mobs.spawn_mob_persistent(.Pig, -2.0, 201.0, 0.5)
+        let hp_no0 = bci_mob_hp(srv, pig_neg_out)
+        let hp_ni0 = bci_mob_hp(srv, pig_neg_in)
+        handle_attack_pkt(mut srv, p.raw, pig_neg_out.cast_signed())
+        assert bci_approx(bci_mob_hp(srv, pig_neg_out), hp_no0)
+        bci_set_pos_and_mode(mut srv, p.raw, -1.0, 201.0, 0.5, .Survival)
+        handle_attack_pkt(mut srv, p.raw, pig_neg_in.cast_signed())
+        assert bci_mob_hp(srv, pig_neg_in) < hp_ni0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder blocks melee attack on players in survival and creative" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.pvp = true
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let atk = join_offline_player(mut srv, hub, "BorderPvpAtk")
+        let v_out = join_offline_player(mut srv, hub, "BorderPvpOut")
+        let v_in = join_offline_player(mut srv, hub, "BorderPvpIn")
+        let v_out_eid = match srv.sessions.get_view(v_out.raw) { .Some(s) => s.entity_id, .None => -1 }
+        let v_in_eid = match srv.sessions.get_view(v_in.raw) { .Some(s) => s.entity_id, .None => -1 }
+        assert v_out_eid > 0 && v_in_eid > 0
+
+        bci_set_border(mut srv, 0.0, 0.0, 4.0)
+        bci_set_pos_and_mode(mut srv, atk.raw, 1.0, 201.0, 0.5, .Survival)
+        bci_set_pos_and_mode(mut srv, v_out.raw, 3.2, 201.0, 0.5, .Survival)
+        bci_set_pos_and_mode(mut srv, v_in.raw, 1.5, 201.0, 0.5, .Survival)
+
+        handle_attack_pkt(mut srv, atk.raw, v_out_eid)
+        let out_hp1 = match srv.sessions.get_view(v_out.raw) { .Some(s) => s.vitals.health, .None => -1.0f32 }
+        assert bci_approx(out_hp1, 20.0f32)
+
+        bci_set_pos_and_mode(mut srv, atk.raw, 1.0, 201.0, 0.5, .Creative)
+        handle_attack_pkt(mut srv, atk.raw, v_out_eid)
+        let out_hp2 = match srv.sessions.get_view(v_out.raw) { .Some(s) => s.vitals.health, .None => -1.0f32 }
+        assert bci_approx(out_hp2, 20.0f32)
+
+        bci_set_pos_and_mode(mut srv, atk.raw, 1.0, 201.0, 0.5, .Survival)
+        handle_attack_pkt(mut srv, atk.raw, v_in_eid)
+        let in_hp = match srv.sessions.get_view(v_in.raw) { .Some(s) => s.vitals.health, .None => -1.0f32 }
+        assert in_hp < 20.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder blocks armor stand interact and melee" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "BorderStandBot")
+        bci_set_border(mut srv, 0.0, 0.0, 4.0)
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+
+        let .Some(helm) = new_item_stack_by_name(srv, "minecraft:iron_helmet", 1u8) else {
+            assert false
+            return
+        }
+        let sel_slot = 0u64
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            sel_slot = xb_menu.selected_slot_index(s.inventory)
+            s.inventory.slots[sel_slot] = move helm
+            srv.sessions.insert(p.raw, move s)
+        }
+
+        let stand_out_eid = 9101i32
+        let stand_in_eid = 9102i32
+        let stand_out_idx = bci_push_armor_stand(mut srv, stand_out_eid, 3.2, 201.0, 0.5)
+        let stand_in_idx = bci_push_armor_stand(mut srv, stand_in_eid, 1.5, 201.0, 0.5)
+
+        // Outside-border interact must not equip helmet or consume it from inventory.
+        let _ = decor_interact_entity(mut srv, p.raw, stand_out_eid, 0)
+        assert bci_stand_head_name(srv, stand_out_eid) == ""
+        let kept = match srv.sessions.get_view(p.raw) {
+            .Some(s) => s.inventory.slots[sel_slot].count,
+            .None => 0u8,
+        }
+        assert kept == 1u8
+
+        // Direct packet interact handler must also ignore outside-border target (no swing emitted).
+        let _ = drain_s2c(hub, p)
+        handle_interact_entity_pkt(mut srv, p.raw, xb_proto.Interact {
+            entity_id: stand_out_eid,
+            hand: 0,
+            x: 0.0,
+            y: 1.7,
+            z: 0.0,
+            using_secondary_action: false,
+        })
+        assert bci_count_swings(hub, p) == 0u64
+
+        // Control: inside-border interact equips helmet.
+        assert decor_interact_entity(mut srv, p.raw, stand_in_eid, 0)
+        assert bci_stand_head_name(srv, stand_in_eid) == "minecraft:iron_helmet"
+
+        // Melee outside-border armor stand is blocked in both Survival and Creative.
+        handle_attack_pkt(mut srv, p.raw, stand_out_eid)
+        assert srv.stage8.extras[stand_out_idx].alive
+        assert bci_approx(bci_stand_hp(srv, stand_out_eid), 20.0f32)
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Creative)
+        handle_attack_pkt(mut srv, p.raw, stand_out_eid)
+        assert srv.stage8.extras[stand_out_idx].alive
+        assert bci_approx(bci_stand_hp(srv, stand_out_eid), 20.0f32)
+
+        // Control: melee inside-border armor stand deals damage in Survival.
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+        handle_attack_pkt(mut srv, p.raw, stand_in_eid)
+        assert srv.stage8.extras[stand_in_idx].alive
+        assert bci_approx(bci_stand_hp(srv, stand_in_eid), 19.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder blocks chest boat menu open and vehicle interact" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "BorderBoatBot")
+        bci_set_border(mut srv, 0.0, 0.0, 4.0)
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+
+        let boat_out = srv.stage8.mobs.spawn_mob_persistent(.Boat, 3.2, 201.0, 0.5)
+        let boat_in = srv.stage8.mobs.spawn_mob_persistent(.Boat, 1.5, 201.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(boat_out, "minecraft:oak_chest_boat")
+        srv.stage8.vehicle_state.insert(boat_out, s8_veh_default_state(.Boat))
+        srv.stage8.vehicle_kinds.insert(boat_in, "minecraft:oak_chest_boat")
+        srv.stage8.vehicle_state.insert(boat_in, s8_veh_default_state(.Boat))
+
+        assert !menu_entity_interact(mut srv, p.raw, boat_out.cast_signed(), 0, true)
+        assert bci_open_menu_kind(srv, p.raw) == OPEN_CONT_NONE
+        assert !s8_vehicle_interact(mut srv, p.raw, boat_out.cast_signed(), false, false)
+
+        // Control: inside-border chest boat opens container menu.
+        assert menu_entity_interact(mut srv, p.raw, boat_in.cast_signed(), 0, true)
+        assert bci_open_menu_kind(srv, p.raw) == OPEN_CONT_VEHICLE
+        bci_close_menu(mut srv, p.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder blocks villager merchant interact" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "BorderVillBot")
+        bci_set_border(mut srv, 0.0, 0.0, 4.0)
+        bci_set_pos_and_mode(mut srv, p.raw, 1.0, 201.0, 0.5, .Survival)
+
+        let vil_out = srv.stage8.mobs.spawn_mob_persistent(.Villager, 3.2, 201.0, 0.5)
+        let vd_out = xb_mobs.VillagerData.new(.Librarian)
+        vd_out.level = 2u8
+        vd_out.offers.push(xb_mobs.MerchantOffer.new("minecraft:paper", 24i32, "minecraft:emerald", 1i32, 12u32, 7u32, 0.05f32))
+        srv.stage8.mobs.villagers.insert(vil_out, move vd_out)
+
+        let vil_in = srv.stage8.mobs.spawn_mob_persistent(.Villager, 1.5, 201.0, 0.5)
+        let vd_in = xb_mobs.VillagerData.new(.Librarian)
+        vd_in.level = 2u8
+        vd_in.offers.push(xb_mobs.MerchantOffer.new("minecraft:paper", 24i32, "minecraft:emerald", 1i32, 12u32, 7u32, 0.05f32))
+        srv.stage8.mobs.villagers.insert(vil_in, move vd_in)
+
+        let _ = handle_stage8_mob_interact(mut srv, p.raw, vil_out.cast_signed(), 0)
+        assert bci_open_menu_kind(srv, p.raw) == OPEN_CONT_NONE
+
+        // Control: inside-border villager opens merchant menu.
+        assert handle_stage8_mob_interact(mut srv, p.raw, vil_in.cast_signed(), 0)
+        assert bci_open_menu_kind(srv, p.raw) == OPEN_CONT_TRADING
+        bci_close_menu(mut srv, p.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "worldborder melee check uses player dimension border" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "BorderDimBot")
+        wb_store_dim(mut srv, .Overworld, xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 10.0))
+        wb_store_dim(mut srv, .Nether, xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 2.0))
+        srv.active_dim = 0u8
+        srv.stage10.player_dims.insert(p.raw, .Nether)
+        bci_set_pos_and_mode(mut srv, p.raw, 0.5, 64.0, 0.5, .Survival)
+
+        let pig_nether = srv.stage8.mobs.spawn_mob_persistent(.Pig, 1.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(pig_nether.cast_signed(), 1u8)
+        let hp0 = bci_mob_hp(srv, pig_nether)
+
+        // x = 1.5 is inside Overworld [-5, 5) but outside Nether [-1, 1).
+        handle_attack_pkt(mut srv, p.raw, pig_nether.cast_signed())
+        assert bci_approx(bci_mob_hp(srv, pig_nether), hp0)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "iframe second hit delta with resistance and absorption on player" {
+    let res1 = xb_combat.apply_hurt_with_iframes(
+        xb_combat.HurtState {
+            health: 20.0f32,
+            max_health: 20.0f32,
+            absorption: 4.0f32,
+            invuln_ticks: 0u8,
+            last_hurt_raw: 0.0f32,
+            has_totem: false,
+            shield_blocking: false,
+            shield_cooldown_ticks: 0u16,
+            is_creative_or_spectator: false,
+        },
+        5.0f32,
+        .Generic,
+        xb_combat.ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, 2u8, 0u8),
+        .None,
+    )
+    assert res1.applied
+    assert bci_approx(res1.new_health, 20.0f32)
+    assert bci_approx(res1.new_absorption, 1.0f32)
+    assert bci_approx(res1.new_last_hurt_raw, 5.0f32)
+    assert res1.new_invuln_ticks == 20u8
+
+    let res2 = xb_combat.apply_hurt_with_iframes(
+        xb_combat.HurtState {
+            health: res1.new_health,
+            max_health: 20.0f32,
+            absorption: res1.new_absorption,
+            invuln_ticks: res1.new_invuln_ticks,
+            last_hurt_raw: res1.new_last_hurt_raw,
+            has_totem: false,
+            shield_blocking: false,
+            shield_cooldown_ticks: 0u16,
+            is_creative_or_spectator: false,
+        },
+        10.0f32,
+        .Generic,
+        xb_combat.ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, 2u8, 0u8),
+        .None,
+    )
+    assert res2.applied
+    assert !res2.knockback_allowed
+    assert bci_approx(res2.new_health, 18.0f32)
+    assert bci_approx(res2.new_absorption, 0.0f32)
+    assert bci_approx(res2.new_last_hurt_raw, 10.0f32)
+    assert res2.new_invuln_ticks == 20u8
+
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "IframePlayer")
+        bci_set_pos_and_mode(mut srv, p.raw, 0.5, 201.0, 0.5, .Survival)
+        let _ = handle_rcon_command(mut srv, "effect give IframePlayer minecraft:resistance 30 1 true")
+        let _ = handle_rcon_command(mut srv, "effect give IframePlayer minecraft:absorption 30 0 true")
+        let _ = handle_rcon_command(mut srv, "damage IframePlayer 5 minecraft:generic")
+        let s1_ok = match srv.sessions.get_view(p.raw) {
+            .Some(s) => bci_approx(s.vitals.health, 20.0f32)
+                && bci_approx(s.vitals.absorption, 1.0f32)
+                && bci_approx(s.last_hurt_raw, 5.0f32)
+                && s.hurt_invuln_ticks == 20u8,
+            .None => false,
+        }
+        assert s1_ok
+
+        // Equal or weaker hit during hurt cooldown must be rejected.
+        let _ = handle_rcon_command(mut srv, "damage IframePlayer 5 minecraft:generic")
+        let s_rej_ok = match srv.sessions.get_view(p.raw) {
+            .Some(s) => bci_approx(s.vitals.health, 20.0f32)
+                && bci_approx(s.vitals.absorption, 1.0f32)
+                && bci_approx(s.last_hurt_raw, 5.0f32)
+                && s.hurt_invuln_ticks == 20u8,
+            .None => false,
+        }
+        assert s_rej_ok
+
+        let _ = handle_rcon_command(mut srv, "damage IframePlayer 10 minecraft:generic")
+        let s2_ok = match srv.sessions.get_view(p.raw) {
+            .Some(s) => bci_approx(s.vitals.health, 18.0f32)
+                && bci_approx(s.vitals.absorption, 0.0f32)
+                && bci_approx(s.last_hurt_raw, 10.0f32)
+                && s.hurt_invuln_ticks == 20u8,
+            .None => false,
+        }
+        assert s2_ok
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "iframe second hit delta with resistance and absorption on mob" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "IframeObserver")
+        let z = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 4.5, 201.0, 0.5)
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:resistance 30 1 true")
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 30 0 true")
+        s8_smp_tick_mob_effects(mut srv)
+
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 5.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        let hp1 = bci_mob_hp(srv, z)
+        let abs1 = srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32
+        let win1 = srv.stage8.mobs.hurt_window.lookup(z) ?? (0u8, 0.0f32)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 10.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        let hp2 = bci_mob_hp(srv, z)
+        let abs2 = srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32
+        let win2 = srv.stage8.mobs.hurt_window.lookup(z) ?? (0u8, 0.0f32)
+        dbg("mob iframe: hp1=$hp1 abs1=$abs1 inv1=${win1.0} last1=${win1.1} hp2=$hp2 abs2=$abs2 inv2=${win2.0} last2=${win2.1}")
+        assert bci_approx(hp1, 20.0f32)
+        assert bci_approx(abs1, 1.0f32)
+        assert bci_approx(win1.1, 5.0f32)
+        assert win1.0 == 20u8
+        assert bci_approx(hp2, 18.0f32)
+        assert bci_approx(abs2, 0.0f32)
+        assert bci_approx(win2.1, 10.0f32)
+        assert win2.0 == 20u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,414 @@
+/// Regression tests for wide explicit-kind `WorldEditOp.SweepEntities` bounds,
+/// boundary inclusivity, filtering, dimension isolation, and safety rejections.
+namespace xb_server
+
+struct WswMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+fn WswMockState.new() -> WswMockState {
+    WswMockState {
+        next_lib: 300u64,
+        next_fn: 900u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+layer HotLoader.WswMock(
+    st: std.sync.Shared<std.sync.Mutex<WswMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "sweep mock error" }
+}
+
+priv fn wsw_kv_get(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<WswMockState>>,
+    owner: str,
+    key: str,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+    }
+}
+
+priv fn wsw_setup_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.config.work_dir = "/wsw_work"
+    srv.config.plugin_dir = .Some("/wsw_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/wsw_plugins/alpha")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn wsw_attach_player(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    let s = Session.new(conn, "127.0.0.1:47000")
+    s.phase = .Play
+    s.entity_id = eid
+    s.name = xb_api.own_str(name)
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.loaded = true
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vitals.gamemode = .Survival
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(eid, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+priv fn wsw_spawn_mob(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    dim_code: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let next_u = srv.next_entity_id.cast_unsigned()
+    if srv.stage8.mobs.next_entity_id < next_u {
+        srv.stage8.mobs.next_entity_id = next_u
+    }
+    let ueid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    let after = srv.stage8.mobs.next_entity_id.cast_signed()
+    if after > srv.next_entity_id {
+        srv.next_entity_id = after
+    }
+    srv.stage8.entity_dims.insert(ueid.cast_signed(), dim_code)
+    ueid
+}
+
+priv fn wsw_suspended_nbt(id: str, x: f64, y: f64, z: f64) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_str("id", xb_api.own_str(id))
+    let pos_list = xb_nbt.NbtList.with_capacity(3u64)
+    pos_list.push(xb_nbt.NbtTag.Double(x))
+    pos_list.push(xb_nbt.NbtTag.Double(y))
+    pos_list.push(xb_nbt.NbtTag.Double(z))
+    tag.insert("Pos", xb_nbt.NbtTag.List(move pos_list))
+    tag
+}
+
+priv fn wsw_flush_result(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<WswMockState>>,
+    world: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    world_edit_flush(mut srv)
+    wsw_kv_get(mut srv, st, "alpha", "host.edit.$world.result")
+}
+
+test "SweepEntities removes explicit mob kind across wide inclusive region" {
+    let st = std.sync.Shared.new_mutex(WswMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WswMock(st_lay) } {
+        let (ok, srv) = wsw_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        let player = xb_net.client_connect(hub, "127.0.0.1:47101")
+        wsw_attach_player(mut srv, player, "RegionViewer", 1101, 0.5, 64.0, 0.5)
+
+        // Matching phantoms at exact inclusive corners and interior (Overworld).
+        let in_min = wsw_spawn_mob(mut srv, .Phantom, 0u8, -2500.0, -64.0, -2500.0)
+        let in_max = wsw_spawn_mob(mut srv, .Phantom, 0u8, 2500.0, 384.0, 2500.0)
+        let in_neg_x = wsw_spawn_mob(mut srv, .Phantom, 0u8, -2500.0, 384.0, 2500.0)
+        let in_neg_z = wsw_spawn_mob(mut srv, .Phantom, 0u8, 2500.0, -64.0, -2500.0)
+        let in_mid = wsw_spawn_mob(mut srv, .Phantom, 0u8, -12.5, 120.0, 48.25)
+
+        // Matching phantoms just outside every inclusive face (must survive).
+        let out_neg_x = wsw_spawn_mob(mut srv, .Phantom, 0u8, -2501.0, 64.0, 0.0)
+        let out_pos_x = wsw_spawn_mob(mut srv, .Phantom, 0u8, 2501.0, 64.0, 0.0)
+        let out_neg_y = wsw_spawn_mob(mut srv, .Phantom, 0u8, 0.0, -65.0, 0.0)
+        let out_pos_y = wsw_spawn_mob(mut srv, .Phantom, 0u8, 0.0, 385.0, 0.0)
+        let out_neg_z = wsw_spawn_mob(mut srv, .Phantom, 0u8, 0.0, 64.0, -2501.0)
+        let out_pos_z = wsw_spawn_mob(mut srv, .Phantom, 0u8, 0.0, 64.0, 2501.0)
+
+        // Unrelated mob kinds inside the region (must survive).
+        let keep_zombie = wsw_spawn_mob(mut srv, .Zombie, 0u8, 0.0, 64.0, 0.0)
+        let keep_cow = wsw_spawn_mob(mut srv, .Cow, 0u8, -1000.0, 70.0, 1000.0)
+
+        // Matching phantom at interior coordinates in another dimension (must survive).
+        let nether_phantom = wsw_spawn_mob(mut srv, .Phantom, 1u8, 0.0, 64.0, 0.0)
+
+        let filter: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -2500.0,
+            min_y: -64.0,
+            min_z: -2500.0,
+            max_x: 2500.0,
+            max_y: 384.0,
+            max_z: 2500.0,
+            kinds: move filter,
+        })
+        let res = wsw_flush_result(mut srv, st, "world")
+        assert res == .Some("ok:5")
+
+        // All five in-region phantoms removed and entity_dims scrubbed.
+        assert !srv.stage8.mobs.contains(in_min)
+        assert !srv.stage8.entity_dims.contains(in_min.cast_signed())
+        assert !srv.stage8.mobs.contains(in_max)
+        assert !srv.stage8.entity_dims.contains(in_max.cast_signed())
+        assert !srv.stage8.mobs.contains(in_neg_x)
+        assert !srv.stage8.entity_dims.contains(in_neg_x.cast_signed())
+        assert !srv.stage8.mobs.contains(in_neg_z)
+        assert !srv.stage8.entity_dims.contains(in_neg_z.cast_signed())
+        assert !srv.stage8.mobs.contains(in_mid)
+        assert !srv.stage8.entity_dims.contains(in_mid.cast_signed())
+
+        // Out-of-bounds phantoms preserved.
+        assert srv.stage8.mobs.contains(out_neg_x)
+        assert srv.stage8.mobs.contains(out_pos_x)
+        assert srv.stage8.mobs.contains(out_neg_y)
+        assert srv.stage8.mobs.contains(out_pos_y)
+        assert srv.stage8.mobs.contains(out_neg_z)
+        assert srv.stage8.mobs.contains(out_pos_z)
+
+        // Non-matching kinds, players, and other-dimension phantom preserved.
+        assert srv.stage8.mobs.contains(keep_zombie)
+        assert srv.stage8.mobs.contains(keep_cow)
+        assert srv.sessions.contains(player.raw)
+        assert srv.stage8.mobs.contains(nether_phantom)
+        assert srv.stage8.entity_dims.contains(nether_phantom.cast_signed())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "SweepEntities handles reversed wide bounds and loaded-only suspended isolation" {
+    let st = std.sync.Shared.new_mutex(WswMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WswMock(st_lay) } {
+        let (ok, srv) = wsw_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        let in_rev = wsw_spawn_mob(mut srv, .Phantom, 0u8, -2500.0, -64.0, 2500.0)
+        let out_rev = wsw_spawn_mob(mut srv, .Phantom, 0u8, -2501.0, 64.0, 0.0)
+        let keep_zombie = wsw_spawn_mob(mut srv, .Zombie, 0u8, 100.0, 64.0, -100.0)
+
+        // A suspended entity in an unloaded chunk remains untouched by wide loaded-only sweeps
+        // and must not trigger chunk-grid traversal across the sweep footprint.
+        let ckey = xb_math.ChunkPos.new(40, -40).pack_long()
+        let susp: Vec<xb_nbt.NbtCompound> = [wsw_suspended_nbt("minecraft:phantom", 645.0, 80.0, -635.0)]
+        srv.stage8.suspended_entities[0u64].insert(ckey, move susp)
+
+        let filter: Vec<str> = ["minecraft:phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: 2500.0,
+            min_y: 384.0,
+            min_z: 2500.0,
+            max_x: -2500.0,
+            max_y: -64.0,
+            max_z: -2500.0,
+            kinds: move filter,
+        })
+        let res = wsw_flush_result(mut srv, st, "world")
+        assert res == .Some("ok:1")
+        assert !srv.stage8.mobs.contains(in_rev)
+        assert srv.stage8.mobs.contains(out_rev)
+        assert srv.stage8.mobs.contains(keep_zombie)
+        assert match srv.stage8.suspended_entities[0u64].get_view(ckey) {
+            .Some(list) => list.len() == 1u64,
+            .None => false,
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "SweepEntities rejects unfiltered wide bounds, excessive bounds, invalid world, overflow, and bad kinds" {
+    let st = std.sync.Shared.new_mutex(WswMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WswMock(st_lay) } {
+        let (ok, srv) = wsw_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+
+        let keep_phantom = wsw_spawn_mob(mut srv, .Phantom, 0u8, 0.0, 64.0, 0.0)
+        let world_lim = MAX_WORLD_COORD.to_f64()
+
+        // 1. Empty / unfiltered kind over wide bounds is still rejected.
+        let empty_wide: Vec<str> = []
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -2500.0, min_y: -64.0, min_z: -2500.0,
+            max_x: 2500.0, max_y: 384.0, max_z: 2500.0,
+            kinds: move empty_wide,
+        })
+        assert wsw_flush_result(mut srv, st, "world") == .Some("error:sweep chunk footprint exceeds limit $MAX_WORLD_SNAPSHOT_CHUNKS")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        // 2. Excessive horizontal bounds even with an explicit kind are rejected.
+        let wide_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -10000.0, min_y: -64.0, min_z: -10000.0,
+            max_x: 10000.0, max_y: 384.0, max_z: 10000.0,
+            kinds: move wide_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        // 3. Asymmetric excessive side length (> 512 chunks) is rejected.
+        let asym_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -5000.0, min_y: -64.0, min_z: -16.0,
+            max_x: 5000.0, max_y: 384.0, max_z: 16.0,
+            kinds: move asym_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        // 4. World-coordinate overflow and vertical out-of-range are rejected.
+        let over_x_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -world_lim - 1.0, min_y: 0.0, min_z: 0.0,
+            max_x: 10.0, max_y: 64.0, max_z: 10.0,
+            kinds: move over_x_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+
+        let over_y_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -10.0, min_y: -4097.0, min_z: -10.0,
+            max_x: 10.0, max_y: 64.0, max_z: 10.0,
+            kinds: move over_y_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+
+        // 5. Non-finite coordinates (NaN / Inf) are rejected.
+        let nan_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: 0.0 / 0.0, min_y: 0.0, min_z: 0.0,
+            max_x: 10.0, max_y: 64.0, max_z: 10.0,
+            kinds: move nan_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+
+        let inf_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -10.0, min_y: 0.0, min_z: -10.0,
+            max_x: 1.0 / 0.0, max_y: 64.0, max_z: 10.0,
+            kinds: move inf_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+
+        // 6. Invalid world name is rejected.
+        let bad_world_kind: Vec<str> = ["phantom"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "missing_world",
+            min_x: -2500.0, min_y: -64.0, min_z: -2500.0,
+            max_x: 2500.0, max_y: 384.0, max_z: 2500.0,
+            kinds: move bad_world_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "missing_world").unwrap_or("").starts_with("error:")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        // 7. Invalid kind identifier on a wide region is rejected.
+        let bad_kind: Vec<str> = ["minecraft:INVALID"]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -2500.0, min_y: -64.0, min_z: -2500.0,
+            max_x: 2500.0, max_y: 384.0, max_z: 2500.0,
+            kinds: move bad_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        let empty_id_kind: Vec<str> = [""]
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -2500.0, min_y: -64.0, min_z: -2500.0,
+            max_x: 2500.0, max_y: 384.0, max_z: 2500.0,
+            kinds: move empty_id_kind,
+        })
+        assert wsw_flush_result(mut srv, st, "world").unwrap_or("").starts_with("error:")
+        assert srv.stage8.mobs.contains(keep_phantom)
+
+        // 8. Small unfiltered sweep inside the snapshot chunk footprint still succeeds.
+        let small_empty: Vec<str> = []
+        world_edit_queue(mut srv, "alpha", .SweepEntities {
+            world: "world",
+            min_x: -5.0, min_y: 60.0, min_z: -5.0,
+            max_x: 5.0, max_y: 70.0, max_z: 5.0,
+            kinds: move small_empty,
+        })
+        assert wsw_flush_result(mut srv, st, "world") == .Some("ok:1")
+        assert !srv.stage8.mobs.contains(keep_phantom)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}

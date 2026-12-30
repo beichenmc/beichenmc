@@ -1,0 +1,76 @@
+namespace xb_server
+
+priv fn recording_sweep_case(players: u64, sections: u64) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 48u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.replay_dir = "/sweep/replays"
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_hub = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(layer_hub) } {
+        let conn: Vec<xb_net.ConnId> = Vec.with_capacity(players)
+        for i in 0u64..players {
+            let cid = join_offline_player(mut srv, hub, "Sweep$i")
+            let _ = test_drain_packets(hub, cid)
+            conn.push(cid)
+        }
+        assert srv.play_conns.len() == players
+        for i in 0u64..players {
+            let cx = i.to_i32() + 8
+            let .Some(s) = srv.sessions.remove(conn[i].raw) else { assert false; return }
+            s.x = (cx * 16 + 4).to_f64()
+            s.z = 4.0
+            srv.sessions.insert(conn[i].raw, move s)
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, 0), -64, 24u64, 0u32))
+            for k in 0u64..sections {
+                assert srv.world.set_block_checked(xb_math.BlockPos.new(cx * 16 + 1, k.to_i32() * 16 - 60, 2), DEFAULT_STONE_STATE_ID)
+            }
+        }
+        srv.block_mutation_epoch += 1u64
+        match_record_action(mut srv, "meter", .Begin { id: "scan-test", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 1250u16, meta_json: "{}" })
+        for round in 0u64..20u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+        for i in 0u64..players {
+            let cx = i.to_i32() + 8
+            // Change the underlying world, not the action callback. A replay
+            // must still include the edit when it reaches the rolling sweep.
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(cx * 16 + 3, 210, 4), DEFAULT_DIRT_STATE_ID)
+        }
+        srv.block_mutation_epoch += 1u64
+        for round in 0u64..24u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        let events = srv.match_recorder.active[0u64].deltas.view_of()
+        assert events.len() == players
+        for i in 0u64..players {
+            let x = (i.to_i32() + 8) * 16 + 3
+            let seen = false
+            for j in 0u64..events.len() {
+                if events[j].x == x && events[j].y == 210i16 && events[j].z == 4 && events[j].new_state == DEFAULT_DIRT_STATE_ID.to_u16() {
+                    seen = true
+                }
+            }
+            assert seen
+        }
+        match_record_action(mut srv, "meter", .Discard { id: "scan-test" })
+        for i in 0u64..players { xb_net.client_close(hub, conn[i]) }
+    }
+    std.sync.Shared.release_mutex(move layer_hub)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "rolling sweep reports every player edit beyond the first four chunks" {
+    recording_sweep_case(20u64, 1u64)
+}
+
+test "shadow cap keeps actual sky edits and emits no phantom terrain placements" {
+    recording_sweep_case(24u64, 12u64)
+}

@@ -1,0 +1,1033 @@
+/// Deterministic valid-domain codec roundtrip property checks for benign inputs.
+///
+/// Covers `xb_compat`, `xb_math`, `xb_nbt` (MUTF-8, binary named/network,
+/// zlib/gzip, canonical SNBT), `xb_proto` (wire primitives, framing, handshake/login),
+/// and `xb_rcon` (single, coalesced, and UTF-8-safe chunked frames).
+namespace fuzz_codecs
+
+priv const DEFAULT_SEED: u64 = 0x5EED_C0DE_2640_0001u64
+priv const DEFAULT_ITERS: u64 = 64u64
+priv const MAX_ITERS: u64 = 100_000u64
+
+@derive(Eq, Show)
+priv enum RunError {
+    BadArgs(str),
+    CheckFailed(str),
+}
+
+@derive(Copy)
+priv struct Config {
+    priv seed: u64,
+    priv iters: u64,
+}
+
+@derive(Copy)
+priv struct Rng {
+    priv state: u64,
+}
+
+priv fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn Rng.pick(mut r: Rng, bound: u64) -> u64 requires bound > 0u64 {
+    r.next_u64() % bound
+}
+
+priv fn Rng.next_bool(mut r: Rng) -> bool {
+    (r.next_u64() & 1u64) != 0u64
+}
+
+priv fn Rng.next_u64_span(mut r: Rng, lo: u64, hi: u64) -> u64 requires hi >= lo {
+    let diff = hi - lo
+    if diff == std.u64.MAX {
+        return r.next_u64()
+    }
+    lo + r.pick(diff + 1u64)
+}
+
+@overflow(wrap)
+priv fn Rng.next_i64_span(mut r: Rng, lo: i64, hi: i64) -> i64 requires hi >= lo {
+    let span_u = (hi - lo).cast_unsigned()
+    if span_u == std.u64.MAX {
+        return r.next_u64().cast_signed()
+    }
+    lo + r.pick(span_u + 1u64).cast_signed()
+}
+
+priv fn Rng.next_i32(mut r: Rng) -> i32 {
+    (r.next_u64() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn Rng.next_i32_span(mut r: Rng, lo: i32, hi: i32) -> i32 requires hi >= lo {
+    r.next_i64_span(lo.to_i64(), hi.to_i64()).to_i32()
+}
+
+priv fn Rng.next_u32(mut r: Rng) -> u32 {
+    (r.next_u64() & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn Rng.next_u16(mut r: Rng) -> u16 {
+    (r.next_u64() & 0xFFFFu64).to_u16()
+}
+
+priv fn Rng.next_u8(mut r: Rng) -> u8 {
+    (r.next_u64() & 0xFFu64).to_u8()
+}
+
+priv fn Rng.next_bytes(mut r: Rng, n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(r.next_u8())
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trimmed_len(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn fail_at(domain: str, iter: u64, detail: str) -> RunError {
+    .CheckFailed("domain=$domain iter=$iter: $detail")
+}
+
+priv fn require_true(cond: bool, domain: str, iter: u64, detail: str) fails { RunError } {
+    if !cond {
+        fail fail_at(domain, iter, detail)
+    }
+}
+
+priv fn gen_ascii_ident(mut r: Rng, min_len: u64, max_len: u64) -> str {
+    let n = r.next_u64_span(min_len, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let k = r.pick(63u64)
+        let ch: u8 = if k < 26u64 {
+            (97u64 + k).to_u8()
+        } else if k < 52u64 {
+            (65u64 + (k - 26u64)).to_u8()
+        } else if k < 62u64 {
+            (48u64 + (k - 52u64)).to_u8()
+        } else {
+            95u8
+        }
+        out.push_byte(ch)
+    }
+    out.into_str_lossy()
+}
+
+priv fn gen_utf8_text(mut r: Rng, allow_nul: bool, max_pieces: u64) -> str {
+    let kind = r.pick(6u64)
+    if kind == 0u64 {
+        return ""
+    }
+    if kind == 1u64 {
+        return gen_ascii_ident(mut r, 1u64, 16u64)
+    }
+    let pieces = r.next_u64_span(1u64, max_pieces)
+    let out = std.bytes.Bytes.with_capacity(pieces * 6u64)
+    for _ in 0u64..pieces {
+        let sel = r.pick(if allow_nul { 8u64 } else { 7u64 })
+        if sel == 0u64 {
+            out.push_byte(r.next_u64_span(32u64, 126u64).to_u8())
+        } else if sel == 1u64 {
+            out.push_str("é")
+        } else if sel == 2u64 {
+            out.push_str("北辰")
+        } else if sel == 3u64 {
+            out.push_str("😀")
+        } else if sel == 4u64 {
+            out.push_str("🌍")
+        } else if sel == 5u64 {
+            out.push_str("q'\"\\")
+        } else if sel == 6u64 {
+            out.push_str("\n\t\r")
+        } else {
+            out.push_byte(0u8)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn gen_nbt_key(mut r: Rng, idx: u64) -> str {
+    // Keep keys non-empty so the same compound is valid for both binary NBT and SNBT.
+    let kind = r.pick(4u64)
+    if kind == 0u64 { return "k_${idx}" }
+    if kind == 1u64 { return "key.${idx}" }
+    if kind == 2u64 { return "true_${idx}" }
+    "键_${idx}"
+}
+
+priv fn gen_finite_f32(mut r: Rng) -> f32 {
+    let k = r.pick(5u64)
+    if k == 0u64 { return 0.0f32 }
+    if k == 1u64 { return -0.0f32 }
+    if k == 2u64 { return 0.1f32 }
+    if k == 3u64 { return -1234.5f32 }
+    r.next_i64_span(-1_000_000i64, 1_000_000i64).to_f32() / 1000.0f32
+}
+
+priv fn gen_finite_f64(mut r: Rng) -> f64 {
+    let k = r.pick(5u64)
+    if k == 0u64 { return 0.0 }
+    if k == 1u64 { return -0.0 }
+    if k == 2u64 { return 1.5e-7 }
+    if k == 3u64 { return 3.141592653589793 }
+    r.next_i64_span(-1_000_000_000i64, 1_000_000_000i64).to_f64() / 10000.0
+}
+
+priv fn gen_nbt_tag(mut r: Rng, depth: u32) -> xb_nbt.NbtTag {
+    let max_kind: u64 = if depth >= 3u32 { 10u64 } else { 12u64 }
+    let kind = r.pick(max_kind)
+    if kind == 0u64 {
+        xb_nbt.NbtTag.Byte(r.next_i64_span(-128i64, 127i64).to_i8())
+    } else if kind == 1u64 {
+        xb_nbt.NbtTag.Short(r.next_i64_span(-32768i64, 32767i64).to_i16())
+    } else if kind == 2u64 {
+        xb_nbt.NbtTag.Int(r.next_i32())
+    } else if kind == 3u64 {
+        xb_nbt.NbtTag.Long(r.next_i64_span(-9_000_000_000_000i64, 9_000_000_000_000i64))
+    } else if kind == 4u64 {
+        xb_nbt.NbtTag.Float(gen_finite_f32(mut r))
+    } else if kind == 5u64 {
+        xb_nbt.NbtTag.Double(gen_finite_f64(mut r))
+    } else if kind == 6u64 {
+        let n = r.next_u64_span(0u64, 8u64)
+        let v = Vec.with_capacity<i8>(n)
+        for _ in 0u64..n {
+            v.push(r.next_i64_span(-128i64, 127i64).to_i8())
+        }
+        xb_nbt.NbtTag.ByteArray(move v)
+    } else if kind == 7u64 {
+        xb_nbt.NbtTag.String(gen_utf8_text(mut r, true, 8u64))
+    } else if kind == 8u64 {
+        let n = r.next_u64_span(0u64, 6u64)
+        let v = Vec.with_capacity<i32>(n)
+        for _ in 0u64..n {
+            v.push(r.next_i32_span(-100_000i32, 100_000i32))
+        }
+        xb_nbt.NbtTag.IntArray(move v)
+    } else if kind == 9u64 {
+        let n = r.next_u64_span(0u64, 6u64)
+        let v = Vec.with_capacity<i64>(n)
+        for _ in 0u64..n {
+            v.push(r.next_i64_span(-1_000_000_000i64, 1_000_000_000i64))
+        }
+        xb_nbt.NbtTag.LongArray(move v)
+    } else if kind == 10u64 {
+        let n = r.next_u64_span(0u64, 4u64)
+        let list = xb_nbt.NbtList.with_capacity(n)
+        for _ in 0u64..n {
+            list.push(gen_nbt_tag(mut r, depth + 1u32))
+        }
+        xb_nbt.NbtTag.List(move list)
+    } else {
+        xb_nbt.NbtTag.Compound(gen_nbt_compound(mut r, depth + 1u32))
+    }
+}
+
+priv fn gen_nbt_compound(mut r: Rng, depth: u32) -> xb_nbt.NbtCompound {
+    let n = r.next_u64_span(0u64, 6u64)
+    let c = xb_nbt.NbtCompound.with_capacity(n)
+    for i in 0u64..n {
+        let k = gen_nbt_key(mut r, i)
+        let v = gen_nbt_tag(mut r, depth)
+        c.insert(move k, move v)
+    }
+    c
+}
+
+priv fn gen_block_pos(mut r: Rng) -> xb_math.BlockPos {
+    let x = r.next_i32_span(-33_554_432i32, 33_554_431i32)
+    let y = r.next_i32_span(-2_048i32, 2_047i32)
+    let z = r.next_i32_span(-33_554_432i32, 33_554_431i32)
+    xb_math.BlockPos.new(x, y, z)
+}
+
+priv fn gen_section_pos(mut r: Rng) -> xb_math.SectionPos {
+    let x = r.next_i32_span(-2_097_152i32, 2_097_151i32)
+    let y = r.next_i32_span(-524_288i32, 524_287i32)
+    let z = r.next_i32_span(-2_097_152i32, 2_097_151i32)
+    xb_math.SectionPos.new(x, y, z)
+}
+
+priv fn gen_chunk_pos(mut r: Rng) -> xb_math.ChunkPos {
+    xb_math.ChunkPos.new(r.next_i32(), r.next_i32())
+}
+
+// ---- Domain 1: xb_compat varint + xb_math packed coordinates and bit arrays ----
+
+priv fn check_compat_and_math(mut r: Rng, iters: u64) -> u64 fails { RunError } {
+    let domain = "compat_math"
+    let checks: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+
+    for iter in 0u64..iters {
+        let v: u32 = if iter == 0u64 {
+            0u32
+        } else if iter == 1u64 {
+            127u32
+        } else if iter == 2u64 {
+            128u32
+        } else if iter == 3u64 {
+            16383u32
+        } else if iter == 4u64 {
+            16384u32
+        } else if iter == 5u64 {
+            0x7FFF_FFFFu32
+        } else if iter == 6u64 {
+            0xFFFF_FFFFu32
+        } else {
+            r.next_u32()
+        }
+        buf.clear()
+        xb_compat.encode_varint(v, mut buf)
+        require_true(buf.len() == xb_proto.varint_size(v.cast_signed()), domain, iter, "varint_size mismatch")?
+        let dec = xb_compat.decode_varint(buf.view_of(), 0u64) catch {
+            err => { fail fail_at(domain, iter, "decode_varint failed: ${std.text.show(err)}") },
+        }
+        require_true(dec.value == v && dec.next == buf.len(), domain, iter, "varint roundtrip mismatch")?
+        checks += 1u64
+
+        let bp = gen_block_pos(mut r)
+        require_true(xb_math.BlockPos.unpack_long(bp.pack_long()) == bp, domain, iter, "BlockPos roundtrip mismatch")?
+        let sp = gen_section_pos(mut r)
+        require_true(xb_math.SectionPos.unpack_long(sp.pack_long()) == sp, domain, iter, "SectionPos roundtrip mismatch")?
+        let cp = gen_chunk_pos(mut r)
+        require_true(xb_math.ChunkPos.unpack_long(cp.pack_long()) == cp, domain, iter, "ChunkPos roundtrip mismatch")?
+        checks += 3u64
+
+        let bits = r.next_u64_span(1u64, 15u64).to_u32()
+        let count = r.next_u64_span(1u64, 128u64)
+        let mask = (1u64 << bits.to_u64()) - 1u64
+        let vals = Vec.with_capacity<u32>(count)
+        for _ in 0u64..count {
+            vals.push((r.next_u64() & mask).to_u32())
+        }
+        let words_needed = xb_math.packed_u64_len(bits, count)
+        let packed = Vec.with_capacity<u64>(words_needed)
+        for _ in 0u64..words_needed {
+            packed.push(0u64)
+        }
+        let written = xb_math.pack_u64_array(bits, vals.view_of(), mut packed.items.slice_mut(0u64, words_needed))
+        require_true(written == words_needed, domain, iter, "pack_u64_array word count mismatch")?
+        let unpacked = Vec.with_capacity<u32>(count)
+        for _ in 0u64..count {
+            unpacked.push(0u32)
+        }
+        let read_n = xb_math.unpack_u64_array(bits, packed.view_of(), count, mut unpacked.items.slice_mut(0u64, count))
+        require_true(read_n == count, domain, iter, "unpack_u64_array count mismatch")?
+        for i in 0u64..count {
+            require_true(unpacked[i] == vals[i], domain, iter, "packed palette value mismatch at $i")?
+            require_true(xb_math.get_packed_u64(bits, packed.view_of(), i) == vals[i], domain, iter, "get_packed_u64 mismatch at $i")?
+        }
+        checks += 1u64
+    }
+    checks
+}
+
+// ---- Domain 2: xb_nbt MUTF-8 codec ----
+
+priv fn check_mutf8(mut r: Rng, iters: u64) -> u64 fails { RunError } {
+    let domain = "nbt_mutf8"
+    let checks: u64 = 0u64
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    let prefixed = std.bytes.Bytes.with_capacity(260u64)
+    let reencoded = std.bytes.Bytes.with_capacity(256u64)
+
+    for iter in 0u64..iters {
+        let s = gen_utf8_text(mut r, true, 16u64)
+        let .Some(expected_len) = xb_nbt.mutf8_encoded_len(s) else {
+            fail fail_at(domain, iter, "unexpected StringTooLong on bounded input")
+        }
+        raw.clear()
+        xb_nbt.mutf8_encode_into(s, mut raw)
+        require_true(raw.len() == expected_len, domain, iter, "mutf8_encoded_len mismatch")?
+        xb_nbt.validate_mutf8(raw.view_of()) catch {
+            err => { fail fail_at(domain, iter, "validate_mutf8 failed: ${std.text.show(err)}") },
+        }
+        let decoded = xb_nbt.mutf8_decode(raw.view_of()) catch {
+            err => { fail fail_at(domain, iter, "mutf8_decode failed: ${std.text.show(err)}") },
+        }
+        require_true(decoded == s, domain, iter, "mutf8 roundtrip mismatch")?
+
+        reencoded.clear()
+        xb_nbt.mutf8_encode_into(decoded, mut reencoded)
+        require_true(bytes_eq(raw.view_of(), reencoded.view_of()), domain, iter, "mutf8 canonical re-encode mismatch")?
+
+        prefixed.clear()
+        xb_nbt.mutf8_write_utf(s, mut prefixed) catch {
+            err => { fail fail_at(domain, iter, "mutf8_write_utf failed: ${std.text.show(err)}") },
+        }
+        require_true(prefixed.len() == 2u64 + expected_len, domain, iter, "mutf8_write_utf length mismatch")?
+        let dec_pref = xb_nbt.mutf8_decode(prefixed.view_range(2u64, prefixed.len())) catch {
+            err => { fail fail_at(domain, iter, "prefixed mutf8_decode failed: ${std.text.show(err)}") },
+        }
+        require_true(dec_pref == s, domain, iter, "prefixed mutf8 roundtrip mismatch")?
+        checks += 2u64
+    }
+    checks
+}
+
+// ---- Domain 3: xb_nbt binary named/network, zlib/gzip, and canonical SNBT ----
+
+priv fn check_nbt(mut r: Rng, iters: u64) -> u64 fails { RunError } {
+    let domain = "nbt"
+    let checks: u64 = 0u64
+    let named_buf = std.bytes.Bytes.with_capacity(512u64)
+    let named_re = std.bytes.Bytes.with_capacity(512u64)
+    let net_buf = std.bytes.Bytes.with_capacity(512u64)
+    let net_re = std.bytes.Bytes.with_capacity(512u64)
+    let raw_tmp = std.bytes.Bytes.with_capacity(512u64)
+    let comp_buf = Vec.with_capacity<u8>(512u64)
+    let dec_buf = Vec.with_capacity<u8>(512u64)
+    let cs = std.compress.deflate.CompressScratch.new()
+    let iscr = std.compress.deflate.InflateScratch.new()
+
+    for iter in 0u64..iters {
+        let root = gen_nbt_compound(mut r, 0u32)
+        let name = gen_utf8_text(mut r, true, 8u64)
+
+        // Named binary roundtrip + byte-exact canonical re-encode.
+        named_buf.clear()
+        xb_nbt.encode_named(name, root, mut named_buf) catch {
+            err => { fail fail_at(domain, iter, "encode_named failed: ${std.text.show(err)}") },
+        }
+        let nv = xb_nbt.validate_named(named_buf.view_of()) catch {
+            err => { fail fail_at(domain, iter, "validate_named failed: ${std.text.show(err)}") },
+        }
+        require_true(nv == named_buf.len(), domain, iter, "validate_named length mismatch")?
+        let named = xb_nbt.decode_named(named_buf.view_of()) catch {
+            err => { fail fail_at(domain, iter, "decode_named failed: ${std.text.show(err)}") },
+        }
+        require_true(named.name == name, domain, iter, "named root name mismatch")?
+        require_true(xb_nbt.compounds_equal_exact(named.root, root), domain, iter, "named compound mismatch")?
+        named_re.clear()
+        xb_nbt.encode_named(named.name, named.root, mut named_re) catch {
+            err => { fail fail_at(domain, iter, "re-encode_named failed: ${std.text.show(err)}") },
+        }
+        require_true(bytes_eq(named_buf.view_of(), named_re.view_of()), domain, iter, "named re-encode bytes mismatch")?
+        checks += 1u64
+
+        // Rootless network binary roundtrip + byte-exact canonical re-encode.
+        net_buf.clear()
+        xb_nbt.encode_network(root, mut net_buf) catch {
+            err => { fail fail_at(domain, iter, "encode_network failed: ${std.text.show(err)}") },
+        }
+        let kv = xb_nbt.validate_network(net_buf.view_of()) catch {
+            err => { fail fail_at(domain, iter, "validate_network failed: ${std.text.show(err)}") },
+        }
+        require_true(kv == net_buf.len(), domain, iter, "validate_network length mismatch")?
+        let net_root = xb_nbt.decode_network(net_buf.view_of()) catch {
+            err => { fail fail_at(domain, iter, "decode_network failed: ${std.text.show(err)}") },
+        }
+        require_true(xb_nbt.compounds_equal_exact(net_root, root), domain, iter, "network compound mismatch")?
+        net_re.clear()
+        xb_nbt.encode_network(net_root, mut net_re) catch {
+            err => { fail fail_at(domain, iter, "re-encode_network failed: ${std.text.show(err)}") },
+        }
+        require_true(bytes_eq(net_buf.view_of(), net_re.view_of()), domain, iter, "network re-encode bytes mismatch")?
+        checks += 1u64
+
+        // Zlib scratch roundtrip + auto-detect check.
+        comp_buf.clear()
+        let comp_len = xb_nbt.encode_named_zlib_with_scratch(name, root, 4u8, mut raw_tmp, mut cs, mut comp_buf) catch {
+            err => { fail fail_at(domain, iter, "encode_named_zlib failed: ${std.text.show(err)}") },
+        }
+        require_true(comp_len == comp_buf.len(), domain, iter, "zlib length mismatch")?
+        require_true(xb_nbt.detect_compression(comp_buf.view_of()) == .Zlib, domain, iter, "detect_compression expected Zlib")?
+        let zdec = xb_nbt.decode_named_zlib_with_scratch(comp_buf.view_of(), xb_nbt.DEFAULT_QUOTA, mut iscr, mut dec_buf) catch {
+            err => { fail fail_at(domain, iter, "decode_named_zlib failed: ${std.text.show(err)}") },
+        }
+        require_true(zdec.name == name && xb_nbt.compounds_equal_exact(zdec.root, root), domain, iter, "zlib NBT mismatch")?
+        checks += 1u64
+
+        // Gzip + auto-detect every 8th iteration.
+        if (iter % 8u64) == 0u64 {
+            let gz = xb_nbt.encode_named_gzip(name, root) catch {
+                err => { fail fail_at(domain, iter, "encode_named_gzip failed: ${std.text.show(err)}") },
+            }
+            require_true(xb_nbt.detect_compression(gz.view_of()) == .Gzip, domain, iter, "detect_compression expected Gzip")?
+            let gdec = xb_nbt.decode_named_auto(gz.view_of()) catch {
+                err => { fail fail_at(domain, iter, "decode_named_auto(gzip) failed: ${std.text.show(err)}") },
+            }
+            require_true(gdec.name == name && xb_nbt.compounds_equal_exact(gdec.root, root), domain, iter, "gzip NBT mismatch")?
+            checks += 1u64
+        }
+
+        // Canonical sorted SNBT roundtrip + idempotent canonical re-format.
+        let snbt = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(root)))
+        let snbt_root = xb_nbt.parse_snbt_compound(snbt) catch {
+            err => { fail fail_at(domain, iter, "parse_snbt_compound failed: ${std.text.show(err)}") },
+        }
+        require_true(xb_nbt.compounds_equal_unordered(root, snbt_root), domain, iter, "SNBT structural mismatch")?
+        let snbt_re = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(move snbt_root))
+        require_true(snbt_re == snbt, domain, iter, "SNBT canonical re-encode mismatch")?
+        checks += 1u64
+
+        // Binary heterogeneous list with genuine `{"": i32}` compound wrapper (iter % 8 == 0).
+        if (iter % 8u64) == 0u64 {
+            let hroot = xb_nbt.NbtCompound.new()
+            let hlist = xb_nbt.NbtList.new()
+            hlist.push(xb_nbt.NbtTag.Int(r.next_i32()))
+            let wrapped = xb_nbt.NbtCompound.new()
+            wrapped.put_int("", r.next_i32())
+            hlist.push(xb_nbt.NbtTag.Compound(move wrapped))
+            hlist.push(xb_nbt.NbtTag.String(gen_utf8_text(mut r, false, 4u64)))
+            hroot.put_list("mixed", move hlist)
+            net_buf.clear()
+            xb_nbt.encode_network(hroot, mut net_buf) catch {
+                err => { fail fail_at(domain, iter, "encode_network(hetero) failed: ${std.text.show(err)}") },
+            }
+            let hdec = xb_nbt.decode_network(net_buf.view_of()) catch {
+                err => { fail fail_at(domain, iter, "decode_network(hetero) failed: ${std.text.show(err)}") },
+            }
+            require_true(xb_nbt.compounds_equal_exact(hdec, hroot), domain, iter, "hetero list compound mismatch")?
+            checks += 1u64
+        }
+    }
+    checks
+}
+
+// ---- Domain 4: xb_proto primitives, framing, and handshake/login packets ----
+
+priv fn check_proto_primitives(mut r: Rng, iter: u64, domain: str) fails { RunError } {
+    let v_u8 = r.next_u8()
+    let v_i8 = r.next_i64_span(-128i64, 127i64).to_i8()
+    let v_bool = r.next_bool()
+    let v_u16 = r.next_u16()
+    let v_i16 = r.next_i64_span(-32768i64, 32767i64).to_i16()
+    let v_u32 = r.next_u32()
+    let v_i32 = r.next_i32()
+    let v_u64 = r.next_u64()
+    let v_i64 = r.next_u64().cast_signed()
+    let v_f32 = gen_finite_f32(mut r)
+    let v_f64 = gen_finite_f64(mut r)
+    let v_vi = r.next_i32()
+    let v_vl = r.next_u64().cast_signed()
+    let v_uuid = xb_proto.Uuid.new(r.next_u64(), r.next_u64())
+    let v_str = gen_utf8_text(mut r, false, 12u64)
+    let v_bytes = r.next_bytes(r.next_u64_span(0u64, 32u64))
+    let v_bp = gen_block_pos(mut r)
+    let v_sp = gen_section_pos(mut r)
+    let v_cp = gen_chunk_pos(mut r)
+    let v_bs = r.next_bytes(r.next_u64_span(0u64, 8u64))
+    let v_bs_trim_len = trimmed_len(v_bs.view_of())
+    let v_va_len = r.next_u64_span(0u64, 8u64)
+    let v_va = Vec.with_capacity<i32>(v_va_len)
+    for _ in 0u64..v_va_len {
+        v_va.push(r.next_i32())
+    }
+    let v_nbt = gen_nbt_compound(mut r, 0u32)
+
+    let w = xb_proto.PacketWriter.with_capacity(512u64)
+    w.write_u8(v_u8)
+    w.write_i8(v_i8)
+    w.write_bool(v_bool)
+    w.write_u16_be(v_u16)
+    w.write_i16_be(v_i16)
+    w.write_u32_be(v_u32)
+    w.write_i32_be(v_i32)
+    w.write_u64_be(v_u64)
+    w.write_i64_be(v_i64)
+    w.write_f32_be(v_f32)
+    w.write_f64_be(v_f64)
+    let vi_before = w.len()
+    w.write_varint(v_vi)
+    require_true(w.len() - vi_before == xb_proto.varint_size(v_vi), domain, iter, "proto varint_size mismatch")?
+    let vl_before = w.len()
+    w.write_varlong(v_vl)
+    require_true(w.len() - vl_before == xb_proto.varlong_size(v_vl), domain, iter, "proto varlong_size mismatch")?
+    w.write_uuid(v_uuid)
+    w.write_str(v_str)
+    w.write_byte_array(v_bytes.view_of())
+    w.write_position(v_bp)
+    w.write_section_pos(v_sp)
+    w.write_chunk_pos(v_cp)
+    w.write_bitset(v_bs.view_of())
+    w.write_varint_array(v_va.view_of())
+    w.write_nbt_network(v_nbt) catch {
+        err => { fail fail_at(domain, iter, "write_nbt_network failed: ${std.text.show(err)}") },
+    }
+
+    let uuid_bytes = v_uuid.to_bytes()
+    let uuid_rt = xb_proto.Uuid.from_bytes(uuid_bytes) catch {
+        err => { fail fail_at(domain, iter, "Uuid.from_bytes failed: ${std.text.show(err)}") },
+    }
+    require_true(uuid_rt == v_uuid, domain, iter, "Uuid bytes roundtrip mismatch")?
+
+    let rd = xb_proto.PacketReader.new(w.view_of())
+    let got_u8 = rd.read_u8() catch { err => { fail fail_at(domain, iter, "read_u8: ${std.text.show(err)}") } }
+    require_true(got_u8 == v_u8, domain, iter, "u8 mismatch")?
+    let got_i8 = rd.read_i8() catch { err => { fail fail_at(domain, iter, "read_i8: ${std.text.show(err)}") } }
+    require_true(got_i8 == v_i8, domain, iter, "i8 mismatch")?
+    let got_bool = rd.read_bool() catch { err => { fail fail_at(domain, iter, "read_bool: ${std.text.show(err)}") } }
+    require_true(got_bool == v_bool, domain, iter, "bool mismatch")?
+    let got_u16 = rd.read_u16_be() catch { err => { fail fail_at(domain, iter, "read_u16_be: ${std.text.show(err)}") } }
+    require_true(got_u16 == v_u16, domain, iter, "u16 mismatch")?
+    let got_i16 = rd.read_i16_be() catch { err => { fail fail_at(domain, iter, "read_i16_be: ${std.text.show(err)}") } }
+    require_true(got_i16 == v_i16, domain, iter, "i16 mismatch")?
+    let got_u32 = rd.read_u32_be() catch { err => { fail fail_at(domain, iter, "read_u32_be: ${std.text.show(err)}") } }
+    require_true(got_u32 == v_u32, domain, iter, "u32 mismatch")?
+    let got_i32 = rd.read_i32_be() catch { err => { fail fail_at(domain, iter, "read_i32_be: ${std.text.show(err)}") } }
+    require_true(got_i32 == v_i32, domain, iter, "i32 mismatch")?
+    let got_u64 = rd.read_u64_be() catch { err => { fail fail_at(domain, iter, "read_u64_be: ${std.text.show(err)}") } }
+    require_true(got_u64 == v_u64, domain, iter, "u64 mismatch")?
+    let got_i64 = rd.read_i64_be() catch { err => { fail fail_at(domain, iter, "read_i64_be: ${std.text.show(err)}") } }
+    require_true(got_i64 == v_i64, domain, iter, "i64 mismatch")?
+    let got_f32 = rd.read_f32_be() catch { err => { fail fail_at(domain, iter, "read_f32_be: ${std.text.show(err)}") } }
+    require_true(std.f32.to_bits(got_f32) == std.f32.to_bits(v_f32), domain, iter, "f32 bits mismatch")?
+    let got_f64 = rd.read_f64_be() catch { err => { fail fail_at(domain, iter, "read_f64_be: ${std.text.show(err)}") } }
+    require_true(std.f64.to_bits(got_f64) == std.f64.to_bits(v_f64), domain, iter, "f64 bits mismatch")?
+    let got_vi = rd.read_varint() catch { err => { fail fail_at(domain, iter, "read_varint: ${std.text.show(err)}") } }
+    require_true(got_vi == v_vi, domain, iter, "varint mismatch")?
+    let got_vl = rd.read_varlong() catch { err => { fail fail_at(domain, iter, "read_varlong: ${std.text.show(err)}") } }
+    require_true(got_vl == v_vl, domain, iter, "varlong mismatch")?
+    let got_uuid = rd.read_uuid() catch { err => { fail fail_at(domain, iter, "read_uuid: ${std.text.show(err)}") } }
+    require_true(got_uuid == v_uuid, domain, iter, "uuid mismatch")?
+    let got_str = rd.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS) catch { err => { fail fail_at(domain, iter, "read_str: ${std.text.show(err)}") } }
+    require_true(got_str == v_str, domain, iter, "str mismatch")?
+    let got_bytes = rd.read_byte_array(1024u64) catch { err => { fail fail_at(domain, iter, "read_byte_array: ${std.text.show(err)}") } }
+    require_true(bytes_eq(got_bytes, v_bytes.view_of()), domain, iter, "byte_array mismatch")?
+    let got_bp = rd.read_position() catch { err => { fail fail_at(domain, iter, "read_position: ${std.text.show(err)}") } }
+    require_true(got_bp == v_bp, domain, iter, "position mismatch")?
+    let got_sp = rd.read_section_pos() catch { err => { fail fail_at(domain, iter, "read_section_pos: ${std.text.show(err)}") } }
+    require_true(got_sp == v_sp, domain, iter, "section_pos mismatch")?
+    let got_cp = rd.read_chunk_pos() catch { err => { fail fail_at(domain, iter, "read_chunk_pos: ${std.text.show(err)}") } }
+    require_true(got_cp == v_cp, domain, iter, "chunk_pos mismatch")?
+    let got_bs = rd.read_bitset() catch { err => { fail fail_at(domain, iter, "read_bitset: ${std.text.show(err)}") } }
+    require_true(bytes_eq(got_bs.view_of(), v_bs.view_of()[0u64..v_bs_trim_len]), domain, iter, "bitset mismatch")?
+    let got_va = rd.read_varint_array(64u64) catch { err => { fail fail_at(domain, iter, "read_varint_array: ${std.text.show(err)}") } }
+    require_true(got_va.len() == v_va.len(), domain, iter, "varint_array len mismatch")?
+    for i in 0u64..v_va.len() {
+        require_true(got_va[i] == v_va[i], domain, iter, "varint_array item mismatch")?
+    }
+    let got_nbt = rd.read_nbt_network() catch { err => { fail fail_at(domain, iter, "read_nbt_network: ${std.text.show(err)}") } }
+    require_true(xb_nbt.compounds_equal_exact(got_nbt, v_nbt), domain, iter, "nbt_network mismatch")?
+    require_true(rd.is_empty(), domain, iter, "reader not exhausted after primitives")?
+}
+
+priv fn check_proto_packets(mut r: Rng, iter: u64, domain: str) fails { RunError } {
+    let w1 = xb_proto.PacketWriter.with_capacity(256u64)
+    let w2 = xb_proto.PacketWriter.with_capacity(256u64)
+
+    // Intention
+    let proto_ver = if r.next_bool() { xb_proto.PROTOCOL_VERSION_26_4 } else { xb_proto.PROTOCOL_VERSION_26_4_1 }
+    let intent = xb_proto.Intention {
+        protocol_version: proto_ver,
+        server_address: gen_ascii_ident(mut r, 1u64, 32u64),
+        server_port: r.next_u16(),
+        next_state: r.next_i32_span(1i32, 3i32),
+    }
+    intent.encode(mut w1)
+    let ri = xb_proto.PacketReader.new(w1.view_of())
+    let intent_rt = xb_proto.Intention.decode(mut ri) catch {
+        err => { fail fail_at(domain, iter, "Intention.decode failed: ${std.text.show(err)}") },
+    }
+    require_true(ri.is_empty() && intent_rt == intent, domain, iter, "Intention roundtrip mismatch")?
+    intent_rt.encode(mut w2)
+    require_true(bytes_eq(w1.view_of(), w2.view_of()), domain, iter, "Intention re-encode mismatch")?
+
+    // Hello
+    w1.clear()
+    w2.clear()
+    let hello = xb_proto.Hello {
+        name: gen_ascii_ident(mut r, 1u64, 16u64),
+        uuid: xb_proto.Uuid.new(r.next_u64(), r.next_u64()),
+    }
+    hello.encode(mut w1)
+    let rh = xb_proto.PacketReader.new(w1.view_of())
+    let hello_rt = xb_proto.Hello.decode(mut rh) catch {
+        err => { fail fail_at(domain, iter, "Hello.decode failed: ${std.text.show(err)}") },
+    }
+    require_true(rh.is_empty() && hello_rt == hello, domain, iter, "Hello roundtrip mismatch")?
+    hello_rt.encode(mut w2)
+    require_true(bytes_eq(w1.view_of(), w2.view_of()), domain, iter, "Hello re-encode mismatch")?
+
+    // LoginFinished
+    w1.clear()
+    w2.clear()
+    let pcount = r.next_u64_span(0u64, 4u64)
+    let props = Vec.with_capacity<xb_proto.ProfileProperty>(pcount)
+    for _ in 0u64..pcount {
+        let sig: Option<str> = if r.next_bool() {
+            .Some(gen_ascii_ident(mut r, 1u64, 24u64))
+        } else {
+            .None
+        }
+        props.push(xb_proto.ProfileProperty {
+            name: gen_ascii_ident(mut r, 1u64, 12u64),
+            value: gen_ascii_ident(mut r, 0u64, 24u64),
+            signature: sig,
+        })
+    }
+    let lf = xb_proto.LoginFinished.new(
+        xb_proto.Uuid.new(r.next_u64(), r.next_u64()),
+        gen_ascii_ident(mut r, 1u64, 16u64),
+        move props,
+        xb_proto.Uuid.new(r.next_u64(), r.next_u64()),
+        r.next_u8(),
+    )
+    lf.encode(mut w1)
+    let rl = xb_proto.PacketReader.new(w1.view_of())
+    let lf_rt = xb_proto.LoginFinished.decode(mut rl) catch {
+        err => { fail fail_at(domain, iter, "LoginFinished.decode failed: ${std.text.show(err)}") },
+    }
+    require_true(rl.is_empty() && lf_rt == lf, domain, iter, "LoginFinished roundtrip mismatch")?
+    lf_rt.encode(mut w2)
+    require_true(bytes_eq(w1.view_of(), w2.view_of()), domain, iter, "LoginFinished re-encode mismatch")?
+
+    // CustomQueryAnswer
+    w1.clear()
+    w2.clear()
+    let cq_payload: Option<Vec<u8>> = if r.next_bool() {
+        .Some(r.next_bytes(r.next_u64_span(0u64, 64u64)))
+    } else {
+        .None
+    }
+    let cqa = xb_proto.CustomQueryAnswer { msg_id: r.next_i32(), payload: move cq_payload }
+    cqa.encode(mut w1)
+    let rcq = xb_proto.PacketReader.new(w1.view_of())
+    let cqa_rt = xb_proto.CustomQueryAnswer.decode(mut rcq) catch {
+        err => { fail fail_at(domain, iter, "CustomQueryAnswer.decode failed: ${std.text.show(err)}") },
+    }
+    require_true(rcq.is_empty() && cqa_rt == cqa, domain, iter, "CustomQueryAnswer roundtrip mismatch")?
+    cqa_rt.encode(mut w2)
+    require_true(bytes_eq(w1.view_of(), w2.view_of()), domain, iter, "CustomQueryAnswer re-encode mismatch")?
+
+    // SetupCompression
+    w1.clear()
+    w2.clear()
+    let sc = xb_proto.SetupCompression { threshold: r.next_i32_span(-1i32, 4096i32) }
+    sc.encode(mut w1)
+    let rsc = xb_proto.PacketReader.new(w1.view_of())
+    let sc_rt = xb_proto.SetupCompression.decode(mut rsc) catch {
+        err => { fail fail_at(domain, iter, "SetupCompression.decode failed: ${std.text.show(err)}") },
+    }
+    require_true(rsc.is_empty() && sc_rt == sc, domain, iter, "SetupCompression roundtrip mismatch")?
+    sc_rt.encode(mut w2)
+    require_true(bytes_eq(w1.view_of(), w2.view_of()), domain, iter, "SetupCompression re-encode mismatch")?
+}
+
+priv fn check_proto(mut r: Rng, iters: u64) -> u64 fails { RunError } {
+    let domain = "proto"
+    let checks: u64 = 0u64
+    let cs = std.compress.deflate.CompressScratch.new()
+    let ins = std.compress.deflate.InflateScratch.new()
+    let wire = std.bytes.Bytes.with_capacity(2048u64)
+    let wire_re = std.bytes.Bytes.with_capacity(2048u64)
+    let raw_out = Vec.with_capacity<u8>(2048u64)
+    let raw_tmp = Vec.with_capacity<u8>(2048u64)
+    let comp_tmp = Vec.with_capacity<u8>(2048u64)
+
+    for iter in 0u64..iters {
+        check_proto_primitives(mut r, iter, domain)?
+        checks += 1u64
+
+        // Coalesced uncompressed, below-threshold, and compressed framing checks.
+        let pid_a = r.next_i32_span(0i32, 200i32)
+        let pid_b = r.next_i32_span(0i32, 200i32)
+        let small = r.next_bytes(r.next_u64_span(0u64, 10u64))
+        let big = r.next_bytes(r.next_u64_span(64u64, 512u64))
+
+        // Uncompressed (-1)
+        wire.clear()
+        xb_proto.frame_packet(pid_a, small.view_of(), -1i32, mut cs, mut wire) catch {
+            err => { fail fail_at(domain, iter, "frame_packet(uncomp) failed: ${std.text.show(err)}") },
+        }
+        let f_unc_opt = xb_proto.unframe_packet(wire.view_of(), 0u64, -1i32, mut ins, mut raw_out) catch {
+            err => { fail fail_at(domain, iter, "unframe_packet(uncomp) failed: ${std.text.show(err)}") },
+        }
+        let .Some(f_unc) = f_unc_opt else {
+            fail fail_at(domain, iter, "unframe_packet(uncomp) returned None")
+        }
+        require_true(f_unc.packet_id == pid_a && !f_unc.in_raw_out && f_unc.bytes_consumed == wire.len(), domain, iter, "uncomp frame meta mismatch")?
+        require_true(bytes_eq(f_unc.payload_view(wire.view_of(), raw_out.view_of()), small.view_of()), domain, iter, "uncomp payload mismatch")?
+        checks += 1u64
+
+        // Coalesced threshold=16: below-threshold frame followed by compressed frame.
+        wire.clear()
+        xb_proto.frame_packet(pid_a, small.view_of(), 16i32, mut cs, mut wire) catch {
+            err => { fail fail_at(domain, iter, "frame_packet(below) failed: ${std.text.show(err)}") },
+        }
+        xb_proto.frame_packet_with_bufs(pid_b, big.view_of(), 16i32, xb_proto.DEFAULT_WIRE_ZLIB_LEVEL, mut cs, mut raw_tmp, mut comp_tmp, mut wire) catch {
+            err => { fail fail_at(domain, iter, "frame_packet_with_bufs(comp) failed: ${std.text.show(err)}") },
+        }
+        let f1_opt = xb_proto.unframe_packet(wire.view_of(), 0u64, 16i32, mut ins, mut raw_out) catch {
+            err => { fail fail_at(domain, iter, "unframe_packet(below) failed: ${std.text.show(err)}") },
+        }
+        let .Some(f1) = f1_opt else {
+            fail fail_at(domain, iter, "unframe_packet(below) returned None")
+        }
+        require_true(f1.packet_id == pid_a && !f1.in_raw_out, domain, iter, "below-threshold frame meta mismatch")?
+        require_true(bytes_eq(f1.payload_view(wire.view_of(), raw_out.view_of()), small.view_of()), domain, iter, "below-threshold payload mismatch")?
+
+        let f2_opt = xb_proto.unframe_packet(wire.view_of(), f1.bytes_consumed, 16i32, mut ins, mut raw_out) catch {
+            err => { fail fail_at(domain, iter, "unframe_packet(comp) failed: ${std.text.show(err)}") },
+        }
+        let .Some(f2) = f2_opt else {
+            fail fail_at(domain, iter, "unframe_packet(comp) returned None")
+        }
+        require_true(f2.packet_id == pid_b && f2.in_raw_out && f1.bytes_consumed + f2.bytes_consumed == wire.len(), domain, iter, "compressed frame meta mismatch")?
+        require_true(bytes_eq(f2.payload_view(wire.view_of(), raw_out.view_of()), big.view_of()), domain, iter, "compressed payload mismatch")?
+
+        // Canonical re-frame check for the coalesced pair.
+        wire_re.clear()
+        xb_proto.frame_packet(f1.packet_id, small.view_of(), 16i32, mut cs, mut wire_re) catch {
+            err => { fail fail_at(domain, iter, "re-frame(below) failed: ${std.text.show(err)}") },
+        }
+        xb_proto.frame_packet_with_bufs(f2.packet_id, f2.payload_view(wire.view_of(), raw_out.view_of()), 16i32, xb_proto.DEFAULT_WIRE_ZLIB_LEVEL, mut cs, mut raw_tmp, mut comp_tmp, mut wire_re) catch {
+            err => { fail fail_at(domain, iter, "re-frame(comp) failed: ${std.text.show(err)}") },
+        }
+        require_true(bytes_eq(wire.view_of(), wire_re.view_of()), domain, iter, "coalesced frame re-encode mismatch")?
+        checks += 1u64
+
+        check_proto_packets(mut r, iter, domain)?
+        checks += 5u64
+    }
+    checks
+}
+
+// ---- Domain 5: xb_rcon single, coalesced, and chunked UTF-8 packets ----
+
+priv fn gen_rcon_kind(mut r: Rng) -> i32 {
+    let k = r.pick(4u64)
+    if k == 0u64 { return xb_rcon.RCON_AUTH }
+    if k == 1u64 { return xb_rcon.RCON_AUTH_RESPONSE }
+    if k == 2u64 { return xb_rcon.RCON_EXEC }
+    xb_rcon.RCON_RESPONSE
+}
+
+priv fn gen_long_utf8_body(mut r: Rng, target_min_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(target_min_bytes + 32u64)
+    loop () {
+        if out.len() >= target_min_bytes {
+            break
+        }
+        let sel = r.pick(4u64)
+        if sel == 0u64 {
+            out.push_str("status ok; ")
+        } else if sel == 1u64 {
+            out.push_str("tps=20.0; ")
+        } else if sel == 2u64 {
+            out.push_str("北辰")
+        } else {
+            out.push_str("😀")
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn check_rcon(mut r: Rng, iters: u64) -> u64 fails { RunError } {
+    let domain = "rcon"
+    let checks: u64 = 0u64
+    let wire = std.bytes.Bytes.with_capacity(8192u64)
+    let wire_re = std.bytes.Bytes.with_capacity(8192u64)
+
+    for iter in 0u64..iters {
+        let p1 = xb_rcon.RconPacket {
+            request_id: r.next_i32(),
+            kind: gen_rcon_kind(mut r),
+            body: gen_utf8_text(mut r, false, 24u64),
+        }
+        let p2 = xb_rcon.RconPacket {
+            request_id: r.next_i32(),
+            kind: gen_rcon_kind(mut r),
+            body: gen_utf8_text(mut r, false, 16u64),
+        }
+
+        // Single packet roundtrip + double-NUL trailer + canonical re-encode.
+        wire.clear()
+        xb_rcon.encode_rcon_packet(p1, mut wire)
+        require_true(wire.len() >= 14u64 && wire.byte(wire.len() - 2u64) == 0u8 && wire.byte(wire.len() - 1u64) == 0u8, domain, iter, "single trailer invalid")?
+        let d1_opt = xb_rcon.decode_rcon_from_buf(wire.view_of(), 0u64) catch {
+            err => { fail fail_at(domain, iter, "decode single failed: ${std.text.show(err)}") },
+        }
+        let .Some(d1) = d1_opt else {
+            fail fail_at(domain, iter, "decode single returned None")
+        }
+        require_true(d1.next == wire.len() && d1.packet == p1, domain, iter, "single packet roundtrip mismatch")?
+        wire_re.clear()
+        xb_rcon.encode_rcon_packet(d1.packet, mut wire_re)
+        require_true(bytes_eq(wire.view_of(), wire_re.view_of()), domain, iter, "single canonical re-encode mismatch")?
+        checks += 1u64
+
+        // Coalesced two-packet stream decode.
+        wire.clear()
+        xb_rcon.encode_rcon_packet(p1, mut wire)
+        xb_rcon.encode_rcon_packet(p2, mut wire)
+        let c1_opt = xb_rcon.decode_rcon_from_buf(wire.view_of(), 0u64) catch {
+            err => { fail fail_at(domain, iter, "decode coalesced[0] failed: ${std.text.show(err)}") },
+        }
+        let .Some(c1) = c1_opt else {
+            fail fail_at(domain, iter, "decode coalesced[0] returned None")
+        }
+        let c2_opt = xb_rcon.decode_rcon_from_buf(wire.view_of(), c1.next) catch {
+            err => { fail fail_at(domain, iter, "decode coalesced[1] failed: ${std.text.show(err)}") },
+        }
+        let .Some(c2) = c2_opt else {
+            fail fail_at(domain, iter, "decode coalesced[1] returned None")
+        }
+        require_true(c1.packet == p1 && c2.packet == p2 && c2.next == wire.len(), domain, iter, "coalesced stream mismatch")?
+        checks += 1u64
+
+        // Chunked UTF-8 response roundtrip (multi-chunk past 4000 bytes every 8th iteration).
+        let req_id = r.next_i32()
+        let body = if (iter % 8u64) == 0u64 {
+            gen_long_utf8_body(mut r, xb_rcon.RCON_RESPONSE_CHUNK_BYTES + 128u64)
+        } else {
+            gen_utf8_text(mut r, false, 20u64)
+        }
+        wire.clear()
+        xb_rcon.encode_rcon_response_chunked(req_id, body, mut wire)
+        let acc = std.text.Builder.new()
+        let chunks = loop (at: u64 = 0u64, seen: u64 = 0u64) {
+            let dec_opt = xb_rcon.decode_rcon_from_buf(wire.view_of(), at) catch {
+                err => { fail fail_at(domain, iter, "decode chunk failed: ${std.text.show(err)}") },
+            }
+            let .Some(dec) = dec_opt else {
+                require_true(at == wire.len(), domain, iter, "chunked trailing bytes")?
+                break seen
+            }
+            require_true(dec.packet.kind == xb_rcon.RCON_RESPONSE && dec.packet.request_id == req_id, domain, iter, "chunk header mismatch")?
+            acc.push_str(dec.packet.body)
+            continue(dec.next, seen + 1u64)
+        }
+        let joined = acc.finish()
+        require_true(chunks >= 1u64 && joined == body, domain, iter, "chunked body roundtrip mismatch")?
+        if (iter % 8u64) == 0u64 {
+            require_true(chunks >= 2u64, domain, iter, "expected multi-chunk split")?
+        }
+        checks += 1u64
+    }
+    checks
+}
+
+// ---- CLI parsing and entry point ----
+
+priv fn usage_text() -> str {
+    "fuzz_codecs — deterministic valid-domain codec roundtrip checks\n\nUSAGE:\n  fuzz_codecs [--seed <u64>] [--iters <1..=100000>]\n\nOPTIONS:\n  --seed <u64>     Decimal PRNG seed (default: $DEFAULT_SEED)\n  --iters <N>      Iterations per codec domain (default: $DEFAULT_ITERS)\n  -h, --help       Show this help text\n"
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { RunError } {
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fail .BadArgs("invalid unsigned integer for $flag: $raw"),
+        std.Overflow { .. } => fail .BadArgs("overflow for $flag: $raw"),
+    }
+}
+
+priv fn parse_args(args: [str]) -> Option<Config> fails { RunError } {
+    let seed = DEFAULT_SEED
+    let iters = DEFAULT_ITERS
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .None
+        } else if arg == "--seed" {
+            i += 1u64
+            if i >= args.len() {
+                fail .BadArgs("missing value for --seed")
+            }
+            seed = parse_u64_flag("--seed", args[i])?
+        } else if arg == "--iters" {
+            i += 1u64
+            if i >= args.len() {
+                fail .BadArgs("missing value for --iters")
+            }
+            iters = parse_u64_flag("--iters", args[i])?
+        } else {
+            fail .BadArgs("unknown argument: $arg")
+        }
+        i += 1u64
+    }
+    if iters == 0u64 || iters > MAX_ITERS {
+        fail .BadArgs("--iters must be in 1..=$MAX_ITERS")
+    }
+    .Some(Config { seed, iters })
+}
+
+priv fn write_out(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write to stdout")
+            false
+        },
+    }
+}
+
+priv fn run_all(cfg: Config) -> u64 fails { RunError } {
+    let rng = Rng.new(cfg.seed)
+    let total: u64 = 0u64
+    total += check_compat_and_math(mut rng, cfg.iters)?
+    total += check_mutf8(mut rng, cfg.iters)?
+    total += check_nbt(mut rng, cfg.iters)?
+    total += check_proto(mut rng, cfg.iters)?
+    total += check_rcon(mut rng, cfg.iters)?
+    total
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let cfg_opt = parse_args(args) catch {
+        RunError.BadArgs(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        },
+        RunError.CheckFailed(msg) => {
+            std.sys.Stdio.eprintln("FAIL: $msg")
+            return 1u8
+        },
+    }
+    let .Some(cfg) = cfg_opt else {
+        return if write_out(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let total = run_all(cfg) catch {
+        RunError.BadArgs(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        },
+        RunError.CheckFailed(msg) => {
+            std.sys.Stdio.eprintln("FAIL: $msg")
+            return 1u8
+        },
+    }
+    let line = "ok: fuzz_codecs seed=${cfg.seed} iters=${cfg.iters} domains=5 checks=$total\n"
+    if write_out(line) { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

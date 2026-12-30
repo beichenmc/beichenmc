@@ -33,11 +33,14 @@ priv fn mr_pack_cell(rdim: u8, cx: i32, cz: i32) -> u64 {
 priv fn mr_mark_near_cells(mut cells: Set<u64>, rdim: u8, block_x: i32, block_z: i32) {
     let base_cx = block_x >> MR_PROXIMITY_CELL_SHIFT
     let base_cz = block_z >> MR_PROXIMITY_CELL_SHIFT
+    let d_bits = (rdim & 0x0Fu8).to_u64() << 60u64
     let dx = 0i32 - MR_PROXIMITY_CELL_RADIUS
     while dx <= MR_PROXIMITY_CELL_RADIUS {
+        let x_bits = d_bits | (((base_cx + dx).cast_unsigned() & 0x3FFFFFFFu32).to_u64() << 30u64)
         let dz = 0i32 - MR_PROXIMITY_CELL_RADIUS
         while dz <= MR_PROXIMITY_CELL_RADIUS {
-            let _ = cells.insert(mr_pack_cell(rdim, base_cx + dx, base_cz + dz))
+            let z_bits = ((base_cz + dz).cast_unsigned() & 0x3FFFFFFFu32).to_u64()
+            let _ = cells.insert(x_bits | z_bits)
             dz += 1i32
         }
         dx += 1i32
@@ -47,11 +50,14 @@ priv fn mr_mark_near_cells(mut cells: Set<u64>, rdim: u8, block_x: i32, block_z:
 priv fn mr_mark_combat_cells(mut cells: Set<u64>, rdim: u8, block_x: i32, block_z: i32) {
     let base_cx = block_x >> MR_COMBAT_CELL_SHIFT
     let base_cz = block_z >> MR_COMBAT_CELL_SHIFT
+    let d_bits = (rdim & 0x0Fu8).to_u64() << 60u64
     let dx = 0i32 - MR_COMBAT_CELL_RADIUS
     while dx <= MR_COMBAT_CELL_RADIUS {
+        let x_bits = d_bits | (((base_cx + dx).cast_unsigned() & 0x3FFFFFFFu32).to_u64() << 30u64)
         let dz = 0i32 - MR_COMBAT_CELL_RADIUS
         while dz <= MR_COMBAT_CELL_RADIUS {
-            let _ = cells.insert(mr_pack_cell(rdim, base_cx + dx, base_cz + dz))
+            let z_bits = ((base_cz + dz).cast_unsigned() & 0x3FFFFFFFu32).to_u64()
+            let _ = cells.insert(x_bits | z_bits)
             dz += 1i32
         }
         dx += 1i32
@@ -70,7 +76,7 @@ priv fn mr_is_near_any_player(rec: MrActiveRecording, rdim: u8, x: f64, z: f64) 
             mr_pack_cell(rdim, bx >> MR_PROXIMITY_CELL_SHIFT, bz >> MR_PROXIMITY_CELL_SHIFT),
         )
     }
-    if rec.roster.is_empty() && rec.scratch_player_pos.is_empty() {
+    if rec.roster.is_empty() {
         return bx >= rec.min_x && bx <= rec.max_x && bz >= rec.min_z && bz <= rec.max_z
     }
     false
@@ -275,16 +281,369 @@ priv fn mr_finish_final_poses(srv: ServerState, mut rec: MrActiveRecording, dura
     }
 }
 
-priv fn mr_snapshot_section_voxels(sec: xb_world_core.ChunkSection) -> Vec<u16> {
-    let vox: Vec<u16> = Vec.with_capacity(4096u64)
-    for y in 0u64..16u64 {
-        for z in 0u64..16u64 {
-            for x in 0u64..16u64 {
-                vox.push(mr_u32_to_u16_clamped(sec.get_block(x, y, z)))
-            }
-        }
+priv fn mr_emit_at_idx(
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    rdim: u8,
+    min_y: i32,
+    max_y: i32,
+    base_x: i32,
+    sec_world_y: i32,
+    base_z: i32,
+    idx: u64,
+    old_st: u16,
+    new_st: u16,
+    emitted: u64,
+) -> u64 {
+    let ly = ((idx >> 8u64) & 15u64).to_i32()
+    let lz = ((idx >> 4u64) & 15u64).to_i32()
+    let lx = (idx & 15u64).to_i32()
+    mr_push_delta_bounded(
+        mut rec,
+        rel_tick,
+        rdim,
+        min_y,
+        max_y,
+        base_x + lx,
+        sec_world_y + ly,
+        base_z + lz,
+        old_st,
+        new_st,
+        emitted,
+    )
+}
+
+priv fn mr_emit_uniform_delta(
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    rdim: u8,
+    min_y: i32,
+    max_y: i32,
+    base_x: i32,
+    sec_world_y: i32,
+    base_z: i32,
+    old_st: u16,
+    new_st: u16,
+    count: u64,
+) -> u64 {
+    let emitted = count
+    if old_st == new_st || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+        return emitted
     }
-    vox
+    for idx in 0u64..4096u64 {
+        if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+            break
+        }
+        emitted = mr_emit_at_idx(
+            mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, old_st, new_st, emitted,
+        )
+    }
+    emitted
+}
+
+/// Unpacks a `BlockPalette` in a single pass, collapsing uniform sections to
+/// `(true, state, [])` with zero retained heap buffer.
+priv fn mr_snapshot_palette(pal: xb_world_core.BlockPalette) -> (bool, u16, Vec<u16>) {
+    match pal {
+        .SingleValue { state } => (true, mr_u32_to_u16_clamped(state), []),
+        .Indirect { bits, palette, data } => {
+            let pview = palette.view_of()
+            let plen = pview.len()
+            if plen == 0u64 {
+                return (true, 0u16, [])
+            }
+            if plen == 1u64 {
+                return (true, mr_u32_to_u16_clamped(pview[0u64]), [])
+            }
+            let vox: Vec<u16> = Vec.with_capacity(4096u64)
+            let src = data.view_of()
+            let first: u16 = 0u16
+            let all_eq = true
+            if bits == 4u8 && src.len() >= 256u64 {
+                let p16: [u16; 16] = [0u16; 16]
+                let plim = if plen < 16u64 { plen } else { 16u64 }
+                for pi in 0u64..plim {
+                    p16[pi] = mr_u32_to_u16_clamped(pview[pi])
+                }
+                first = p16[src[0u64] & 0xFu64]
+                for w in 0u64..256u64 {
+                    let word = src[w]
+                    let shift: u64 = 0u64
+                    for _ in 0u64..16u64 {
+                        let nv = p16[(word >> shift) & 0xFu64]
+                        if nv != first {
+                            all_eq = false
+                        }
+                        vox.push(nv)
+                        shift += 4u64
+                    }
+                }
+            } else {
+                let b64 = bits.to_u64()
+                if b64 == 0u64 || b64 > 32u64 {
+                    return (true, 0u16, [])
+                }
+                let vpl = 64u64 / b64
+                let mask = (1u64 << b64) - 1u64
+                let idx: u64 = 0u64
+                for w in 0u64..src.len() {
+                    if idx >= 4096u64 {
+                        break
+                    }
+                    let word = src[w]
+                    let shift: u64 = 0u64
+                    for _ in 0u64..vpl {
+                        if idx >= 4096u64 {
+                            break
+                        }
+                        let pid = (word >> shift) & mask
+                        let nv = if pid < plen { mr_u32_to_u16_clamped(pview[pid]) } else { 0u16 }
+                        if idx == 0u64 {
+                            first = nv
+                        } else if nv != first {
+                            all_eq = false
+                        }
+                        vox.push(nv)
+                        idx += 1u64
+                        shift += b64
+                    }
+                }
+                while idx < 4096u64 {
+                    if idx == 0u64 {
+                        first = 0u16
+                    } else if first != 0u16 {
+                        all_eq = false
+                    }
+                    vox.push(0u16)
+                    idx += 1u64
+                }
+            }
+            if all_eq {
+                (true, first, [])
+            } else {
+                (false, 0u16, move vox)
+            }
+        },
+        .Direct { bits, data } => {
+            let b64 = bits.to_u64()
+            if b64 == 0u64 || b64 > 32u64 {
+                return (true, 0u16, [])
+            }
+            let vox: Vec<u16> = Vec.with_capacity(4096u64)
+            let src = data.view_of()
+            let vpl = 64u64 / b64
+            let mask = (1u64 << b64) - 1u64
+            let first: u16 = 0u16
+            let all_eq = true
+            let idx: u64 = 0u64
+            for w in 0u64..src.len() {
+                if idx >= 4096u64 {
+                    break
+                }
+                let word = src[w]
+                let shift: u64 = 0u64
+                for _ in 0u64..vpl {
+                    if idx >= 4096u64 {
+                        break
+                    }
+                    let nv = mr_u32_to_u16_clamped(((word >> shift) & mask).to_u32())
+                    if idx == 0u64 {
+                        first = nv
+                    } else if nv != first {
+                        all_eq = false
+                    }
+                    vox.push(nv)
+                    idx += 1u64
+                    shift += b64
+                }
+            }
+            while idx < 4096u64 {
+                if idx == 0u64 {
+                    first = 0u16
+                } else if first != 0u16 {
+                    all_eq = false
+                }
+                vox.push(0u16)
+                idx += 1u64
+            }
+            if all_eq {
+                (true, first, [])
+            } else {
+                (false, 0u16, move vox)
+            }
+        },
+    }
+}
+
+/// Diffs a non-uniform `BlockPalette` directly against a 4096-entry shadow buffer
+/// in place (zero heap allocations).
+priv fn mr_diff_palette_inplace(
+    mut rec: MrActiveRecording,
+    pal: xb_world_core.BlockPalette,
+    mut old_vox: Vec<u16>,
+    rel_tick: u32,
+    rdim: u8,
+    min_y: i32,
+    max_y: i32,
+    base_x: i32,
+    sec_world_y: i32,
+    base_z: i32,
+    count: u64,
+) -> u64 {
+    let emitted = count
+    match pal {
+        .SingleValue { state } => {
+            let nv = mr_u32_to_u16_clamped(state)
+            for idx in 0u64..4096u64 {
+                let ov = old_vox[idx]
+                if ov != nv {
+                    emitted = mr_emit_at_idx(
+                        mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
+                    )
+                    old_vox[idx] = nv
+                }
+            }
+        },
+        .Indirect { bits, palette, data } => {
+            let pview = palette.view_of()
+            let plen = pview.len()
+            let src = data.view_of()
+            if plen == 0u64 {
+                for idx in 0u64..4096u64 {
+                    let ov = old_vox[idx]
+                    if ov != 0u16 {
+                        emitted = mr_emit_at_idx(
+                            mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, 0u16, emitted,
+                        )
+                        old_vox[idx] = 0u16
+                    }
+                }
+            } else if bits == 4u8 && src.len() >= 256u64 {
+                let p16: [u16; 16] = [0u16; 16]
+                let plim = if plen < 16u64 { plen } else { 16u64 }
+                for pi in 0u64..plim {
+                    p16[pi] = mr_u32_to_u16_clamped(pview[pi])
+                }
+                let w_base: u64 = 0u64
+                for w in 0u64..256u64 {
+                    let word = src[w]
+                    let shift: u64 = 0u64
+                    for s in 0u64..16u64 {
+                        let nv = p16[(word >> shift) & 0xFu64]
+                        let idx = w_base + s
+                        let ov = old_vox[idx]
+                        if ov != nv {
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
+                            )
+                            old_vox[idx] = nv
+                        }
+                        shift += 4u64
+                    }
+                    w_base += 16u64
+                }
+            } else {
+                let b64 = bits.to_u64()
+                if b64 > 0u64 && b64 <= 32u64 {
+                    let vpl = 64u64 / b64
+                    let mask = (1u64 << b64) - 1u64
+                    let idx: u64 = 0u64
+                    for w in 0u64..src.len() {
+                        if idx >= 4096u64 {
+                            break
+                        }
+                        let word = src[w]
+                        let shift: u64 = 0u64
+                        for _ in 0u64..vpl {
+                            if idx >= 4096u64 {
+                                break
+                            }
+                            let pid = (word >> shift) & mask
+                            let nv = if pid < plen { mr_u32_to_u16_clamped(pview[pid]) } else { 0u16 }
+                            let ov = old_vox[idx]
+                            if ov != nv {
+                                emitted = mr_emit_at_idx(
+                                    mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
+                                )
+                                old_vox[idx] = nv
+                            }
+                            idx += 1u64
+                            shift += b64
+                        }
+                    }
+                    while idx < 4096u64 {
+                        let ov = old_vox[idx]
+                        if ov != 0u16 {
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, 0u16, emitted,
+                            )
+                            old_vox[idx] = 0u16
+                        }
+                        idx += 1u64
+                    }
+                }
+            }
+        },
+        .Direct { bits, data } => {
+            let b64 = bits.to_u64()
+            if b64 > 0u64 && b64 <= 32u64 {
+                let src = data.view_of()
+                let vpl = 64u64 / b64
+                let mask = (1u64 << b64) - 1u64
+                let idx: u64 = 0u64
+                for w in 0u64..src.len() {
+                    if idx >= 4096u64 {
+                        break
+                    }
+                    let word = src[w]
+                    let shift: u64 = 0u64
+                    for _ in 0u64..vpl {
+                        if idx >= 4096u64 {
+                            break
+                        }
+                        let nv = mr_u32_to_u16_clamped(((word >> shift) & mask).to_u32())
+                        let ov = old_vox[idx]
+                        if ov != nv {
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
+                            )
+                            old_vox[idx] = nv
+                        }
+                        idx += 1u64
+                        shift += b64
+                    }
+                }
+                while idx < 4096u64 {
+                    let ov = old_vox[idx]
+                    if ov != 0u16 {
+                        emitted = mr_emit_at_idx(
+                            mut rec, rel_tick, rdim, min_y, max_y, base_x, sec_world_y, base_z, idx, ov, 0u16, emitted,
+                        )
+                        old_vox[idx] = 0u16
+                    }
+                    idx += 1u64
+                }
+            }
+        },
+    }
+    emitted
+}
+
+/// Fast uniform-state extractor for sections backed by `SingleValue` or a 1-entry `Indirect` palette.
+priv fn mr_palette_single_u16(pal: xb_world_core.BlockPalette) -> Option<u16> {
+    match pal {
+        .SingleValue { state } => .Some(mr_u32_to_u16_clamped(state)),
+        .Indirect { palette, .. } => {
+            if palette.is_empty() {
+                .Some(0u16)
+            } else if palette.len() == 1u64 {
+                .Some(mr_u32_to_u16_clamped(palette[0u64]))
+            } else {
+                .None
+            }
+        },
+        .Direct { .. } => .None,
+    }
 }
 
 priv fn mr_push_delta_bounded(
@@ -326,15 +685,6 @@ priv fn mr_push_delta_bounded(
     emitted + 1u64
 }
 
-priv fn mr_find_shadow_sec(secs: [MrShadowSection], sy: i8) -> Option<u64> {
-    for i in 0u64..secs.len() {
-        if secs[i].sy == sy {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 priv fn mr_scan_chunk(
     srv: ServerState,
     mut rec: MrActiveRecording,
@@ -342,6 +692,7 @@ priv fn mr_scan_chunk(
     cpos: xb_math.ChunkPos,
     rel_tick: u32,
     count: u64,
+    scan_epoch: u64,
 ) -> u64 {
     let emitted = count
     if !mr_chunk_in_region(rec, cpos.x, cpos.z) {
@@ -358,7 +709,7 @@ priv fn mr_scan_chunk(
     let rdim = w.rdim
     let world_min_y = w.min_y
     let world_max_y = w.max_y
-    let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+    let key = mr_pack_visited_chunk_key(dim_code, cpos.x, cpos.z)
     let base_x = cpos.x << 4i32
     let base_z = cpos.z << 4i32
 
@@ -371,22 +722,36 @@ priv fn mr_scan_chunk(
     let sh_chunk = match move existing_opt {
         .Some(prev) => move prev,
         .None => MrShadowChunk {
-            key: key.clone(),
             dim_code,
             cx: cpos.x,
             cz: cpos.z,
             sections: [],
             last_scan_tick: srv.tick,
+            last_scan_epoch: scan_epoch,
+            truncated_mask: 0u64,
         },
     }
 
-    let next_secs: Vec<MrShadowSection> = []
-    let old_sec_count = sh_chunk.sections.len()
-    if rec.shadow_section_count >= old_sec_count {
-        rec.shadow_section_count -= old_sec_count
+    let was_truncated_mask = sh_chunk.truncated_mask
+    let next_truncated_mask: u64 = 0u64
+    let old_secs = std.mem.replace(mut sh_chunk.sections, [])
+    let old_buf_secs: u64 = 0u64
+    for oi in 0u64..old_secs.len() {
+        if !old_secs[oi].voxels.is_empty() {
+            old_buf_secs += 1u64
+        }
+    }
+    if rec.shadow_section_count >= old_buf_secs {
+        rec.shadow_section_count -= old_buf_secs
     } else {
         rec.shadow_section_count = 0u64
     }
+
+    let next_secs: Vec<MrShadowSection> = Vec.with_capacity(
+        if is_new { col.sections.len() } else { old_secs.len() },
+    )
+    let old_cursor: u64 = 0u64
+    let old_len = old_secs.len()
 
     for si in 0u64..col.sections.len() {
         let sec = col.sections[si]
@@ -396,20 +761,29 @@ priv fn mr_scan_chunk(
             continue
         }
         let sy = sy_i32.to_i8()
-        let old_idx_opt = mr_find_shadow_sec(sh_chunk.sections.view_of(), sy)
+        let tbit = if si < 63u64 { 1u64 << si } else { 1u64 << 63u64 }
+        while old_cursor < old_len && old_secs[old_cursor].sy < sy {
+            old_cursor += 1u64
+        }
+        let has_old = old_cursor < old_len && old_secs[old_cursor].sy == sy
 
         if sec.non_empty_block_count == 0u16 {
-            if !is_new {
-                if old_idx_opt is .Some(oi) {
-                    let old_vox = sh_chunk.sections[oi].voxels
+            if !is_new && has_old {
+                let old_uni = old_secs[old_cursor].uniform_state
+                let old_vox = old_secs[old_cursor].voxels.view_of()
+                if old_vox.is_empty() {
+                    emitted = mr_emit_uniform_delta(
+                        mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, old_uni, 0u16, emitted,
+                    )
+                } else {
                     for idx in 0u64..old_vox.len() {
+                        if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+                            break
+                        }
                         let ov = old_vox[idx]
                         if ov != 0u16 {
-                            let ly = ((idx >> 8u64) & 15u64).to_i32()
-                            let lz = ((idx >> 4u64) & 15u64).to_i32()
-                            let lx = (idx & 15u64).to_i32()
-                            emitted = mr_push_delta_bounded(
-                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + lx, sec_world_y + ly, base_z + lz, ov, 0u16, emitted,
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, idx, ov, 0u16, emitted,
                             )
                         }
                     }
@@ -418,56 +792,146 @@ priv fn mr_scan_chunk(
             continue
         }
 
-        if old_idx_opt is .Some(oi) {
-            let old_vox = sh_chunk.sections[oi].voxels
-            let updated: Vec<u16> = Vec.with_capacity(4096u64)
-            let idx: u64 = 0u64
-            for y in 0u64..16u64 {
-                for z in 0u64..16u64 {
-                    for x in 0u64..16u64 {
-                        let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                        let ov = if idx < old_vox.len() { old_vox[idx] } else { 0u16 }
+        if has_old {
+            let old_uni = old_secs[old_cursor].uniform_state
+            let old_vox = std.mem.replace(mut old_secs[old_cursor].voxels, [])
+            if mr_palette_single_u16(sec.blocks) is .Some(nv) {
+                if old_vox.is_empty() {
+                    emitted = mr_emit_uniform_delta(
+                        mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, old_uni, nv, emitted,
+                    )
+                } else {
+                    for idx in 0u64..old_vox.len() {
+                        if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+                            break
+                        }
+                        let ov = old_vox[idx]
                         if ov != nv {
-                            emitted = mr_push_delta_bounded(
-                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), ov, nv, emitted,
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
                             )
                         }
-                        updated.push(nv)
-                        idx += 1u64
                     }
                 }
-            }
-            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
-                rec.shadow_section_count += 1u64
-                next_secs.push(MrShadowSection { sy, voxels: move updated })
-            }
-        } else {
-            if !is_new {
-                for y in 0u64..16u64 {
-                    for z in 0u64..16u64 {
-                        for x in 0u64..16u64 {
-                            let nv = mr_u32_to_u16_clamped(sec.get_block(x, y, z))
-                            if nv != 0u16 {
-                                emitted = mr_push_delta_bounded(
-                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x + x.to_i32(), sec_world_y + y.to_i32(), base_z + z.to_i32(), 0u16, nv, emitted,
+                next_secs.push(MrShadowSection { sy, uniform_state: nv, voxels: [] })
+            } else if old_vox.len() == 4096u64 {
+                emitted = mr_diff_palette_inplace(
+                    mut rec,
+                    sec.blocks,
+                    mut old_vox,
+                    rel_tick,
+                    rdim,
+                    world_min_y,
+                    world_max_y,
+                    base_x,
+                    sec_world_y,
+                    base_z,
+                    emitted,
+                )
+                if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                    rec.shadow_section_count += 1u64
+                    next_secs.push(MrShadowSection { sy, uniform_state: 0u16, voxels: move old_vox })
+                } else {
+                    next_truncated_mask |= tbit
+                }
+            } else {
+                let (is_uni, uni_st, vox) = mr_snapshot_palette(sec.blocks)
+                if is_uni {
+                    if old_vox.is_empty() {
+                        emitted = mr_emit_uniform_delta(
+                            mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, old_uni, uni_st, emitted,
+                        )
+                    } else {
+                        for idx in 0u64..old_vox.len() {
+                            if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+                                break
+                            }
+                            let ov = old_vox[idx]
+                            if ov != uni_st {
+                                emitted = mr_emit_at_idx(
+                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, idx, ov, uni_st, emitted,
                                 )
                             }
                         }
                     }
+                    next_secs.push(MrShadowSection { sy, uniform_state: uni_st, voxels: [] })
+                } else {
+                    for idx in 0u64..vox.len() {
+                        if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+                            break
+                        }
+                        let ov = if old_vox.is_empty() {
+                            old_uni
+                        } else if idx < old_vox.len() {
+                            old_vox[idx]
+                        } else {
+                            0u16
+                        }
+                        let nv = vox[idx]
+                        if ov != nv {
+                            emitted = mr_emit_at_idx(
+                                mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, idx, ov, nv, emitted,
+                            )
+                        }
+                    }
+                    if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                        rec.shadow_section_count += 1u64
+                        next_secs.push(MrShadowSection { sy, uniform_state: 0u16, voxels: move vox })
+                    } else {
+                        next_truncated_mask |= tbit
+                    }
                 }
             }
-            if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
-                rec.shadow_section_count += 1u64
-                next_secs.push(MrShadowSection { sy, voxels: mr_snapshot_section_voxels(sec) })
+        } else {
+            let emit_new = !is_new && ((was_truncated_mask & tbit) == 0u64)
+            if mr_palette_single_u16(sec.blocks) is .Some(nv) {
+                if emit_new {
+                    emitted = mr_emit_uniform_delta(
+                        mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, 0u16, nv, emitted,
+                    )
+                }
+                next_secs.push(MrShadowSection { sy, uniform_state: nv, voxels: [] })
+            } else {
+                let (is_uni, uni_st, vox) = mr_snapshot_palette(sec.blocks)
+                if is_uni {
+                    if emit_new {
+                        emitted = mr_emit_uniform_delta(
+                            mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, 0u16, uni_st, emitted,
+                        )
+                    }
+                    next_secs.push(MrShadowSection { sy, uniform_state: uni_st, voxels: [] })
+                } else {
+                    if emit_new {
+                        for idx in 0u64..vox.len() {
+                            if emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+                                break
+                            }
+                            let nv = vox[idx]
+                            if nv != 0u16 {
+                                emitted = mr_emit_at_idx(
+                                    mut rec, rel_tick, rdim, world_min_y, world_max_y, base_x, sec_world_y, base_z, idx, 0u16, nv, emitted,
+                                )
+                            }
+                        }
+                    }
+                    if rec.shadow_section_count < MR_MAX_SHADOW_SECTIONS {
+                        rec.shadow_section_count += 1u64
+                        next_secs.push(MrShadowSection { sy, uniform_state: 0u16, voxels: move vox })
+                    } else {
+                        next_truncated_mask |= tbit
+                    }
+                }
             }
         }
     }
 
     sh_chunk.sections = move next_secs
     sh_chunk.last_scan_tick = srv.tick
-    rec.shadow_chunks.insert(key.clone(), move sh_chunk)
+    sh_chunk.last_scan_epoch = scan_epoch
+    sh_chunk.truncated_mask = next_truncated_mask
+    rec.shadow_chunks.insert(key, move sh_chunk)
     if is_new {
-        rec.shadow_order.push(move key)
+        rec.shadow_order.push(key)
     }
     emitted
 }
@@ -478,41 +942,52 @@ priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, r
     }
     let cur_epoch = srv.block_mutation_epoch
     let dirty_epoch = cur_epoch != rec.last_mutation_epoch
-    let scanned: u64 = 0u64
-    let emitted: u64 = 0u64
-
-    // First ensure chunks under online players in any recorded world are baselined.
-    let pids = srv.play_conns.items_view()
-    for i in 0u64..pids.len() {
-        if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
-            break
-        }
-        let cid = pids[i]
-        let .Some(s) = srv.sessions.get_view(cid) else { continue }
-        if s.vitals.gamemode == .Spectator || !mr_participant_allowed(rec, s.name) { continue }
-        let dim = stage10_player_dim(srv.stage10, cid)
-        let dim_code = s8_dim_to_u8(dim)
-        if !mr_rec_contains_dim(rec, dim_code) { continue }
-        let cx = floor_to_i32(s.x) >> 4i32
-        let cz = floor_to_i32(s.z) >> 4i32
-        let key = mr_chunk_key(dim_code, cx, cz)
-        if !dirty_epoch && rec.shadow_chunks.contains(key) {
-            continue
-        }
-        if rec.chunk_baseline_captured && !dirty_epoch && rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
-            continue
-        }
-        emitted = mr_scan_chunk(srv, mut rec, dim_code, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted)
-        scanned += 1u64
-    }
-
-    // If no mutation happened since the last full sweep, skip voxel scanning entirely.
-    if rec.chunk_baseline_captured && !dirty_epoch {
+    if rec.chunk_baseline_captured && !dirty_epoch && (rec.player_chunks_shadowed || rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS) {
         return
     }
     if dirty_epoch && cur_epoch != rec.scan_epoch_target {
         rec.scan_epoch_target = cur_epoch
         rec.scan_cursor = 0u64
+    }
+    let target_epoch = if dirty_epoch { rec.scan_epoch_target } else { cur_epoch }
+    let scanned: u64 = 0u64
+    let emitted: u64 = 0u64
+
+    // First ensure chunks under active recorded players are baselined (and scanned
+    // at most once per dirty mutation epoch, never starving the rolling shadow sweep).
+    let all_pchunks_handled = true
+    let pchunks = std.mem.replace(mut rec.scratch_player_chunks, [])
+    for i in 0u64..pchunks.len() {
+        if scanned >= MR_MAX_CHUNKS_SCANNED_PER_TICK || emitted >= MR_MAX_SHADOW_DELTAS_PER_TICK {
+            all_pchunks_handled = false
+            break
+        }
+        let (dim_code, cx, cz) = pchunks[i]
+        if !mr_chunk_in_region(rec, cx, cz) {
+            continue
+        }
+        let key = mr_pack_visited_chunk_key(dim_code, cx, cz)
+        if rec.shadow_chunks.get_view(key) is .Some(sc) {
+            if !dirty_epoch || sc.last_scan_epoch == target_epoch || sc.last_scan_tick == srv.tick {
+                continue
+            }
+        } else if rec.shadow_chunks.len() >= MR_MAX_SHADOW_CHUNKS {
+            continue
+        }
+        emitted = mr_scan_chunk(srv, mut rec, dim_code, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted, target_epoch)
+        scanned += 1u64
+        if rec.shadow_chunks.len() < MR_MAX_SHADOW_CHUNKS && !rec.shadow_chunks.contains(key) {
+            all_pchunks_handled = false
+        }
+    }
+    rec.scratch_player_chunks = move pchunks
+    if all_pchunks_handled {
+        rec.player_chunks_shadowed = true
+    }
+
+    // If no mutation happened since the last full sweep, skip voxel scanning entirely.
+    if rec.chunk_baseline_captured && !dirty_epoch {
+        return
     }
 
     // Baseline a few loaded chunks across the ordered recorded worlds when player count is 0.
@@ -529,9 +1004,9 @@ priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, r
                 }
                 let cpos = xb_math.ChunkPos.unpack_long(keys[i])
                 if !mr_chunk_in_region(rec, cpos.x, cpos.z) { continue }
-                let key = mr_chunk_key(dim_code, cpos.x, cpos.z)
+                let key = mr_pack_visited_chunk_key(dim_code, cpos.x, cpos.z)
                 if rec.shadow_chunks.contains(key) { continue }
-                emitted = mr_scan_chunk(srv, mut rec, dim_code, cpos, rel_tick, emitted)
+                emitted = mr_scan_chunk(srv, mut rec, dim_code, cpos, rel_tick, emitted, target_epoch)
                 scanned += 1u64
             }
         }
@@ -552,15 +1027,15 @@ priv fn mr_sample_blocks_bounded(srv: ServerState, mut rec: MrActiveRecording, r
         && emitted < MR_MAX_SHADOW_DELTAS_PER_TICK
         && rec.scan_cursor < total_shadow
     {
-        let skey = rec.shadow_order[rec.scan_cursor].clone()
+        let skey = rec.shadow_order[rec.scan_cursor]
         rec.scan_cursor += 1u64
-        let coords_opt: Option<(u8, i32, i32, u64)> = match rec.shadow_chunks.get_view(skey) {
-            .Some(sc) => .Some((sc.dim_code, sc.cx, sc.cz, sc.last_scan_tick)),
+        let coords_opt: Option<(u8, i32, i32, u64, u64)> = match rec.shadow_chunks.get_view(skey) {
+            .Some(sc) => .Some((sc.dim_code, sc.cx, sc.cz, sc.last_scan_tick, sc.last_scan_epoch)),
             .None => .None,
         }
-        if coords_opt is .Some((dc, cx, cz, last_st)) {
-            if last_st != srv.tick {
-                emitted = mr_scan_chunk(srv, mut rec, dc, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted)
+        if coords_opt is .Some((dc, cx, cz, last_st, last_se)) {
+            if last_st != srv.tick && last_se != target_epoch {
+                emitted = mr_scan_chunk(srv, mut rec, dc, xb_math.ChunkPos.new(cx, cz), rel_tick, emitted, target_epoch)
                 scanned += 1u64
             }
         }

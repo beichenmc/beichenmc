@@ -236,11 +236,7 @@ priv fn s8_vehicle_can_add(srv: ServerState, vehicle_u: u32, passenger_u: u32) -
         }
         if kind == .Boat {
             let .Some(vpos) = s8_entity_pos_yaw(srv, vehicle_u.cast_signed()) else { return false }
-            let spec = xb_mobs.mob_spec(kind)
-            let bx = xb_math.floor_f64(vpos.0)
-            let by = xb_math.floor_f64(vpos.1 + spec.height * 0.9)
-            let bz = xb_math.floor_f64(vpos.2)
-            if s8_dim_is_water(srv, vdim, bx, by, bz) {
+            if s8_boat_is_underwater_in_dim(srv, vdim, s8_veh_aabb(.Boat, vpos.0, vpos.1, vpos.2)) >= 0i32 {
                 return false
             }
         }
@@ -415,6 +411,11 @@ priv fn s8_flush_dirty_passengers(mut srv: ServerState) needs { xb_net.NetTransp
     srv.stage8.dirty_passenger_vehicles = move list
 }
 
+priv fn s8_pos_changed_chunk(ox: f64, oz: f64, nx: f64, nz: f64) -> bool {
+    (xb_math.floor_f64(ox) >> 4) != (xb_math.floor_f64(nx) >> 4)
+        || (xb_math.floor_f64(oz) >> 4) != (xb_math.floor_f64(nz) >> 4)
+}
+
 /// Places a rider at its vehicle's seat. Players are teleported only when moved or on mount.
 priv fn s8_position_rider(
     mut srv: ServerState,
@@ -451,6 +452,7 @@ priv fn s8_position_rider(
             }
         }
         let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+        let moved_chunk = !teleport_player && s8_pos_changed_chunk(s.x, s.z, seat.0, seat.2)
         let pitch = s.pitch
         if teleport_player {
             s8_teleport_session(mut srv, mut s, seat.0, seat.1, seat.2, nyaw, pitch, S8_MOUNT_RELATIVES)
@@ -468,48 +470,77 @@ priv fn s8_position_rider(
             sync_session_to_entity_table(mut srv, s)
         }
         srv.sessions.insert(conn_raw, move s)
+        if moved_chunk {
+            tr_mark_all_scan_now(mut srv)
+        }
         return
     }
     let pu = passenger.cast_unsigned()
     if srv.stage8.mobs.row_of(pu) is .Some(row) {
         if row < srv.stage8.mobs.hot.len() {
-            let v = srv.stage8.mobs.hot.view_of_mut()
-            v.x[row] = seat.0
-            v.y[row] = seat.1
-            v.z[row] = seat.2
-            v.vx[row] = 0.0
-            v.vy[row] = 0.0
-            v.vz[row] = 0.0
+            let moved_chunk = false
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                moved_chunk = s8_pos_changed_chunk(v.x[row], v.z[row], seat.0, seat.2)
+                v.x[row] = seat.0
+                v.y[row] = seat.1
+                v.z[row] = seat.2
+                v.vx[row] = 0.0
+                v.vy[row] = 0.0
+                v.vz[row] = 0.0
+            }
+            if moved_chunk {
+                tr_mark_all_scan_now(mut srv)
+            }
         }
         return
     }
     for i in 0..srv.stage8.extras.len() {
         if srv.stage8.extras[i].entity_id == passenger && srv.stage8.extras[i].alive {
+            let moved_chunk = s8_pos_changed_chunk(srv.stage8.extras[i].x, srv.stage8.extras[i].z, seat.0, seat.2)
             srv.stage8.extras[i].x = seat.0
             srv.stage8.extras[i].y = seat.1
             srv.stage8.extras[i].z = seat.2
             srv.stage8.extras[i].vx = 0.0
             srv.stage8.extras[i].vy = 0.0
             srv.stage8.extras[i].vz = 0.0
+            if moved_chunk {
+                tr_mark_all_scan_now(mut srv)
+            }
             return
         }
     }
     for i in 0..srv.stage8.xp_orbs.len() {
         if srv.stage8.xp_orbs[i].entity_id == passenger && srv.stage8.xp_orbs[i].alive {
+            let moved_chunk = s8_pos_changed_chunk(srv.stage8.xp_orbs[i].x, srv.stage8.xp_orbs[i].z, seat.0, seat.2)
             srv.stage8.xp_orbs[i].x = seat.0
             srv.stage8.xp_orbs[i].y = seat.1
             srv.stage8.xp_orbs[i].z = seat.2
             srv.stage8.xp_orbs[i].vx = 0.0
             srv.stage8.xp_orbs[i].vy = 0.0
             srv.stage8.xp_orbs[i].vz = 0.0
+            if moved_chunk {
+                tr_mark_all_scan_now(mut srv)
+            }
             return
         }
     }
     if srv.entities.slot_by_entity_id(passenger) is .Some(slot) {
+        let moved_chunk = false
+        {
+            let v = srv.entities.rows.view_of()
+            let idx = slot.to_u64()
+            if idx < srv.entities.rows.len() {
+                moved_chunk = s8_pos_changed_chunk(v.x[idx], v.z[idx], seat.0, seat.2)
+            }
+        }
         if srv.entities.handle_of_slot(slot) is .Some(h) {
             let _ = srv.entities.set_pose(h, seat.0, seat.1, seat.2, 0.0f32, 0.0f32, false)
         }
         let _ = srv.spatial.update(slot, seat.0, seat.2)
+        if moved_chunk {
+            tr_mark_all_scan_now(mut srv)
+        }
     }
 }
 
@@ -701,7 +732,7 @@ priv fn s8_dismount_entity(
         }
     }
     let _ = srv.stage8.player_vehicle_last_good.remove(passenger)
-    if send_packet {
+    if send_packet && veh_alive {
         s8_send_vehicle_metadata_passengers_for(mut srv, vid, passenger)
     }
     if relocate {
@@ -805,7 +836,7 @@ priv fn s8_dismount_entity(
 }
 
 /// Per-tick `Entity.rideTick`: prunes stale links, seats every rider on its
-/// vehicle and delivers passenger-list changes.
+/// vehicle in root-to-leaf order and delivers passenger-list changes.
 priv fn s8_tick_riders(mut srv: ServerState) needs { xb_net.NetTransport } {
     s8_flush_dirty_passengers(mut srv)
     if srv.stage8.rider_vehicle.is_empty() {
@@ -859,12 +890,52 @@ priv fn s8_tick_riders(mut srv: ServerState) needs { xb_net.NetTransport } {
             tr_note_relationship_change(mut srv, vid)
             continue
         }
+    }
+    // Position surviving riders top-down so nested stacks update parents before passengers.
+    let ordered: Vec<i32> = Vec.with_capacity(buf.len())
+    let seen: Set<i32> = Set.new()
+    for bi in 0..buf.len() {
+        let peid = buf[bi]
+        let .Some(vid_u) = srv.stage8.rider_vehicle.lookup(peid) else { continue }
+        if !srv.stage8.rider_vehicle.contains(vid_u.cast_signed()) && seen.insert(peid) {
+            ordered.push(peid)
+        }
+    }
+    let qi: u64 = 0u64
+    while qi < ordered.len() {
+        let peid = ordered[qi]
+        qi += 1u64
+        let .Some(vid_u) = srv.stage8.rider_vehicle.lookup(peid) else { continue }
         let idx = s8_passenger_index(srv, vid_u, peid)
-        let count = match srv.stage8.vehicle_passengers.lookup(vid_u) {
+        let count = match srv.stage8.vehicle_passengers.get_view(vid_u) {
             .Some(l) => l.len(),
             .None => 0u64,
         }
-        s8_position_rider(mut srv, peid, vid, idx, count, false)
+        s8_position_rider(mut srv, peid, vid_u.cast_signed(), idx, count, false)
+        let peid_u = peid.cast_unsigned()
+        if srv.stage8.vehicle_passengers.get_view(peid_u) is .Some(plist) {
+            for pi in 0..plist.len() {
+                let cid = plist[pi]
+                if srv.stage8.rider_vehicle.lookup(cid) == .Some(peid_u) && seen.insert(cid) {
+                    ordered.push(cid)
+                }
+            }
+        }
+    }
+    if ordered.len() < srv.stage8.rider_vehicle.len() {
+        for bi in 0..buf.len() {
+            let peid = buf[bi]
+            if seen.contains(peid) {
+                continue
+            }
+            let .Some(vid_u) = srv.stage8.rider_vehicle.lookup(peid) else { continue }
+            let idx = s8_passenger_index(srv, vid_u, peid)
+            let count = match srv.stage8.vehicle_passengers.get_view(vid_u) {
+                .Some(l) => l.len(),
+                .None => 0u64,
+            }
+            s8_position_rider(mut srv, peid, vid_u.cast_signed(), idx, count, false)
+        }
     }
     buf.clear()
     srv.stage8.rider_tick_buf = move buf
@@ -945,14 +1016,18 @@ pub fn s8_root_vehicle_of(srv: ServerState, eid: i32) -> Option<i32> {
 }
 
 /// Detaches `eid` from its parent vehicle and ejects its passengers (last to first)
-/// before removal so `SetPassengers` is delivered while the entities are still tracked.
-priv fn s8_detach_for_removal(
+/// before removal without emitting `SetPassengers` for `eid` itself. When
+/// `send_parent_passengers` is true, a surviving parent vehicle receives an update.
+priv fn s8_detach_for_removal_mode(
     mut srv: ServerState,
     eid: i32,
     relocate_riders: bool,
+    send_parent_passengers: bool,
 ) needs { xb_net.NetTransport } {
     let ueid = eid.cast_unsigned()
+    let had_passengers = false
     if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(raw) {
+        had_passengers = !raw.is_empty()
         let plist: Vec<i32> = Vec.with_capacity(raw.len())
         for i in 0..raw.len() {
             plist.push(raw[i])
@@ -962,20 +1037,42 @@ priv fn s8_detach_for_removal(
             pi -= 1u64
             let pid = plist[pi]
             if srv.stage8.rider_vehicle.lookup(pid) == .Some(ueid) {
-                let _ = s8_dismount_entity(mut srv, pid, relocate_riders, true)
+                let _ = s8_dismount_entity(mut srv, pid, relocate_riders, false)
             }
         }
         let _ = srv.stage8.vehicle_passengers.remove(ueid)
     }
     if srv.stage8.rider_vehicle.lookup(eid).is_some() {
-        let _ = s8_dismount_entity(mut srv, eid, false, true)
+        let _ = s8_dismount_entity(mut srv, eid, false, send_parent_passengers)
     }
+    if had_passengers {
+        tr_note_relationship_change(mut srv, eid)
+    }
+}
+
+/// Detaches `eid` from its parent vehicle and ejects its passengers (last to first)
+/// before removal without emitting `SetPassengers` for the removed entity itself.
+priv fn s8_detach_for_removal(
+    mut srv: ServerState,
+    eid: i32,
+    relocate_riders: bool,
+) needs { xb_net.NetTransport } {
+    s8_detach_for_removal_mode(mut srv, eid, relocate_riders, true)
 }
 
 /// Removes a vehicle and every non-player entity in its passenger tree.
 pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.NetTransport } {
     let ids: Vec<u32> = Vec.with_capacity(4)
     s8_collect_tree_eids(srv, root_u, mut ids)
+    let doomed: Set<u32> = Set.new()
+    if ids.len() > 1u64 {
+        for k in 0..ids.len() {
+            let cand = ids[k]
+            if find_conn_by_entity_id(srv, cand.cast_signed()).is_none() {
+                let _ = doomed.insert(cand)
+            }
+        }
+    }
     let i: u64 = ids.len()
     while i > 0u64 {
         i -= 1u64
@@ -983,6 +1080,10 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
         let eid = u.cast_signed()
         if find_conn_by_entity_id(srv, eid).is_some() {
             continue
+        }
+        let send_parent_passengers = match srv.stage8.rider_vehicle.lookup(eid) {
+            .Some(parent_u) => parent_u != u && !doomed.contains(parent_u),
+            .None => true,
         }
         if srv.stage8.mobs.row_of(u) is .Some(row) {
             let alive = false
@@ -997,7 +1098,7 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
                 }
             }
             if alive {
-                s8_detach_for_removal(mut srv, eid, false)
+                s8_detach_for_removal_mode(mut srv, eid, false, send_parent_passengers)
                 s8_broadcast_mob_remove_at(mut srv, u, mx, mz)
                 let _ = srv.stage8.last_sent_pos.remove(u)
                 let _ = srv.stage8.last_sent_on_fire.remove(u)
@@ -1008,7 +1109,7 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
         }
         let found_extra = for j in 0..srv.stage8.extras.len() {
             if srv.stage8.extras[j].entity_id == eid && srv.stage8.extras[j].alive {
-                s8_detach_for_removal(mut srv, eid, false)
+                s8_detach_for_removal_mode(mut srv, eid, false, send_parent_passengers)
                 srv.stage8.extras[j].alive = false
                 let _ = srv.stage8.last_sent_extra_pos.remove(eid)
                 let _ = srv.stage8.extra_meta.remove(eid)
@@ -1027,7 +1128,7 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
         let found_orb = for j in 0..srv.stage8.xp_orbs.len() {
             if srv.stage8.xp_orbs[j].entity_id == eid && srv.stage8.xp_orbs[j].alive {
                 let o0 = srv.stage8.xp_orbs[j]
-                s8_detach_for_removal(mut srv, eid, false)
+                s8_detach_for_removal_mode(mut srv, eid, false, send_parent_passengers)
                 srv.stage8.xp_orbs[j].alive = false
                 let _ = srv.stage8.last_sent_extra_pos.remove(eid)
                 let _ = srv.stage7.entity_tags.remove(eid)
@@ -1042,7 +1143,7 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
         }
         let found_fb = for j in 0..srv.stage7.falling_blocks.len() {
             if srv.stage7.falling_blocks[j].entity_id == eid && srv.stage7.falling_blocks[j].alive {
-                s8_detach_for_removal(mut srv, eid, false)
+                s8_detach_for_removal_mode(mut srv, eid, false, send_parent_passengers)
                 srv.stage7.falling_blocks[j].alive = false
                 let _ = srv.stage7.entity_tags.remove(eid)
                 let _ = srv.stage8.entity_dims.remove(eid)
@@ -1055,7 +1156,7 @@ pub fn s8_remove_entity_tree(mut srv: ServerState, root_u: u32) needs { xb_net.N
             continue
         }
         if srv.ground_stacks.contains(eid) {
-            s8_detach_for_removal(mut srv, eid, false)
+            s8_detach_for_removal_mode(mut srv, eid, false, send_parent_passengers)
             if srv.ground_stacks.remove(eid) is .Some(_) {
                 let pos = s8_entity_pos_yaw(srv, eid)
                 if srv.entities.slot_by_entity_id(eid) is .Some(slot) {

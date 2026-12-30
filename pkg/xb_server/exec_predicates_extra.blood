@@ -616,6 +616,61 @@ priv fn exec_is_cond_sub(sub: ExecSubExt) -> bool {
     }
 }
 
+priv fn exec_pred_opt_bool(comp: xb_nbt.NbtCompound, key: str) -> Result<Option<bool>, str> {
+    let .Some(tag) = comp.get_view(key) else { return .Ok(.None) }
+    match tag {
+        .Byte(0i8) => .Ok(.Some(false)),
+        .Byte(1i8) => .Ok(.Some(true)),
+        _ => .Err("Invalid boolean field '$key' in inline predicate"),
+    }
+}
+
+priv fn exec_eval_inline_predicate(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    raw: str,
+) -> Result<Option<bool>, str> {
+    let comp = xb_nbt.parse_snbt_compound(raw) catch {
+        _ => return .Err("Invalid inline predicate SNBT"),
+    }
+    let kind_raw = match comp.get_str("condition") {
+        .Some(s) => s,
+        .None => comp.get_str("type") ?? "",
+    }
+    if kind_raw.is_empty() {
+        return .Ok(.None)
+    }
+    let kind = xb_commands.normalize_resource_location(kind_raw)
+    if kind != "minecraft:weather_check" {
+        return .Ok(.None)
+    }
+    let want_rain = match exec_pred_opt_bool(comp, "raining") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let want_thunder = match exec_pred_opt_bool(comp, "thundering") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let w = world_climate_weather_for_dim(srv, dim)
+    let is_thundering = if !world_climate_has_sky_weather(srv, dim) {
+        false
+    } else if w.overridden {
+        w.thunder_level > 0.0f32
+    } else {
+        srv.stage7.weather.thundering
+    }
+    let ok_rain = match want_rain {
+        .Some(r) => w.raining == r,
+        .None => true,
+    }
+    let ok_thunder = match want_thunder {
+        .Some(t) => is_thundering == t,
+        .None => true,
+    }
+    .Ok(.Some(ok_rain && ok_thunder))
+}
+
 /// Evaluates one `if|unless` condition against `ctx`.
 /// Returns `.Ok((holds, numeric_count, blocked))`.
 priv fn exec_eval_cond(
@@ -832,6 +887,14 @@ priv fn exec_eval_cond(
             .Ok((ok, if ok { 1u64 } else { 0u64 }, false))
         },
         .IfPredicate(raw) | .UnlessPredicate(raw) => {
+            if raw.starts_with("{") {
+                let pred_res = exec_eval_inline_predicate(srv, ctx.base.dim, raw)
+                match move pred_res {
+                    .Ok(.Some(ok)) => return .Ok((ok, if ok { 1u64 } else { 0u64 }, false)),
+                    .Ok(.None) => {},
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
             .Err("Predicate registry is not available for '$raw'")
         },
         .IfFunction(raw_name) | .UnlessFunction(raw_name) => {
@@ -1702,32 +1765,32 @@ priv fn exec_run_chain_step_mode(
     (out_reply, stop_any, total > 0i32, total)
 }
 
-/// Runs a raw `/execute ...` line with full grammar, dimensions, and permission-aware selectors.
-priv fn exec_handle_raw_execute(
+/// Runs a raw `/execute ...` line and returns `(reply, should_stop, ok, result)`.
+priv fn exec_handle_raw_execute_result(
     mut srv: ServerState,
     raw: str,
     ctx: CmdExecCtx,
     mut budget: u32,
-) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+) -> (str, bool, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if !ctx.is_rcon && ctx.op_level < 2u8 {
-        return ("Failed: permission denied for execute", false)
+        return ("Failed: permission denied for execute", false, false, 0i32)
     }
     if !exec_dim_is_loaded(srv, ctx.dim) {
-        return ("Unknown dimension", false)
+        return ("Unknown dimension", false, false, 0i32)
     }
     let parsed_opt: Option<ExecChainExt> = try {
         .Some(exec_parse_chain(raw, ctx.depth)?)
     } catch {
         xb_commands.ParseError { message, cursor } => {
-            return (s7_error_reply(raw, message, cursor), false)
+            return (s7_error_reply(raw, message, cursor), false, false, 0i32)
         },
     }
     let .Some(chain) = parsed_opt else {
-        return ("Syntax error", false)
+        return ("Syntax error", false, false, 0i32)
     }
     let ext_ctx = exec_ctx_ext_for_caller(srv, ctx)
     let forks_left = EXEC_MAX_FORKS
-    let (reply, should_stop, _, _) = exec_run_chain_step(
+    exec_run_chain_step(
         mut srv,
         chain.subcommands.view_of(),
         0u64,
@@ -1736,6 +1799,16 @@ priv fn exec_handle_raw_execute(
         mut budget,
         mut forks_left,
     )
+}
+
+/// Runs a raw `/execute ...` line with full grammar, dimensions, and permission-aware selectors.
+priv fn exec_handle_raw_execute(
+    mut srv: ServerState,
+    raw: str,
+    ctx: CmdExecCtx,
+    mut budget: u32,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, should_stop, _, _) = exec_handle_raw_execute_result(mut srv, raw, ctx, mut budget)
     (reply, should_stop)
 }
 

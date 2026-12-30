@@ -1,0 +1,516 @@
+/// Offline regression tests for villager job/offer retention with NoAI,
+/// workstation POI self-healing across serial and high-population ticks,
+/// and block-mutation / lectern POI state consistency.
+namespace xb_server
+
+priv fn vp_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:lectern","id":1,"item":"minecraft:lectern","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":["has_book","powered"],"property_values":[["false","true"],["false","true"]],"state_min":1,"state_max":4,"default_state":1,"has_block_entity":true},{"name":"minecraft:barrel","id":2,"item":"minecraft:barrel","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":true},{"name":"minecraft:stone","id":3,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":6,"state_max":6,"default_state":6,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[["false","false"],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[["false","true"],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[["true","false"],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[["true","true"],2.5,2.5,0,0,false,true,true,false,false,false,false,0],[[],2.5,2.5,0,15,true,true,true,false,false,false,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn vp_item_reg_json() -> str {
+    """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:emerald","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:writable_book","class":"WritableBookItem","max_stack_size":1,"components":"{}"},{"id":4,"name":"minecraft:written_book","class":"WrittenBookItem","max_stack_size":16,"components":"{}"},{"id":5,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":6,"name":"minecraft:lectern","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":7,"name":"minecraft:barrel","class":"BlockItem","max_stack_size":64,"components":"{}"}]}
+    """
+}
+
+priv fn vp_tags_json() -> str {
+    """
+    {"minecraft:item":{"minecraft:lectern_books":[3,4]}}
+    """
+}
+
+priv fn vp_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.world_time.day_time = 3000i64
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(vp_block_reg_json()).view_of(), "mem:vp_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(vp_item_reg_json()).view_of(), "mem:vp_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let tags_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.parse(std.bytes.of_str(vp_tags_json()).view_of(), "mem:vp_tags.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert breg_opt.is_some()
+    assert ireg_opt.is_some()
+    assert tags_opt.is_some()
+    let .Some(breg) = move breg_opt else { return move srv }
+    let .Some(ireg) = move ireg_opt else { return move srv }
+    let .Some(tags) = move tags_opt else { return move srv }
+    for i in 0..breg.blocks.len() {
+        let .Some(item_name) = breg.blocks[i].item else { continue }
+        if ireg.by_name.lookup(item_name) is .Some(item_id) {
+            let idx = item_id.to_u64()
+            if idx < ireg.items.len() && ireg.items[idx].block_id.is_none() {
+                ireg.items[idx].block_id = .Some(breg.blocks[i].id)
+            }
+        }
+    }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.tags = .Some(move tags)
+    let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 64, 2u64, 0u32)
+    let _ = srv.world.set_block(xb_math.BlockPos.new(0, 64, 0), 0u32)
+    srv
+}
+
+priv fn vp_poi_code_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
+    let ckey = pos.chunk_pos().pack_long()
+    match srv.stage6.poi_records.get_view(ckey) {
+        .Some(m) => m.lookup(pos.pack_long()) ?? 0u8,
+        .None => 0u8,
+    }
+}
+
+priv fn vp_poi_count_in_chunk(srv: ServerState, cpos: xb_math.ChunkPos) -> u64 {
+    match srv.stage6.poi_records.get_view(cpos.pack_long()) {
+        .Some(m) => m.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn vp_spawn_fillers(mut srv: ServerState, count: u64) {
+    for i in 0..count {
+        let fx = -20.5 + (i % 10u64).to_f64()
+        let fz = -20.5 + (i / 10u64).to_f64()
+        let id = srv.stage8.mobs.spawn_mob(.Sheep, fx, 64.0, fz)
+        let _ = srv.stage7.entity_no_ai.insert(id.cast_signed())
+    }
+}
+
+priv fn vp_align_tick_for(mut srv: ServerState, ueid: u32) {
+    let rem = (srv.tick + ueid.to_u64()) % 20u64
+    if rem != 0u64 {
+        srv.tick += 20u64 - rem
+    }
+}
+
+priv fn vp_claim_workstation(mut srv: ServerState, ueid: u32, expected: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    vp_align_tick_for(mut srv, ueid)
+    for step in 0..40u64 {
+        let _ = step
+        smp_tick_villagers(mut srv)
+        srv.tick += 1u64
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            if vd.job_site == .Some(expected) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn vp_make_writable_book(srv: ServerState) -> xb_menu.ItemStack {
+    let book = menu_make_stack(srv, 3u32, 1u8)
+    let wbc = xb_nbt.NbtCompound.new()
+    let pages = xb_nbt.NbtList.new()
+    let p0 = xb_nbt.NbtCompound.new()
+    p0.put_str("raw", "Page one")
+    pages.push(.Compound(move p0))
+    let p1 = xb_nbt.NbtCompound.new()
+    p1.put_str("raw", "Page two")
+    pages.push(.Compound(move p1))
+    wbc.insert("pages", .List(move pages))
+    book.components.put_compound("minecraft:writable_book_content", move wbc)
+    book
+}
+
+priv fn vp_check_merchant_frames(frames: [Vec<u8>], want_level: i32, want_xp: i32) -> (bool, bool) {
+    let saw_open = false
+    let saw_offers = false
+    for i in 0..frames.len() {
+        let res: Option<(i32, bool)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_OPEN_SCREEN {
+                .Some((pid, true))
+            } else if pid == xb_proto.PLAY_CB_MERCHANT_OFFERS {
+                let pkt = xb_proto.MerchantOffersPacket.decode(mut r)?
+                let ok = !pkt.offers.is_empty()
+                    && pkt.villager_level == want_level
+                    && pkt.villager_xp == want_xp
+                .Some((pid, ok))
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res is .Some((pid, ok)) {
+            if pid == xb_proto.PLAY_CB_OPEN_SCREEN && ok {
+                saw_open = true
+            }
+            if pid == xb_proto.PLAY_CB_MERCHANT_OFFERS && ok {
+                saw_offers = true
+            }
+        }
+    }
+    (saw_open, saw_offers)
+}
+
+test "noai novice villager with explicit offers retains job and opens merchant screen" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let buyer = join_offline_player(mut srv, hub, "TraderView")
+        let cmd = "summon minecraft:villager 2.5 64.0 0.5 {NoAI:1b,VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:librarian\",level:1},Xp:0,Offers:{Recipes:[{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:book\",count:1},maxUses:16,uses:0}]}}"
+        let (_, failed) = run_server_command(mut srv, cmd, true)
+        assert !failed
+        let eid = srv.stage8.last_summon_eid
+        assert eid > 0i32
+        let ueid = eid.cast_unsigned()
+        assert srv.stage7.entity_no_ai.contains(eid)
+        for _ in 0..10u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        let .Some(vd) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd.profession == .Librarian
+        assert vd.level == 1u8
+        assert vd.xp == 0u32
+        assert vd.offers.len() == 1u64
+        assert vd.offers[0].buy_a_item == "minecraft:emerald"
+        assert vd.offers[0].sell_item == "minecraft:book"
+        let _ = drain_s2c(hub, buyer)
+        assert trading_interact_villager(mut srv, buyer.raw, eid)
+        let frames = drain_s2c(hub, buyer)
+        let (saw_open, saw_offers) = vp_check_merchant_frames(frames.view_of(), 1i32, 0i32)
+        assert saw_open
+        assert saw_offers
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "noai villagers near free workstations do not claim sites or change profession" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        s6_place_and_broadcast(mut srv, xb_math.BlockPos.new(2, 64, 2), 5u32)
+        s6_place_and_broadcast(mut srv, xb_math.BlockPos.new(2, 64, 4), 1u32)
+        let cmd_lib = "summon minecraft:villager 3.5 64.0 2.5 {NoAI:1b,VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:librarian\",level:1},Xp:0,Offers:{Recipes:[{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:book\",count:1},maxUses:16,uses:0}]}}"
+        let (_, f1) = run_server_command(mut srv, cmd_lib, true)
+        assert !f1
+        let lib_u = srv.stage8.last_summon_eid.cast_unsigned()
+        let cmd_unemp = "summon minecraft:villager 3.5 64.0 4.5 {NoAI:1b,VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:none\",level:1},Xp:0}"
+        let (_, f2) = run_server_command(mut srv, cmd_unemp, true)
+        assert !f2
+        let unemp_u = srv.stage8.last_summon_eid.cast_unsigned()
+        vp_align_tick_for(mut srv, lib_u)
+        for _ in 0..40u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        let .Some(vd_lib) = srv.stage8.mobs.villagers.get_view(lib_u) else {
+            assert false
+            return
+        }
+        assert vd_lib.profession == .Librarian
+        assert vd_lib.job_site.is_none()
+        assert vd_lib.potential_job_site.is_none()
+        assert vd_lib.offers.len() == 1u64
+        let .Some(vd_unemp) = srv.stage8.mobs.villagers.get_view(unemp_u) else {
+            assert false
+            return
+        }
+        assert vd_unemp.profession == .None
+        assert vd_unemp.job_site.is_none()
+        assert vd_unemp.potential_job_site.is_none()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vp_assert_workstation_heal_mode(fillers: u64) {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        vp_spawn_fillers(mut srv, fillers)
+        let lectern_pos = xb_math.BlockPos.new(2, 64, 2)
+        s6_place_and_broadcast(mut srv, lectern_pos, 1u32)
+        assert vp_poi_code_at(srv, lectern_pos) == 9u8
+        assert (srv.stage6.poi_tickets.lookup(lectern_pos.pack_long()) ?? 0i32) == 1i32
+
+        let ueid = srv.stage8.mobs.spawn_mob(.Villager, 3.0, 64.0, 2.5)
+        assert vp_claim_workstation(mut srv, ueid, lectern_pos)
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.profession == .Librarian
+        } else {
+            assert false
+        }
+
+        // Bypass POI hooks to simulate a stale lectern record in memory.
+        let _ = srv.world.set_block(lectern_pos, 0u32)
+        assert vp_poi_code_at(srv, lectern_pos) == 9u8
+        for _ in 0..3u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.job_site.is_none()
+            assert vd.profession == .None
+            assert vd.offers.is_empty()
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, lectern_pos) == 0u8
+        assert !srv.stage6.poi_tickets.contains(lectern_pos.pack_long())
+
+        // Normal block-break path on a barrel clears job site, profession, and POI.
+        let barrel_pos = xb_math.BlockPos.new(2, 64, 3)
+        s6_place_and_broadcast(mut srv, barrel_pos, 5u32)
+        assert vp_poi_code_at(srv, barrel_pos) == 6u8
+        assert vp_claim_workstation(mut srv, ueid, barrel_pos)
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.profession == .Fisherman
+        } else {
+            assert false
+        }
+        assert set_block_and_propagate(mut srv, barrel_pos, 0u32)
+        stage6_on_block_mutated(mut srv, barrel_pos, 5u32, 0u32)
+        for _ in 0..3u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.job_site.is_none()
+            assert vd.profession == .None
+            assert vd.offers.is_empty()
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, barrel_pos) == 0u8
+
+        // Direct swap lectern -> barrel without POI hook heals POI code to fisherman (6).
+        let swap_pos = xb_math.BlockPos.new(3, 64, 3)
+        s6_place_and_broadcast(mut srv, swap_pos, 1u32)
+        assert vp_claim_workstation(mut srv, ueid, swap_pos)
+        let _ = srv.world.set_block(swap_pos, 5u32)
+        assert vp_poi_code_at(srv, swap_pos) == 9u8
+        for _ in 0..3u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.job_site.is_none()
+            assert vd.profession == .None
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, swap_pos) == 6u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stale and broken workstation poi self-heals in serial mode" {
+    vp_assert_workstation_heal_mode(0u64)
+}
+
+test "stale and broken workstation poi self-heals in high-population mode" {
+    vp_assert_workstation_heal_mode(66u64)
+}
+
+test "stale potential job site poi self-heals on invalidation" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let far_pos = xb_math.BlockPos.new(7, 64, 2)
+        s6_place_and_broadcast(mut srv, far_pos, 1u32)
+        assert vp_poi_code_at(srv, far_pos) == 9u8
+        let ueid = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 2.5)
+        vp_align_tick_for(mut srv, ueid)
+        smp_tick_villagers(mut srv)
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.potential_job_site == .Some(far_pos)
+            assert vd.job_site.is_none()
+        } else {
+            assert false
+        }
+        let _ = srv.world.set_block(far_pos, 0u32)
+        assert vp_poi_code_at(srv, far_pos) == 9u8
+        srv.tick += 1u64
+        smp_tick_villagers(mut srv)
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            assert vd.potential_job_site.is_none()
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, far_pos) == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "locked villagers retain profession while healing stale workstation poi" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let pos_xp = xb_math.BlockPos.new(2, 64, 2)
+        s6_place_and_broadcast(mut srv, pos_xp, 1u32)
+        let u_xp = srv.stage8.mobs.spawn_mob(.Villager, 3.0, 64.0, 2.5)
+        assert vp_claim_workstation(mut srv, u_xp, pos_xp)
+        if srv.stage8.mobs.villagers.remove(u_xp) is .Some(vd) {
+            vd.level = 2u8
+            vd.xp = 10u32
+            vd.offers.push(xb_mobs.MerchantOffer.new("minecraft:emerald", 1, "minecraft:book", 1, 16u32, 2u32, 0.05f32))
+            srv.stage8.mobs.villagers.insert(u_xp, move vd)
+        }
+        let _ = srv.world.set_block(pos_xp, 0u32)
+        for _ in 0..3u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        if srv.stage8.mobs.villagers.get_view(u_xp) is .Some(vd) {
+            assert vd.job_site.is_none()
+            assert vd.profession == .Librarian
+            assert !vd.offers.is_empty()
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, pos_xp) == 0u8
+
+        let pos_used = xb_math.BlockPos.new(8, 64, 2)
+        s6_place_and_broadcast(mut srv, pos_used, 1u32)
+        let u_used = srv.stage8.mobs.spawn_mob(.Villager, 9.0, 64.0, 2.5)
+        assert vp_claim_workstation(mut srv, u_used, pos_used)
+        if srv.stage8.mobs.villagers.remove(u_used) is .Some(vd) {
+            let used_offer = xb_mobs.MerchantOffer.new("minecraft:emerald", 1, "minecraft:book", 1, 16u32, 2u32, 0.05f32)
+            used_offer.uses = 1u32
+            vd.offers.push(move used_offer)
+            srv.stage8.mobs.villagers.insert(u_used, move vd)
+        }
+        let _ = srv.world.set_block(pos_used, 0u32)
+        for _ in 0..3u64 {
+            smp_tick_villagers(mut srv)
+            srv.tick += 1u64
+        }
+        if srv.stage8.mobs.villagers.get_view(u_used) is .Some(vd) {
+            assert vd.job_site.is_none()
+            assert vd.profession == .Librarian
+            assert !vd.offers.is_empty()
+        } else {
+            assert false
+        }
+        assert vp_poi_code_at(srv, pos_used) == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "lectern book transitions preserve poi record and ticket without duplication" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let reader = join_offline_player(mut srv, hub, "Reader")
+        let lpos = xb_math.BlockPos.new(4, 64, 4)
+        let cpos = lpos.chunk_pos()
+        s6_place_and_broadcast(mut srv, lpos, 1u32)
+        assert vp_poi_code_at(srv, lpos) == 9u8
+        assert vp_poi_count_in_chunk(srv, cpos) == 1u64
+        // Simulate a claimed ticket to ensure book/page state flips do not reset it.
+        srv.stage6.poi_tickets.insert(lpos.pack_long(), 0i32)
+
+        let book = vp_make_writable_book(srv)
+        let .Some(s) = srv.sessions.remove(reader.raw) else {
+            assert false
+            return
+        }
+        let slot = xb_menu.selected_slot_index(s.inventory)
+        s.inventory.slots[slot] = move book
+        assert menu_lectern_open_or_place(mut srv, mut s, lpos, srv.world.get_block(lpos))
+        assert s6_prop_bool(srv, srv.world.get_block(lpos), "has_book")
+        assert vp_poi_code_at(srv, lpos) == 9u8
+        assert vp_poi_count_in_chunk(srv, cpos) == 1u64
+        assert (srv.stage6.poi_tickets.lookup(lpos.pack_long()) ?? -1i32) == 0i32
+
+        assert menu_lectern_open_or_place(mut srv, mut s, lpos, srv.world.get_block(lpos))
+        assert s.open_container_kind == OPEN_CONT_LECTERN
+        assert menu_lectern_button(mut srv, mut s, LECTERN_BUTTON_NEXT)
+        assert vp_poi_code_at(srv, lpos) == 9u8
+        assert vp_poi_count_in_chunk(srv, cpos) == 1u64
+        assert (srv.stage6.poi_tickets.lookup(lpos.pack_long()) ?? -1i32) == 0i32
+
+        assert menu_lectern_button(mut srv, mut s, LECTERN_BUTTON_TAKE_BOOK)
+        assert !s6_prop_bool(srv, srv.world.get_block(lpos), "has_book")
+        assert vp_poi_code_at(srv, lpos) == 9u8
+        assert vp_poi_count_in_chunk(srv, cpos) == 1u64
+        assert (srv.stage6.poi_tickets.lookup(lpos.pack_long()) ?? -1i32) == 0i32
+        srv.sessions.insert(reader.raw, move s)
+
+        let (_, failed) = run_server_command(mut srv, "setblock 4 64 4 minecraft:air", true)
+        assert !failed
+        assert vp_poi_code_at(srv, lpos) == 0u8
+        assert !srv.stage6.poi_tickets.contains(lpos.pack_long())
+        assert srv.stage6.poi_dirty_chunks.contains(cpos.pack_long())
+        if srv.sessions.get_view(reader.raw) is .Some(after_s) {
+            assert after_s.open_container_id == 0
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_on_block_mutated reconciles stale and missing poi on early-return paths" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        // Stale POI on air cell should be cleared even when old_state == new_state.
+        let air_pos = xb_math.BlockPos.new(5, 64, 5)
+        pl_poi_set_record(mut srv, air_pos, 9u8, false)
+        assert vp_poi_code_at(srv, air_pos) == 9u8
+        stage6_on_block_mutated(mut srv, air_pos, 0u32, 0u32)
+        assert vp_poi_code_at(srv, air_pos) == 0u8
+
+        // Missing POI for an existing lectern should be populated on state flip (has_book false->true).
+        let miss_pos = xb_math.BlockPos.new(6, 64, 6)
+        let _ = srv.world.set_block(miss_pos, 3u32)
+        assert vp_poi_code_at(srv, miss_pos) == 0u8
+        stage6_on_block_mutated(mut srv, miss_pos, 1u32, 3u32)
+        assert vp_poi_code_at(srv, miss_pos) == 9u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "set_block_and_propagate updates poi records for lectern removal" {
+    let srv = vp_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let pos = xb_math.BlockPos.new(9, 64, 9)
+        s6_place_and_broadcast(mut srv, pos, 1u32)
+        assert vp_poi_code_at(srv, pos) == 9u8
+        assert set_block_and_propagate(mut srv, pos, 0u32)
+        assert vp_poi_code_at(srv, pos) == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -449,46 +449,401 @@ pub fn menu_open_shulker(
 // Content / click / close
 // ---------------------------------------------------------------------------
 
-priv fn menu_container_lock(srv: ServerState, pos: xb_math.BlockPos) -> str {
-    match srv.stage6.block_entities.get_view(pos) {
-        .Some(.Chest(c)) => c.extra.get_str("lock") ?? "",
-        .Some(.Barrel(c)) => c.extra.get_str("lock") ?? "",
-        .Some(.ShulkerBox(c)) => c.extra.get_str("lock") ?? "",
-        .Some(.Hopper(h)) => h.extra.get_str("lock") ?? "",
-        .Some(.Dispenser(d)) => d.lock.clone(),
-        .Some(.Dropper(d)) => d.extra.get_str("lock") ?? "",
-        .Some(.Furnace(f)) => f.lock.clone(),
-        .Some(.Crafter(c)) => c.lock.clone(),
-        _ => "",
+priv fn menu_lock_from_fields(modelled: str, extra: xb_nbt.NbtCompound) -> Option<xb_nbt.NbtTag> {
+    if !modelled.is_empty() {
+        return .Some(.String(modelled.clone()))
     }
+    if extra.get_cloned("lock") is .Some(t) {
+        return .Some(move t)
+    }
+    if extra.get_cloned("Lock") is .Some(t) {
+        return .Some(move t)
+    }
+    .None
+}
+
+priv fn menu_container_lock_tag(srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_nbt.NbtTag> {
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Chest(c)) => menu_lock_from_fields(c.lock, c.extra),
+        .Some(.Barrel(c)) => menu_lock_from_fields(c.lock, c.extra),
+        .Some(.ShulkerBox(c)) => menu_lock_from_fields(c.lock, c.extra),
+        .Some(.Hopper(h)) => menu_lock_from_fields("", h.extra),
+        .Some(.Dispenser(d)) => menu_lock_from_fields(d.lock, d.extra),
+        .Some(.Dropper(d)) => menu_lock_from_fields(d.lock, d.extra),
+        .Some(.Furnace(f)) => menu_lock_from_fields(f.lock, f.extra),
+        .Some(.Crafter(c)) => menu_lock_from_fields(c.lock, c.extra),
+        .Some(.Beacon(b)) => menu_lock_from_fields(b.lock, b.extra),
+        .Some(.BrewingStand(bs)) => menu_lock_from_fields("", bs.extra),
+        _ => .None,
+    }
+}
+
+priv fn menu_typed_enchants_compound(held: xb_menu.ItemStack) -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    for i in 0..held.enchants.len() {
+        if held.enchants.get_view(i) is .Some(e) {
+            out.put_int(xb_menu.enchant_norm_ref(e.name), e.level.to_i32())
+        }
+    }
+    out
+}
+
+priv fn menu_int_bounds_matches(tag: view xb_nbt.NbtTag, actual: i32) -> bool {
+    if ip_nbt_int_opt(tag) is .Some(exact) {
+        return actual == exact
+    }
+    let .Compound(c) = tag else { return false }
+    let keys = c.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "min" {
+            let .Some(vt) = c.get_view(k) else { return false }
+            let .Some(lo) = ip_nbt_int_opt(vt) else { return false }
+            if actual < lo {
+                return false
+            }
+        } else if k == "max" {
+            let .Some(vt) = c.get_view(k) else { return false }
+            let .Some(hi) = ip_nbt_int_opt(vt) else { return false }
+            if actual > hi {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn menu_item_holder_matches(srv: ServerState, tag: view xb_nbt.NbtTag, item_id: u32) -> bool {
+    match tag {
+        .String(s) => {
+            if s.starts_with("#") {
+                menu_tag_has_item(srv, s[1..s.len()], item_id)
+            } else {
+                match resolve_item_id(srv, s) {
+                    .Some(wid) => item_id == wid,
+                    .None => false,
+                }
+            }
+        },
+        .List(list) => {
+            if list.is_empty() {
+                return false
+            }
+            let matched = false
+            for i in 0..list.len() {
+                let .Some(.String(s)) = list.get_view(i) else { return false }
+                if s.starts_with("#") {
+                    return false
+                }
+                if resolve_item_id(srv, s) is .Some(wid) {
+                    if item_id == wid {
+                        matched = true
+                    }
+                }
+            }
+            matched
+        },
+        _ => false,
+    }
+}
+
+priv fn menu_effective_component_eq(
+    srv: ServerState,
+    held: xb_menu.ItemStack,
+    key: str,
+    expected: view xb_nbt.NbtTag,
+) -> bool {
+    if held.components.contains("!$key") {
+        return false
+    }
+    if key == "minecraft:damage" {
+        if held.damage > 0u16 {
+            return xb_nbt.eq_tag(expected, .Int(held.damage.to_i32()))
+        }
+        if held.components.get_view(key) is .Some(actual) {
+            return xb_nbt.eq_tag(expected, actual)
+        }
+        return xb_nbt.eq_tag(expected, .Int(0))
+    }
+    if held.components.get_view(key) is .Some(actual) {
+        return xb_nbt.eq_tag(expected, actual)
+    }
+    if key == "minecraft:enchantments" {
+        if !held.enchants.is_empty() && item_name_by_id(srv, held.item_id) != "minecraft:enchanted_book" {
+            let comp = menu_typed_enchants_compound(held)
+            return xb_nbt.eq_tag(expected, .Compound(comp))
+        }
+        return false
+    }
+    if key == "minecraft:stored_enchantments" {
+        if !held.enchants.is_empty() && item_name_by_id(srv, held.item_id) == "minecraft:enchanted_book" {
+            let comp = menu_typed_enchants_compound(held)
+            return xb_nbt.eq_tag(expected, .Compound(comp))
+        }
+        return false
+    }
+    if key == "minecraft:potion_contents" && held.potion_id > 0u8 {
+        let pn = xb_menu.potion_name_of(held.potion_id)
+        if !pn.is_empty() {
+            let pc = xb_nbt.NbtCompound.new()
+            pc.put_str("potion", pn)
+            return xb_nbt.eq_tag(expected, .Compound(pc))
+        }
+    }
+    false
+}
+
+priv fn menu_enchant_pred_matches(
+    srv: ServerState,
+    held: xb_menu.ItemStack,
+    pval: view xb_nbt.NbtTag,
+    is_stored: bool,
+) -> bool {
+    let .List(list) = pval else { return false }
+    let comp_key = if is_stored { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+    let item_is_book = item_name_by_id(srv, held.item_id) == "minecraft:enchanted_book"
+    let entries: Vec<(str, i32)> = []
+    if !held.components.contains("!$comp_key") {
+        if held.components.get_compound(comp_key) is .Some(ec) {
+            let ekeys = ec.keys_view()
+            for i in 0..ekeys.len() {
+                let k = ekeys[i]
+                if ec.get_view(k) is .Some(vt) {
+                    if ip_nbt_int_opt(vt) is .Some(lv) {
+                        entries.push((xb_menu.enchant_norm_ref(k), lv))
+                    }
+                }
+            }
+        } else if is_stored == item_is_book {
+            for i in 0..held.enchants.len() {
+                if held.enchants.get_view(i) is .Some(e) {
+                    entries.push((xb_menu.enchant_norm_ref(e.name), e.level.to_i32()))
+                }
+            }
+        }
+    }
+    for i in 0..list.len() {
+        let .Some(ep) = list.get_compound(i) else { return false }
+        let keys = ep.keys_view()
+        let has_ench = false
+        let has_levels = false
+        for ki in 0..keys.len() {
+            let k = keys[ki]
+            if k == "enchantments" {
+                has_ench = true
+            } else if k == "levels" {
+                has_levels = true
+            } else {
+                return false
+            }
+        }
+        let allowed_names: Vec<str> = []
+        if has_ench {
+            let .Some(et) = ep.get_view("enchantments") else { return false }
+            match et {
+                .String(es) => {
+                    if es.starts_with("#") {
+                        return false
+                    }
+                    allowed_names.push(xb_menu.enchant_norm_ref(es))
+                },
+                .List(el) => {
+                    if el.is_empty() {
+                        return false
+                    }
+                    for j in 0..el.len() {
+                        let .Some(.String(es)) = el.get_view(j) else { return false }
+                        if es.starts_with("#") {
+                            return false
+                        }
+                        allowed_names.push(xb_menu.enchant_norm_ref(es))
+                    }
+                },
+                _ => return false,
+            }
+        }
+        let matched = false
+        for ei in 0..entries.len() {
+            let (ename, elvl) = entries[ei]
+            if has_ench {
+                let name_ok = false
+                for ni in 0..allowed_names.len() {
+                    if ename == allowed_names[ni] {
+                        name_ok = true
+                        break
+                    }
+                }
+                if !name_ok {
+                    continue
+                }
+            }
+            if has_levels {
+                let .Some(lt) = ep.get_view("levels") else { return false }
+                if !menu_int_bounds_matches(lt, elvl) {
+                    continue
+                }
+            }
+            matched = true
+            break
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn menu_damage_pred_matches(held: xb_menu.ItemStack, pval: view xb_nbt.NbtTag) -> bool {
+    let .Compound(dc) = pval else { return false }
+    let keys = dc.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != "durability" && k != "damage" {
+            return false
+        }
+    }
+    if held.max_damage == 0u16 || held.components.contains("minecraft:unbreakable") {
+        return false
+    }
+    if dc.get_view("durability") is .Some(dt) {
+        let dur = if held.damage >= held.max_damage { 0i32 } else { (held.max_damage - held.damage).to_i32() }
+        if !menu_int_bounds_matches(dt, dur) {
+            return false
+        }
+    }
+    if dc.get_view("damage") is .Some(dm) {
+        if !menu_int_bounds_matches(dm, held.damage.to_i32()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn menu_item_predicate_matches(
+    srv: ServerState,
+    held: xb_menu.ItemStack,
+    pred: xb_nbt.NbtCompound,
+) -> bool {
+    let keys = pred.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "items" {
+            let .Some(vt) = pred.get_view(k) else { return false }
+            if !menu_item_holder_matches(srv, vt, held.item_id) {
+                return false
+            }
+        } else if k == "count" {
+            let .Some(vt) = pred.get_view(k) else { return false }
+            if !menu_int_bounds_matches(vt, held.count.to_i32()) {
+                return false
+            }
+        } else if k == "components" {
+            let .Some(.Compound(comps)) = pred.get_view(k) else { return false }
+            let ckeys = comps.keys_view()
+            for ci in 0..ckeys.len() {
+                let ck = ckeys[ci]
+                let .Some(expected) = comps.get_view(ck) else { return false }
+                if !menu_effective_component_eq(srv, held, ck, expected) {
+                    return false
+                }
+            }
+        } else if k == "predicates" {
+            let .Some(.Compound(sub)) = pred.get_view(k) else { return false }
+            let skeys = sub.keys_view()
+            for si in 0..skeys.len() {
+                let sk = skeys[si]
+                let .Some(pval) = sub.get_view(sk) else { return false }
+                if sk == "minecraft:enchantments" {
+                    if !menu_enchant_pred_matches(srv, held, pval, false) {
+                        return false
+                    }
+                } else if sk == "minecraft:stored_enchantments" {
+                    if !menu_enchant_pred_matches(srv, held, pval, true) {
+                        return false
+                    }
+                } else if sk == "minecraft:custom_data" {
+                    if held.components.contains("!minecraft:custom_data") {
+                        return false
+                    }
+                    let .Compound(_) = pval else { return false }
+                    if !xb_nbt.compare_nbt(pval, held.components.get_view("minecraft:custom_data")) {
+                        return false
+                    }
+                } else if sk == "minecraft:damage" {
+                    if !menu_damage_pred_matches(held, pval) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn menu_item_lock_str_matches(srv: ServerState, held: xb_menu.ItemStack, lk: str) -> bool {
+    let name = item_name_by_id(srv, held.item_id)
+    if lk == name || ("minecraft:$lk") == name {
+        return true
+    }
+    if !held.components.contains("!minecraft:custom_name") {
+        if held.components.get_view("minecraft:custom_name") is .Some(cnt) {
+            match cnt {
+                .String(cn) => {
+                    if lk == cn || lk == menu_custom_text(cn) {
+                        return true
+                    }
+                },
+                .Compound(cc) => {
+                    if cc.get_str("text") is .Some(t) {
+                        if lk == t {
+                            return true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
 }
 
 pub fn menu_container_can_open(srv: ServerState, s: Session, pos: xb_math.BlockPos) -> bool {
     if s.vitals.gamemode == .Spectator {
         return !menu_has_pending_loot(srv, pos)
     }
-    let lk = menu_container_lock(srv, pos)
-    if lk.is_empty() {
+    let .Some(lock_tag) = menu_container_lock_tag(srv, pos) else {
         return true
     }
     let slot = xb_menu.selected_slot_index(s.inventory)
-    if slot >= s.inventory.slots.len() {
-        return false
+    let held_opt: Option<xb_menu.ItemStack> = if slot < s.inventory.slots.len() {
+        let st = s.inventory.slots[slot]
+        if xb_menu.is_empty(st) { .None } else { .Some(xb_menu.clone_stack(st)) }
+    } else {
+        .None
     }
-    let held = s.inventory.slots[slot]
-    if xb_menu.is_empty(held) {
-        return false
+    match lock_tag {
+        .String(lk) => {
+            if lk.is_empty() {
+                return true
+            }
+            let .Some(held) = held_opt else { return false }
+            menu_item_lock_str_matches(srv, held, lk)
+        },
+        .Compound(pred) => {
+            if pred.is_empty() {
+                return true
+            }
+            let .Some(held) = held_opt else { return false }
+            menu_item_predicate_matches(srv, held, pred)
+        },
+        _ => false,
     }
-    let name = item_name_by_id(srv, held.item_id)
-    if lk == name || ("minecraft:$lk") == name {
-        return true
-    }
-    if held.components.get_str("minecraft:custom_name") is .Some(cn) {
-        if lk == cn || lk == menu_custom_text(cn) {
-            return true
-        }
-    }
-    false
 }
 
 priv fn menu_player_luck(s: Session) -> f32 {

@@ -1,0 +1,640 @@
+/// Regression tests for ResolvableProfile Full vs Partial wire encoding,
+/// BlockUpdate-before-BlockEntityData ordering with case-insensitive online
+/// player head skin resolution, and sparse chest Slot preservation with Full
+/// player_head profiles in NBT and over the wire.
+namespace xb_server
+
+priv const PHCW_SAMPLE_TEX: str =
+    "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvYWJjIn19fQ=="
+priv const PHCW_SAMPLE_SIG: str = "sample-sig-0123456789"
+
+priv fn phcw_setup_server() -> (bool, ServerState) needs { std.sys.Fs } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true},{"name":"minecraft:player_head","id":3,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":true},{"name":"minecraft:player_wall_head","id":4,"item":"minecraft:player_head","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":true},{"name":"minecraft:skeleton_skull","id":5,"item":"minecraft:skeleton_skull","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":5,"state_max":5,"default_state":5,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,2],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,3],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,4],[[],1.0,1.0,0,0,false,false,true,false,false,false,false,5]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:chest","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:player_head","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":5,"name":"minecraft:golden_apple","class":"Item","max_stack_size":64,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:phcw_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:phcw_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.config.work_dir = "/phcw_work"
+    srv.config.plugin_dir = .Some("/phcw_plugins")
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all("/phcw_plugins/alpha")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    (dirs_ok, move srv)
+}
+
+priv fn phcw_uuid_int_array(u: xb_proto.Uuid) -> xb_nbt.NbtTag {
+    let v: Vec<i32> = Vec.with_capacity(4)
+    v.push(((u.hi >> 32) & 4294967295u64).to_u32().cast_signed())
+    v.push((u.hi & 4294967295u64).to_u32().cast_signed())
+    v.push(((u.lo >> 32) & 4294967295u64).to_u32().cast_signed())
+    v.push((u.lo & 4294967295u64).to_u32().cast_signed())
+    .IntArray(move v)
+}
+
+priv fn phcw_make_full_profile(name: str, u: xb_proto.Uuid, tex: str, sig: str) -> xb_nbt.NbtCompound {
+    let prof = xb_nbt.NbtCompound.new()
+    prof.put_str("name", name.clone())
+    prof.insert("id", phcw_uuid_int_array(u))
+    let props = xb_nbt.NbtList.new()
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("name", "textures")
+    pc.put_str("value", tex.clone())
+    pc.put_str("signature", sig.clone())
+    props.push(.Compound(move pc))
+    prof.put_list("properties", move props)
+    prof
+}
+
+priv fn phcw_assert_full_profile(
+    prof: xb_nbt.NbtCompound,
+    want_name: str,
+    want_uuid: xb_proto.Uuid,
+    want_tex: str,
+    want_sig: str,
+) {
+    assert prof.get_str("name") == .Some(want_name.clone())
+    let want_id = phcw_uuid_int_array(want_uuid)
+    let .Some(got_id) = prof.get_cloned("id") else {
+        assert false
+        return
+    }
+    assert xb_nbt.eq_tag(got_id, want_id)
+    let .Some(pl) = prof.get_list("properties") else {
+        assert false
+        return
+    }
+    assert pl.len() == 1u64
+    let .Some(p0) = pl.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert p0.get_str("name") == .Some("textures")
+    assert p0.get_str("value") == .Some(want_tex.clone())
+    assert p0.get_str("signature") == .Some(want_sig.clone())
+}
+
+priv fn phcw_assert_name_only_profile(prof: xb_nbt.NbtCompound, want_name: str) {
+    assert prof.get_str("name") == .Some(want_name.clone())
+    assert !prof.contains("id")
+    assert !prof.contains("properties")
+}
+
+priv fn phcw_find_head_packet_indices(
+    frames: [Vec<u8>],
+    target: xb_math.BlockPos,
+    want_state_a: u32,
+    want_state_b: u32,
+) -> (Option<u64>, Option<(u64, xb_nbt.NbtCompound)>, u64) {
+    let blk_idx: Option<u64> = .None
+    let first_be: Option<(u64, xb_nbt.NbtCompound)> = .None
+    let be_count: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let dec: Option<(i32, Vec<u8>)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            let rest: Vec<u8> = []
+            while r.remaining() > 0u64 {
+                rest.push(r.read_u8()?)
+            }
+            .Some((pid, move rest))
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some((pid, body)) = move dec else { continue }
+        if pid == xb_proto.PLAY_CB_BLOCK_UPDATE {
+            let upd_opt: Option<xb_proto.BlockUpdate> = try {
+                let r = xb_proto.PacketReader.new(body.view_of())
+                .Some(xb_proto.BlockUpdate.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if upd_opt is .Some(upd) {
+                if upd.pos == target && (upd.state_id == want_state_a || upd.state_id == want_state_b) {
+                    if blk_idx.is_none() {
+                        blk_idx = .Some(i)
+                    }
+                }
+            }
+        } else if pid == xb_proto.PLAY_CB_SECTION_BLOCKS_UPDATE {
+            let sbu_opt: Option<xb_proto.SectionBlocksUpdate> = try {
+                let r = xb_proto.PacketReader.new(body.view_of())
+                .Some(xb_proto.SectionBlocksUpdate.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if sbu_opt is .Some(sbu) {
+                for j in 0u64..sbu.changes.len() {
+                    let ch = sbu.changes[j]
+                    let lx = ((ch.packed_pos >> 8) & 15u16).to_i32()
+                    let lz = ((ch.packed_pos >> 4) & 15u16).to_i32()
+                    let ly = (ch.packed_pos & 15u16).to_i32()
+                    let cpos = xb_math.BlockPos.new(
+                        (sbu.section.x << 4) | lx,
+                        (sbu.section.y << 4) | ly,
+                        (sbu.section.z << 4) | lz,
+                    )
+                    if cpos == target && (ch.state_id == want_state_a || ch.state_id == want_state_b) {
+                        if blk_idx.is_none() {
+                            blk_idx = .Some(i)
+                        }
+                    }
+                }
+            }
+        } else if pid == PLAY_CB_BLOCK_ENTITY_DATA {
+            let be_opt: Option<(xb_math.BlockPos, xb_nbt.NbtCompound)> = try {
+                let r = xb_proto.PacketReader.new(body.view_of())
+                let pos = r.read_position()?
+                let _type_id = r.read_varint()?
+                let tag = r.read_nbt_network()?
+                .Some((pos, move tag))
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if be_opt is .Some((pos, tag)) {
+                if pos == target {
+                    be_count += 1u64
+                    if first_be.is_none() {
+                        first_be = .Some((i, move tag))
+                    }
+                }
+            }
+        }
+    }
+    (blk_idx, move first_be, be_count)
+}
+
+priv fn phcw_decode_all_be_for(frames: [Vec<u8>], target: xb_math.BlockPos) -> Vec<(u64, xb_nbt.NbtCompound)> {
+    let out: Vec<(u64, xb_nbt.NbtCompound)> = []
+    for i in 0u64..frames.len() {
+        let dec: Option<xb_nbt.NbtCompound> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != PLAY_CB_BLOCK_ENTITY_DATA {
+                .None
+            } else {
+                let pos = r.read_position()?
+                let _type_id = r.read_varint()?
+                let tag = r.read_nbt_network()?
+                if pos == target { .Some(move tag) } else { .None }
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if dec is .Some(tag) {
+            out.push((i, move tag))
+        }
+    }
+    out
+}
+
+priv fn phcw_extract_pkts(frames: [Vec<u8>]) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    for i in 0u64..frames.len() {
+        let dec: Option<(i32, Vec<u8>)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            let rest: Vec<u8> = []
+            while r.remaining() > 0u64 {
+                rest.push(r.read_u8()?)
+            }
+            .Some((pid, move rest))
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if dec is .Some(pair) {
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+test "profile wire encoding requires non-empty properties for full and round trips full profile" {
+    let uuid = xb_proto.Uuid.new(0x123456789abcdef0u64, 0xfedcba9876543210u64)
+
+    // Missing properties with name + id MUST encode as Partial (leading bool = 0).
+    let no_props = xb_nbt.NbtCompound.new()
+    no_props.put_str("name", "NoTex")
+    no_props.insert("id", phcw_uuid_int_array(uuid))
+    let w1 = xb_proto.PacketWriter.new()
+    assert xb_proto.write_resolvable_profile(.Compound(xb_nbt.clone_compound(no_props)), mut w1)
+    assert !w1.view_of().is_empty()
+    assert w1.view_of()[0] == 0u8
+    let d1_res: Option<xb_nbt.NbtTag> = try {
+        let r = xb_proto.PacketReader.new(w1.view_of())
+        .Some(xb_proto.decode_component_value(xb_proto.COMP_PROFILE, mut r, .None, .None, .None)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(.Compound(d1)) = d1_res else {
+        assert false
+        return
+    }
+    assert d1.get_str("name") == .Some("NoTex")
+    assert d1.contains("id")
+    assert !d1.contains("properties")
+
+    // Empty properties list with name + id MUST also encode as Partial (leading bool = 0).
+    let empty_props = xb_nbt.NbtCompound.new()
+    empty_props.put_str("name", "NoTex")
+    empty_props.insert("id", phcw_uuid_int_array(uuid))
+    empty_props.put_list("properties", xb_nbt.NbtList.new())
+    let w2 = xb_proto.PacketWriter.new()
+    assert xb_proto.write_resolvable_profile(.Compound(move empty_props), mut w2)
+    assert !w2.view_of().is_empty()
+    assert w2.view_of()[0] == 0u8
+    let d2_res: Option<xb_nbt.NbtTag> = try {
+        let r = xb_proto.PacketReader.new(w2.view_of())
+        .Some(xb_proto.decode_component_value(xb_proto.COMP_PROFILE, mut r, .None, .None, .None)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(.Compound(d2)) = d2_res else {
+        assert false
+        return
+    }
+    assert xb_nbt.compounds_equal_unordered(d1, d2)
+
+    // Non-empty properties with name + id MUST encode as Full (leading bool = 1) and round-trip.
+    let full = phcw_make_full_profile("WithTex", uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+    let w3 = xb_proto.PacketWriter.new()
+    assert xb_proto.write_resolvable_profile(.Compound(xb_nbt.clone_compound(full)), mut w3)
+    assert !w3.view_of().is_empty()
+    assert w3.view_of()[0] == 1u8
+    let d3_res: Option<xb_nbt.NbtTag> = try {
+        let r = xb_proto.PacketReader.new(w3.view_of())
+        .Some(xb_proto.decode_component_value(xb_proto.COMP_PROFILE, mut r, .None, .None, .None)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(.Compound(d3)) = d3_res else {
+        assert false
+        return
+    }
+    phcw_assert_full_profile(d3, "WithTex", uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+
+    // Negative check: string name encodes as Partial.
+    let w_str = xb_proto.PacketWriter.new()
+    assert xb_proto.write_resolvable_profile(.String("Guest"), mut w_str)
+    assert !w_str.view_of().is_empty()
+    assert w_str.view_of()[0] == 0u8
+
+    // Full profile survives plugin_stack_encode/decode and to_wire_item_stack without emitting {}.
+    provide { std.sys.MemFs } {
+        let (ok, srv) = phcw_setup_server()
+        assert ok
+        let head = menu_make_stack(srv, 4u32, 1u8)
+        head.components.put_compound("minecraft:profile", xb_nbt.clone_compound(full))
+        let .Some(enc) = plugin_stack_encode(srv, head) else {
+            assert false
+            return
+        }
+        let .Some(dec) = plugin_stack_decode(srv, enc) else {
+            assert false
+            return
+        }
+        let .Some(dec_prof) = dec.components.get_compound("minecraft:profile") else {
+            assert false
+            return
+        }
+        phcw_assert_full_profile(dec_prof, "WithTex", uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+
+        let wire = to_wire_item_stack(srv, head)
+        let .Some(pbytes) = pmw_component_bytes(wire, xb_proto.COMP_PROFILE) else {
+            assert false
+            return
+        }
+        assert pbytes[0] == 1u8
+        let wdec_res: Option<xb_nbt.NbtTag> = try {
+            let r = xb_proto.PacketReader.new(pbytes.view_of())
+            .Some(xb_proto.decode_component_value(xb_proto.COMP_PROFILE, mut r, .None, .None, .None)?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some(.Compound(wdec)) = wdec_res else {
+            assert false
+            return
+        }
+        phcw_assert_full_profile(wdec, "WithTex", uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+    }
+}
+
+test "player head placement flushes block update before block entity data and resolves case insensitive online skins" {
+    let st = std.sync.Shared.new_mutex(WetMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.WetMock(st_lay) } {
+        let (ok, srv) = phcw_setup_server()
+        assert ok
+        assert srv.hot_plugins.load_plugin("alpha", "/phcw_plugins/alpha.so", 1u64, 0u64).is_ok()
+        defer { srv.hot_plugins.close_all() }
+
+        let viewer = join_offline_player(mut srv, hub, "HeadViewer")
+        let skinned = join_offline_player(mut srv, hub, "SkinnedOwner")
+        let _ = join_offline_player(mut srv, hub, "SkinlessOwner")
+        let skinned_uuid = xb_proto.Uuid.new(0x0a0b0c0d0e0f1011u64, 0x1213141516171819u64)
+        let skinned_props: Vec<xb_proto.ProfileProperty> = [xb_proto.ProfileProperty {
+            name: "textures",
+            value: PHCW_SAMPLE_TEX,
+            signature: .Some(PHCW_SAMPLE_SIG),
+        }]
+        ph_set_session_profile(mut srv, skinned.raw, skinned_uuid, move skinned_props)
+
+        // Negative checks on helper predicates.
+        assert !is_player_head_block_name("minecraft:skeleton_skull")
+        assert resolve_visible_online_profile_nbt(srv, "OfflineGuest").is_none()
+        assert resolve_visible_online_profile_nbt(srv, "SkinlessOwner").is_none()
+
+        // Overworld: Batch + HeadProfile for lowercase online, offline, and skinless owners.
+        let pos_online = xb_math.BlockPos.new(5, 65, 4)
+        let pos_offline = xb_math.BlockPos.new(6, 65, 4)
+        let pos_skinless = xb_math.BlockPos.new(7, 65, 4)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let _ = drain_s2c(hub, viewer)
+
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "world",
+            blocks: [
+                xb_api.WorldEditBlock { x: 5, y: 65, z: 4, block: "minecraft:player_head" },
+                xb_api.WorldEditBlock { x: 6, y: 65, z: 4, block: "minecraft:player_head" },
+                xb_api.WorldEditBlock { x: 7, y: 65, z: 4, block: "minecraft:player_head" },
+            ],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 5,
+            y: 65,
+            z: 4,
+            name: "skinnedowner",
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 6,
+            y: 65,
+            z: 4,
+            name: "OfflineGuest",
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "world",
+            x: 7,
+            y: 65,
+            z: 4,
+            name: "SkinlessOwner",
+        })
+        world_edit_flush(mut srv)
+
+        // All 3 skull BE updates must stay queued until stage6_flush_be_broadcasts runs.
+        assert srv.stage6.pending_be_broadcasts.len() == 3u64
+        let pre_frames = drain_s2c(hub, viewer)
+        assert phcw_decode_all_be_for(pre_frames.view_of(), pos_online).is_empty()
+        assert phcw_decode_all_be_for(pre_frames.view_of(), pos_offline).is_empty()
+        assert phcw_decode_all_be_for(pre_frames.view_of(), pos_skinless).is_empty()
+
+        stage6_flush_be_broadcasts(mut srv)
+        let post_frames = drain_s2c(hub, viewer)
+        let ow_all: Vec<Vec<u8>> = []
+        for i in 0u64..pre_frames.len() {
+            ow_all.push(pre_frames[i].clone())
+        }
+        for i in 0u64..post_frames.len() {
+            ow_all.push(post_frames[i].clone())
+        }
+
+        let (blk_on, be_on_opt, cnt_on) = phcw_find_head_packet_indices(ow_all.view_of(), pos_online, 3u32, 4u32)
+        assert cnt_on == 1u64
+        let .Some(blk_on_idx) = blk_on else { assert false; return }
+        let .Some((be_on_idx, be_on_tag)) = move be_on_opt else { assert false; return }
+        assert blk_on_idx < be_on_idx
+        let .Some(prof_on) = be_on_tag.get_compound("profile") else { assert false; return }
+        phcw_assert_full_profile(prof_on, "SkinnedOwner", skinned_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+
+        let (blk_off, be_off_opt, cnt_off) = phcw_find_head_packet_indices(ow_all.view_of(), pos_offline, 3u32, 4u32)
+        assert cnt_off == 1u64
+        let .Some(blk_off_idx) = blk_off else { assert false; return }
+        let .Some((be_off_idx, be_off_tag)) = move be_off_opt else { assert false; return }
+        assert blk_off_idx < be_off_idx
+        let .Some(prof_off) = be_off_tag.get_compound("profile") else { assert false; return }
+        phcw_assert_name_only_profile(prof_off, "OfflineGuest")
+
+        let (blk_ns, be_ns_opt, cnt_ns) = phcw_find_head_packet_indices(ow_all.view_of(), pos_skinless, 3u32, 4u32)
+        assert cnt_ns == 1u64
+        let .Some(blk_ns_idx) = blk_ns else { assert false; return }
+        let .Some((be_ns_idx, be_ns_tag)) = move be_ns_opt else { assert false; return }
+        assert blk_ns_idx < be_ns_idx
+        let .Some(prof_ns) = be_ns_tag.get_compound("profile") else { assert false; return }
+        phcw_assert_name_only_profile(prof_ns, "SkinlessOwner")
+
+        // Nether: setblock with lowercase online name must emit BlockUpdate strictly before BlockEntityData.
+        let n_cpos = xb_math.ChunkPos.new(0, 0)
+        let ncol = xb_world_core.ChunkColumn.empty(n_cpos, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, 0u32)
+        srv.stage10.nether_world.insert_chunk(move ncol)
+        let nviewer = join_offline_player(mut srv, hub, "NetherViewer")
+        srv.stage10.player_dims.insert(nviewer.raw, .Nether)
+        s10_send_dim_chunks(mut srv, nviewer, .Nether, 0.5, 0.5)
+        let _ = drain_s2c(hub, nviewer)
+
+        let npos_cmd = xb_math.BlockPos.new(1, 65, 2)
+        let (reply, _) = handle_rcon_command(
+            mut srv,
+            "execute in minecraft:the_nether run setblock 1 65 2 minecraft:player_wall_head{profile:{name:\"skinnedowner\"}} keep",
+        )
+        assert reply.starts_with("Changed the block")
+        let n_cmd_frames = drain_s2c(hub, nviewer)
+        let (n_blk_cmd, n_be_cmd_opt, n_cnt_cmd) = phcw_find_head_packet_indices(n_cmd_frames.view_of(), npos_cmd, 3u32, 4u32)
+        assert n_cnt_cmd == 1u64
+        let .Some(n_blk_cmd_idx) = n_blk_cmd else { assert false; return }
+        let .Some((n_be_cmd_idx, n_be_cmd_tag)) = move n_be_cmd_opt else { assert false; return }
+        assert n_blk_cmd_idx < n_be_cmd_idx
+        let .Some(n_prof_cmd) = n_be_cmd_tag.get_compound("profile") else { assert false; return }
+        phcw_assert_full_profile(n_prof_cmd, "SkinnedOwner", skinned_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+
+        // Nether: Batch + HeadProfile must also emit BlockUpdate strictly before first BlockEntityData.
+        let npos_we = xb_math.BlockPos.new(3, 65, 2)
+        world_edit_queue(mut srv, "alpha", .Batch {
+            world: "minecraft:the_nether",
+            blocks: [xb_api.WorldEditBlock { x: 3, y: 65, z: 2, block: "minecraft:player_wall_head" }],
+        })
+        world_edit_queue(mut srv, "alpha", .HeadProfile {
+            world: "minecraft:the_nether",
+            x: 3,
+            y: 65,
+            z: 2,
+            name: "skinnedowner",
+        })
+        world_edit_flush(mut srv)
+        let n_we_frames = drain_s2c(hub, nviewer)
+        let (n_blk_we, n_first_be_opt, n_cnt_we) = phcw_find_head_packet_indices(n_we_frames.view_of(), npos_we, 3u32, 4u32)
+        assert n_cnt_we >= 1u64
+        let .Some(n_blk_we_idx) = n_blk_we else { assert false; return }
+        let .Some((n_first_be_idx, _)) = move n_first_be_opt else { assert false; return }
+        assert n_blk_we_idx < n_first_be_idx
+        let n_all_we_bes = phcw_decode_all_be_for(n_we_frames.view_of(), npos_we)
+        assert !n_all_we_bes.is_empty()
+        let .Some(n_last_prof) = n_all_we_bes[n_all_we_bes.len() - 1u64].1.get_compound("profile") else {
+            assert false
+            return
+        }
+        phcw_assert_full_profile(n_last_prof, "SkinnedOwner", skinned_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "sparse chest slots with full player head profile preserve exact slot indices in nbt and on wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.DylibMock } {
+        let (ok, srv) = phcw_setup_server()
+        assert ok
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let opener = join_offline_player(mut srv, hub, "ChestOpener")
+        let _ = drain_s2c(hub, opener)
+
+        let head_uuid = xb_proto.Uuid.new(0x0102030405060708u64, 0x090a0b0c0d0e0f10u64)
+        let full_prof = phcw_make_full_profile("ChestSkull", head_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+        let head = menu_make_stack(srv, 4u32, 1u8)
+        head.components.put_compound("minecraft:profile", xb_nbt.clone_compound(full_prof))
+
+        let chest_pos = xb_math.BlockPos.new(6, 64, 4)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[2] = menu_make_stack(srv, 3u32, 3u8)
+        chest.slots[13] = xb_menu.clone_stack(head)
+        chest.slots[26] = menu_make_stack(srv, 5u32, 1u8)
+
+        let encoded = xb_block_entities.encode_block_entity_nbt(
+            chest_pos,
+            xb_block_entities.BlockEntity.Chest(move chest),
+            items_reg_view(srv),
+        )
+        let .Some(items_list) = encoded.get_list("Items") else {
+            assert false
+            return
+        }
+        assert items_list.len() == 3u64
+        let stored_slots: Vec<i8> = []
+        for i in 0u64..items_list.len() {
+            let .Some(ic) = items_list.get_compound(i) else { assert false; return }
+            let .Some(sb) = ic.get_byte("Slot") else { assert false; return }
+            stored_slots.push(sb)
+        }
+        assert stored_slots.len() == 3u64
+        assert stored_slots[0] == 2i8
+        assert stored_slots[1] == 13i8
+        assert stored_slots[2] == 26i8
+
+        // Negative check: out-of-range Slot byte is ignored on decode without compacting valid slots.
+        let bad_entry = xb_nbt.NbtCompound.new()
+        bad_entry.put_byte("Slot", 27i8)
+        bad_entry.put_str("id", "minecraft:diamond")
+        bad_entry.put_int("count", 9)
+        let items_with_bad = xb_nbt.NbtList.new()
+        for i in 0u64..items_list.len() {
+            if items_list.get_cloned(i) is .Some(t) {
+                items_with_bad.push(move t)
+            }
+        }
+        items_with_bad.push(.Compound(move bad_entry))
+        encoded.put_list("Items", move items_with_bad)
+
+        let .Some((dec_pos, dec_be)) = xb_block_entities.decode_block_entity_nbt(encoded, items_reg_view(srv)) else {
+            assert false
+            return
+        }
+        assert dec_pos == chest_pos
+        match dec_be {
+            .Chest(dc) => {
+                for idx in 0u64..27u64 {
+                    if idx == 2u64 {
+                        assert dc.slots[idx].item_id == 3u32 && dc.slots[idx].count == 3u8
+                    } else if idx == 13u64 {
+                        assert dc.slots[idx].item_id == 4u32 && dc.slots[idx].count == 1u8
+                        let .Some(dp) = dc.slots[idx].components.get_compound("minecraft:profile") else {
+                            assert false
+                            return
+                        }
+                        phcw_assert_full_profile(dp, "ChestSkull", head_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+                    } else if idx == 26u64 {
+                        assert dc.slots[idx].item_id == 5u32 && dc.slots[idx].count == 1u8
+                    } else {
+                        assert xb_menu.is_empty(dc.slots[idx])
+                    }
+                }
+            },
+            _ => {
+                assert false
+                return
+            },
+        }
+
+        // Open the chest live and verify exact sparse slots + Full profile on the wire.
+        let _ = srv.world.set_block(chest_pos, 2u32)
+        srv.stage6.block_entities.insert(chest_pos, move dec_be)
+        let .Some(s) = srv.sessions.remove(opener.raw) else {
+            assert false
+            return
+        }
+        let opened = menu_open_chest_block(mut srv, mut s, "minecraft:chest", chest_pos, 2u32)
+        srv.sessions.insert(opener.raw, move s)
+        assert opened
+
+        let open_frames = drain_s2c(hub, opener)
+        let pkts = phcw_extract_pkts(open_frames.view_of())
+        let .Some(content) = pmw_content(pkts.view_of()) else {
+            assert false
+            return
+        }
+        assert content.items.len() == 63u64
+        for idx in 0u64..27u64 {
+            if idx == 2u64 {
+                assert content.items[idx].item_id == 3 && content.items[idx].count == 3
+            } else if idx == 13u64 {
+                assert content.items[idx].item_id == 4 && content.items[idx].count == 1
+                let .Some(pbytes) = pmw_component_bytes(content.items[idx], xb_proto.COMP_PROFILE) else {
+                    assert false
+                    return
+                }
+                assert pbytes[0] == 1u8
+                let wdec_res: Option<xb_nbt.NbtTag> = try {
+                    let r = xb_proto.PacketReader.new(pbytes.view_of())
+                    .Some(xb_proto.decode_component_value(xb_proto.COMP_PROFILE, mut r, .None, .None, .None)?)
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                let .Some(.Compound(wdec)) = wdec_res else {
+                    assert false
+                    return
+                }
+                phcw_assert_full_profile(wdec, "ChestSkull", head_uuid, PHCW_SAMPLE_TEX, PHCW_SAMPLE_SIG)
+            } else if idx == 26u64 {
+                assert content.items[idx].item_id == 5 && content.items[idx].count == 1
+            } else {
+                assert xb_proto.WireItemStack.is_empty(content.items[idx])
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

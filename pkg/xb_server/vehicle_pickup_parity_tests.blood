@@ -1,0 +1,326 @@
+/// Regression tests for spectator cart pushing, striders riding boats over
+/// water, mounting drifting boats in flowing water, and removed item pickup.
+namespace xb_server
+
+priv fn vpp_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:water","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0","1","2","3","4","5","6","7"]],"state_min":2,"state_max":9,"default_state":2,"has_block_entity":false},{"name":"minecraft:rail","id":3,"item":"minecraft:rail","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.7,"bounce_restitution":0.0,"property_keys":["shape"],"property_values":[["north_south","east_west"]],"state_min":10,"state_max":11,"default_state":10,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["0"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["1"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["2"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["3"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["4"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["5"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["6"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["7"],100.0,100.0,0,1,false,false,false,true,false,true,true,2],[["north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,3],[["east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,3]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:bread","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:iron_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},{"id":3,"name":"minecraft:gold_ingot","class":"Item","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:chest_minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"},{"id":5,"name":"minecraft:oak_boat","class":"BoatItem","max_stack_size":1,"components":"{}"},{"id":6,"name":"minecraft:oak_chest_boat","class":"BoatItem","max_stack_size":1,"components":"{}"},{"id":7,"name":"minecraft:birch_boat","class":"BoatItem","max_stack_size":1,"components":"{}"},{"id":8,"name":"minecraft:bamboo_raft","class":"BoatItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:vpp_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:vpp_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8 = Stage8State.new(0i64, breg_view, .None)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn vpp_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, state_id: u32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    let _ = srv.world.set_block(pos, state_id)
+}
+
+priv fn vpp_set_player_state(
+    mut srv: ServerState,
+    conn_raw: u64,
+    mode: xb_player.GameMode,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.vitals.gamemode = mode
+        ps.vitals.dead = false
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        ps.vel_x = 0.0
+        ps.vel_y = 0.0
+        ps.vel_z = 0.0
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+priv fn vpp_spawn_vehicle(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    srv.stage8.vehicle_kinds.insert(eid, name.clone())
+    srv.stage8.vehicle_state.insert(eid, s8_veh_default_state(kind))
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    eid
+}
+
+priv fn vpp_mob_pos_vel(srv: ServerState, eid: u32) -> (f64, f64, f64, f64, f64, f64) {
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if r < srv.stage8.mobs.hot.len() {
+            return (v.x[r], v.y[r], v.z[r], v.vx[r], v.vy[r], v.vz[r])
+        }
+    }
+    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn vpp_count_inv_item(srv: ServerState, conn_raw: u64, item_name: str) -> u64 {
+    let total: u64 = 0u64
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        for i in 0..s.inventory.slots.len() {
+            let st = s.inventory.slots[i]
+            if !xb_menu.is_empty(st) && item_name_by_id(srv, st.item_id) == item_name {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+test "vpp: spectator cannot push chest minecart on rails while survival player does" {
+    let (ok, srv) = vpp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p = join_offline_player(mut srv, hub, "SpecBot")
+        let bx: i32 = 10
+        while bx <= 12 {
+            vpp_set_block(mut srv, bx, 63, 10, 1u32)
+            vpp_set_block(mut srv, bx, 64, 10, 11u32) // east_west rail
+            bx += 1
+        }
+        let cart = vpp_spawn_vehicle(mut srv, .Minecart, "minecraft:chest_minecart", 11.5, 64.0, 10.5)
+        let (x0, _, z0, _, _, _) = vpp_mob_pos_vel(srv, cart)
+        vpp_set_player_state(mut srv, p.raw, .Spectator, 11.25, 64.0, 10.5)
+
+        for _ in 0..5 {
+            entity_pushing_tick(mut srv)
+            s8_tick_vehicles(mut srv)
+        }
+        let (x1, _, z1, vx1, _, vz1) = vpp_mob_pos_vel(srv, cart)
+        assert x1 == x0 && z1 == z0
+        assert vx1 == 0.0 && vz1 == 0.0
+        if srv.sessions.get_view(p.raw) is .Some(s) {
+            assert s.vel_x == 0.0 && s.vel_z == 0.0
+        } else {
+            assert false
+        }
+
+        // Control: an overlapping survival player pushes the minecart along X.
+        vpp_set_player_state(mut srv, p.raw, .Survival, 11.25, 64.0, 10.5)
+        s8_tick_vehicles(mut srv)
+        let (_, _, _, vx2, _, vz2) = vpp_mob_pos_vel(srv, cart)
+        assert vx2 > 0.0 && vz2 == 0.0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vpp: mounted strider in boats avoids water damage over clear water" {
+    let (ok, srv) = vpp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.weather.raining = false
+        let x: i32 = -5
+        while x <= 5 {
+            let z: i32 = -5
+            while z <= 5 {
+                vpp_set_block(mut srv, x, 62, z, 1u32)
+                if x >= -4 && x <= 4 && z >= -4 && z <= 4 {
+                    vpp_set_block(mut srv, x, 63, z, 2u32) // water level=0
+                }
+                z += 1
+            }
+            x += 1
+        }
+        let boat_kinds: Vec<str> = ["minecraft:oak_boat", "minecraft:oak_chest_boat", "minecraft:birch_boat"]
+        let spec = xb_mobs.mob_spec(.Strider)
+        for i in 0..boat_kinds.len() {
+            let bx = -2.0 + i.to_f64() * 2.0 + 0.5
+            let boat = vpp_spawn_vehicle(mut srv, .Boat, boat_kinds[i], bx, 63.5, 0.5)
+            let strider = srv.stage8.mobs.spawn_mob(.Strider, bx, 64.0, 0.5)
+            srv.stage8.entity_dims.insert(strider.cast_signed(), 0u8)
+            srv.stage7.entity_no_ai.insert(strider.cast_signed())
+            assert s8_mount_entity(mut srv, strider.cast_signed(), boat.cast_signed())
+            for _ in 0..60 {
+                s8_tick_vehicles(mut srv)
+                s8_tick_riders(mut srv)
+                s8_smp_tick(mut srv)
+            }
+            let hp: f32 = match srv.stage8.mobs.row_of(strider) {
+                .Some(r) => srv.stage8.mobs.hot.view_of().hp[r],
+                .None => -1.0f32,
+            }
+            assert hp == 20.0f32
+            let (sx, sy, sz, _, _, _) = vpp_mob_pos_vel(srv, strider)
+            assert !smp_mob_in_waterlike(srv, strider, 0u8, sx, sy, sz, spec.width, spec.height)
+            let unmounted = srv.stage8.mobs.spawn_mob(.Strider, sx, sy, sz)
+            srv.stage8.entity_dims.insert(unmounted.cast_signed(), 0u8)
+            srv.stage7.entity_no_ai.insert(unmounted.cast_signed())
+            assert smp_mob_in_waterlike(srv, unmounted, 0u8, sx, sy, sz, spec.width, spec.height)
+            srv.stage8.rider_vehicle.insert(unmounted.cast_signed(), boat)
+            assert smp_mob_in_waterlike(srv, unmounted, 0u8, sx, sy, sz, spec.width, spec.height)
+            let _ = srv.stage8.rider_vehicle.remove(unmounted.cast_signed())
+            let _ = srv.stage8.mobs.despawn_mob(unmounted)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vpp: drifting boat in flowing water remains mountable via vehicle interact" {
+    let (ok, srv) = vpp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p = join_offline_player(mut srv, hub, "MountBot")
+        let peid = match srv.sessions.get_view(p.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert peid > 0
+
+        let x: i32 = -6
+        while x <= 4 {
+            let z: i32 = -3
+            while z <= 3 {
+                vpp_set_block(mut srv, x, 62, z, 1u32)
+                if x >= -5 && x <= 3 && z >= -2 && z <= 2 {
+                    let lvl: u32 = if x <= -5 { 0u32 } else if x == -4 { 1u32 } else if x == -3 { 2u32 } else if x == -2 { 3u32 } else if x == -1 { 4u32 } else if x == 0 { 5u32 } else if x == 1 { 6u32 } else { 7u32 }
+                    vpp_set_block(mut srv, x, 63, z, 2u32 + lvl)
+                }
+                z += 1
+            }
+            x += 1
+        }
+
+        let boat_kinds: Vec<str> = ["minecraft:oak_boat", "minecraft:birch_boat", "minecraft:bamboo_raft"]
+        for i in 0..boat_kinds.len() {
+            let boat = vpp_spawn_vehicle(mut srv, .Boat, boat_kinds[i], -3.5, 63.5, 0.5)
+            for _ in 0..20 {
+                s8_tick_vehicles(mut srv)
+            }
+            let (bx, by, bz, _, _, _) = vpp_mob_pos_vel(srv, boat)
+            let b_status = s8_veh_state(srv, boat, .Boat).boat_status
+            assert b_status == 2i32
+            assert s8_boat_is_underwater(srv, s8_veh_aabb(.Boat, bx, by, bz)) < 0i32
+            vpp_set_player_state(mut srv, p.raw, .Survival, bx, by + 0.5, bz + 1.0)
+            let ok_mount = s8_vehicle_interact(mut srv, p.raw, boat.cast_signed(), false, false)
+            assert ok_mount
+            assert srv.stage8.rider_vehicle.lookup(peid) == .Some(boat)
+            assert s8_dismount_entity(mut srv, peid, true, true)
+        }
+
+        // Control: a genuinely submerged boat under a water column refuses mounting.
+        vpp_set_block(mut srv, 8, 62, 8, 1u32)
+        vpp_set_block(mut srv, 8, 63, 8, 2u32)
+        vpp_set_block(mut srv, 8, 64, 8, 2u32)
+        let sub_boat = vpp_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 8.5, 63.0, 8.5)
+        assert s8_boat_is_underwater(srv, s8_veh_aabb(.Boat, 8.5, 63.0, 8.5)) >= 3i32
+        vpp_set_player_state(mut srv, p.raw, .Survival, 8.5, 64.0, 9.5)
+        assert !s8_vehicle_interact(mut srv, p.raw, sub_boat.cast_signed(), false, false)
+        assert srv.stage8.rider_vehicle.lookup(peid).is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpp_spawn_ready_item(mut srv: ServerState, name: str, x: f64, y: f64, z: f64) -> i32 needs { xb_net.NetTransport } {
+    let .Some(st) = new_item_stack_by_name(srv, name, 1u8) else { return -1i32 }
+    spawn_ground_item(mut srv, x, y, z, 0.0, 0.0, 0.0, move st, 0u16)
+}
+
+priv fn vpp_spawn_picker_villager(mut srv: ServerState, x: f64, y: f64, z: f64) -> u32 {
+    let vid = srv.stage8.mobs.spawn_mob(.Villager, x, y, z)
+    srv.stage8.entity_dims.insert(vid.cast_signed(), 0u8)
+    srv.stage7.entity_no_ai.insert(vid.cast_signed())
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_bool("CanPickUpLoot", true)
+    srv.stage8.mob_nbt_extra.insert(vid, move extra)
+    vid
+}
+
+test "vpp: removed and pending-removal items cannot be picked up by mobs or players" {
+    let (ok, srv) = vpp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p = join_offline_player(mut srv, hub, "PickBot")
+        vpp_set_player_state(mut srv, p.raw, .Survival, 0.5, 64.0, 0.5)
+        let vill = vpp_spawn_picker_villager(mut srv, 0.5, 64.0, 0.5)
+
+        // A. Despawned item row (alive=false) with a stale ground_stacks entry.
+        let eid_desp = vpp_spawn_ready_item(mut srv, "minecraft:bread", 0.5, 64.1, 0.5)
+        assert eid_desp > 0
+        if srv.entities.slot_by_entity_id(eid_desp) is .Some(slot) {
+            if srv.entities.handle_of_slot(slot) is .Some(h) {
+                assert srv.entities.despawn(h)
+            }
+        }
+        smp_tick_mob_pickup(mut srv)
+        pickup_nearby_items_for_conn(mut srv, p.raw)
+        assert (srv.stage8.villager_food.lookup(vill) ?? 0) == 0
+        assert vpp_count_inv_item(srv, p.raw, "minecraft:bread") == 0u64
+
+        // B. Pending-removal item (age_ticks == ITEM_DESPAWN_TICKS) not yet swept.
+        let eid_exp = vpp_spawn_ready_item(mut srv, "minecraft:bread", 0.5, 64.1, 0.5)
+        assert eid_exp > 0
+        if srv.entities.slot_by_entity_id(eid_exp) is .Some(slot) {
+            let v = srv.entities.rows.view_of_mut()
+            v.age_ticks[slot.to_u64()] = ITEM_DESPAWN_TICKS
+        }
+        smp_tick_mob_pickup(mut srv)
+        assert (srv.stage8.villager_food.lookup(vill) ?? 0) == 0
+        pickup_nearby_items_for_conn(mut srv, p.raw)
+        assert vpp_count_inv_item(srv, p.raw, "minecraft:bread") == 0u64
+
+        // C. Lethally damaged item (s8_hurt_ground_item) before despawn sweep.
+        let eid_hurt = vpp_spawn_ready_item(mut srv, "minecraft:bread", 0.5, 64.1, 0.5)
+        assert eid_hurt > 0
+        if srv.entities.slot_by_entity_id(eid_hurt) is .Some(slot) {
+            s8_hurt_ground_item(mut srv, slot.to_u64(), eid_hurt, 5.0f32, .Explosion)
+        }
+        smp_tick_mob_pickup(mut srv)
+        assert (srv.stage8.villager_food.lookup(vill) ?? 0) == 0
+        pickup_nearby_items_for_conn(mut srv, p.raw)
+        assert vpp_count_inv_item(srv, p.raw, "minecraft:bread") == 0u64
+
+        // Control: live ready item is picked up by villager, then another by player.
+        let eid_mob_ok = vpp_spawn_ready_item(mut srv, "minecraft:bread", 0.5, 64.1, 0.5)
+        assert eid_mob_ok > 0
+        smp_tick_mob_pickup(mut srv)
+        assert (srv.stage8.villager_food.lookup(vill) ?? 0) == 4
+
+        let _ = srv.stage8.mobs.despawn_mob(vill)
+        let eid_plr_ok = vpp_spawn_ready_item(mut srv, "minecraft:bread", 0.5, 64.1, 0.5)
+        assert eid_plr_ok > 0
+        pickup_nearby_items_for_conn(mut srv, p.raw)
+        assert vpp_count_inv_item(srv, p.raw, "minecraft:bread") == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

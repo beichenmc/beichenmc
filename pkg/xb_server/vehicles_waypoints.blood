@@ -148,11 +148,7 @@ pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z:
             let _ = s8_spawn_mob_drops(mut srv, x, y, z, drops.view_of())
         }
     }
-    let had_passengers = srv.stage8.vehicle_passengers.contains(ueid)
     s8_detach_for_removal(mut srv, eid, true)
-    if had_passengers {
-        tr_note_relationship_change(mut srv, eid)
-    }
     let _ = srv.stage8.vehicle_state.remove(ueid)
     let _ = srv.stage8.vehicle_kinds.remove(ueid)
     let _ = srv.stage8.vehicle_items.remove(ueid)
@@ -279,7 +275,22 @@ pub fn s8_vehicle_apply_hit(
     destroy
 }
 
-priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
+priv fn s8_fluid_height_in_dim(srv: ServerState, dim: u8, bx: i32, by: i32, bz: i32) -> f64 {
+    let fs = srv.stage6.fluids.table.fluid_of(s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz)))
+    if fs.kind == xb_fluids.FluidKind.Empty && !fs.waterlogged {
+        return 0.0
+    }
+    let above = srv.stage6.fluids.table.fluid_of(s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by + 1, bz)))
+    if above.kind == fs.kind && fs.kind != xb_fluids.FluidKind.Empty {
+        return 1.0
+    }
+    if fs.waterlogged && above.kind == xb_fluids.FluidKind.Water {
+        return 1.0
+    }
+    fs.own_height().to_f64()
+}
+
+priv fn s8_boat_is_underwater_in_dim(srv: ServerState, dim: u8, aabb: xb_math.Aabb) -> i32 {
     let max_y = aabb.max_y + 0.001
     let x0 = xb_math.floor_f64(aabb.min_x)
     let x1 = xb_math.ceil_f64(aabb.max_x)
@@ -294,9 +305,9 @@ priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
         while by < y1 {
             let bz = z0
             while bz < z1 {
-                let fs = s8_fluid_at(srv, bx, by, bz)
+                let fs = srv.stage6.fluids.table.fluid_of(s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz)))
                 if s8_is_water_state(fs) {
-                    let fh = s8_fluid_height_at(srv, bx, by, bz)
+                    let fh = s8_fluid_height_in_dim(srv, dim, bx, by, bz)
                     // Vanilla `AbstractBoat.isUnderwater`: `y + fluidState.getHeight(...)` is a float sum.
                     let height = (by.to_f32() + fh.to_f32()).to_f64()
                     if max_y < height {
@@ -313,6 +324,38 @@ priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
         bx += 1
     }
     if under_water { 3i32 } else { -1i32 }
+}
+
+priv fn s8_boat_is_underwater(srv: ServerState, aabb: xb_math.Aabb) -> i32 {
+    s8_boat_is_underwater_in_dim(srv, srv.stage8.phys_dim, aabb)
+}
+
+/// Returns the hull rim Y of the live non-underwater boat in `dim` sheltering `rider_eid`.
+priv fn s8_boat_sheltered_water_rim_for(
+    srv: ServerState,
+    rider_eid: u32,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<f64> {
+    if srv.stage8.mobs.is_empty() {
+        return .None
+    }
+    let rid = rider_eid.cast_signed()
+    let .Some(bid) = srv.stage8.rider_vehicle.lookup(rid) else { return .None }
+    if !s8_veh_passenger_live(srv, bid, rid) || !s8_is_actively_riding(srv, rid) {
+        return .None
+    }
+    if srv.stage8.mobs.kind_of(bid) != .Some(.Boat) || s8_entity_dim_u8(srv, bid.cast_signed()) != dim {
+        return .None
+    }
+    let .Some((bx, by, bz)) = srv.stage8.mobs.pos_of(bid) else { return .None }
+    let aabb = s8_veh_aabb(.Boat, bx, by, bz)
+    if x < aabb.min_x || x > aabb.max_x || y < aabb.min_y || y > aabb.max_y || z < aabb.min_z || z > aabb.max_z {
+        return .None
+    }
+    if s8_boat_is_underwater_in_dim(srv, dim, aabb) < 0i32 { .Some(aabb.max_y) } else { .None }
 }
 
 priv fn s8_boat_check_water(srv: ServerState, aabb: xb_math.Aabb) -> (bool, f64) {
@@ -1231,22 +1274,17 @@ priv fn s8_hopper_cart_pickup_area(mut srv: ServerState, ueid: u32, area: xb_mat
         let ieid = gkeys[gi]
         let .Some(slot) = srv.entities.slot_by_entity_id(ieid) else { continue }
         let idx = slot.to_u64()
+        if !s8_item_row_not_removed(srv, idx) {
+            continue
+        }
         let ix: f64 = 0.0
         let iy: f64 = 0.0
         let iz: f64 = 0.0
-        let alive_i = false
         {
             let v = srv.entities.rows.view_of()
-            if idx >= srv.entities.rows.len() {
-                continue
-            }
-            alive_i = v.alive[idx]
             ix = v.x[idx]
             iy = v.y[idx]
             iz = v.z[idx]
-        }
-        if !alive_i {
-            continue
         }
         if !(ix + 0.125 > area.min_x && ix - 0.125 < area.max_x && iy + 0.25 > area.min_y && iy < area.max_y && iz + 0.125 > area.min_z && iz - 0.125 < area.max_z) {
             continue
@@ -1633,7 +1671,7 @@ priv fn s8_boat_board_entities(mut srv: ServerState, boat: u32, x: f64, feet: f6
     for i in 0..hits.len() { let _ = s8_mount_entity(mut srv, hits[i], boat.cast_signed()) }
 }
 
-priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+priv fn s8_tick_vehicles(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let n = srv.stage8.mobs.hot.len()
     if n == 0u64 {
         return
@@ -1768,6 +1806,7 @@ priv fn s8_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport, xb_p
         let speed_sqr = (srv.stage8.vehicle_push.lookup(ueid) ?? (0.0, 0.0)).0
         pe_explode_tnt_minecart(mut srv, ueid, tdim, tx, ty, tz, speed_sqr, -1)
     }
+    cb_tick_minecarts(mut srv)
 }
 
 
