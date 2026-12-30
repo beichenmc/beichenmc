@@ -1066,6 +1066,59 @@ def _max_child_rss_mib() -> float | None:
     return rss / 1024.0
 
 
+def _format_failure_stdout(raw: bytes, *, max_items: int = 10) -> str:
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else None
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    def clip(value: Any, limit: int = 120) -> str:
+        if not isinstance(value, str):
+            return ""
+        text = " ".join(value[: limit * 2].split())
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    lines: list[str] = []
+    total = 0
+
+    def report(kind: str, row: dict, detail: str) -> None:
+        nonlocal total
+        total += 1
+        if total > max_items:
+            return
+        name = clip(row.get("name")) or "<unnamed>"
+        path = clip(row.get("path"))
+        where = f" ({path})" if path else ""
+        lines.append(f"{kind}: {name}{where}: {detail}")
+
+    choices = data.get("choices")
+    has_refusals = False
+    for row in choices if isinstance(choices, list) else ():
+        if not isinstance(row, dict):
+            continue
+        obs = row.get("observation")
+        if isinstance(obs, dict) and obs.get("stop") == "Failed":
+            report("failed", row, clip(obs.get("detail"), 240) or clip(obs.get("stderr"), 240))
+        if reason := clip(row.get("refusal")):
+            has_refusals = True
+            report("refused", row, reason)
+
+    refusals = data.get("refusals")
+    if not has_refusals and isinstance(refusals, list):
+        for item in refusals:
+            if isinstance(item, dict):
+                reason = item.get("reason") or item.get("detail") or item.get("refusal")
+                report("refused", item, clip(reason, 240))
+            elif reason := clip(item, 240):
+                report("refused", {}, reason)
+
+    if total > len(lines):
+        lines.append(f"... (+{total - len(lines)} more)")
+    return "\n".join(lines)
+
+
 def run_blood_command(
     argv: list[str],
     *,
@@ -1095,12 +1148,13 @@ def run_blood_command(
         raise ValueError(msg) from exc
     elapsed = time.monotonic() - start
     if proc.returncode != 0:
-        out_tail = _tail_text(proc.stdout)
         err_tail = _tail_text(proc.stderr)
         parts = [f"{label}: blood exited with code {proc.returncode} after {elapsed:.1f}s"]
         if err_tail:
             parts.append(f"stderr tail:\n{err_tail}")
-        if out_tail:
+        if diag := _format_failure_stdout(proc.stdout):
+            parts.append(diag)
+        elif out_tail := _tail_text(proc.stdout):
             parts.append(f"stdout tail:\n{out_tail}")
         raise ValueError("\n".join(parts))
     return proc.stdout, load_json_bytes(proc.stdout, label=label), elapsed
