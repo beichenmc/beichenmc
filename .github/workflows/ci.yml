@@ -844,76 +844,47 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "FAIL: blood pkg fetch exited with code $LASTEXITCODE"
           }
-          $manifests = @(
-            "pkg/xb_ossl/package.blood",
-            "pkg/xb_http_tls/package.blood",
-            "pkg/xb_plugins/package.blood"
-          )
-          $expectedSha = $null
-          $expectedUrl = $null
-          foreach ($m in $manifests) {
-            if (-not (Test-Path -LiteralPath $m -PathType Leaf)) {
-              throw "FAIL: missing manifest: $m"
-            }
-            $text = Get-Content -LiteralPath $m -Raw
-            $text = [regex]::Replace($text, '//.*', '')
-            $text = [regex]::Replace($text, '/\*[\s\S]*?\*/', '')
-            if ($text -match 'libs\s*:\s*\[[^\]]*"(?:lib)?(?:ssl|crypto)"') {
-              throw "FAIL: forbidden system OpenSSL lib in $m"
-            }
-            $archMatches = [regex]::Matches($text, 'Archive\s*\{([^}]*)\}')
-            $winEntries = @()
-            foreach ($am in $archMatches) {
-              $body = $am.Groups[1].Value
-              if ($body -match 'target\s*:\s*"windows-x64"') {
-                if ($body -notmatch 'sha256\s*:\s*"([0-9a-f]{64})"') {
-                  throw "FAIL: invalid or missing windows-x64 sha256 in $m"
-                }
-                $sha = $Matches[1]
-                if ($body -notmatch 'url\s*:\s*"(https://anoma\.ly/release/awslc/files/[^"]+)"') {
-                  throw "FAIL: invalid or non-official windows-x64 url in $m"
-                }
-                $url = $Matches[1]
-                $expectedPrefix = "https://anoma.ly/release/awslc/files/$sha/"
-                $fileName = if ($url.StartsWith($expectedPrefix)) { $url.Substring($expectedPrefix.Length) } else { "" }
-                if ([string]::IsNullOrEmpty($fileName) -or $fileName.Contains('/') -or $url -match '[\s\\?#@]' -or $fileName -notmatch '^awslc-[0-9A-Za-z._-]+-windows-x64\.zip$') {
-                  throw "FAIL: mismatched windows-x64 archive url/sha256 in $m"
-                }
-                $winEntries += [pscustomobject]@{ Sha = $sha; Url = $url }
-              }
-            }
-            if ($winEntries.Count -ne 1) {
-              throw "FAIL: expected exactly 1 windows-x64 Archive entry in $m, got $($winEntries.Count)"
-            }
-            if ($null -eq $expectedSha) {
-              $expectedSha = $winEntries[0].Sha
-              $expectedUrl = $winEntries[0].Url
-            } elseif ($winEntries[0].Sha -cne $expectedSha -or $winEntries[0].Url -cne $expectedUrl) {
-              throw "FAIL: conflicting windows-x64 Archive entry in $m"
+          # Use the C11 gate's manifest parser: // inside an HTTPS URL is not a comment.
+          $pyScript = @'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import check_c11_syntax as c11
+
+          root = Path.cwd()
+          sources = c11.discover_c_sources(root, [
+              "pkg/xb_ossl/c_shim/xb_ossl.c",
+              "pkg/xb_http_tls/c_shim/xb_http_tls.c",
+              "pkg/xb_plugins/voice_control.c",
+          ])
+          spec, consumers = c11.select_pinned_archive(root, sources, "windows-x64")
+          if len(consumers) != 3:
+              raise SystemExit("Expected three C shims using the pinned Windows AWS-LC archive")
+          print(spec.sha256)
+          '@
+          $pyOut = @($pyScript | python -B -)
+          if ($LASTEXITCODE -ne 0) {
+            throw "FAIL: AWS-LC manifest validation exited with code $LASTEXITCODE"
+          }
+          if ($pyOut.Count -ne 1 -or $pyOut[0] -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw "FAIL: AWS-LC manifest validation returned invalid sha256 output"
+          }
+          $expectedSha = $pyOut[0]
+          $awslcRoot = Join-Path $env:BLOOD_PKG_CACHE "native" $expectedSha
+          foreach ($dir in @($awslcRoot, "$awslcRoot/include", "$awslcRoot/include/openssl", "$awslcRoot/lib")) {
+            $item = Get-Item -LiteralPath $dir -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+              throw "FAIL: invalid AWS-LC directory: $dir"
             }
           }
-          $awslcRoot = Join-Path (Join-Path $env:BLOOD_PKG_CACHE "native") $expectedSha
-          if (-not (Test-Path -LiteralPath $awslcRoot -PathType Container)) {
-            throw "FAIL: AWS-LC windows-x64 archive not provisioned at $awslcRoot"
-          }
-          $awslcItem = Get-Item -LiteralPath $awslcRoot -Force
-          if ($awslcItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "FAIL: refusing symlink/reparse AWS-LC root: $awslcRoot"
-          }
-          foreach ($hdr in @("include\openssl\ssl.h", "include\openssl\crypto.h", "include\openssl\evp.h")) {
-            $hdrPath = Join-Path $awslcRoot $hdr
-            if (-not (Test-Path -LiteralPath $hdrPath -PathType Leaf)) {
-              throw "FAIL: missing AWS-LC header: $hdrPath"
+          foreach ($file in @(
+            "include/openssl/ssl.h", "include/openssl/crypto.h", "include/openssl/evp.h",
+            "lib/anomaly_awslc_ssl.lib", "lib/anomaly_awslc_crypto.lib"
+          )) {
+            $item = Get-Item -LiteralPath (Join-Path $awslcRoot $file) -Force
+            if ($item.PSIsContainer -or $item.Length -le 0 -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+              throw "FAIL: invalid AWS-LC file: $file"
             }
-          }
-          $libDir = Join-Path $awslcRoot "lib"
-          if (-not (Test-Path -LiteralPath $libDir -PathType Container)) {
-            throw "FAIL: missing AWS-LC lib directory: $libDir"
-          }
-          $sslLib = @(Get-ChildItem -LiteralPath $libDir -File -Filter "*anomaly_awslc_ssl*")
-          $cryptoLib = @(Get-ChildItem -LiteralPath $libDir -File -Filter "*anomaly_awslc_crypto*")
-          if ($sslLib.Count -lt 1 -or $cryptoLib.Count -lt 1) {
-            throw "FAIL: expected symbol-prefixed anomaly_awslc_ssl and anomaly_awslc_crypto archives in $libDir"
           }
           "AWSLC_ROOT=$awslcRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "ok: AWS-LC windows-x64 archive verified at $awslcRoot (sha256=$expectedSha)"
