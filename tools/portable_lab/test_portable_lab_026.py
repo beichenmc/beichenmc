@@ -1523,6 +1523,27 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
                 self.assertTrue(res["unclassified_failures"], (bad_line, res))
                 self.assertIs(res["footer_validation"]["valid"], False, (bad_line, res))
 
+    def test_proxy_ok_deps_with_independently_proved_profile_path(self) -> None:
+        deps = f"ok    xbeichen_proxy [deps] 2 {EXACT_026_OK_DEPS_SUFFIX}\n"
+        for output in (deps + OBSERVED_PROXY_026, OBSERVED_PROXY_026.replace("blood-dev release-check:", deps + "blood-dev release-check:")):
+            result = _classify_proxy_026(output)
+            self.assertEqual(result["status"], "classified_blockers_only", result)
+            self.assertTrue(result["footer_validation"]["valid"])
+            self.assertEqual(result["raw_exit_code"], 1)
+            self.assertEqual(len(result["classified_mojang_users_fp"]), 1)
+        for output, kwargs in (
+            (deps + OBSERVED_PROXY_026, {"use_default_proof": False}),
+            (deps + OBSERVED_PROXY_026, {"dyn_ossl_needed": ["libcrypto.so.3"]}),
+            (deps + OBSERVED_PROXY_026, {"exit_code": 2}),
+            (deps + deps + OBSERVED_PROXY_026, {}),
+            (deps + OBSERVED_PROXY_026.replace("0 skipped", "1 skipped"), {}),
+            (deps + OBSERVED_PROXY_026.replace("/users/p", "/users/private"), {}),
+            (deps + OBSERVED_PROXY_026.replace("1 failing", "2 failing"), {}),
+        ):
+            with self.subTest(output=output, kwargs=kwargs):
+                rejected = _classify_proxy_026(output, **kwargs)
+                self.assertEqual(rejected["status"], "unclassified_failure", rejected)
+
     def test_ok_deps_nonzero_exit_rejected(self) -> None:
         # Alone on exit_code=1.
         alone = f"ok    xb_pregen [deps] 2 {EXACT_026_OK_DEPS_SUFFIX}\n"

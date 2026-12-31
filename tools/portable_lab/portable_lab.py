@@ -897,11 +897,14 @@ def classify_blood_dev_output(
             ):
                 classified_ok.append(orig[:240])
                 continue
+            # A successful dependency check is independent of the proxy's
+            # URL finding. The failed run still needs a proven finding, a
+            # matching failure count and zero skipped or unclassified checks.
             m_deps = BLOOD_DEV_026_OK_DEPS_RE.match(line)
             if (
                 m_deps
                 and m_deps.group("art") in allowed_artifacts
-                and exit_code == 0
+                and (exit_code == 0 or (exit_code == 1 and is_exact_proxy and proof_valid))
                 and not binary_dynamic_openssl_needed
                 and not saw_026_ok_deps
                 and not BLOOD_DEV_OK_REJECT_RE.search(line)
