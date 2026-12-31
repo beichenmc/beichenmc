@@ -1332,6 +1332,19 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
     def test_linux_install_blood_step_delegates_pinned_sha256(self) -> None:
         install_script = _find_step(self.wf, "build-and-stage", "Install Blood ")["run"]
         env_base = self.wf["env"]
+        # The argument recorder below is executable even if the checkout lost
+        # its mode bit. Exercise the real entry point without fetching anything.
+        with tempfile.TemporaryDirectory(prefix="relwf-inst-real-") as td:
+            proc = subprocess.run(
+                [str(REPO_ROOT / "tools" / "install_blood.sh"),
+                 "--version", env_base["BLOOD_VERSION"], "--arch", "linux-x86_64",
+                 "--sha256", "not-a-digest", "--archive", "missing.tar.gz"],
+                cwd=td, env={"PATH": "/usr/bin:/bin", "HOME": td},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("--sha256", proc.stderr)
+            self.assertFalse((Path(td) / ".blood").exists())
         cases = [
             ("linux-x86_64", env_base["BLOOD_LINUX_X64_SHA256"], 0),
             ("linux-arm64", env_base["BLOOD_LINUX_ARM64_SHA256"], 0),

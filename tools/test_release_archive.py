@@ -2825,6 +2825,8 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
                         stage_arg,
                         "--version",
                         "v0.0.0-preflight",
+                        "--arch",
+                        "linux-x86_64",
                         "--skip-build",
                         "--bin-dir",
                         root_arg,
