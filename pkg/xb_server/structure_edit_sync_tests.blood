@@ -416,13 +416,15 @@ test "structure provenance NBT decode rejects extreme coordinates and oversize s
         plist.push(.Compound(move pc))
         prov.put_list("pieces", move plist)
         root.put_compound(xb_anvil.STRUCTURE_PROV_NBT_KEY.clone(), move prov)
-        let decoded = try {
-            let rec = xb_anvil.decode_chunk_nbt(root, .None, [])?
-            !rec.chunk.provenance_armed && rec.chunk.generated_structure_pieces.is_empty()
-        } catch {
-            _ => false,
+        let decode_res = try xb_anvil.decode_chunk_nbt(root, .None, [])
+        let rec = match move decode_res {
+            .Ok(rec) => rec,
+            .Err(err) => {
+                dbg("decode_chunk_nbt failed for extreme coords ($cx, $cz): ${std.text.show(err)}")
+                fail err
+            },
         }
-        assert decoded
+        assert !rec.chunk.provenance_armed && rec.chunk.generated_structure_pieces.is_empty()
     }
 
     // Oversized structure_id fails closed to unarmed/empty.
@@ -451,13 +453,15 @@ test "structure provenance NBT decode rejects extreme coordinates and oversize s
     bad_list.push(.Compound(move bad_pc))
     bad_prov.put_list("pieces", move bad_list)
     ok_root.put_compound(xb_anvil.STRUCTURE_PROV_NBT_KEY.clone(), move bad_prov)
-    let rejected_long = try {
-        let rec = xb_anvil.decode_chunk_nbt(ok_root, .None, [])?
-        !rec.chunk.provenance_armed && rec.chunk.generated_structure_pieces.is_empty()
-    } catch {
-        _ => false,
+    let bad_res = try xb_anvil.decode_chunk_nbt(ok_root, .None, [])
+    let bad_rec = match move bad_res {
+        .Ok(rec) => rec,
+        .Err(err) => {
+            dbg("decode_chunk_nbt failed for oversized structure_id: ${std.text.show(err)}")
+            fail err
+        },
     }
-    assert rejected_long
+    assert !bad_rec.chunk.provenance_armed && bad_rec.chunk.generated_structure_pieces.is_empty()
 
     // Positive control at valid boundary coordinate (-MAX_S9_CHUNK_COORD).
     let edge_cx = -MAX_S9_CHUNK_COORD
@@ -475,13 +479,15 @@ test "structure provenance NBT decode rejects extreme coordinates and oversize s
     })
     edge_col.arm_structure_provenance()
     let edge_root = xb_anvil.encode_chunk_nbt(edge_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
-    let edge_ok = try {
-        let rec = xb_anvil.decode_chunk_nbt(edge_root, .None, [])?
-        rec.chunk.provenance_armed && rec.chunk.generated_structure_pieces.len() == 1u64
-    } catch {
-        _ => false,
+    let edge_res = try xb_anvil.decode_chunk_nbt(edge_root, .None, [])
+    let edge_rec = match move edge_res {
+        .Ok(rec) => rec,
+        .Err(err) => {
+            dbg("decode_chunk_nbt failed for boundary coord ($edge_cx, 0): ${std.text.show(err)}")
+            fail err
+        },
     }
-    assert edge_ok
+    assert edge_rec.chunk.provenance_armed && edge_rec.chunk.generated_structure_pieces.len() == 1u64
 }
 
 test "structure replace defers across flush ticks, deduplicates overlaps, and enforces atomic taint cap" {
@@ -627,23 +633,32 @@ test "structure block fallback check rejects negative hardness when block regist
     assert !we_structure_block_disallowed(srv, "minecraft:stone", stone_id)
 }
 
+@derive(Show)
+priv enum SesMonumentLoadError {
+    RegistryLoad { path: str, cause: xb_data.DataError }
+    WorldgenLoad { path: str, seed: i64, cause: xb_worldgen_noise.WorldgenDataError }
+}
+
 @tag("vanilla")
 test "real worldgen monument chunk flows from generator through install, query, and wet sponge replacement" {
     let st = std.sync.Shared.new_mutex(SesMockState.new())
     let st_lay = st.share()
     let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
     let hub_lay = hub.share()
+    let load_err: Option<SesMonumentLoadError> = .None
     provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(hub_lay), HotLoader.SesMock(st_lay) } {
         let vroot_opt = std.sys.Env.var("VANILLA_DATA_DIR")
         assert vroot_opt.is_some()
         if vroot_opt is .Some(vroot) {
-            let reg_res: Option<xb_data.BlockRegistry> = try {
-                .Some(xb_data.BlockRegistry.load(vroot)?)
-            } catch {
-                _ => .None,
+            let reg_res = try xb_data.BlockRegistry.load(vroot)
+            let reg_opt: Option<xb_data.BlockRegistry> = match move reg_res {
+                .Ok(r) => .Some(move r),
+                .Err(err) => {
+                    load_err = .Some(.RegistryLoad { path: vroot.clone(), cause: move err })
+                    .None
+                },
             }
-            assert reg_res.is_some()
-            if reg_res is .Some(reg) {
+            if reg_opt is .Some(reg) {
                 let wet_sponge = reg.default_state_id("minecraft:wet_sponge") ?? 0u32
                 let dry_sponge = reg.default_state_id("minecraft:sponge") ?? 0u32
                 let gold_block = reg.default_state_id("minecraft:gold_block") ?? 0u32
@@ -659,20 +674,19 @@ test "real worldgen monument chunk flows from generator through install, query, 
                         break
                     }
                     let wg_res = xb_worldgen.BlockStateResolver.from_registry(reg.clone())
-                    let vgen_opt: Option<xb_worldgen.VanillaWorldGenerator> = try {
-                        .Some(xb_worldgen.VanillaWorldGenerator.load(
-                            vroot,
-                            seed,
-                            xb_worldgen.DimensionKind.Overworld,
-                            xb_worldgen.WorldgenConfig.vanilla(),
-                            move wg_res,
-                        )?)
-                    } catch {
-                        _ => .None,
-                    }
-                    let .Some(vgen) = vgen_opt else {
-                        assert false
-                        break
+                    let vgen_res = try xb_worldgen.VanillaWorldGenerator.load(
+                        vroot,
+                        seed,
+                        xb_worldgen.DimensionKind.Overworld,
+                        xb_worldgen.WorldgenConfig.vanilla(),
+                        move wg_res,
+                    )
+                    let vgen = match move vgen_res {
+                        .Ok(g) => g,
+                        .Err(err) => {
+                            load_err = .Some(.WorldgenLoad { path: vroot.clone(), seed, cause: move err })
+                            break
+                        },
                     }
                     let loc_opt = xb_worldgen.locate_generated_structure_start(
                         mut vgen.data.structure_pack,
@@ -717,7 +731,9 @@ test "real worldgen monument chunk flows from generator through install, query, 
                         }
                     }
                 }
-                assert found_col_opt.is_some()
+                if load_err.is_none() {
+                    assert found_col_opt.is_some()
+                }
                 if found_col_opt is .Some(gen_col) {
                     let cpos = gen_col.pos
                     assert !gen_col.provenance_armed
@@ -802,4 +818,11 @@ test "real worldgen monument chunk flows from generator through install, query, 
     std.sync.Shared.release_mutex(move hub)
     std.sync.Shared.release_mutex(move st_lay)
     std.sync.Shared.release_mutex(move st)
+    match move load_err {
+        .Some(err) => {
+            dbg(std.text.show(err))
+            fail err
+        },
+        .None => {},
+    }
 }
