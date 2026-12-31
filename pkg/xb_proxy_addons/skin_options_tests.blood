@@ -146,3 +146,46 @@ test "skin signed cache lookup rejects unsigned entries and respects expiry" {
     svc.invalidate("missingone")
     assert !svc.is_negatively_cached_at("missingone", 2_000u64)
 }
+
+test "parse_profile_textures rejects malformed, unsigned, and empty entries" {
+    assert parse_profile_textures([]) is .None
+    assert parse_profile_textures([0xffu8, 0xfeu8]) is .None
+    assert parse_profile_textures(std.bytes.of_str("{not-json").view_of()) is .None
+    assert parse_profile_textures(std.bytes.of_str("{\"id\":\"00112233445566778899aabbccddeeff\"}").view_of()) is .None
+    assert parse_profile_textures(std.bytes.of_str("{\"properties\":[{\"name\":\"cape\",\"value\":\"v\",\"signature\":\"s\"}]}").view_of()) is .None
+    assert parse_profile_textures(std.bytes.of_str("{\"properties\":[{\"name\":\"textures\",\"value\":\"v\"}]}").view_of()) is .None
+    assert parse_profile_textures(std.bytes.of_str("{\"properties\":[{\"name\":\"textures\",\"value\":\"v\",\"signature\":\"\"}]}").view_of()) is .None
+    assert parse_profile_textures(std.bytes.of_str("{\"properties\":[{\"name\":\"textures\",\"value\":\"\",\"signature\":\"s\"}]}").view_of()) is .None
+    let mixed = "{\"properties\":[{\"name\":\"textures\",\"value\":\"unsigned\",\"signature\":\"\"},{\"name\":\"textures\",\"value\":\"goodv\",\"signature\":\"goods\"},{\"name\":\"textures\",\"value\":\"second\",\"signature\":\"secs\"}]}"
+    let .Some(tex) = parse_profile_textures(std.bytes.of_str(mixed).view_of()) else { assert false; return }
+    assert tex.value == "goodv" && tex.signature == "goods"
+}
+
+test "SkinService resolve_at gates disabled, invalid names, cache, negative cache, and bad uuid" {
+    provide { xb_ossl.Ossl } {
+        let valid_uuid: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+        let short_uuid: Vec<u8> = [0u8, 1u8, 2u8]
+
+        let disabled = SkinService.new(false)
+        assert disabled.resolve_at("Alice", valid_uuid.view_of(), 1_000u64) is .None
+
+        let offline = SkinService.new_offline(true)
+        offline.cache_ttl_secs = 10u64
+        offline.put_cached_at("UnsignedUser", sopt_test_signed_tex("val", ""), 1_000u64)
+        assert offline.resolve_at("UnsignedUser", valid_uuid.view_of(), 2_000u64) is .None
+        assert offline.cached("unsigneduser") is .None
+        offline.put_cached_at("SignedUser", sopt_test_signed_tex("texv", "texs"), 1_000u64)
+        let .Some(got) = offline.resolve_at("signeduser", valid_uuid.view_of(), 5_000u64) else { assert false; return }
+        assert got.value == "texv" && got.signature == "texs"
+        assert offline.resolve_at("signeduser", valid_uuid.view_of(), 12_000u64) is .None
+
+        // With fetch_remote enabled, invalid name, active negative cache, and wrong UUID length fail closed without network I/O.
+        let remote = SkinService.new(true)
+        remote.negative_cache_ttl_secs = 30u64
+        assert remote.resolve_at("../bad", valid_uuid.view_of(), 1_000u64) is .None
+        assert remote.resolve_at("TooLongSkinName17", valid_uuid.view_of(), 1_000u64) is .None
+        remote.put_negative_at("CachedMiss", 1_000u64)
+        assert remote.resolve_at("cachedmiss", valid_uuid.view_of(), 20_000u64) is .None
+        assert remote.resolve_at("ShortUuidUser", short_uuid.view_of(), 20_000u64) is .None
+    }
+}

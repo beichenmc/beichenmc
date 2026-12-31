@@ -1,0 +1,158 @@
+/// Roster identity, inventory changes and equipment captured at the end of a recording.
+namespace xb_server
+
+priv fn mrs_inventory_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrs_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrs_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrs_new_shadow_no_alloc(slot: u16) -> MrPlayerShadow {
+    mr_new_player_shadow(slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrs_new_inv_shadow_no_alloc() -> MrPlayerInvShadow {
+    mr_new_player_inv_shadow()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrs_intern_lookup_no_alloc(
+    mut rec: MrActiveRecording,
+    uuid: xb_proto.Uuid,
+    name: str,
+    team_rgb: u32,
+) -> Option<u16> {
+    mr_intern_player_uuid(mut rec, uuid, name, team_rgb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrs_sync_inv_no_alloc(
+    mut rec: MrActiveRecording,
+    sidx: u64,
+    slot: u16,
+    inv: xb_menu.PlayerInventory,
+    tick: u32,
+) {
+    mr_sync_player_inv(mut rec, sidx, slot, inv, tick)
+}
+
+test "roster lookup distinguishes adjacent UUIDs and reuses a slot on rename without reallocating" {
+    let srv = mrs_inventory_server(3101i64)
+    match_record_action(
+        mut srv,
+        "mrs",
+        .Begin { id: "uuid-ro", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+    )
+    let u1 = xb_proto.Uuid.new(0x1122334455667788u64, 0x99aabbccddeeff00u64)
+    let u2 = xb_proto.Uuid.new(0x1122334455667788u64, 0x99aabbccddeeff01u64)
+    let recs = std.mem.replace(mut srv.match_recorder.active, [])
+    let s1 = mr_intern_player_uuid(mut recs[0u64], u1, "Alice", 0xff5555u32)
+    let s2 = mr_intern_player_uuid(mut recs[0u64], u2, "Bob", 0x5555ffu32)
+    assert s1 == .Some(0u16) && s2 == .Some(1u16)
+    // Repeated lookup with identical name and team performs zero heap allocations.
+    assert mrs_intern_lookup_no_alloc(mut recs[0u64], u1, "Alice", 0xff5555u32) == .Some(0u16)
+    assert recs[0u64].slot_by_uuid.lookup(u1) == .Some(0u16)
+    assert recs[0u64].slot_by_uuid.lookup(u2) == .Some(1u16)
+    assert recs[0u64].roster[0u64].uuid == u1.to_bytes()
+    assert recs[0u64].roster[1u64].uuid == u2.to_bytes()
+    assert mr_intern_player_uuid(mut recs[0u64], u1, "Alice2", 0x55ff55u32) == .Some(0u16)
+    assert recs[0u64].roster.len() == 2u64
+    assert recs[0u64].roster[0u64].name == "Alice2"
+    assert recs[0u64].roster[0u64].team_color_rgb == 0x55ff55u32
+    srv.match_recorder.active = move recs
+
+    match_record_action(mut srv, "mrs", .Discard { id: "uuid-ro" })
+}
+
+test "player shadow and inventory primitives allocate zero heap and sync armor offhand and meta on finish" {
+    let sh = mrs_new_shadow_no_alloc(0u16)
+    let inv_sh = mrs_new_inv_shadow_no_alloc()
+    assert !sh.has_inv && inv_sh.slots[MR_INV_HOTBAR_BASE].item_id == 0u16 && inv_sh.slots[MR_INV_OFFHAND_SLOT].item_id == 0u16
+
+    let srv = mrs_inventory_server(3102i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        match_record_action(
+            mut srv,
+            "mrs",
+            .Begin { id: "inv-sync", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        // Reserve delta capacity once, then verify zero-alloc sync on unchanged and plain items.
+        let recs = std.mem.replace(mut srv.match_recorder.active, [])
+        recs[0u64].inv_deltas.reserve(8u64)
+        let sidx = recs[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        let slot = recs[0u64].shadows[sidx].slot
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            mrs_sync_inv_no_alloc(mut recs[0u64], sidx, slot, s.inventory, 0u32)
+            assert recs[0u64].inv_deltas.is_empty()
+        }
+        srv.match_recorder.active = move recs
+
+        // Mutate hotbar, main, armor, offhand, and an enchanted custom-named item before Finish.
+        let plain_inv = xb_menu.PlayerInventory.new()
+        plain_inv.state_id = 42
+        plain_inv.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(12u32, 3u8, 64u8)
+        let recs2 = std.mem.replace(mut srv.match_recorder.active, [])
+        mrs_sync_inv_no_alloc(mut recs2[0u64], sidx, slot, plain_inv, 1u32)
+        assert recs2[0u64].inv_deltas.len() == 1u64
+        assert recs2[0u64].shadow_invs.len() == recs2[0u64].roster.len()
+        assert recs2[0u64].shadow_invs[slot.to_u64()].slots[MR_INV_HOTBAR_BASE].item_id == 12u16
+        assert recs2[0u64].shadow_invs[slot.to_u64()].slots[MR_INV_HOTBAR_BASE].count == 3u8
+        assert recs2[0u64].shadows[sidx].last_inv_state_id == 42
+        // Re-syncing unchanged plain inventory stays zero-alloc and emits zero extra deltas.
+        mrs_sync_inv_no_alloc(mut recs2[0u64], sidx, slot, plain_inv, 2u32)
+        assert recs2[0u64].inv_deltas.len() == 1u64
+        srv.match_recorder.active = move recs2
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            let blade = xb_menu.ItemStack.new(15u32, 1u8, 1u8)
+            blade.enchants.push(xb_menu.EnchantEntry { name: "minecraft:sharpness", level: 2u8 })
+            s.inventory.state_id = 99
+            s.inventory.selected = 2u8
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 2u64] = move blade
+            s.inventory.slots[xb_menu.SLOT_MAIN_START + 1u64] = xb_menu.ItemStack.new(14u32, 5u8, 64u8)
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(16u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(17u32, 1u8, 1u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 3u64
+        match_record_action(mut srv, "mrs", .Finish { id: "inv-sync", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.item_meta.len() == 1u64
+        let saw_main = false
+        let saw_armor = false
+        let saw_off = false
+        let saw_blade = false
+        for i in 0u64..pf.inv_deltas.len() {
+            let d = pf.inv_deltas[i]
+            if d.inv_slot == 2u8 && d.new_item.item_id == 15u16 && d.new_item.meta_id == 1u16 { saw_blade = true }
+            if d.inv_slot == 10u8 && d.new_item.item_id == 14u16 && d.new_item.count == 5u8 { saw_main = true }
+            if d.inv_slot == 36u8 && d.new_item.item_id == 16u16 { saw_armor = true }
+            if d.inv_slot == 40u8 && d.new_item.item_id == 17u16 { saw_off = true }
+        }
+        assert saw_blade && saw_main && saw_armor && saw_off
+        let last_pose = pf.poses[pf.poses.len() - 1u64]
+        assert last_pose.tick == 3u32
+        assert last_pose.held_item == 15u16 && last_pose.off_hand == 17u16 && last_pose.armor[0u64] == 16u16
+
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,646 @@
+/// Focused behavioral controls for border, projectile, and mob sampling:
+/// stationary/lerp/hysteresis borders, projectile kinds & synthetic IDs, mob
+/// cadence (10 Hz calm / 20 Hz hurt & dying), spawn/despawn/movement lifecycle,
+/// non-eligible filtering, multi-dim & spread-player proximity, spectator pause,
+/// empty-roster bounds, per-tick caps, and numeric equivalence checks.
+namespace xb_server
+
+priv fn mrm_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrm_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrm_test/replays"
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv
+}
+
+priv fn mrm_make_extra(eid: i32, kind: u8, dim: u8, x: f64, y: f64, z: f64, alive: bool) -> S8ExtraEntity {
+    S8ExtraEntity {
+        entity_id: eid,
+        kind,
+        dim,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 15.0f32,
+        pitch: -5.0f32,
+        on_ground: false,
+        age: 1u32,
+        fuse: 0,
+        size: 1,
+        no_ai: false,
+        in_ground: false,
+        alive,
+    }
+}
+
+priv fn mrm_count_border_events(events: [xb_replay.BcReplayEvent]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..events.len() {
+        if events[i] is .Border { .. } {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "mob hp rounding helper matches mr_hp_to_half on edge and half-integer values" {
+    let nan = (0.0f32) / (0.0f32)
+    let pos_inf = (1.0f32) / (0.0f32)
+    let neg_inf = (-1.0f32) / (0.0f32)
+    let special: [f32; 14] = [
+        nan,
+        pos_inf,
+        neg_inf,
+        -1.0f32,
+        -0.0f32,
+        0.0f32,
+        0.49999997f32,
+        0.5f32,
+        1.4999999f32,
+        1.5f32,
+        2.5f32,
+        254.49998f32,
+        254.5f32,
+        300.0f32,
+    ]
+    for i in 0u64..14u64 {
+        let x = special[i]
+        assert mr_mob_hp_to_half(x) == mr_hp_to_half(x)
+    }
+    for n in 0u32..=256u32 {
+        let f = n.to_f32()
+        assert mr_mob_hp_to_half(f) == mr_hp_to_half(f)
+        assert mr_mob_hp_to_half(f + 0.25f32) == mr_hp_to_half(f + 0.25f32)
+        assert mr_mob_hp_to_half(f + 0.5f32) == mr_hp_to_half(f + 0.5f32)
+        assert mr_mob_hp_to_half(f + 0.75f32) == mr_hp_to_half(f + 0.75f32)
+    }
+}
+
+test "border sampling handles stationary skip, hysteresis, center move, lerp, multi-dim, clamp, and NaN" {
+    let srv = mrm_test_server(1101i64)
+    srv.stage7.world_border.set_size(100.0)
+    match_record_action(
+        mut srv,
+        "mrm_b",
+        .Begin { id: "border-1", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "" },
+    )
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == 2u64
+
+    // Repeated stationary ticks emit zero duplicate events.
+    for _ in 0u64..10u64 {
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+    }
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == 2u64
+
+    // Sub-0.05 drift is suppressed; cumulative drift >0.05 from last emitted value emits.
+    srv.tick += 1u64
+    srv.stage7.world_border.set_size(100.03)
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == 2u64
+
+    srv.tick += 1u64
+    srv.stage7.world_border.set_size(100.06)
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == 3u64
+
+    // Moving center emits immediately on overworld only.
+    srv.tick += 1u64
+    srv.stage7.world_border.center_x = 12.0
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == 4u64
+    if srv.match_recorder.active[0u64].events[3u64] is .Border { dim, center_x, .. } {
+        assert dim == 0u8 && center_x == 12.0f32
+    } else {
+        assert false
+    }
+
+    // Active lerp suppresses pre-start tick, emits mid-lerp, and emits exact target at completion.
+    srv.stage7.world_border.set_size(100.0)
+    srv.tick += 1u64
+    match_record_tick(mut srv)
+    let before_lerp = mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of())
+    let t0 = srv.tick
+    srv.stage7.world_border.start_lerp(50.0, 10u64, t0)
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == before_lerp
+
+    srv.tick = t0 + 5u64
+    match_record_tick(mut srv)
+    let after_mid = mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of())
+    assert after_mid == before_lerp + 1u64
+    if srv.match_recorder.active[0u64].events[srv.match_recorder.active[0u64].events.len() - 1u64] is .Border { size, .. } {
+        assert size == 75.0f32
+    } else {
+        assert false
+    }
+
+    srv.tick = t0 + 10u64
+    match_record_tick(mut srv)
+    let after_end = mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of())
+    assert after_end == after_mid + 1u64
+    if srv.match_recorder.active[0u64].events[srv.match_recorder.active[0u64].events.len() - 1u64] is .Border { size, .. } {
+        assert size == 50.0f32
+    } else {
+        assert false
+    }
+
+    // Nether border stored independently via world_borders map.
+    srv.tick += 1u64
+    wb_store_dim(mut srv, .Nether, xb_rules.WorldBorder.with_center_and_size(-4.0, 8.0, 40.0))
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == after_end + 1u64
+    if srv.match_recorder.active[0u64].events[srv.match_recorder.active[0u64].events.len() - 1u64] is .Border { dim, center_x, center_z, size, .. } {
+        assert dim == 1u8 && center_x == -4.0f32 && center_z == 8.0f32 && size == 40.0f32
+    } else {
+        assert false
+    }
+
+    // Unclamped raw writes clamp cleanly; NaN center does not emit spam across repeated ticks.
+    srv.tick += 1u64
+    srv.stage7.world_border.target_size = 0.25
+    srv.stage7.world_border.lerp_duration_ticks = 0u64
+    match_record_tick(mut srv)
+    if srv.match_recorder.active[0u64].events[srv.match_recorder.active[0u64].events.len() - 1u64] is .Border { size, .. } {
+        assert size == 1.0f32
+    } else {
+        assert false
+    }
+
+    let nan = 0.0 / 0.0
+    srv.stage7.world_border.center_x = nan
+    srv.tick += 1u64
+    match_record_tick(mut srv)
+    let after_nan1 = mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of())
+    srv.tick += 1u64
+    match_record_tick(mut srv)
+    assert mrm_count_border_events(srv.match_recorder.active[0u64].events.view_of()) == after_nan1
+
+    match_record_action(mut srv, "mrm_b", .Discard { id: "border-1" })
+}
+
+test "mob lifecycle covers cadence, hurt/dying odd ticks, movement, spawn/despawn, flags, and filtering" {
+    let srv = mrm_test_server(1102i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, 4.0, 64.0, 4.0)
+        let far_pig = srv.stage8.mobs.spawn_mob(.Pig, 250.0, 64.0, 0.0)
+        let baby_sheep = srv.stage8.mobs.spawn_baby(.Sheep, 8.0, 64.0, 2.0)
+        let _ = srv.stage8.mobs.spawn_mob(.Allay, 2.0, 64.0, 2.0) // unmapped kind -> filtered
+        let dead_row = srv.stage8.mobs.spawn_mob(.Zombie, 3.0, 64.0, 3.0)
+        if srv.stage8.mobs.row_of(dead_row) is .Some(r) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.alive[r] = false
+            v.hurt_time[r] = 5u8
+            v.hp[r] = 0.0f32
+        }
+        let _ = srv.stage8.mobs.set_fire_ticks(cow, 40)
+
+        // Non-eligible extras alongside slime, magma cube, oak boat, chest boat, and minecart.
+        srv.stage8.extras.push(mrm_make_extra(9001, S8_EXTRA_ITEM_FRAME, 0u8, 2.0, 64.0, 2.0, true))
+        srv.stage8.extras.push(mrm_make_extra(9002, S8_EXTRA_ARMOR_STAND, 0u8, 2.0, 64.0, 2.0, true))
+        srv.stage8.extras.push(mrm_make_extra(9003, S8_EXTRA_MARKER, 0u8, 2.0, 64.0, 2.0, true))
+        srv.stage8.extras.push(mrm_make_extra(9004, S8_EXTRA_SLIME, 0u8, 5.0, 64.0, 5.0, true))
+        srv.stage8.extras.push(mrm_make_extra(9005, S8_EXTRA_MAGMA_CUBE, 0u8, 6.0, 64.0, 5.0, true))
+        srv.stage8.extras.push(mrm_make_extra(9006, S8_EXTRA_SLIME, 0u8, 7.0, 64.0, 5.0, false))
+        srv.stage8.extras.push(mrm_make_extra(9007, 100u8, 0u8, 4.0, 64.0, 0.0, true))
+        srv.stage8.vehicle_kinds.insert(9007u32, "minecraft:spruce_chest_boat")
+        srv.stage8.vehicle_state.insert(9007u32, S8VehicleState {
+            boat_status: 0,
+            boat_old_status: 0,
+            water_level: 0.0,
+            land_friction: 0.0f32,
+            out_of_control_ticks: 0.0,
+            last_yd: 0.0,
+            delta_rotation: 0.0,
+            cart_flipped: false,
+            cart_on_rails: false,
+            paddle_left: true,
+            paddle_right: true,
+            fall_distance: 0.0,
+        })
+        srv.stage8.extras.push(mrm_make_extra(9008, 100u8, 0u8, 4.0, 64.0, 1.0, true))
+        srv.stage8.vehicle_kinds.insert(9008u32, "minecraft:minecart")
+
+        match_record_action(
+            mut srv,
+            "mrm_m",
+            .Begin { id: "mob-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 512u16, meta_json: "" },
+        )
+
+        // rel_tick = 1 (odd): calm mobs skipped.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.is_empty()
+
+        // rel_tick = 2 (even): cow, baby_sheep, slime, magma_cube, spruce_chest_boat = 5.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == 5u64
+        let saw_cow = false
+        let saw_sheep = false
+        let saw_boat = false
+        let saw_slime = false
+        let saw_magma = false
+        for i in 0u64..srv.match_recorder.active[0u64].mobs.len() {
+            let m = srv.match_recorder.active[0u64].mobs[i]
+            assert m.entity_id != far_pig && m.entity_id != dead_row
+            assert m.entity_id != 9001u32 && m.entity_id != 9002u32 && m.entity_id != 9003u32
+            assert m.entity_id != 9006u32 && m.entity_id != 9008u32
+            if m.entity_id == cow {
+                saw_cow = true
+                assert m.kind == 33u16 && (m.flags & MR_MOB_ON_FIRE) != 0u8 && (m.flags & MR_MOB_HURT) == 0u8
+            } else if m.entity_id == baby_sheep {
+                saw_sheep = true
+                assert m.kind == 35u16 && (m.flags & MR_MOB_BABY) != 0u8
+            } else if m.entity_id == 9004u32 {
+                saw_slime = true
+                assert m.kind == 27u16 && m.hp_half == 0u8 && m.max_hp_half == 0u8
+            } else if m.entity_id == 9005u32 {
+                saw_magma = true
+                assert m.kind == 5u16
+            } else if m.entity_id == 9007u32 {
+                saw_boat = true
+                assert m.kind == 82u16 && m.flags == (MR_MOB_PADDLE_LEFT | MR_MOB_PADDLE_RIGHT)
+            }
+        }
+        assert saw_cow && saw_sheep && saw_slime && saw_magma && saw_boat
+
+        // rel_tick = 3 (odd): hurt cow and mark baby_sheep dying -> both emit on odd tick.
+        let _ = srv.stage8.mobs.set_fire_ticks(cow, 0)
+        if srv.stage8.mobs.row_of(cow) is .Some(r) {
+            let vm = srv.stage8.mobs.hot.view_of_mut()
+            vm.hurt_time[r] = 8u8
+        }
+        if srv.stage8.mobs.row_of(baby_sheep) is .Some(r) {
+            let vm = srv.stage8.mobs.hot.view_of_mut()
+            vm.hp[r] = 0.0f32
+        }
+        let before_odd = srv.match_recorder.active[0u64].mobs.len()
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == before_odd + 2u64
+        let saw_hurt_cow = false
+        let saw_dead_sheep = false
+        for i in before_odd..srv.match_recorder.active[0u64].mobs.len() {
+            let m = srv.match_recorder.active[0u64].mobs[i]
+            if m.entity_id == cow {
+                saw_hurt_cow = (m.flags & MR_MOB_HURT) != 0u8 && (m.flags & MR_MOB_ON_FIRE) == 0u8
+            } else if m.entity_id == baby_sheep {
+                saw_dead_sheep = (m.flags & MR_MOB_DEAD) != 0u8
+            }
+        }
+        assert saw_hurt_cow && saw_dead_sheep
+
+        // Move far_pig inside range, despawn cow, and move baby_sheep out of range.
+        assert srv.stage8.mobs.set_pos(far_pig, 10.0, 64.0, 10.0)
+        assert srv.stage8.mobs.despawn_mob(cow)
+        assert srv.stage8.mobs.set_pos(baby_sheep, -300.0, 64.0, 0.0)
+        let before_even2 = srv.match_recorder.active[0u64].mobs.len()
+        srv.tick += 1u64 // rel_tick = 4 (even)
+        match_record_tick(mut srv)
+        let saw_pig_moved_in = false
+        for i in before_even2..srv.match_recorder.active[0u64].mobs.len() {
+            let m = srv.match_recorder.active[0u64].mobs[i]
+            assert m.entity_id != cow && m.entity_id != baby_sheep
+            if m.entity_id == far_pig {
+                saw_pig_moved_in = true
+                assert m.kind == 34u16
+            }
+        }
+        assert saw_pig_moved_in
+
+        // Roster stays strictly tied to player UUID and unaffected by mob churn.
+        assert srv.match_recorder.active[0u64].roster.len() == 1u64
+        assert srv.match_recorder.active[0u64].roster[0u64].name == "Alice"
+
+        match_record_action(mut srv, "mrm_m", .Discard { id: "mob-1" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "projectiles sample all extra and combat kinds, filter dead/distant/other-dim, and honor cap" {
+    let srv = mrm_test_server(1103i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        srv.stage8.extras.push(mrm_make_extra(101, S8_EXTRA_ARROW, 0u8, 1.0, 65.0, 1.0, true))
+        srv.stage8.extras.push(mrm_make_extra(102, S8_EXTRA_TRIDENT, 0u8, 2.0, 65.0, 1.0, true))
+        srv.stage8.extras.push(mrm_make_extra(103, S8_EXTRA_BREEZE_WIND_CHARGE, 0u8, 3.0, 65.0, 1.0, true))
+        srv.stage8.extras.push(mrm_make_extra(104, S8_EXTRA_DRAGON_FIREBALL, 0u8, 4.0, 65.0, 1.0, true))
+        srv.stage8.extras.push(mrm_make_extra(105, S8_EXTRA_SHULKER_BULLET, 0u8, 5.0, 65.0, 1.0, true))
+        srv.stage8.extras.push(mrm_make_extra(106, S8_EXTRA_ARROW, 0u8, 6.0, 65.0, 1.0, false)) // dead
+        srv.stage8.extras.push(mrm_make_extra(107, S8_EXTRA_ARROW, 1u8, 6.0, 65.0, 1.0, true))  // nether (unrecorded)
+        srv.stage8.extras.push(mrm_make_extra(108, S8_EXTRA_ARROW, 0u8, 400.0, 65.0, 0.0, true)) // distant
+        srv.stage8.extras.push(mrm_make_extra(109, S8_EXTRA_FIREWORK, 0u8, 6.0, 65.0, 1.0, true)) // non-projectile kind
+
+        srv.projectiles.push(xb_combat.Projectile {
+            kind: .EnderPearl,
+            owner_id: 7,
+            x: 8.0,
+            y: 66.0,
+            z: 2.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            base_damage: 0.0f32,
+            power_level: 0u8,
+            punch_level: 0u8,
+            is_crit: false,
+            potion_effect_id: 0u8,
+            age_ticks: 1u32,
+            in_ground: false,
+            alive: true,
+            pierce_level: 0u8,
+            pierce_skip_entity: 0,
+            pierce_skip_ticks: 0u8,
+        })
+        srv.projectiles.push(xb_combat.Projectile {
+            kind: .Arrow,
+            owner_id: 8,
+            x: 9.0,
+            y: 66.0,
+            z: 2.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            base_damage: 2.0f32,
+            power_level: 0u8,
+            punch_level: 0u8,
+            is_crit: false,
+            potion_effect_id: 0u8,
+            age_ticks: 0u32,
+            in_ground: false,
+            alive: false,
+            pierce_level: 0u8,
+            pierce_skip_entity: 0,
+            pierce_skip_ticks: 0u8,
+        })
+
+        match_record_action(
+            mut srv,
+            "mrm_p",
+            .Begin { id: "proj-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 512u16, meta_json: "" },
+        )
+        srv.tick += 1u64 // rel_tick = 1
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].projectiles.len() == 6u64
+
+        let expected_synth = 0x40000000u32 | ((7u32 & 0x3FFFu32) << 14u32) | 0u32
+        let saw_synth = false
+        let saw_shulker = false
+        for i in 0u64..srv.match_recorder.active[0u64].projectiles.len() {
+            let p = srv.match_recorder.active[0u64].projectiles[i]
+            assert p.entity_id != 106u32 && p.entity_id != 107u32 && p.entity_id != 108u32 && p.entity_id != 109u32
+            if p.entity_id == expected_synth {
+                saw_synth = p.kind == 4u8
+            } else if p.entity_id == 105u32 {
+                saw_shulker = p.kind == 13u8
+            }
+        }
+        assert saw_synth && saw_shulker
+
+        // Switching srv.active_dim to Nether stops sampling overworld combat projectiles without stale state.
+        srv.active_dim = 1u8
+        let before_dim = srv.match_recorder.active[0u64].projectiles.len()
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].projectiles.len() == before_dim + 5u64
+        srv.active_dim = 0u8
+
+        // Per-tick projectile cap strictly honored at MR_MAX_PROJECTILES_PER_TICK (128).
+        for k in 0i32..140i32 {
+            srv.stage8.extras.push(mrm_make_extra(5000 + k, S8_EXTRA_ARROW, 0u8, 1.0, 65.0, 1.0, true))
+        }
+        let before_cap = srv.match_recorder.active[0u64].projectiles.len()
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].projectiles.len() == before_cap + MR_MAX_PROJECTILES_PER_TICK
+
+        match_record_action(mut srv, "mrm_p", .Discard { id: "proj-1" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spread players (>4 near cells), spectator-only skip, empty-roster fallback, and entity_dims match exact proximity" {
+    let srv = mrm_test_server(1104i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Standalone empty-roster fallback captures mobs inside arena bounds only.
+        let in_cow = srv.stage8.mobs.spawn_mob(.Cow, 10.0, 64.0, 10.0)
+        let out_cow = srv.stage8.mobs.spawn_mob(.Cow, 300.0, 64.0, 10.0)
+        match_record_action(
+            mut srv,
+            "mrm_d",
+            .Begin { id: "empty-1", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 64u16, meta_json: "" },
+        )
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == 1u64
+        assert srv.match_recorder.active[0u64].mobs[0u64].entity_id == in_cow
+        assert srv.match_recorder.active[0u64].mobs[0u64].entity_id != out_cow
+        match_record_action(mut srv, "mrm_d", .Discard { id: "empty-1" })
+
+        // Spawn 6 players spread across 6 distinct 32-block cells (>4 => scratch_near_cells path).
+        let conns: Vec<xb_net.ConnId> = []
+        for pi in 0u64..6u64 {
+            let cid = join_offline_player(mut srv, hub, "Spread$pi")
+            let _ = test_drain_packets(hub, cid)
+            if srv.sessions.remove(cid.raw) is .Some(s) {
+                s.x = (pi.to_i32() * 320).to_f64()
+                s.z = 0.0
+                srv.sessions.insert(cid.raw, move s)
+            }
+            conns.push(cid)
+        }
+        // Gap mob at x=160 is inside the overall bounding box [−64, 1696) but outside every player's 5x5 cell.
+        let gap_pig = srv.stage8.mobs.spawn_mob(.Pig, 160.0, 64.0, 0.0)
+        // Nether mob near player 0 (dim 1 recorded) and End mob near player 0 (dim 2 unrecorded).
+        let nether_pig = srv.stage8.mobs.spawn_mob(.Pig, 5.0, 64.0, 5.0)
+        srv.stage8.entity_dims.insert(nether_pig.cast_signed(), 1u8)
+        let end_pig = srv.stage8.mobs.spawn_mob(.Pig, 5.0, 64.0, 5.0)
+        srv.stage8.entity_dims.insert(end_pig.cast_signed(), 2u8)
+        // Boundary check: cell 0 covers [-64.0, 96.0).
+        let neg_in = srv.stage8.mobs.spawn_mob(.Sheep, -64.0, 64.0, 0.0)
+        let neg_out = srv.stage8.mobs.spawn_mob(.Sheep, -64.001, 64.0, 0.0)
+        let pos_in = srv.stage8.mobs.spawn_mob(.Sheep, 95.999, 64.0, 0.0)
+        let pos_out = srv.stage8.mobs.spawn_mob(.Sheep, 96.0, 64.0, 0.0)
+        // Also place a mob with NaN x to verify mr_near_filter matches mr_is_near_any_player.
+        let nan_mob = srv.stage8.mobs.spawn_mob(.Cow, 0.0, 64.0, 0.0)
+        if srv.stage8.mobs.row_of(nan_mob) is .Some(r) {
+            let vm = srv.stage8.mobs.hot.view_of_mut()
+            vm.x[r] = 0.0 / 0.0
+        }
+
+        match_record_action(
+            mut srv,
+            "mrm_d",
+            .Begin { id: "spread-1", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 2048u16, meta_json: "" },
+        )
+        assert srv.match_recorder.active[0u64].scratch_last_near_centers.len() == 6u64
+        assert !srv.match_recorder.active[0u64].scratch_near_cells.is_empty()
+
+        let nf = mr_build_near_filter(srv.match_recorder.active[0u64])
+        assert nf.mode == 3u8
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, -64.0, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, -64.0, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, -64.001, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, -64.001, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, 95.999, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, 95.999, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, 96.0, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, 96.0, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, 0.0 / 0.0, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, 0.0 / 0.0, 0.0)
+
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        let saw_gap = false
+        let saw_nether = false
+        let saw_end = false
+        let saw_neg_in = false
+        let saw_neg_out = false
+        let saw_pos_in = false
+        let saw_pos_out = false
+        let saw_nan = false
+        for i in 0u64..srv.match_recorder.active[0u64].mobs.len() {
+            let m = srv.match_recorder.active[0u64].mobs[i]
+            if m.entity_id == gap_pig { saw_gap = true }
+            if m.entity_id == nether_pig { saw_nether = true }
+            if m.entity_id == end_pig { saw_end = true }
+            if m.entity_id == neg_in { saw_neg_in = true }
+            if m.entity_id == neg_out { saw_neg_out = true }
+            if m.entity_id == pos_in { saw_pos_in = true }
+            if m.entity_id == pos_out { saw_pos_out = true }
+            if m.entity_id == nan_mob { saw_nan = true }
+        }
+        assert !saw_gap && !saw_nether && !saw_end
+        assert saw_neg_in && !saw_neg_out && saw_pos_in && !saw_pos_out
+        assert saw_nan
+
+        // Move player 0 to Nether -> nether_pig is now in a near cell for dim 1.
+        srv.stage10.player_dims.insert(conns[0u64].raw, .Nether)
+        let before_nether = srv.match_recorder.active[0u64].mobs.len()
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        let saw_nether_now = false
+        for i in before_nether..srv.match_recorder.active[0u64].mobs.len() {
+            let m = srv.match_recorder.active[0u64].mobs[i]
+            if m.entity_id == nether_pig && m.dim == 1u8 { saw_nether_now = true }
+            assert m.entity_id != end_pig
+        }
+        assert saw_nether_now
+
+        // Pause all players as Spectator -> mode 5 skips all mobs and projectiles with non-empty roster.
+        for pi in 0u64..conns.len() {
+            if srv.sessions.remove(conns[pi].raw) is .Some(s) {
+                s.vitals.gamemode = .Spectator
+                srv.sessions.insert(conns[pi].raw, move s)
+            }
+        }
+        srv.stage8.extras.push(mrm_make_extra(999, S8_EXTRA_ARROW, 0u8, 0.0, 65.0, 0.0, true))
+        let mobs_before_spec = srv.match_recorder.active[0u64].mobs.len()
+        let proj_before_spec = srv.match_recorder.active[0u64].projectiles.len()
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == mobs_before_spec
+        assert srv.match_recorder.active[0u64].projectiles.len() == proj_before_spec
+
+        match_record_action(mut srv, "mrm_d", .Discard { id: "spread-1" })
+        for pi in 0u64..conns.len() {
+            xb_net.client_close(hub, conns[pi])
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob sampling honors MR_MAX_MOBS_PER_TICK cap, skips wrong-dim active world, and keeps max_recorded_tick untouched on zero emits" {
+    let srv = mrm_test_server(1105i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        // Spawn 270 cows at (2, 64, 2) -> exceeds MR_MAX_MOBS_PER_TICK (256).
+        for _ in 0u64..270u64 {
+            let _ = srv.stage8.mobs.spawn_mob(.Cow, 2.0, 64.0, 2.0)
+        }
+        match_record_action(
+            mut srv,
+            "mrm_c",
+            .Begin { id: "cap-1", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "" },
+        )
+        // Player in Nether while all mobs remain in Overworld (no entity_dims entries).
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.is_empty()
+        // Odd tick with zero hurt/dying mobs must not advance max_recorded_tick.
+        let max_before_zero = srv.match_recorder.active[0u64].max_recorded_tick
+        srv.tick += 1u64
+        let recs_tmp = std.mem.replace(mut srv.match_recorder.active, [])
+        mr_sample_mobs(srv, mut recs_tmp[0u64], 999u32, false)
+        srv.match_recorder.active = move recs_tmp
+        assert srv.match_recorder.active[0u64].max_recorded_tick == max_before_zero
+        assert srv.match_recorder.active[0u64].mobs.is_empty()
+
+        // Move player back to Overworld -> emits strictly MR_MAX_MOBS_PER_TICK (256).
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        srv.tick += 1u64 // rel_tick = 4 (even)
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == MR_MAX_MOBS_PER_TICK
+
+        // Move player to Nether and verify direct mr_sample_mobs skip with empty entity_dims.
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].mobs.len() == MR_MAX_MOBS_PER_TICK
+
+        // Check mode 1 (single cell) exactness vs mr_is_near_any_player.
+        let nf = mr_build_near_filter(srv.match_recorder.active[0u64])
+        assert nf.mode == 1u8 && nf.single_rdim == 1u8
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 0u8, 0.0, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 0u8, 0.0, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 1u8, -64.0, 95.999) == mr_is_near_any_player(srv.match_recorder.active[0u64], 1u8, -64.0, 95.999)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 1u8, -64.001, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 1u8, -64.001, 0.0)
+        assert mr_near_filter_match(srv.match_recorder.active[0u64], nf, 1u8, 0.0 / 0.0, 0.0) == mr_is_near_any_player(srv.match_recorder.active[0u64], 1u8, 0.0 / 0.0, 0.0)
+
+        match_record_action(mut srv, "mrm_c", .Discard { id: "cap-1" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

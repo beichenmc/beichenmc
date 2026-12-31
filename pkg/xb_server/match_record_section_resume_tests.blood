@@ -1,0 +1,585 @@
+/// Regression tests for cross-tick block-delta resumption across non-4-bit
+/// chunk sections when a section revision changes after hitting the per-tick cap.
+namespace xb_server
+
+priv fn mrsec_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Vanilla
+    cfg.worldgen_profile = "vanilla"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrsec_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrsec_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+priv fn mrsec_pos_from_idx(idx: u64) -> xb_math.BlockPos {
+    let ly = ((idx >> 8u64) & 15u64).to_i32()
+    let lz = ((idx >> 4u64) & 15u64).to_i32()
+    let lx = (idx & 15u64).to_i32()
+    xb_math.BlockPos.new(lx, ly, lz)
+}
+
+priv fn mrsec_idx_from_delta(d: xb_replay.BcBlockDelta) -> u64 {
+    let ly = d.y.to_i32().to_u64() & 15u64
+    let lz = d.z.to_u64() & 15u64
+    let lx = d.x.to_u64() & 15u64
+    (ly << 8u64) | (lz << 4u64) | lx
+}
+
+priv fn mrsec_make_5bit_chunk() -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+    // Fill section sy=0 (si=4, y=0..15) with state 1, then introduce states 2..=17
+    // at indices 0..16 so the palette grows to 5-bit Indirect (17 distinct entries).
+    col.sections[4u64] = xb_world_core.ChunkSection.uniform(1u32, 0u32)
+    for k in 0u64..16u64 {
+        let _ = col.set_block(k, 0, 0u64, (k + 2u64).to_u32())
+    }
+    col.sections[4u64].block_rev = 1u64
+    col.block_rev = 1u64
+    col
+}
+
+priv fn mrsec_make_direct_chunk() -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+    col.sections[4u64] = xb_world_core.ChunkSection.uniform(1u32, 0u32)
+    // Exceed indirect palette capacity so section sy=0 promotes to Direct.
+    for idx in 0u64..260u64 {
+        let ly = ((idx >> 8u64) & 15u64).to_i32()
+        let lz = (idx >> 4u64) & 15u64
+        let lx = idx & 15u64
+        let _ = col.set_block(lx, ly, lz, (idx + 2u64).to_u32())
+    }
+    col.sections[4u64].block_rev = 1u64
+    col.block_rev = 1u64
+    col
+}
+
+priv fn mrsec_count_duplicate_coords(deltas: [xb_replay.BcBlockDelta]) -> u64 {
+    let seen: Set<u64> = Set.new()
+    let dups: u64 = 0u64
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let key = (d.dim.to_u64() << 48u64)
+            | ((d.y.to_i32() + 2048).to_u64() << 32u64)
+            | ((d.z + 2048).to_u64() << 16u64)
+            | (d.x + 2048).to_u64()
+        if !seen.insert(key) {
+            dups += 1u64
+        }
+    }
+    dups
+}
+
+priv fn mrsec_count_duplicate_transitions(deltas: [xb_replay.BcBlockDelta]) -> u64 {
+    let seen: Set<str> = Set.new()
+    let dups: u64 = 0u64
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let key = "${d.dim}:${d.x}:${d.y}:${d.z}:${d.old_state}:${d.new_state}"
+        if !seen.insert(move key) {
+            dups += 1u64
+        }
+    }
+    dups
+}
+
+priv fn mrsec_assert_per_tick_cap_and_order(deltas: [xb_replay.BcBlockDelta]) {
+    if deltas.is_empty() {
+        return
+    }
+    let cur_tick = deltas[0u64].tick
+    let tick_count: u64 = 1u64
+    let prev = deltas[0u64]
+    for i in 1u64..deltas.len() {
+        let cur = deltas[i]
+        if cur.tick == cur_tick {
+            tick_count += 1u64
+            assert tick_count <= MR_MAX_SHADOW_DELTAS_PER_TICK
+            let ord_ok = cur.y > prev.y
+                || (cur.y == prev.y && cur.z > prev.z)
+                || (cur.y == prev.y && cur.z == prev.z && cur.x > prev.x)
+            assert ord_ok
+        } else {
+            assert cur.tick > cur_tick
+            cur_tick = cur.tick
+            tick_count = 1u64
+        }
+        prev = cur
+    }
+}
+
+priv fn mrsec_replay_deltas_onto(mut state: Vec<u16>, deltas: [xb_replay.BcBlockDelta]) {
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let idx = mrsec_idx_from_delta(d)
+        assert state[idx] == d.old_state
+        state[idx] = d.new_state
+    }
+}
+
+priv fn mrsec_snapshot_section_states(srv: ServerState, si: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(4096u64)
+    let .Some(col) = srv.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) else {
+        assert false
+        return out
+    }
+    let pal = col.sections[si].blocks
+    for idx in 0u64..4096u64 {
+        out.push(mr_new_pal_get_at(pal, idx))
+    }
+    out
+}
+
+priv fn mrsec_decode_pending_finish(mut srv: ServerState) -> Option<xb_replay.BcReplayFile> {
+    assert srv.match_recorder.pending_finish.len() == 1u64
+    let pending = std.mem.replace(mut srv.match_recorder.pending_finish, [])
+    let item_opt: Option<MrPendingFinish> = .None
+    for p in move pending {
+        item_opt = .Some(move p)
+    }
+    let .Some(item) = move item_opt else {
+        assert false
+        return .None
+    }
+    let built = match mr_build_finish_artifact(move item, xb_replay.BC_V8_DEFAULT_WINDOW_TICKS) {
+        .Ok(a) => move a,
+        .Err(_) => {
+            assert false
+            return .None
+        },
+    }
+    try {
+        .Some(xb_replay.bc_decode_any(built.replay_bytes.view_of())?)
+    } catch {
+        _ => {
+            assert false
+            .None
+        },
+    }
+}
+
+test "five bit section truncation with revision bump does not duplicate raw or serialized deltas" {
+    let srv = mrsec_test_server(4101i64)
+    provide { std.sys.MemFs, HotLoader.MatchRecMock } {
+        srv.world.insert_chunk(mrsec_make_5bit_chunk())
+        if srv.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) is .Some(c) {
+            assert c.sections[4u64].blocks.bits() == 5u8
+        } else {
+            assert false
+        }
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-rev-5bit", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        // Baseline chunk (0, 0) as a 5-bit Indirect shadow section.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+
+        // Mutate 700 voxels (indices 16..716) from state 1 to state 2.
+        for idx in 16u64..716u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let after_first = srv.match_recorder.active[0u64].deltas.len()
+        assert after_first == 512u64
+
+        // Mutate one suffix voxel before the next tick so section block_rev advances.
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(725u64), 3u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let after_second = srv.match_recorder.active[0u64].deltas.len()
+        let second_tick_count = after_second - after_first
+
+        // Drain any remaining pending deltas in case an extra tick is needed.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let raw_total = srv.match_recorder.active[0u64].deltas.len()
+        let raw_dups = mrsec_count_duplicate_coords(srv.match_recorder.active[0u64].deltas.view_of())
+
+        match_record_action(mut srv, "rec_a", .Finish { id: "sec-rev-5bit", meta_json: "{}" })
+        let decoded_opt = mrsec_decode_pending_finish(mut srv)
+        assert decoded_opt.is_some()
+        let .Some(decoded) = decoded_opt else { return }
+        let ser_total = decoded.deltas.len()
+        let ser_dups = mrsec_count_duplicate_coords(decoded.deltas.view_of())
+
+        assert second_tick_count == 189u64
+        assert raw_total == 701u64
+        assert raw_dups == 0u64
+        assert ser_total == 701u64
+        assert ser_dups == 0u64
+        mrsec_assert_per_tick_cap_and_order(decoded.deltas.view_of())
+    }
+}
+
+test "truncated five bit section preserves genuine prefix and suffix changes in exact order" {
+    let srv = mrsec_test_server(4102i64)
+    provide { std.sys.MemFs, HotLoader.MatchRecMock } {
+        srv.world.insert_chunk(mrsec_make_5bit_chunk())
+        let sim_state = mrsec_snapshot_section_states(srv, 4u64)
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-prefix-5bit", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Tick 2 emits indices 16..528 (1 -> 2), leaving 528..716 pending.
+        for idx in 16u64..716u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let first_len = srv.match_recorder.active[0u64].deltas.len()
+        assert first_len == 512u64
+
+        // Mutate already-emitted prefix voxels (20: 2->4, 100: 2->1 revert) and suffix voxels (600: 1->3, 800: 1->5).
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(20u64), 4u32)
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(100u64), 1u32)
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(600u64), 3u32)
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(800u64), 5u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert deltas.len() == 512u64 + 191u64
+        mrsec_assert_per_tick_cap_and_order(deltas)
+        mrsec_replay_deltas_onto(mut sim_state, deltas)
+        let final_state = mrsec_snapshot_section_states(srv, 4u64)
+        for idx in 0u64..4096u64 {
+            assert sim_state[idx] == final_state[idx]
+        }
+
+        // First two deltas on tick 3 must be the changed prefix voxels in ascending order.
+        let d_p0 = deltas[512u64]
+        let d_p1 = deltas[513u64]
+        assert mrsec_idx_from_delta(d_p0) == 20u64 && d_p0.old_state == 2u16 && d_p0.new_state == 4u16
+        assert mrsec_idx_from_delta(d_p1) == 100u64 && d_p1.old_state == 2u16 && d_p1.new_state == 1u16
+
+        let d_s0 = deltas[514u64 + 72u64]
+        assert mrsec_idx_from_delta(d_s0) == 600u64 && d_s0.old_state == 1u16 && d_s0.new_state == 3u16
+        let d_last = deltas[deltas.len() - 1u64]
+        assert mrsec_idx_from_delta(d_last) == 800u64 && d_last.old_state == 1u16 && d_last.new_state == 5u16
+
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-prefix-5bit" })
+    }
+}
+
+test "direct multi-tick empty and new five bit truncations with revision bumps preserve exact delta stream" {
+    let srv = mrsec_test_server(4103i64)
+    provide { std.sys.MemFs, HotLoader.MatchRecMock } {
+        // 1) Direct section truncation with revision bump.
+        srv.world.insert_chunk(mrsec_make_direct_chunk())
+        let sim_dir = mrsec_snapshot_section_states(srv, 4u64)
+        if srv.world.get_chunk_view(xb_math.ChunkPos.new(0, 0)) is .Some(c) {
+            assert c.sections[4u64].blocks.bits() > 8u8
+        } else {
+            assert false
+        }
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-dir", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        for idx in 260u64..960u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 5u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(265u64), 9u32)
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(980u64), 7u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let dir_deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert dir_deltas.len() == 702u64
+        assert mrsec_count_duplicate_transitions(dir_deltas) == 0u64
+        mrsec_assert_per_tick_cap_and_order(dir_deltas)
+        mrsec_replay_deltas_onto(mut sim_dir, dir_deltas)
+        let dir_final = mrsec_snapshot_section_states(srv, 4u64)
+        for idx in 0u64..4096u64 {
+            assert sim_dir[idx] == dir_final[idx]
+        }
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-dir" })
+
+        // 2) Non-empty 5-bit section cleared to empty, then one block placed mid-resume.
+        srv.world = xb_world_core.WorldMap.new()
+        srv.world.insert_chunk(mrsec_make_5bit_chunk())
+        let sim_clr = mrsec_snapshot_section_states(srv, 4u64)
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-clr", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        if srv.world.chunks.remove(xb_math.ChunkPos.new(0, 0).pack_long()) is .Some(c) {
+            let prev_rev = c.sections[4u64].block_rev
+            c.sections[4u64] = xb_world_core.ChunkSection.empty(0u32)
+            c.sections[4u64].block_rev = prev_rev + 1u64
+            c.block_rev += 1u64
+            srv.world.chunks.insert(xb_math.ChunkPos.new(0, 0).pack_long(), move c)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+        // Place a single block while resume is active (bumps section rev & non_empty count).
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(700u64), 9u32)
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..8u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        let clr_deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert mrsec_count_duplicate_coords(clr_deltas) == 0u64
+        assert clr_deltas.len() == 4096u64
+        mrsec_assert_per_tick_cap_and_order(clr_deltas)
+        mrsec_replay_deltas_onto(mut sim_clr, clr_deltas)
+        let clr_final = mrsec_snapshot_section_states(srv, 4u64)
+        for idx in 0u64..4096u64 {
+            assert sim_clr[idx] == clr_final[idx]
+        }
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-clr" })
+
+        // 3) Empty -> new 5-bit section, prefix + suffix edited mid-resume.
+        srv.world = xb_world_core.WorldMap.new()
+        let empty_col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        srv.world.insert_chunk(move empty_col)
+        let sim_new = mrsec_snapshot_section_states(srv, 4u64)
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-new5", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        for k in 0u64..17u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(k), (k + 1u64).to_u32())
+        }
+        for idx in 17u64..700u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(10u64), 4u32)
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(710u64), 3u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let new_deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert new_deltas.len() == 702u64
+        assert mrsec_count_duplicate_transitions(new_deltas) == 0u64
+        mrsec_assert_per_tick_cap_and_order(new_deltas)
+        mrsec_replay_deltas_onto(mut sim_new, new_deltas)
+        let new_final = mrsec_snapshot_section_states(srv, 4u64)
+        for idx in 0u64..4096u64 {
+            assert sim_new[idx] == new_final[idx]
+        }
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-new5" })
+
+        // 4) Multi-tick 5-bit truncation (1200 changes) with revision bumps after tick 2 and tick 3.
+        srv.world = xb_world_core.WorldMap.new()
+        srv.world.insert_chunk(mrsec_make_5bit_chunk())
+        let sim_multi = mrsec_snapshot_section_states(srv, 4u64)
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-multi", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        for idx in 16u64..1216u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(1220u64), 3u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 1024u64
+
+        assert srv.world.set_block_checked(mrsec_pos_from_idx(1221u64), 4u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let multi_deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert multi_deltas.len() == 1202u64
+        assert mrsec_count_duplicate_coords(multi_deltas) == 0u64
+        mrsec_assert_per_tick_cap_and_order(multi_deltas)
+        mrsec_replay_deltas_onto(mut sim_multi, multi_deltas)
+        let multi_final = mrsec_snapshot_section_states(srv, 4u64)
+        for idx in 0u64..4096u64 {
+            assert sim_multi[idx] == multi_final[idx]
+        }
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-multi" })
+    }
+}
+
+test "earlier section truncation does not duplicate later resumed section deltas" {
+    let srv = mrsec_test_server(4104i64)
+    provide { std.sys.MemFs, HotLoader.MatchRecMock } {
+        let col = mrsec_make_5bit_chunk()
+        col.sections[3u64] = xb_world_core.ChunkSection.uniform(1u32, 0u32)
+        for k in 0u64..16u64 {
+            let _ = col.set_block(k, -16, 0u64, (k + 2u64).to_u32())
+        }
+        col.sections[3u64].block_rev = 1u64
+        col.block_rev = 1u64
+        srv.world.insert_chunk(move col)
+
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-interleave", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Truncate section sy=0 (si=4) at 512 deltas.
+        for idx in 16u64..716u64 {
+            assert srv.world.set_block_checked(mrsec_pos_from_idx(idx), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+
+        // Mutate 600 voxels in earlier section sy=-1 (si=3) so it truncates ahead of sy=0.
+        for idx in 16u64..616u64 {
+            let p = mrsec_pos_from_idx(idx)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(p.x, p.y - 16, p.z), 3u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 1024u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert deltas.len() == 1300u64
+        assert mrsec_count_duplicate_coords(deltas) == 0u64
+        mrsec_assert_per_tick_cap_and_order(deltas)
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-interleave" })
+    }
+}
+
+test "capped uniform section truncation with revision bump stays duplicate free and preserves shadow cap" {
+    let srv = mrsec_test_server(4105i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        for ci in 0i32..21i32 {
+            let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(ci, 0), -64, 24u64, 0u32)
+            for k in 0i32..12i32 {
+                let _ = col.set_block(0u64, k * 16 - 64, 0u64, DEFAULT_STONE_STATE_ID)
+                let _ = col.set_block(1u64, k * 16 - 64, 0u64, DEFAULT_DIRT_STATE_ID)
+            }
+            srv.world.insert_chunk(move col)
+        }
+        let extra = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(21, 0), -64, 24u64, 0u32)
+        for k in 0i32..4i32 {
+            let _ = extra.set_block(0u64, k * 16 - 64, 0u64, DEFAULT_STONE_STATE_ID)
+            let _ = extra.set_block(1u64, k * 16 - 64, 0u64, DEFAULT_DIRT_STATE_ID)
+        }
+        srv.world.insert_chunk(move extra)
+
+        let target_cx = 22i32
+        let target_col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(target_cx, 0), -64, 24u64, 0u32)
+        target_col.sections[4u64] = xb_world_core.ChunkSection.uniform(1u32, 0u32)
+        target_col.sections[4u64].block_rev = 1u64
+        target_col.block_rev = 1u64
+        srv.world.insert_chunk(move target_col)
+
+        let walker = join_offline_player(mut srv, hub, "Walker")
+        let _ = test_drain_packets(hub, walker)
+        match_record_action(
+            mut srv,
+            "rec_a",
+            .Begin { id: "sec-cap-resume", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 1024u16, meta_json: "{}" },
+        )
+        for ci in 0i32..23i32 {
+            if srv.sessions.remove(walker.raw) is .Some(s) {
+                s.x = (ci * 16 + 2).to_f64()
+                s.y = 2.0
+                s.z = 2.0
+                srv.sessions.insert(walker.raw, move s)
+            }
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].shadow_section_count == MR_MAX_SHADOW_SECTIONS
+
+        let bx = target_cx * 16
+        for k in 0u64..16u64 {
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + k.to_i32(), 0, 0), (k + 2u64).to_u32())
+        }
+        for idx in 16u64..700u64 {
+            let p = mrsec_pos_from_idx(idx)
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + p.x, p.y, p.z), 2u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+        assert srv.match_recorder.active[0u64].shadow_section_count == MR_MAX_SHADOW_SECTIONS
+
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + 1, 0, 0), 20u32)
+        let p710 = mrsec_pos_from_idx(710u64)
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + p710.x, p710.y, p710.z), 21u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        assert deltas.len() == 702u64
+        assert mrsec_count_duplicate_transitions(deltas) == 0u64
+        mrsec_assert_per_tick_cap_and_order(deltas)
+        assert srv.match_recorder.active[0u64].shadow_section_count == MR_MAX_SHADOW_SECTIONS
+
+        // Subsequent edit on the now-capped section must emit zero phantom 0->state placements.
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + 2, 1, 0), 22u32)
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..12u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].deltas.len() == 702u64
+        assert srv.match_recorder.active[0u64].shadow_section_count == MR_MAX_SHADOW_SECTIONS
+
+        match_record_action(mut srv, "rec_a", .Discard { id: "sec-cap-resume" })
+        xb_net.client_close(hub, walker)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

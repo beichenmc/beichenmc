@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.0.0-alpha.10] — Linux Java playtest
+
+- Use Blood 0.0.28 for the server, proxy and native plugins. Replace the host, plugins and state receipts together and restart. Native plugins from earlier alphas are incompatible.
+- Use statically linked AWS-LC for login, TLS and voice encryption. The Linux launchers no longer need the OpenSSL command-line tool. A working system CA store is still required for public HTTPS connections.
+- Fix duplicate replay damage and swing events when network input arrives between ticks. Preserve repeated hits, attacker attribution and fallback events for changes without a direct callback.
+- Keep the same player's inventory history across reconnects. When a large set of block changes spans multiple ticks, avoid replaying earlier changes if the same section changes again.
+- Verify cached replay arenas before reuse. On Linux, sync newly created replay directories and published file entries before reporting success.
+- Keep Java Edition 26.4.1 (protocol 779) and the existing Geyser connection options. Use a disposable world for testing.
+
 ## [v1.0.0-alpha.9] — Linux Java playtest
 
 - Generate the same terrain when streaming chunks in a different order within the same region. This includes mixed-sign coordinates and chunks evicted and loaded again.

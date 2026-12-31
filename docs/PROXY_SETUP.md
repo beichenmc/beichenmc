@@ -1,12 +1,12 @@
 # Proxy Setup & Deployment Guide
 
-BeichenMC (`xbeichen`) and its companion edge proxy **`xbeichen_proxy`** live in the **same repository** (`beichenmc/beichenmc`, pure Blood **`0.0.26`**), designed for a **single release download** (`beichenmc-<version>-<arch>.tar.gz` + `SHA256SUMS`) with **zero dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. Run `./xbeichen --version` or `./xbeichen_proxy --version` to identify a build without starting the service.
+BeichenMC (`xbeichen`) and its companion edge proxy **`xbeichen_proxy`** live in the **same repository** (`beichenmc/beichenmc`, pure Blood **`0.0.28`**), designed for a **single Linux release download** (`beichenmc-<version>-<arch>.tar.gz` + matching checksum file: `SHA256SUMS` for `linux-x86_64`, `SHA256SUMS-linux-arm64` for `linux-arm64`) with **zero dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. Run `./xbeichen --version` or `./xbeichen_proxy --version` to identify a build without starting the service.
 
 Do not expose `xbeichen`'s backend port or RCON port directly to the public Internet. Place `xbeichen` on IPv4 loopback (`127.0.0.1`) or a firewalled private IPv4 network behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)**.
 
-> **Pre-Alpha Toolchain & Cryptography Note:** Both `xbeichen` and `xbeichen_proxy` target **Blood `0.0.26`** (pre-alpha). Production proxy cryptography — TLS 1.2+, HTTPS, Mojang session verification, Java stream encryption (`AES-128-CFB8`), RSA-1024 login keys, X25519/HKDF-SHA256, and HMAC-SHA256 forwarding — delegates to system **OpenSSL 3** (`libssl` and `libcrypto`) through `pkg/xb_ossl/c_shim/xb_ossl.c`. *(The shim also retains unused DTLS helpers.)*
+> **Pre-alpha:** The host and proxy use Blood `0.0.28`. The proxy delegates TLS, HTTPS, Mojang session verification, Java stream encryption, login keys and forwarding authentication to the statically linked AWS-LC provider. The bindings have not been independently audited.
 
-> **Bedrock Crossplay (Not Native):** Neither `xbeichen` nor `xbeichen_proxy` ships a native Bedrock/Geyser bridge. Use the **real Java GeyserMC add-on** — see [`docs/GEYSER.md`](GEYSER.md). Legacy `[geyser]` TOML keys remain accepted (`enabled = false` by default) while the stale `xb_geyser` reference in `apps/xbeichen_proxy/` is still pending cleanup.
+> **Bedrock Crossplay (Not Native):** Neither `xbeichen` nor `xbeichen_proxy` ships a native Bedrock/Geyser bridge. Use the **real Java GeyserMC add-on** — see [`docs/GEYSER.md`](GEYSER.md). Legacy `[geyser]`/`[bedrock]` TOML stanzas are tolerated only when explicitly disabled (`enabled = false`) and fail closed otherwise; `apps/xbeichen_proxy/` has no `xb_geyser` dependency.
 
 ---
 
@@ -16,15 +16,15 @@ In this checkout, `workspace.blood` includes the proxy entrypoint and four suppo
 
 | Package | Role | FFI / Deps |
 |---|---|---|
-| `apps/xbeichen_proxy` | Binary entrypoint (`xbeichen_proxy.main`); CLI dispatch (`--config`, `--check-config`, `--generate-config`, `--generate-gate-config`) and `SIGHUP` watcher *(stale `xb_geyser` dep pending removal)* | via deps |
+| `apps/xbeichen_proxy` | Binary entrypoint (`xbeichen_proxy.main`); CLI dispatch (`--config`, `--check-config`, `--generate-config`, `--generate-gate-config`, `--version`) and `SIGHUP` watcher | `xb_compat`, `xb_proxy_core`, `xb_ossl` |
 | `pkg/xb_proxy_core` | Velocity-compatible non-blocking TCP reactor (up to 4 `SO_REUSEPORT` workers), Mojang auth, modern (`v1–v4`) / legacy forwarding, HAProxy v1/v2, `bungeecord:main`, chat-signing stripping, restart limbo, status/MOTD/favicon, Prometheus `/metrics`, strict TOML reload | `xb_ossl` |
 | `pkg/xb_via` | Bidirectional Java protocol translator (**1.20–26.4.1**, protocols `763–779`) via operator-supplied `BVIA0002` archive (`via/mappings.bin.zlib`); 16-version (`763–778`) archives are extended with identity hops for `779` | none (`caps: []`) |
 | `pkg/xb_proxy_addons` | Anti-bot firewall, limbo gate, JSON permissions, local moderation store (`punishments.json`), command hiding (`plhide`), skin lookup (`skins.json` + HTTPS), proxy commands, `beichen:client_meta` telemetry | `xb_ossl` |
-| `pkg/xb_ossl` | Thin Blood service (`xb_ossl.Ossl`) over OpenSSL 3 (`libssl`, `libcrypto`) | `libssl`, `libcrypto` |
+| `pkg/xb_ossl` | Thin Blood service (`xb_ossl.Ossl`) over AWS-LC | Pinned static TLS and crypto archives |
 
-Building `xbeichen_proxy` on Linux (`linux-x86_64` and `linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`) requires glibc 2.27+, Clang 16+, `libssl-dev`, `pkg-config`, and the pinned Blood `0.0.26` toolchain (set `BLOOD_CPU=generic` for portable binaries). The binary links dynamically against `libssl.so.3`, `libcrypto.so.3`, and `libc.so.6` (plus `libm.so.6` under `BLOOD_CPU=generic`). *(DB-backed `[auth].mode = "hybrid"` / `"offline"` requires MariaDB Connector/C / `libcrypt` / `libargon2` linkage that is **not** currently declared in `pkg/xb_ossl/package.blood`.)*
+Building `xbeichen_proxy` on Linux requires glibc 2.27+, Clang 16+ and Blood `0.0.28`. Run `blood pkg fetch` before an offline build to populate the native dependency cache for the current host. Set `BLOOD_CPU=generic` for portable binaries. `pkg/xb_ossl` links pinned, symbol-prefixed static AWS-LC libraries (`anomaly_awslc_ssl`, `anomaly_awslc_crypto`), never system `ssl` or `crypto`. Keep a current CA bundle installed for HTTPS. Database-backed authentication (`hybrid`/`offline`) lazily loads `libmariadb.so.3`, `libcrypt.so.1`, and `libargon2.so.1` at runtime via `dlopen` (no build-time DB or password link libraries required).
 
-**Windows native (unverified):** Native Windows builds require PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools, the Windows SDK, and **OpenSSL 3** development headers/libraries (`libssl`/`libcrypto` for `pkg/xb_ossl`). No native Windows build, OpenSSL 3 linkage, or runtime run has been verified here; do not assume Windows native success. Native commands (Bash launchers are Linux-only):
+**Windows native (unverified):** Native Windows builds require PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK. Do not assume DLL support until [Blood #2788](https://github.com/anomalyco/blood/issues/2788) is resolved and tested. Native commands (Bash launchers are Linux-only):
 
 ```powershell
 blood build --release xbeichen_proxy.main -o .\dist\xbeichen_proxy.exe
@@ -50,7 +50,7 @@ With an external `--proxy-config`, standalone checks both the work directory and
 
 ```bash
 mkdir -p ./proxy ./backend
-openssl rand -hex 32 | tr -d '\n' > ./backend/forwarding.secret
+od -An -N32 -tx1 -v /dev/urandom | tr -d ' \n' > ./backend/forwarding.secret
 cp ./backend/forwarding.secret ./proxy/forwarding.secret
 chmod 600 ./backend/forwarding.secret ./proxy/forwarding.secret
 ```
@@ -96,7 +96,7 @@ Both processes run on one host in separate directories sharing one `0600` secret
 
 ```bash
 mkdir -p ./proxy ./backend
-openssl rand -hex 32 | tr -d '\n' > ./backend/forwarding.secret
+od -An -N32 -tx1 -v /dev/urandom | tr -d ' \n' > ./backend/forwarding.secret
 cp ./backend/forwarding.secret ./proxy/forwarding.secret
 chmod 600 ./backend/forwarding.secret ./proxy/forwarding.secret
 
@@ -293,7 +293,7 @@ xbeichen_proxy --generate-gate-config <proxy.toml>
 - **Core:** `bind`, `motd`, `brand-prefix`, `show-max-players`, `sample-players-in-ping`, `online-mode` (default `false` in `Config.defaults()`), `force-key-authentication`, `player-info-forwarding-mode` (`"modern"` / `"legacy"` / `"none"`), `forwarding-secret`, `forwarding-secret-file`, `[servers].<name>`, `[servers].try`, `[forced-hosts].<host>`, `[forced-host-motds].<host>`.
 - **`[advanced]`:** `compression-threshold` (`256`), `compression-level` (`2`, `0..=9`), `login-ratelimit` (`3000`), `connection-timeout` (`5000`), `read-timeout` (`30000`), `haproxy-protocol` (`false`), `haproxy-trusted-proxies` (non-empty required when enabled), `accepts-transfers` (`false`), `strip-chat-signing` (`false`), `bungee-plugin-message-channel` (`true`), `failover-on-unexpected-server-disconnect` (`true`).
 - **`[via]` & `[via.backend-protocols]`:** `enabled` (`true`), `min-protocol` (`763`), `max-protocol` (`779`), `default-backend-protocol` (`778`; set `779` for 26.4.1 backend), per-backend overrides.
-- **`[auth]`:** `mode` (`"disabled"` default, `"online"`, `"offline"`, `"hybrid"`), `database` (`mysql://` or `mariadb://` DSN, never echoed), `schema` (`"authme_fastlogin"`), `authme-table` (`"authme"`), `fastlogin-table` (`"premium"`), `write-hash` (`"auto"`), `rehash-on-login` (`false` required), `registry-path` (`"auth-registries.bin"`), `auto-detect-mojang-premium`, `auto-register-unknown`, `auto-login-premium`, `premium-uuid`, `name-change-check`, `fail-closed-on-mojang-error`, `mojang-request-limit-per-10m`, `sessions-enabled`, `session-ttl-secs`, `auth-timeout-secs`, `reminder-interval-secs`, `max-login-attempts`, `kick-on-wrong-password`, `force-single-session`, `prevent-other-case`, `max-reg-per-ip`, `min-password-len`, `max-password-len`, `register-require-confirm`, `registration-enabled`, `kick-non-registered`, `switch-mode`, `bruteforce-max-attempts`, `bruteforce-window-secs`, `bruteforce-tempban-secs`, `require-totp-for-premium`, `isolate-premium-collisions`. Unsupported options (`fastlogin-database`, `auto-create-tables = true`, `second-attempt-cracked = true`, `floodgate-policy != "require-auth"`, `max-login-per-ip > 0`, `unrestricted-names`, `allow-restricted-users = true`, `restricted-users`, `require-totp-for-permission`, custom Mojang URLs) fail closed. *(Note: `pkg/xb_ossl/package.blood` currently links `ssl` and `crypto` only — database/password library linkage for `hybrid`/`offline` is still pending.)*
+- **`[auth]`:** `mode` (`"disabled"` default, `"online"`, `"offline"`, `"hybrid"`), `database` (`mysql://` or `mariadb://` DSN, never echoed), `schema` (`"authme_fastlogin"`), `authme-table` (`"authme"`), `fastlogin-table` (`"premium"`), `write-hash` (`"auto"`), `rehash-on-login` (`false` required), `registry-path` (`"auth-registries.bin"`), `auto-detect-mojang-premium`, `auto-register-unknown`, `auto-login-premium`, `premium-uuid`, `name-change-check`, `fail-closed-on-mojang-error`, `mojang-request-limit-per-10m`, `sessions-enabled`, `session-ttl-secs`, `auth-timeout-secs`, `reminder-interval-secs`, `max-login-attempts`, `kick-on-wrong-password`, `force-single-session`, `prevent-other-case`, `max-reg-per-ip`, `min-password-len`, `max-password-len`, `register-require-confirm`, `registration-enabled`, `kick-non-registered`, `switch-mode`, `bruteforce-max-attempts`, `bruteforce-window-secs`, `bruteforce-tempban-secs`, `require-totp-for-premium`, `isolate-premium-collisions`. Unsupported options (`fastlogin-database`, `auto-create-tables = true`, `second-attempt-cracked = true`, `floodgate-policy != "require-auth"`, `max-login-per-ip > 0`, `unrestricted-names`, `allow-restricted-users = true`, `restricted-users`, `require-totp-for-permission`, custom Mojang URLs) fail closed. *(Note: `pkg/xb_ossl/package.blood` links pinned, symbol-prefixed static AWS-LC libraries `anomaly_awslc_ssl` and `anomaly_awslc_crypto` rather than system `ssl`/`crypto`. `pkg/xb_ossl/c_shim/xb_ossl.c` includes `xb_login_db.inc` and `xb_login_password.inc`, which lazily load `libmariadb.so.3`, `libcrypt.so.1`, and `libargon2.so.1` at runtime via `dlopen` on Linux — `libmariadb.dll` and `libargon2.dll` via `LoadLibraryExW` on Windows; PBKDF2-SHA256, AuthMe SHA-256, and TOTP use AWS-LC directly — so no build-time DB or password link libraries are required.)*
 - **`[bans]`:** `enabled` (`false`), `file` (`"punishments.json"`). Staff-only moderation notifications (`ab.notify.<action>` / `ab.notify.*` / `beichen.mod.notify` / `beichen.proxy.admin`).
 - **`[antibot]` (alias `[anti-bot]`):** `enabled` (`false`), `max-connections-per-ip` (`16`), `max-global-connections` (`2000`), `connections-per-ip-per-minute` (`30`), `ping-before-join` (`false`), `ping-ttl-secs` (`120`), `blocked-ips` (`[]`).
 - **`[limbo]` & `[limbo.restart-titles]`:** `enabled` (`false`), `reconnect-on-backend-drop` (`true`), `verify-timeout-secs` (`60`), `verify-cache-ttl-secs` (`3600`), `reconnect-max-wait-secs` (`180`), `brand` (`"XBeichen Proxy"`), plus restart policy keys (`restart-servers`, `restart-world`, `reconnect-on-initial-offline`, `reconnect-poll-ms`, `reconnect-min-wait-ms`, `reconnect-ready-delay-ms`, `reconnect-batch-size`, `reconnect-batch-interval-ms`).
@@ -387,7 +387,8 @@ Environment variable: `BEICHEN_BUG_REPORTS` (`1`, `true`, `TRUE`, `yes`, `YES`) 
 - Keep `player-info-forwarding-mode = "modern"` on `xbeichen_proxy`, `--forwarding modern` on `xbeichen`, `0600` secret files, and explicit `forwarding.trusted_proxies` in `server.toml`.
 - If running behind a reverse proxy or DDoS shield, set `haproxy-protocol = true` **and** a non-empty `haproxy-trusted-proxies` allowlist (the proxy fails closed otherwise).
 - Never commit `eula=true`, forwarding secrets, RCON passwords, DSNs, or operator runtime data (`vanilla-data/`, `via/mappings.bin.zlib`, `auth-registries.bin`).
-- Keep system OpenSSL 3 libraries (`libssl3`) up to date.
+- Keep the system CA trust store current. Apply AWS-LC fixes by upgrading the server and proxy binaries.
+- For server-side HTTPS integrations, use certificates with a matching subject alternative name. An explicit `SSL_CERT_FILE` takes priority over `SSL_CERT_DIR`. If you set only `SSL_CERT_DIR`, every listed directory must exist and contain the expected hashed CA files. The server does not silently fall back to system trust for a broken override.
 - For Bedrock crossplay via the real Java GeyserMC add-on, follow the security guidance in [`docs/GEYSER.md`](GEYSER.md).
 
 ---
@@ -397,10 +398,10 @@ Environment variable: `BEICHEN_BUG_REPORTS` (`1`, `true`, `TRUE`, `yes`, `YES`) 
 | Item | Status |
 |---|---|
 | `xbeichen` backend EULA gate, config precedence, IPv4 bind, RCON loopback default, `xb_extract` source contract | Inspected in this checkout; unit tests previously passed on pre-merge backend (`988/988`) |
-| `xbeichen_proxy` CLI (`--generate-config`, `--generate-gate-config`, `--check-config`), strict TOML reload, OpenSSL 3 boundary, `v1–v4` forwarding | Present in `wt-26/core` source; **not** re-tested here |
-| Single-archive staging of `xbeichen_proxy` (`tools/stage_release.sh`) | Implemented for `linux-x86_64` and `linux-arm64` (`--plugin-set full` default = 27 plugins; `--plugin-set priority` = 14 shipped, 13 deferred); CI workflow publication **Pending** |
-| Windows native build, OpenSSL 3 linkage & runtime | **Unverified** — no native Windows build or test run claimed |
-| Removal of stale `xb_geyser` dep/reference in `apps/xbeichen_proxy/` | **Pending** |
-| DB/password library linkage in `pkg/xb_ossl/package.blood` for `[auth]` `hybrid`/`offline` | **Pending** |
-| `tools/check-arch.sh` `TIER_MAP` for proxy packages | **Pending** |
+| `xbeichen_proxy` CLI (`--generate-config`, `--generate-gate-config`, `--check-config`), strict TOML reload, AWS-LC boundary, `v1–v4` forwarding | Use `--check-config` before switching a proxy. |
+| Single-archive staging of `xbeichen_proxy` (`tools/stage_release.sh`, `.github/workflows/release.yml`) | Implemented for `linux-x86_64` and `linux-arm64` (`--plugin-set full` default in `stage_release.sh` = 27 plugins; `--plugin-set priority` = 14 shipped, 13 deferred); manual assets on this tag are Linux-only (`SHA256SUMS` + `linux-x86_64` tarball, `SHA256SUMS-linux-arm64` + `linux-arm64` tarball) |
+| Windows native build, DLL loading & runtime | **Unverified** — no native Windows build or test run claimed |
+| Removal of stale `xb_geyser` dep/reference in `apps/xbeichen_proxy/` | **Done** (`apps/xbeichen_proxy/package.blood` and `main.blood` contain no `xb_geyser` reference) |
+| DB/password support in `pkg/xb_ossl` for `[auth]` `hybrid`/`offline` | **Implemented via runtime `dlopen`** (`libmariadb.so.3`, `libcrypt.so.1`, `libargon2.so.1`; AWS-LC linked statically as `anomaly_awslc_ssl` / `anomaly_awslc_crypto`); live DB/auth runtime tests **Pending** |
+| `tools/check-arch.sh` `TIER_MAP` for proxy packages | **Registered** (all 5 proxy packages in `TIER_MAP`, Gate `[d]` lint targets, and Gate `[e]` FFI contracts; `86` total packages) |
 | Combined-workspace build, E2E multi-version (`763–779`) & 26.4.1 parity verification | **Pending** (do not overclaim parity) |

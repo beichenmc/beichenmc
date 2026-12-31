@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release bundler for BeichenMC (Blood 0.0.26, unified Java core + gateway).
+# Release bundler for BeichenMC (Blood 0.0.28, unified Java core + gateway).
 #
 # Builds from this single workspace (no sibling checkout or external proxy):
 #   - xbeichen host binary (--release --export-rt xbeichen.main)
@@ -262,15 +262,29 @@ if [ -z "$ARCH" ]; then
     esac
 fi
 
+AWSLC_VERSION="5.19.0-1"
+AWSLC_COMMIT="99ba05918ab9a80159d7404f8aefc2c21fb668ed"
+AWSLC_SYMBOL_PREFIX="anomaly_awslc"
+AWSLC_NOTICE_SHA256="f97c469fa666b51b3dae2e1530504a5ee73bbf47b980aa76746d26c271dd591d"
+AWSLC_LICENSE_SHA256="8a363c35c80246c8d0274a99ac50d33fc7ffbdf93ad3743e65fab30a277f77c6"
+AWSLC_NOTICE_HEADER=$'\n--- Third-Party Notice: AWS-LC (NOTICE.aws-lc) ---\n\n'
+AWSLC_LICENSE_HEADER=$'\n--- Third-Party License: AWS-LC (LICENSE.aws-lc) ---\n\n'
+AWSLC_TARGET=""
+AWSLC_ARCHIVE_SHA256=""
+
 # Canonicalize Linux architecture labels and enforce expected ELF64 e_machine.
 case "$ARCH" in
     linux-x86_64|linux-amd64)
         ARCH="linux-x86_64"
         EXPECTED_ELF_MACHINE=62
+        AWSLC_TARGET="linux-x64"
+        AWSLC_ARCHIVE_SHA256="eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
         ;;
     linux-arm64|linux-aarch64)
         ARCH="linux-arm64"
         EXPECTED_ELF_MACHINE=183
+        AWSLC_TARGET="linux-arm64"
+        AWSLC_ARCHIVE_SHA256="8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
         ;;
     *)
         echo "FAIL: unsupported --arch '$ARCH' for stage_release.sh (expected linux-x86_64 or linux-arm64/linux-aarch64)" >&2
@@ -354,12 +368,166 @@ require_tool() {
     fi
 }
 
+REQUIRED_BLOOD_VERSION="0.0.28"
+
 # Normalize member times, even for independently staged copies of identical inputs.
 # A caller may use the source revision timestamp; no wall-clock default.
 archive_epoch=${SOURCE_DATE_EPOCH-0}
 if ! [[ "$archive_epoch" =~ ^[0-9]{1,10}$ ]] || (( 10#$archive_epoch > 8589934591 )); then
     echo "FAIL: SOURCE_DATE_EPOCH must be an unsigned tar timestamp (0..8589934591)" >&2
     exit 1
+fi
+
+WORK_DIR=""
+cleanup() {
+    local rc=$?
+    if [ -n "$WORK_DIR" ] && [ "$WORK_DIR" != "/" ] && [ ! -L "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf -- "$WORK_DIR"
+    fi
+    return "$rc"
+}
+trap cleanup EXIT
+
+assert_regular_nonempty() {
+    local path="$1"
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+        echo "FAIL: expected regular non-symlink file: $path" >&2
+        exit 1
+    fi
+    if [ ! -s "$path" ]; then
+        echo "FAIL: file is empty: $path" >&2
+        exit 1
+    fi
+}
+
+assert_real_dir_nofollow() {
+    local path="$1"
+    local label="$2"
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+        echo "FAIL: expected real non-symlink directory for $label: $path" >&2
+        exit 1
+    fi
+}
+
+require_blood_pkg_cache() {
+    local pkg_cache="${BLOOD_PKG_CACHE:-}"
+    if [ -z "$pkg_cache" ]; then
+        echo "FAIL: BLOOD_PKG_CACHE must be set to the verified Blood package cache directory" >&2
+        exit 1
+    fi
+    case "$pkg_cache" in
+        /*) ;;
+        *) pkg_cache="$CALLER_PWD/$pkg_cache" ;;
+    esac
+    while [ "$pkg_cache" != "/" ] && [[ "$pkg_cache" == */ ]]; do
+        pkg_cache="${pkg_cache%/}"
+    done
+    if [ "$pkg_cache" = "/" ]; then
+        echo "FAIL: refusing to use / as BLOOD_PKG_CACHE" >&2
+        exit 1
+    fi
+    RESOLVED_BLOOD_PKG_CACHE="$pkg_cache"
+}
+
+AWSLC_NOTICE_FILE=""
+AWSLC_LICENSE_FILE=""
+RESOLVED_BLOOD_PKG_CACHE=""
+
+resolve_awslc_licenses() {
+    require_blood_pkg_cache
+    local pkg_cache="$RESOLVED_BLOOD_PKG_CACHE"
+    assert_real_dir_nofollow "$pkg_cache" "BLOOD_PKG_CACHE"
+    local native_dir="$pkg_cache/native"
+    assert_real_dir_nofollow "$native_dir" "AWS-LC native cache directory"
+    local slot="$native_dir/$AWSLC_ARCHIVE_SHA256"
+    assert_real_dir_nofollow "$slot" "pinned AWS-LC $AWSLC_TARGET archive slot ($AWSLC_ARCHIVE_SHA256)"
+
+    local inc_dir="$slot/include"
+    local lib_dir="$slot/lib"
+    if [ -L "$inc_dir" ] || [ -L "$lib_dir" ]; then
+        echo "FAIL: refusing symlinked include/lib directory inside AWS-LC slot: $slot" >&2
+        exit 1
+    fi
+    if [ ! -d "$inc_dir" ] && [ ! -d "$lib_dir" ]; then
+        echo "FAIL: AWS-LC archive slot missing include/ and lib/ directories: $slot" >&2
+        exit 1
+    fi
+
+    local receipt="$slot/.archive-sha256"
+    assert_regular_nonempty "$receipt"
+    local receipt_size receipt_hex receipt_raw receipt_val
+    receipt_size="$(wc -c < "$receipt" | tr -d '[:space:]')"
+    if ! [[ "$receipt_size" =~ ^[0-9]+$ ]] || [ "$receipt_size" -le 0 ] || [ "$receipt_size" -gt 128 ]; then
+        echo "FAIL: AWS-LC archive receipt size out of bounds ($receipt_size bytes): $receipt" >&2
+        exit 1
+    fi
+    receipt_hex="$(od -An -tx1 -v -- "$receipt" | tr '\r\n\t' '   ')"
+    if [[ " ${receipt_hex} " == *" 00 "* ]]; then
+        echo "FAIL: AWS-LC archive receipt contains NUL byte: $receipt" >&2
+        exit 1
+    fi
+    receipt_raw="$(cat -- "$receipt"; printf 'x')"
+    receipt_raw="${receipt_raw%x}"
+    receipt_val="${receipt_raw#"${receipt_raw%%[![:space:]]*}"}"
+    receipt_val="${receipt_val%"${receipt_val##*[![:space:]]}"}"
+    if [ "$receipt_val" != "$AWSLC_ARCHIVE_SHA256" ]; then
+        echo "FAIL: AWS-LC archive receipt mismatch in $receipt (expected $AWSLC_ARCHIVE_SHA256)" >&2
+        exit 1
+    fi
+
+    local meta_file="$slot/metadata.json"
+    if [ -L "$meta_file" ]; then
+        echo "FAIL: refusing symlinked AWS-LC metadata.json: $meta_file" >&2
+        exit 1
+    fi
+    if [ -e "$meta_file" ]; then
+        assert_regular_nonempty "$meta_file"
+        if ! grep -Eq "\"target\"[[:space:]]*:[[:space:]]*\"${AWSLC_TARGET}\"" -- "$meta_file"; then
+            echo "FAIL: AWS-LC metadata.json target mismatch in $meta_file (expected $AWSLC_TARGET)" >&2
+            exit 1
+        fi
+        if ! grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"${AWSLC_VERSION//./\\.}\"" -- "$meta_file"; then
+            echo "FAIL: AWS-LC metadata.json version mismatch in $meta_file (expected $AWSLC_VERSION)" >&2
+            exit 1
+        fi
+        if ! grep -Eq "\"symbol_prefix\"[[:space:]]*:[[:space:]]*\"${AWSLC_SYMBOL_PREFIX}\"" -- "$meta_file"; then
+            echo "FAIL: AWS-LC metadata.json symbol_prefix mismatch in $meta_file (expected $AWSLC_SYMBOL_PREFIX)" >&2
+            exit 1
+        fi
+        if ! grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${AWSLC_COMMIT}\"" -- "$meta_file"; then
+            echo "FAIL: AWS-LC metadata.json commit mismatch in $meta_file (expected $AWSLC_COMMIT)" >&2
+            exit 1
+        fi
+    fi
+
+    local licenses_dir="$slot/licenses"
+    assert_real_dir_nofollow "$licenses_dir" "AWS-LC licenses directory"
+    local notice_file="$licenses_dir/NOTICE.aws-lc"
+    local license_file="$licenses_dir/LICENSE.aws-lc"
+    assert_regular_nonempty "$notice_file"
+    assert_regular_nonempty "$license_file"
+
+    local notice_sha license_sha
+    notice_sha="$(sha256sum -- "$notice_file" | awk '{print $1}')"
+    if [ "$notice_sha" != "$AWSLC_NOTICE_SHA256" ]; then
+        echo "FAIL: pinned AWS-LC NOTICE.aws-lc SHA-256 mismatch in $notice_file (expected $AWSLC_NOTICE_SHA256, got $notice_sha)" >&2
+        exit 1
+    fi
+    license_sha="$(sha256sum -- "$license_file" | awk '{print $1}')"
+    if [ "$license_sha" != "$AWSLC_LICENSE_SHA256" ]; then
+        echo "FAIL: pinned AWS-LC LICENSE.aws-lc SHA-256 mismatch in $license_file (expected $AWSLC_LICENSE_SHA256, got $license_sha)" >&2
+        exit 1
+    fi
+
+    AWSLC_NOTICE_FILE="$notice_file"
+    AWSLC_LICENSE_FILE="$license_file"
+}
+
+# Fail fast on missing required prebuilt binaries before probing Linux ELF binutils.
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    assert_regular_nonempty "$BIN_DIR/xbeichen"
+    assert_regular_nonempty "$BIN_DIR/xbeichen_proxy"
+    assert_regular_nonempty "$BIN_DIR/xb_pregen"
 fi
 
 require_tool cmp
@@ -376,15 +544,11 @@ if [ "$DO_STRIP" -eq 1 ]; then
     require_tool strip
 fi
 
-WORK_DIR=""
-cleanup() {
-    local rc=$?
-    if [ -n "$WORK_DIR" ] && [ "$WORK_DIR" != "/" ] && [ ! -L "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
-        rm -rf -- "$WORK_DIR"
-    fi
-    return "$rc"
-}
-trap cleanup EXIT
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    resolve_awslc_licenses
+else
+    require_blood_pkg_cache
+fi
 
 WORK_DIR="$(mktemp -d "$OUT_DIR/.stage-${BUNDLE_NAME}.XXXXXX")"
 STAGING_DIR="$WORK_DIR/$BUNDLE_NAME"
@@ -392,18 +556,6 @@ WORK_TARBALL="$WORK_DIR/$TARBALL_NAME"
 WORK_SUMS="$WORK_DIR/SHA256SUMS"
 LEAK_PATTERNS="$WORK_DIR/leak-patterns.txt"
 mkdir -p -- "$STAGING_DIR/plugins" "$STAGING_DIR/docs"
-
-assert_regular_nonempty() {
-    local path="$1"
-    if [ -L "$path" ] || [ ! -f "$path" ]; then
-        echo "FAIL: expected regular non-symlink file: $path" >&2
-        exit 1
-    fi
-    if [ ! -s "$path" ]; then
-        echo "FAIL: file is empty: $path" >&2
-        exit 1
-    fi
-}
 
 copy_regular_file() {
     local src="$1"
@@ -515,7 +667,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     done
 
     echo "=== Building BeichenMC release bundle ($BUNDLE_NAME) ==="
-    echo "blood version: $(blood --version)"
+    blood_ver="$(blood --version)"
+    echo "blood version: $blood_ver"
+    if ! [[ "$blood_ver" =~ ^blood[[:space:]]+${REQUIRED_BLOOD_VERSION//./\\.}([[:space:]]|$) ]]; then
+        echo "FAIL: expected Blood ${REQUIRED_BLOOD_VERSION}, got: $blood_ver" >&2
+        exit 1
+    fi
     echo "BLOOD_CPU: $BLOOD_CPU (expected ELF e_machine=$EXPECTED_ELF_MACHINE)"
 
     echo "[1/4] Building xbeichen (--release --export-rt)..."
@@ -629,6 +786,8 @@ echo "ok: host exports, all ${#SELECTED_PLUGINS[@]} plugin exports (plugin-set=$
     add_leak_pattern "$WORK_DIR"
     add_leak_pattern "${BIN_DIR:-}"
     add_leak_pattern "${BLOOD_DB:-}"
+    add_leak_pattern "${BLOOD_PKG_CACHE:-}"
+    add_leak_pattern "${BLOOD_CACHE_DIR:-}"
 } | sort -u > "$LEAK_PATTERNS"
 
 # Check ELF runtime library dependencies, RPATH/RUNPATH, native Bedrock strings, and build/home path leaks.
@@ -638,9 +797,13 @@ for bin in "${ALL_BINS[@]}"; do
     bin_name="$(basename -- "$bin")"
     bin_leaked=0
 
-    # The system-library Linux release requires glibc 2.38 or older symbols.
+    # The Linux release requires glibc 2.38 or older public symbols.
     # This includes the plugins, not just the three executables.
     LC_ALL=C readelf --version-info -- "$bin" | awk '
+        /Name: GLIBC_(ABI_DT_RELR|PRIVATE)([[:space:]]|$)/ {
+            print "FAIL: non-portable glibc requirement in " file ": " $0 > "/dev/stderr"
+            failed=1
+        }
         /Name: GLIBC_[0-9]/ {
             split($0, part, "Name: GLIBC_")
             split(part[2], v, /[. ]/)
@@ -652,7 +815,11 @@ for bin in "${ALL_BINS[@]}"; do
         END { exit failed }
     ' file="$bin_name"
     dyn_info="$(readelf -d -- "$bin")"
-    bad_needed="$(printf '%s\n' "$dyn_info" | grep '(NEEDED)' | grep -iE 'libjvm|libpython|libbedrock|libgeyser' | head -n 5 || true)"
+    if grep -Eq '\(RELR(SZ|ENT)?\)' <<< "$dyn_info"; then
+        echo "FAIL: packed relative relocations in $bin_name" >&2
+        exit 1
+    fi
+    bad_needed="$(printf '%s\n' "$dyn_info" | grep '(NEEDED)' | grep -iE 'libjvm|libpython|libbedrock|libgeyser|libssl|libcrypto|anomaly_awslc' | head -n 5 || true)"
     if [ -n "$bad_needed" ]; then
         echo "FAIL: forbidden runtime library dependency in $bin_name:" >&2
         printf '%s\n' "$bad_needed" | sed 's/^/  /' >&2
@@ -728,8 +895,38 @@ if ! grep -Fq -- "$expected_readme_line" "$STAGING_DIR/README.md"; then
     echo "FAIL: staged archive README.md missing expected plugin-set manifest line" >&2
     exit 1
 fi
-if ! grep -q "MIT License" -- "$STAGING_DIR/LICENSE"; then
+if ! grep -q "MIT License" -- "$ROOT/LICENSE"; then
     echo "FAIL: LICENSE does not contain 'MIT License'" >&2
+    exit 1
+fi
+if [ -z "$AWSLC_NOTICE_FILE" ] || [ -z "$AWSLC_LICENSE_FILE" ]; then
+    resolve_awslc_licenses
+fi
+archive_license_tmp="$WORK_DIR/LICENSE.archive"
+{
+    cat -- "$ROOT/LICENSE"
+    printf '%s' "$AWSLC_NOTICE_HEADER"
+    cat -- "$AWSLC_NOTICE_FILE"
+    printf '%s' "$AWSLC_LICENSE_HEADER"
+    cat -- "$AWSLC_LICENSE_FILE"
+} > "$archive_license_tmp"
+install -m 0644 -- "$archive_license_tmp" "$STAGING_DIR/LICENSE"
+root_lic_bytes="$(wc -c < "$ROOT/LICENSE" | tr -d '[:space:]')"
+notice_lic_bytes="$(wc -c < "$AWSLC_NOTICE_FILE" | tr -d '[:space:]')"
+awslc_lic_bytes="$(wc -c < "$AWSLC_LICENSE_FILE" | tr -d '[:space:]')"
+expected_lic_bytes=$(( root_lic_bytes + ${#AWSLC_NOTICE_HEADER} + notice_lic_bytes + ${#AWSLC_LICENSE_HEADER} + awslc_lic_bytes ))
+actual_lic_bytes="$(wc -c < "$STAGING_DIR/LICENSE" | tr -d '[:space:]')"
+if [ "$actual_lic_bytes" -ne "$expected_lic_bytes" ]; then
+    echo "FAIL: staged archive LICENSE byte length mismatch (expected $expected_lic_bytes, got $actual_lic_bytes)" >&2
+    exit 1
+fi
+if ! cmp -n "$root_lic_bytes" -- "$ROOT/LICENSE" "$STAGING_DIR/LICENSE"; then
+    echo "FAIL: staged archive LICENSE does not preserve exact root MIT LICENSE prefix" >&2
+    exit 1
+fi
+if ! grep -Fq -- "--- Third-Party Notice: AWS-LC (NOTICE.aws-lc) ---" -- "$STAGING_DIR/LICENSE" || \
+   ! grep -Fq -- "--- Third-Party License: AWS-LC (LICENSE.aws-lc) ---" -- "$STAGING_DIR/LICENSE"; then
+    echo "FAIL: staged archive LICENSE missing expected AWS-LC notice/license headers" >&2
     exit 1
 fi
 for doc in "${OPTIONAL_ROOT_DOCS[@]}"; do

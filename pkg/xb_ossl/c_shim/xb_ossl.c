@@ -1,7 +1,7 @@
 /*
- * xb_ossl.c — thin OpenSSL 3.0.13 shim for xbeichen-proxy.
+ * xb_ossl.c — thin AWS-LC shim for xbeichen-proxy.
  *
- * Platform bindings for OpenSSL, password libraries and the database driver.
+ * Platform bindings for AWS-LC, password libraries and the database driver.
  * Account policy, SQL, and login state live in Blood.
  *
  * All functions returning lengths return a negative value on failure.  Every
@@ -9,8 +9,13 @@
  * cleaned up on all paths.
  */
 
-#define OPENSSL_API_COMPAT 0x30000000L
-/* Prevent OpenSSL macros (OPENSSL_FILE) from embedding __FILE__ build paths. */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+/* Prevent macros from embedding __FILE__ build paths where supported. */
 #ifndef OPENSSL_NO_FILENAMES
 #define OPENSSL_NO_FILENAMES 1
 #endif
@@ -28,17 +33,22 @@
 #include <wincrypt.h>
 #endif
 
+#include <openssl/base.h>
+#include <openssl/base64.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
-#include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/curve25519.h>
+#include <openssl/digest.h>
 #include <openssl/ec.h>
+#include <openssl/ec_key.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/kdf.h>
-#include <openssl/param_build.h>
-#include <openssl/params.h>
+#include <openssl/hkdf.h>
+#include <openssl/hmac.h>
+#include <openssl/mem.h>
+#include <openssl/objects.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -47,6 +57,16 @@
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
+
+#ifndef OPENSSL_IS_AWSLC
+#error "xb_ossl requires AWS-LC headers"
+#endif
+#ifndef BORINGSSL_PREFIX
+#error "xb_ossl requires symbol-prefixed AWS-LC headers"
+#endif
+#ifdef OPENSSL_NO_THREADS
+#error "xb_ossl requires AWS-LC built with thread support"
+#endif
 
 #ifdef _WIN32
 #include <errno.h>
@@ -253,7 +273,7 @@ static int xb_digest(const EVP_MD *md, const uint8_t *data, size_t len,
     if (!md || !out) return -1;
     if (len > XB_MAX_INPUT) return -1;
     if (len > 0 && !data) return -1;
-    size_t need = (size_t)EVP_MD_get_size(md);
+    size_t need = EVP_MD_size(md);
     if (need == 0 || cap < need) return -1;
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) return -1;
@@ -265,7 +285,8 @@ static int xb_digest(const EVP_MD *md, const uint8_t *data, size_t len,
         ok = 1;
     }
     EVP_MD_CTX_free(ctx);
-    return ok ? (int64_t)outl : -1;
+    ERR_clear_error();
+    return ok ? (int)outl : -1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -276,7 +297,12 @@ int64_t xb_random(uint64_t n, uint8_t *out, size_t cap) {
     if (n > cap || n > XB_MAX_RANDOM) return -1;
     if (n == 0) return 0;
     if (!out) return -1;
-    if (RAND_bytes(out, (int)n) != 1) return -1;
+    if (RAND_bytes(out, (size_t)n) != 1) {
+        OPENSSL_cleanse(out, (size_t)n);
+        ERR_clear_error();
+        return -1;
+    }
+    ERR_clear_error();
     return (int64_t)n;
 }
 
@@ -292,54 +318,37 @@ int64_t xb_md5(const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
     return xb_digest(EVP_md5(), data, len, out, cap);
 }
 
-static int64_t xb_hmac_digest(const char *digest_name, size_t want_len,
+static int64_t xb_hmac_digest(const EVP_MD *md, size_t want_len,
                               const uint8_t *key, size_t key_len,
                               const uint8_t *data, size_t data_len,
                               uint8_t *out, size_t cap) {
-    if (!digest_name || !out || cap < want_len) return -1;
+    if (!md || !out || cap < want_len || EVP_MD_size(md) != want_len) return -1;
     if (key_len > XB_MAX_INPUT || data_len > XB_MAX_INPUT) return -1;
     if (key_len > 0 && !key) return -1;
     if (data_len > 0 && !data) return -1;
-    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
-    if (!mac) return -1;
-    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(mac);
-    if (!mctx) {
-        EVP_MAC_free(mac);
+    unsigned int outl = 0;
+    uint8_t *res = HMAC(md, key ? key : xb_empty_bytes, key_len,
+                        data ? data : xb_empty_bytes, data_len,
+                        out, &outl);
+    if (!res || (size_t)outl != want_len) {
+        OPENSSL_cleanse(out, want_len);
+        ERR_clear_error();
         return -1;
     }
-    char digest[16];
-    size_t dlen = strlen(digest_name);
-    if (dlen == 0 || dlen >= sizeof(digest)) {
-        EVP_MAC_CTX_free(mctx);
-        EVP_MAC_free(mac);
-        return -1;
-    }
-    memcpy(digest, digest_name, dlen + 1);
-    OSSL_PARAM params[2];
-    params[0] = OSSL_PARAM_construct_utf8_string("digest", digest, 0);
-    params[1] = OSSL_PARAM_construct_end();
-    size_t outl = 0;
-    int ok = 0;
-    if (EVP_MAC_init(mctx, key ? key : xb_empty_bytes, key_len, params) == 1 &&
-        EVP_MAC_update(mctx, data ? data : xb_empty_bytes, data_len) == 1 &&
-        EVP_MAC_final(mctx, out, &outl, cap) == 1 && outl == want_len) {
-        ok = 1;
-    }
-    EVP_MAC_CTX_free(mctx);
-    EVP_MAC_free(mac);
-    return ok ? (int64_t)outl : -1;
+    ERR_clear_error();
+    return (int64_t)outl;
 }
 
 int64_t xb_hmac_sha256(const uint8_t *key, size_t key_len,
                        const uint8_t *data, size_t data_len,
                        uint8_t *out, size_t cap) {
-    return xb_hmac_digest("SHA256", 32u, key, key_len, data, data_len, out, cap);
+    return xb_hmac_digest(EVP_sha256(), 32u, key, key_len, data, data_len, out, cap);
 }
 
 int64_t xb_hmac_sha1(const uint8_t *key, size_t key_len,
                      const uint8_t *data, size_t data_len,
                      uint8_t *out, size_t cap) {
-    return xb_hmac_digest("SHA1", 20u, key, key_len, data, data_len, out, cap);
+    return xb_hmac_digest(EVP_sha1(), 20u, key, key_len, data, data_len, out, cap);
 }
 
 int64_t xb_hkdf_sha256(const uint8_t *salt, size_t salt_len,
@@ -350,21 +359,17 @@ int64_t xb_hkdf_sha256(const uint8_t *salt, size_t salt_len,
     if (!out) return -1;
     if (salt_len > XB_MAX_INPUT || ikm_len > XB_MAX_INPUT || info_len > XB_MAX_INPUT) return -1;
     if ((salt_len > 0 && !salt) || (ikm_len > 0 && !ikm) || (info_len > 0 && !info)) return -1;
-    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
-    if (!pctx) return -1;
-    size_t outl = (size_t)out_len;
-    int ok = 0;
-    if (EVP_PKEY_derive_init(pctx) == 1 &&
-        EVP_PKEY_CTX_set_hkdf_md(pctx, EVP_sha256()) == 1 &&
-        EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt ? salt : xb_empty_bytes, (int)salt_len) == 1 &&
-        EVP_PKEY_CTX_set1_hkdf_key(pctx, ikm ? ikm : xb_empty_bytes, (int)ikm_len) == 1 &&
-        EVP_PKEY_CTX_add1_hkdf_info(pctx, info ? info : xb_empty_bytes, (int)info_len) == 1 &&
-        EVP_PKEY_derive(pctx, out, &outl) == 1) {
-        ok = 1;
+    int ok = HKDF(out, (size_t)out_len, EVP_sha256(),
+                  ikm ? ikm : xb_empty_bytes, ikm_len,
+                  salt ? salt : xb_empty_bytes, salt_len,
+                  info ? info : xb_empty_bytes, info_len);
+    if (ok != 1) {
+        OPENSSL_cleanse(out, (size_t)out_len);
+        ERR_clear_error();
+        return -1;
     }
-    EVP_PKEY_CTX_free(pctx);
-    if (!ok || outl != (size_t)out_len) return -1;
-    return (int64_t)outl;
+    ERR_clear_error();
+    return (int64_t)out_len;
 }
 
 int64_t xb_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
@@ -452,9 +457,39 @@ static uint64_t xb_key_add(EVP_PKEY *pkey, int kind) {
     return h;
 }
 
+static EVP_PKEY *xb_ec_keygen(int curve_nid) {
+    EC_KEY *ec = EC_KEY_new_by_curve_name(curve_nid);
+    if (!ec) {
+        ERR_clear_error();
+        return NULL;
+    }
+    if (EC_KEY_generate_key(ec) != 1) {
+        EC_KEY_free(ec);
+        ERR_clear_error();
+        return NULL;
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new();
+    if (!pkey) {
+        EC_KEY_free(ec);
+        ERR_clear_error();
+        return NULL;
+    }
+    if (EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        EC_KEY_free(ec);
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return NULL;
+    }
+    ERR_clear_error();
+    return pkey;
+}
+
 uint64_t xb_rsa_new(void) {
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
-    if (!ctx) return 0;
+    if (!ctx) {
+        ERR_clear_error();
+        return 0;
+    }
     EVP_PKEY *pkey = NULL;
     int ok = 0;
     if (EVP_PKEY_keygen_init(ctx) == 1 &&
@@ -463,6 +498,7 @@ uint64_t xb_rsa_new(void) {
         ok = 1;
     }
     EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
     if (!ok || !pkey) {
         EVP_PKEY_free(pkey);
         return 0;
@@ -471,13 +507,19 @@ uint64_t xb_rsa_new(void) {
 }
 
 uint64_t xb_p384_new(void) {
-    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-384");
+    EVP_PKEY *pkey = xb_ec_keygen(NID_secp384r1);
     if (!pkey) return 0;
     return xb_key_add(pkey, XB_KEY_P384);
 }
 
 uint64_t xb_x25519_new(void) {
-    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
+    uint8_t pub[X25519_PUBLIC_VALUE_LEN];
+    uint8_t priv[X25519_PRIVATE_KEY_LEN];
+    X25519_keypair(pub, priv);
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, sizeof(priv));
+    OPENSSL_cleanse(priv, sizeof(priv));
+    OPENSSL_cleanse(pub, sizeof(pub));
+    ERR_clear_error();
     if (!pkey) return 0;
     return xb_key_add(pkey, XB_KEY_X25519);
 }
@@ -485,6 +527,7 @@ uint64_t xb_x25519_new(void) {
 uint64_t xb_x25519_from_secret(const uint8_t *secret, size_t len) {
     if (!secret || len != 32u) return 0;
     EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, secret, 32u);
+    ERR_clear_error();
     if (!pkey) return 0;
     return xb_key_add(pkey, XB_KEY_X25519);
 }
@@ -506,6 +549,7 @@ int64_t xb_public_der(uint64_t handle, uint8_t *out, size_t cap) {
     if (!k || !out) return -1;
     unsigned char *der = NULL;
     int len = i2d_PUBKEY(k->pkey, &der);
+    ERR_clear_error();
     if (len <= 0 || !der) {
         OPENSSL_free(der);
         return -1;
@@ -524,11 +568,14 @@ int64_t xb_rsa_decrypt(uint64_t handle, const uint8_t *data, size_t len,
     XbKey *k = xb_key_of(handle);
     if (!k || k->kind != XB_KEY_RSA || !out) return -1;
     if (!data || len == 0 || len > 512u) return -1;
-    int key_size = EVP_PKEY_get_size(k->pkey);
+    int key_size = EVP_PKEY_size(k->pkey);
     if (key_size <= 0 || (size_t)key_size > 512u) return -1;
     if (len != (size_t)key_size) return -1;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(k->pkey, NULL);
-    if (!ctx) return -1;
+    if (!ctx) {
+        ERR_clear_error();
+        return -1;
+    }
     size_t outl = cap;
     int ok = 0;
     if (EVP_PKEY_decrypt_init(ctx) == 1 &&
@@ -537,6 +584,7 @@ int64_t xb_rsa_decrypt(uint64_t handle, const uint8_t *data, size_t len,
         ok = 1;
     }
     EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
     if (!ok || outl > cap) return -1;
     return (int64_t)outl;
 }
@@ -546,10 +594,13 @@ int64_t xb_rsa_encrypt(uint64_t handle, const uint8_t *data, size_t len,
     XbKey *k = xb_key_of(handle);
     if (!k || k->kind != XB_KEY_RSA || !out || !data) return -1;
     if (len == 0 || len > 117u || len > XB_MAX_INPUT) return -1;
-    int key_size = EVP_PKEY_get_size(k->pkey);
+    int key_size = EVP_PKEY_size(k->pkey);
     if (key_size <= 0 || (size_t)key_size > cap) return -1;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(k->pkey, NULL);
-    if (!ctx) return -1;
+    if (!ctx) {
+        ERR_clear_error();
+        return -1;
+    }
     size_t outl = cap;
     int ok = 0;
     if (EVP_PKEY_encrypt_init(ctx) == 1 &&
@@ -558,22 +609,19 @@ int64_t xb_rsa_encrypt(uint64_t handle, const uint8_t *data, size_t len,
         ok = 1;
     }
     EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
     if (!ok || outl > cap) return -1;
     return (int64_t)outl;
 }
 
 static int xb_ec_is_p384(const EVP_PKEY *pkey) {
-    if (EVP_PKEY_get_base_id(pkey) != EVP_PKEY_EC) return 0;
-    if (EVP_PKEY_get_bits(pkey) != 384) return 0;
-    char group[64];
-    size_t glen = 0;
-    if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME,
-                                       group, sizeof(group), &glen) != 1) {
-        return 0;
-    }
-    if (glen == 0) return 0;
-    group[sizeof(group) - 1] = '\0';
-    return strcmp(group, "secp384r1") == 0 || strcmp(group, "P-384") == 0;
+    if (!pkey || EVP_PKEY_base_id(pkey) != EVP_PKEY_EC) return 0;
+    if (EVP_PKEY_bits(pkey) != 384) return 0;
+    const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(pkey);
+    if (!ec) return 0;
+    const EC_GROUP *group = EC_KEY_get0_group(ec);
+    if (!group) return 0;
+    return EC_GROUP_get_curve_name(group) == NID_secp384r1;
 }
 
 int64_t xb_derive(uint64_t handle, const uint8_t *peer_der, size_t peer_len,
@@ -582,7 +630,10 @@ int64_t xb_derive(uint64_t handle, const uint8_t *peer_der, size_t peer_len,
     if (!k || !peer_der || peer_len == 0 || peer_len > XB_MAX_DER || !out) return -1;
     const unsigned char *p = peer_der;
     EVP_PKEY *peer = d2i_PUBKEY(NULL, &p, (long)peer_len);
-    if (!peer) return -1;
+    if (!peer) {
+        ERR_clear_error();
+        return -1;
+    }
     int ok = 0;
     size_t outl = cap;
     int64_t ret = -1;
@@ -590,7 +641,7 @@ int64_t xb_derive(uint64_t handle, const uint8_t *peer_der, size_t peer_len,
     if (k->kind == XB_KEY_P384) {
         if (!xb_ec_is_p384(peer)) goto done;
     } else if (k->kind == XB_KEY_X25519) {
-        if (EVP_PKEY_get_base_id(peer) != EVP_PKEY_X25519) goto done;
+        if (EVP_PKEY_base_id(peer) != EVP_PKEY_X25519) goto done;
     } else {
         goto done;
     }
@@ -613,6 +664,7 @@ int64_t xb_derive(uint64_t handle, const uint8_t *peer_der, size_t peer_len,
     ret = (int64_t)outl;
 done:
     EVP_PKEY_free(peer);
+    ERR_clear_error();
     return ret;
 }
 
@@ -620,18 +672,23 @@ int64_t xb_p384_coords(uint64_t handle, uint8_t *out, size_t cap) {
     XbKey *k = xb_key_of(handle);
     if (!k || k->kind != XB_KEY_P384 || !out || cap < 96u) return -1;
     if (!xb_ec_is_p384(k->pkey)) return -1;
-    BIGNUM *x = NULL;
-    BIGNUM *y = NULL;
+    const EC_KEY *ec = EVP_PKEY_get0_EC_KEY(k->pkey);
+    if (!ec) return -1;
+    const EC_GROUP *group = EC_KEY_get0_group(ec);
+    const EC_POINT *pub = EC_KEY_get0_public_key(ec);
+    if (!group || !pub) return -1;
+    BIGNUM *x = BN_new();
+    BIGNUM *y = BN_new();
     int ok = 0;
-    if (EVP_PKEY_get_bn_param(k->pkey, OSSL_PKEY_PARAM_EC_PUB_X, &x) == 1 &&
-        EVP_PKEY_get_bn_param(k->pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &y) == 1 &&
-        x && y &&
+    if (x && y &&
+        EC_POINT_get_affine_coordinates_GFp(group, pub, x, y, NULL) == 1 &&
         BN_bn2binpad(x, out, 48) == 48 &&
         BN_bn2binpad(y, out + 48, 48) == 48) {
         ok = 1;
     }
     BN_free(x);
     BN_free(y);
+    ERR_clear_error();
     return ok ? 96 : -1;
 }
 
@@ -689,6 +746,7 @@ int64_t xb_es384_sign(uint64_t handle, const uint8_t *data, size_t len,
     }
     OPENSSL_free(der);
     EVP_MD_CTX_free(mctx);
+    ERR_clear_error();
     return ret;
 }
 
@@ -726,6 +784,7 @@ static int xb_ecdsa_verify_raw(EVP_PKEY *pkey, const uint8_t *data, size_t data_
     }
     EVP_MD_CTX_free(mctx);
     OPENSSL_free(der);
+    ERR_clear_error();
     return ok;
 }
 
@@ -738,12 +797,16 @@ int64_t xb_es384_verify(const uint8_t *der, size_t der_len,
     if (!xb_normalize_es384_sig(sig, sig_len, raw)) return 0;
     const unsigned char *p = der;
     EVP_PKEY *pkey = d2i_PUBKEY(NULL, &p, (long)der_len);
-    if (!pkey) return 0;
+    if (!pkey) {
+        ERR_clear_error();
+        return 0;
+    }
     int ok = 0;
     if (p == der + der_len && xb_ec_is_p384(pkey)) {
         ok = xb_ecdsa_verify_raw(pkey, data, data_len, raw);
     }
     EVP_PKEY_free(pkey);
+    ERR_clear_error();
     return ok ? 1 : 0;
 }
 
@@ -761,29 +824,28 @@ int64_t xb_rs256_verify(const uint8_t *n, size_t n_len,
     if (!bn_n || !bn_e) {
         BN_free(bn_n);
         BN_free(bn_e);
+        ERR_clear_error();
         return 0;
     }
     int ok = 0;
+    RSA *rsa = NULL;
     EVP_PKEY *pkey = NULL;
-    OSSL_PARAM_BLD *bld = NULL;
-    OSSL_PARAM *params = NULL;
-    EVP_PKEY_CTX *pctx = NULL;
     EVP_MD_CTX *mctx = NULL;
     if (BN_is_zero(bn_n) || BN_is_negative(bn_n) || !BN_is_odd(bn_n)) goto done;
     if (BN_is_zero(bn_e) || BN_is_negative(bn_e)) goto done;
     if (BN_num_bits(bn_n) < 512 || BN_num_bits(bn_n) > 4096) goto done;
 
-    bld = OSSL_PARAM_BLD_new();
-    if (!bld) goto done;
-    if (OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, bn_n) != 1) goto done;
-    if (OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, bn_e) != 1) goto done;
-    params = OSSL_PARAM_BLD_to_param(bld);
-    if (!params) goto done;
-    pctx = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
-    if (!pctx) goto done;
-    if (EVP_PKEY_fromdata_init(pctx) != 1) goto done;
-    if (EVP_PKEY_fromdata(pctx, &pkey, EVP_PKEY_PUBLIC_KEY, params) != 1 || !pkey) goto done;
-    if (EVP_PKEY_get_size(pkey) != (int)n_len) goto done;
+    rsa = RSA_new();
+    if (!rsa) goto done;
+    if (RSA_set0_key(rsa, bn_n, bn_e, NULL) != 1) goto done;
+    bn_n = NULL;
+    bn_e = NULL;
+
+    pkey = EVP_PKEY_new();
+    if (!pkey) goto done;
+    if (EVP_PKEY_assign_RSA(pkey, rsa) != 1) goto done;
+    rsa = NULL;
+    if (EVP_PKEY_size(pkey) != (int)n_len) goto done;
 
     mctx = EVP_MD_CTX_new();
     if (!mctx) goto done;
@@ -795,11 +857,10 @@ int64_t xb_rs256_verify(const uint8_t *n, size_t n_len,
 done:
     EVP_MD_CTX_free(mctx);
     EVP_PKEY_free(pkey);
-    EVP_PKEY_CTX_free(pctx);
-    OSSL_PARAM_free(params);
-    OSSL_PARAM_BLD_free(bld);
+    RSA_free(rsa);
     BN_free(bn_n);
     BN_free(bn_e);
+    ERR_clear_error();
     return ok ? 1 : 0;
 }
 
@@ -1460,6 +1521,7 @@ done:
     if (xb_sock_valid(fd)) xb_sock_close(fd);
     if (hdr) free(hdr);
     if (req) free(req);
+    ERR_clear_error();
     return ret;
 }
 
@@ -1556,8 +1618,10 @@ done:
     if (kbio) BIO_free(kbio);
     if (!ok) {
         SSL_CTX_free(ctx);
+        ERR_clear_error();
         return 0;
     }
+    ERR_clear_error();
     XbTlsServer *srv = (XbTlsServer *)calloc(1, sizeof(*srv));
     if (!srv) {
         SSL_CTX_free(ctx);
@@ -1730,7 +1794,7 @@ static int xb_add_v3_ext(X509 *cert, int nid, const char *value) {
 static int xb_make_test_ca(EVP_PKEY **out_key, X509 **out_cert) {
     *out_key = NULL;
     *out_cert = NULL;
-    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    EVP_PKEY *pkey = xb_ec_keygen(NID_X9_62_prime256v1);
     if (!pkey) return 0;
     X509 *cert = X509_new();
     if (!cert) {
@@ -1748,8 +1812,8 @@ static int xb_make_test_ca(EVP_PKEY **out_key, X509 **out_cert) {
     if (serial == 0) serial = 1;
     if (X509_set_version(cert, 2) != 1) goto done;
     if (ASN1_INTEGER_set(X509_get_serialNumber(cert), (long)serial) != 1) goto done;
-    if (!X509_gmtime_adj(X509_get_notBefore(cert), -3600)) goto done;
-    if (!X509_gmtime_adj(X509_get_notAfter(cert), 365L * 24L * 3600L)) goto done;
+    if (!X509_gmtime_adj(X509_getm_notBefore(cert), -3600)) goto done;
+    if (!X509_gmtime_adj(X509_getm_notAfter(cert), 365L * 24L * 3600L)) goto done;
     if (X509_set_pubkey(cert, pkey) != 1) goto done;
     X509_NAME *name = X509_get_subject_name(cert);
     if (!name) goto done;
@@ -1775,7 +1839,7 @@ static int xb_make_test_leaf(EVP_PKEY *ca_key, X509 *ca_cert,
                              EVP_PKEY **out_key, X509 **out_cert) {
     *out_key = NULL;
     *out_cert = NULL;
-    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    EVP_PKEY *pkey = xb_ec_keygen(NID_X9_62_prime256v1);
     if (!pkey) return 0;
     X509 *cert = X509_new();
     if (!cert) {
@@ -1793,8 +1857,8 @@ static int xb_make_test_leaf(EVP_PKEY *ca_key, X509 *ca_cert,
     if (serial == 0) serial = 1;
     if (X509_set_version(cert, 2) != 1) goto done;
     if (ASN1_INTEGER_set(X509_get_serialNumber(cert), (long)serial) != 1) goto done;
-    if (!X509_gmtime_adj(X509_get_notBefore(cert), -3600)) goto done;
-    if (!X509_gmtime_adj(X509_get_notAfter(cert), 365L * 24L * 3600L)) goto done;
+    if (!X509_gmtime_adj(X509_getm_notBefore(cert), -3600)) goto done;
+    if (!X509_gmtime_adj(X509_getm_notAfter(cert), 365L * 24L * 3600L)) goto done;
     if (X509_set_pubkey(cert, pkey) != 1) goto done;
     X509_NAME *name = X509_get_subject_name(cert);
     if (!name) goto done;
@@ -1889,6 +1953,7 @@ done:
     if (leaf_key) EVP_PKEY_free(leaf_key);
     if (ca_cert) X509_free(ca_cert);
     if (ca_key) EVP_PKEY_free(ca_key);
+    ERR_clear_error();
     return h;
 }
 

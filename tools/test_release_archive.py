@@ -192,6 +192,14 @@ REQUIRED_DOCS = frozenset(
         "docs/GEYSER.md",
     }
 )
+AWSLC_NOTICE_HEADER = "\n--- Third-Party Notice: AWS-LC (NOTICE.aws-lc) ---\n\n"
+AWSLC_LICENSE_HEADER = "\n--- Third-Party License: AWS-LC (LICENSE.aws-lc) ---\n\n"
+AWSLC_NOTICE_SHA256 = "f97c469fa666b51b3dae2e1530504a5ee73bbf47b980aa76746d26c271dd591d"
+AWSLC_LICENSE_SHA256 = "8a363c35c80246c8d0274a99ac50d33fc7ffbdf93ad3743e65fab30a277f77c6"
+AWSLC_WINDOWS_NOTICE_SHA256 = "189242987a9aa493747fa59f048457f2badb51ae1dfa84c9a7980eabb784c0c1"
+AWSLC_WINDOWS_LICENSE_SHA256 = "d7abc14ed5b655bb850448e9f85de786611a9d7a44038768cef0d3af98c5a657"
+AWSLC_LINUX_X64_SHA256 = "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+AWSLC_LINUX_ARM64_SHA256 = "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
 OPTIONAL_ROOT_DOCS = frozenset({"CONTRIBUTING.md", "SECURITY.md"})
 OPTIONAL_SUBDOCS = frozenset(
     {
@@ -830,6 +838,61 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
+def _scan_license_text(
+    text: str,
+    *,
+    require_awslc_notices: bool,
+    windows: bool,
+    issues: list[str],
+    seen: set[tuple[str, str]],
+) -> None:
+    has_notice_hdr = AWSLC_NOTICE_HEADER in text
+    has_license_hdr = AWSLC_LICENSE_HEADER in text
+    if not has_notice_hdr and not has_license_hdr:
+        if "MIT License" not in text:
+            issues.append("LICENSE: missing 'MIT License' text")
+        if require_awslc_notices:
+            issues.append("LICENSE: missing appended AWS-LC NOTICE.aws-lc / LICENSE.aws-lc sections")
+        _scan_text_content("LICENSE", text, is_doc=True, issues=issues, seen=seen)
+        return
+
+    if text.count(AWSLC_NOTICE_HEADER) != 1 or text.count(AWSLC_LICENSE_HEADER) != 1:
+        issues.append("LICENSE: malformed AWS-LC notice/license section delimiters")
+        _scan_text_content("LICENSE", text, is_doc=True, issues=issues, seen=seen)
+        return
+
+    idx_notice = text.index(AWSLC_NOTICE_HEADER)
+    idx_license = text.index(AWSLC_LICENSE_HEADER)
+    if idx_notice >= idx_license:
+        issues.append("LICENSE: malformed AWS-LC notice/license section order")
+        _scan_text_content("LICENSE", text, is_doc=True, issues=issues, seen=seen)
+        return
+
+    mit_part = text[:idx_notice]
+    notice_part = text[idx_notice + len(AWSLC_NOTICE_HEADER) : idx_license]
+    license_part = text[idx_license + len(AWSLC_LICENSE_HEADER) :]
+
+    if "MIT License" not in mit_part:
+        issues.append("LICENSE: missing 'MIT License' text")
+    _scan_text_content("LICENSE", mit_part, is_doc=True, issues=issues, seen=seen)
+
+    # The upstream ZIP uses CRLF, the Linux tarballs LF. Never normalize bytes
+    # before deciding which license sections may bypass the project text scan.
+    expected_notice = AWSLC_WINDOWS_NOTICE_SHA256 if windows else AWSLC_NOTICE_SHA256
+    expected_license = AWSLC_WINDOWS_LICENSE_SHA256 if windows else AWSLC_LICENSE_SHA256
+    if hashlib.sha256(notice_part.encode("utf-8")).hexdigest() != expected_notice:
+        issues.append(
+            "LICENSE: AWS-LC NOTICE.aws-lc content does not match pinned upstream SHA-256"
+        )
+        _scan_text_content("LICENSE", notice_part, is_doc=True, issues=issues, seen=seen)
+
+    if hashlib.sha256(license_part.encode("utf-8")).hexdigest() != expected_license:
+        issues.append(
+            "LICENSE: AWS-LC LICENSE.aws-lc content does not match pinned upstream SHA-256"
+        )
+        _scan_text_content("LICENSE", license_part, is_doc=True, issues=issues, seen=seen)
+
+
 def verify_archive(
     archive_path: str,
     *,
@@ -839,6 +902,7 @@ def verify_archive(
     verify_sums: bool = True,
     extra_forbidden_paths: Iterable[str] = (),
     plugin_set: str = "full",
+    require_awslc_notices: bool = False,
 ) -> VerificationReport:
     issues: list[str] = []
     seen_issues: set[tuple[str, str]] = set()
@@ -1153,9 +1217,16 @@ def verify_archive(
                 except UnicodeDecodeError as exc:
                     issues.append(f"{rel}: invalid UTF-8 text: {exc}")
                     continue
-                if rel == "LICENSE" and "MIT License" not in text:
-                    issues.append("LICENSE: missing 'MIT License' text")
-                _scan_text_content(rel, text, is_doc=is_doc, issues=issues, seen=seen_issues)
+                if rel == "LICENSE":
+                    _scan_license_text(
+                        text,
+                        require_awslc_notices=require_awslc_notices,
+                        windows=False,
+                        issues=issues,
+                        seen=seen_issues,
+                    )
+                else:
+                    _scan_text_content(rel, text, is_doc=is_doc, issues=issues, seen=seen_issues)
             elif is_doc:
                 issues.append(f"{rel}: documentation/license file must be plain UTF-8 text")
 
@@ -1284,6 +1355,152 @@ def parse_pe_amd64(
     return exports, issues
 
 
+def _iter_zip_unicode_path_names(extra: bytes) -> list[str]:
+    """Return raw Info-ZIP Unicode Path (0x7075) names before zipfile sanitizes separators."""
+    names: list[str] = []
+    pos = 0
+    total = len(extra)
+    while pos + 4 <= total:
+        header_id, field_len = struct.unpack_from("<HH", extra, pos)
+        data_start = pos + 4
+        data_end = data_start + field_len
+        if data_end > total:
+            break
+        if header_id == 0x7075 and field_len >= 5:
+            up_version = extra[data_start]
+            if up_version == 1:
+                try:
+                    names.append(extra[data_start + 5 : data_end].decode("utf-8"))
+                except UnicodeDecodeError:
+                    names.append("\x00")
+        pos = data_end
+    return names
+
+
+def _is_wsl_bash_stub(path: str) -> bool:
+    norm = os.path.normcase(path).replace("/", "\\")
+    return norm.endswith(
+        (
+            "\\windows\\system32\\bash.exe",
+            "\\windows\\sysnative\\bash.exe",
+            "\\microsoft\\windowsapps\\bash.exe",
+            "\\system32\\bash.exe",
+            "\\sysnative\\bash.exe",
+            "\\windowsapps\\bash.exe",
+        )
+    )
+
+
+def _bash_supports_v4(bash_exe: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [bash_exe, "-c", 'printf "%s\\n" "${BASH_VERSINFO[0]:-0}"'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    first = proc.stdout.strip().splitlines()
+    return bool(first) and first[0].isdigit() and int(first[0]) >= 4
+
+
+def _find_bash_executable() -> Optional[str]:
+    if os.name != "nt":
+        return shutil.which("bash")
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add_candidate(path: Optional[str]) -> None:
+        if not path:
+            return
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm in seen or _is_wsl_bash_stub(path):
+            return
+        seen.add(norm)
+        if os.path.isfile(path):
+            candidates.append(path)
+
+    add_candidate(shutil.which("bash"))
+
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_dir = os.path.dirname(os.path.abspath(git_exe))
+        for _ in range(2):
+            git_root = os.path.dirname(git_dir)
+            if git_root == git_dir:
+                break
+            add_candidate(os.path.join(git_root, "bin", "bash.exe"))
+            add_candidate(os.path.join(git_root, "usr", "bin", "bash.exe"))
+            git_dir = git_root
+
+    for env_key, suffix in (
+        ("ProgramFiles", "Git"),
+        ("ProgramW6432", "Git"),
+        ("ProgramFiles(x86)", "Git"),
+        ("LOCALAPPDATA", os.path.join("Programs", "Git")),
+    ):
+        base = os.environ.get(env_key, "")
+        if base:
+            add_candidate(os.path.join(base, suffix, "bin", "bash.exe"))
+            add_candidate(os.path.join(base, suffix, "usr", "bin", "bash.exe"))
+
+    for cand in candidates:
+        if _bash_supports_v4(cand):
+            return cand
+    return None
+
+
+def _to_bash_path(bash_exe: str, path: str) -> str:
+    if os.name != "nt":
+        return path
+
+    bash_dir = os.path.dirname(os.path.abspath(bash_exe))
+    cygpath_candidates = [
+        os.path.join(bash_dir, "cygpath.exe"),
+        os.path.join(os.path.dirname(bash_dir), "usr", "bin", "cygpath.exe"),
+        shutil.which("cygpath"),
+    ]
+    for cygpath in cygpath_candidates:
+        if cygpath and os.path.isfile(cygpath):
+            proc = subprocess.run(
+                [cygpath, "-u", "--", path],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+
+    proc = subprocess.run(
+        [bash_exe, "-c", 'cygpath -u -- "$1"', "_", path],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(
+            f"failed to convert Windows path {path!r} for Bash {bash_exe!r} "
+            f"(rc={proc.returncode}, stderr={proc.stderr.strip()!r})"
+        )
+    return proc.stdout.strip()
+
+
 def verify_zip_archive(
     archive_path: str,
     *,
@@ -1293,6 +1510,7 @@ def verify_zip_archive(
     verify_sums: bool = True,
     extra_forbidden_paths: Iterable[str] = (),
     plugin_set: str = "priority",
+    require_awslc_notices: bool = False,
 ) -> VerificationReport:
     """Strictly verify a Windows release ZIP archive (PE32+ AMD64, exports, traversal, hygiene)."""
     issues: list[str] = []
@@ -1355,12 +1573,22 @@ def verify_zip_archive(
         total_bytes = 0
 
         for info in infos:
-            raw = info.filename
+            raw = info.orig_filename if isinstance(info.orig_filename, str) else info.filename
             if not raw:
                 issues.append("empty zip member name")
                 continue
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or "\\" in raw:
-                issues.append(f"unsafe characters in zip member name: {raw!r}")
+            extra_names = _iter_zip_unicode_path_names(info.extra)
+            names_to_scan = [raw, info.filename, *extra_names]
+            unsafe_name = next(
+                (
+                    cand
+                    for cand in names_to_scan
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cand) or "\\" in cand
+                ),
+                None,
+            )
+            if unsafe_name is not None:
+                issues.append(f"unsafe characters in zip member name: {unsafe_name!r}")
                 continue
             if raw in seen_raw:
                 issues.append(f"duplicate zip member path: {raw}")
@@ -1562,9 +1790,16 @@ def verify_zip_archive(
                 except UnicodeDecodeError as exc:
                     issues.append(f"{rel}: invalid UTF-8 text: {exc}")
                 else:
-                    if rel == "LICENSE" and "MIT License" not in text:
-                        issues.append("LICENSE: missing 'MIT License' text")
-                    _scan_text_content(rel, text, is_doc=is_doc, issues=issues, seen=seen_issues)
+                    if rel == "LICENSE":
+                        _scan_license_text(
+                            text,
+                            require_awslc_notices=require_awslc_notices,
+                            windows=True,
+                            issues=issues,
+                            seen=seen_issues,
+                        )
+                    else:
+                        _scan_text_content(rel, text, is_doc=is_doc, issues=issues, seen=seen_issues)
             elif is_doc:
                 issues.append(f"{rel}: documentation/license file must be plain UTF-8 text")
 
@@ -1760,6 +1995,9 @@ def verify_stage_skip_build_preflight(stage_script: str = DEFAULT_STAGE_SCRIPT) 
     issues: list[str] = []
     if not os.path.isfile(stage_script):
         return [f"stage_release.sh not found: {stage_script}"]
+    bash_exe = _find_bash_executable()
+    if bash_exe is None:
+        return ["no usable Bash 4+ executable found (WSL bash.exe stub is excluded on Windows)"]
 
     dummy_elf = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
     with tempfile.TemporaryDirectory(prefix="beichen-stage-preflight-") as temp_root:
@@ -1785,20 +2023,26 @@ def verify_stage_skip_build_preflight(stage_script: str = DEFAULT_STAGE_SCRIPT) 
         base_env["HOME"] = empty_home
         base_env["TMPDIR"] = tmp_dir
         base_env["LC_ALL"] = "C"
-        base_env["PATH"] = f"{decoy_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        existing_path = os.environ.get("PATH", "" if os.name == "nt" else "/usr/bin:/bin")
+        base_env["PATH"] = f"{decoy_dir}{os.pathsep}{existing_path}" if existing_path else decoy_dir
+
+        stage_script_arg = _to_bash_path(bash_exe, stage_script)
+        bin_dir_arg = _to_bash_path(bash_exe, bin_dir)
+        out_no_bindir_arg = _to_bash_path(bash_exe, out_no_bindir)
+        out_no_proxy_arg = _to_bash_path(bash_exe, out_no_proxy)
 
         # Case 1: --skip-build without --bin-dir must fail closed.
         proc1 = subprocess.run(
             [
-                "bash",
-                stage_script,
+                bash_exe,
+                stage_script_arg,
                 "--version",
                 "v0.0.0-preflight",
                 "--arch",
                 "linux-x86_64",
                 "--skip-build",
                 "--out",
-                out_no_bindir,
+                out_no_bindir_arg,
                 "--no-strip",
             ],
             cwd=REPO_ROOT,
@@ -1806,6 +2050,8 @@ def verify_stage_skip_build_preflight(stage_script: str = DEFAULT_STAGE_SCRIPT) 
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -1821,17 +2067,17 @@ def verify_stage_skip_build_preflight(stage_script: str = DEFAULT_STAGE_SCRIPT) 
         # Case 2: --skip-build with missing xbeichen_proxy in --bin-dir must fail closed.
         proc2 = subprocess.run(
             [
-                "bash",
-                stage_script,
+                bash_exe,
+                stage_script_arg,
                 "--version",
                 "v0.0.0-preflight",
                 "--arch",
                 "linux-x86_64",
                 "--skip-build",
                 "--bin-dir",
-                bin_dir,
+                bin_dir_arg,
                 "--out",
-                out_no_proxy,
+                out_no_proxy_arg,
                 "--no-strip",
             ],
             cwd=REPO_ROOT,
@@ -1839,6 +2085,8 @@ def verify_stage_skip_build_preflight(stage_script: str = DEFAULT_STAGE_SCRIPT) 
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -1867,6 +2115,7 @@ def run_full_archive_verification(
     sums_path: Optional[str] = None,
     stage_script: str = DEFAULT_STAGE_SCRIPT,
     plugin_set: str = "full",
+    require_awslc_notices: bool = False,
 ) -> list[str]:
     issues: list[str] = []
     with tempfile.TemporaryDirectory(prefix="beichen-archive-verify-") as temp_root:
@@ -1879,6 +2128,7 @@ def run_full_archive_verification(
             check_elf=True,
             verify_sums=True,
             plugin_set=plugin_set,
+            require_awslc_notices=require_awslc_notices,
         )
         issues.extend(report.issues)
         if report.ok and report.bundle_name is not None:
@@ -2076,6 +2326,7 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
         write_sums: bool = True,
         extra_forbidden_paths: Iterable[str] = (),
         plugin_set: str = "full",
+        require_awslc_notices: bool = False,
     ) -> VerificationReport:
         out_dir = self._next_dir(label)
         archive_path, sums_path = _write_synthetic_archive(
@@ -2092,6 +2343,7 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
             verify_sums=True,
             extra_forbidden_paths=extra_forbidden_paths,
             plugin_set=plugin_set,
+            require_awslc_notices=require_awslc_notices,
         )
 
     def _assert_rejected(self, report: VerificationReport, needle: str) -> None:
@@ -2152,25 +2404,32 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
                 )
 
     def test_stage_release_rejects_invalid_plugin_set(self) -> None:
+        bash_exe = _find_bash_executable()
+        self.assertIsNotNone(bash_exe, "no usable Bash 4+ executable found")
+        assert bash_exe is not None
+        stage_arg = _to_bash_path(bash_exe, self.STAGE_SCRIPT)
+        root_arg = _to_bash_path(bash_exe, self.root)
         for bad in ("", "tier1", "FULL", "priority2"):
             with self.subTest(plugin_set=bad):
                 proc = subprocess.run(
                     [
-                        "bash",
-                        self.STAGE_SCRIPT,
+                        bash_exe,
+                        stage_arg,
                         "--version",
                         "v0.0.0-preflight",
                         "--plugin-set",
                         bad,
                         "--skip-build",
                         "--bin-dir",
-                        self.root,
+                        root_arg,
                         "--out",
-                        self.root,
+                        root_arg,
                         "--no-strip",
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0)
@@ -2553,13 +2812,32 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
         self._assert_rejected(verify_archive(arch2, sums_path=sums2), "exactly one entry")
 
     def test_stage_release_rejects_invalid_archive_epochs(self) -> None:
+        bash_exe = _find_bash_executable()
+        self.assertIsNotNone(bash_exe, "no usable Bash 4+ executable found")
+        assert bash_exe is not None
+        stage_arg = _to_bash_path(bash_exe, self.STAGE_SCRIPT)
+        root_arg = _to_bash_path(bash_exe, self.root)
         for epoch in ("", "-1", "1.5", "8589934592", "99999999999"):
             with self.subTest(epoch=epoch):
                 proc = subprocess.run(
-                    ["bash", self.STAGE_SCRIPT, "--version", "v0.0.0-preflight",
-                     "--skip-build", "--bin-dir", self.root, "--out", self.root, "--no-strip"],
+                    [
+                        bash_exe,
+                        stage_arg,
+                        "--version",
+                        "v0.0.0-preflight",
+                        "--skip-build",
+                        "--bin-dir",
+                        root_arg,
+                        "--out",
+                        root_arg,
+                        "--no-strip",
+                    ],
                     env={**os.environ, "SOURCE_DATE_EPOCH": epoch},
-                    capture_output=True, text=True, check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("SOURCE_DATE_EPOCH", proc.stderr)
@@ -2606,6 +2884,296 @@ class ReleaseArchiveSelfTest(unittest.TestCase):
     def test_stage_release_skip_build_preflight_rejects_missing_proxy(self) -> None:
         issues = verify_stage_skip_build_preflight(self.STAGE_SCRIPT)
         self.assertEqual(issues, [], "\n".join(issues))
+
+    def test_license_awslc_sections_validated_and_not_weakened(self) -> None:
+        from unittest import mock
+
+        mit_prefix = "MIT License\n\nCopyright (c) 2026 XBeichen Contributors\n"
+        fake_notice = "Synthetic Notice\nAll Rights Reserved. \n"
+        sample_email = "".join(["example-author", "@", "example", ".invalid"])
+        sample_dual = "".join(["GNU ", "General Public ", "License", " Version 2"])
+        fake_lic = (
+            "Synthetic Third-Party License\n"
+            f"Contact: {sample_email}\n"
+            f"Dual-licensed with {sample_dual}; BSD-3-Clause elected.\n"
+        )
+        fake_notice_sha = hashlib.sha256(fake_notice.encode("utf-8")).hexdigest()
+        fake_lic_sha = hashlib.sha256(fake_lic.encode("utf-8")).hexdigest()
+        combined = (
+            mit_prefix + AWSLC_NOTICE_HEADER + fake_notice + AWSLC_LICENSE_HEADER + fake_lic
+        )
+
+        # Require flag rejects plain MIT LICENSE without AWS-LC sections.
+        self._assert_rejected(
+            self._verify_entries(
+                "lic-missing-awslc",
+                _default_synthetic_entries(plugin_set="priority"),
+                plugin_set="priority",
+                require_awslc_notices=True,
+            ),
+            "missing appended aws-lc",
+        )
+
+        with (
+            mock.patch(f"{__name__}.AWSLC_NOTICE_SHA256", fake_notice_sha),
+            mock.patch(f"{__name__}.AWSLC_LICENSE_SHA256", fake_lic_sha),
+        ):
+            # Exact pinned blocks pass even when upstream text contains attribution emails / dual-license prose.
+            ok_entries = _default_synthetic_entries(plugin_set="priority")
+            for e in ok_entries:
+                if e.name == f"{DEFAULT_TEST_BUNDLE}/LICENSE":
+                    e.data = combined.encode("utf-8")
+            ok_rep = self._verify_entries(
+                "lic-awslc-valid",
+                ok_entries,
+                plugin_set="priority",
+                require_awslc_notices=True,
+            )
+            self.assertTrue(ok_rep.ok, ok_rep.issues)
+
+            # Single-byte alteration in NOTICE (trailing space stripped) fails closed.
+            bad_notice_entries = _default_synthetic_entries(plugin_set="priority")
+            for e in bad_notice_entries:
+                if e.name == f"{DEFAULT_TEST_BUNDLE}/LICENSE":
+                    e.data = (
+                        mit_prefix
+                        + AWSLC_NOTICE_HEADER
+                        + fake_notice.replace(" \n", "\n")
+                        + AWSLC_LICENSE_HEADER
+                        + fake_lic
+                    ).encode("utf-8")
+            self._assert_rejected(
+                self._verify_entries(
+                    "lic-awslc-bad-notice",
+                    bad_notice_entries,
+                    plugin_set="priority",
+                    require_awslc_notices=True,
+                ),
+                "notice.aws-lc content does not match",
+            )
+
+            # Extra appended text (e.g. unrelated license text) invalidates pinned LICENSE hash and scans strictly.
+            bad_lic_entries = _default_synthetic_entries(plugin_set="priority")
+            for e in bad_lic_entries:
+                if e.name == f"{DEFAULT_TEST_BUNDLE}/LICENSE":
+                    e.data = (combined + "\nUnrelated extra license\n").encode("utf-8")
+            bad_lic_rep = self._verify_entries(
+                "lic-awslc-extra-tail",
+                bad_lic_entries,
+                plugin_set="priority",
+                require_awslc_notices=True,
+            )
+            self._assert_rejected(bad_lic_rep, "license.aws-lc content does not match")
+            self._assert_rejected(bad_lic_rep, "email pii")
+            self._assert_rejected(bad_lic_rep, "copyleft-header")
+
+            # Linux rejects CRLF inside AWS-LC blocks.
+            crlf_entries = _default_synthetic_entries(plugin_set="priority")
+            for e in crlf_entries:
+                if e.name == f"{DEFAULT_TEST_BUNDLE}/LICENSE":
+                    e.data = (
+                        mit_prefix
+                        + AWSLC_NOTICE_HEADER
+                        + fake_notice.replace("\n", "\r\n")
+                        + AWSLC_LICENSE_HEADER
+                        + fake_lic.replace("\n", "\r\n")
+                    ).encode("utf-8")
+            self._assert_rejected(
+                self._verify_entries(
+                    "lic-awslc-linux-crlf",
+                    crlf_entries,
+                    plugin_set="priority",
+                    require_awslc_notices=True,
+                ),
+                "notice.aws-lc content does not match",
+            )
+
+            # Malformed delimiters / reversed order / missing MIT in prefix all fail closed.
+            for label, payload, needle in (
+                ("only-notice-hdr", mit_prefix + AWSLC_NOTICE_HEADER + fake_notice, "malformed"),
+                ("dup-notice-hdr", combined + AWSLC_NOTICE_HEADER, "malformed"),
+                (
+                    "reversed-hdr",
+                    mit_prefix + AWSLC_LICENSE_HEADER + fake_lic + AWSLC_NOTICE_HEADER + fake_notice,
+                    "order",
+                ),
+                (
+                    "no-mit-prefix",
+                    "Header Only\n" + AWSLC_NOTICE_HEADER + fake_notice + AWSLC_LICENSE_HEADER + fake_lic,
+                    "mit license",
+                ),
+                (
+                    "leak-in-mit-prefix",
+                    mit_prefix
+                    + "".join(["alice", "@", "private-corp", ".test"])
+                    + "\n"
+                    + AWSLC_NOTICE_HEADER
+                    + fake_notice
+                    + AWSLC_LICENSE_HEADER
+                    + fake_lic,
+                    "email pii",
+                ),
+            ):
+                with self.subTest(case=label):
+                    entries = _default_synthetic_entries(plugin_set="priority")
+                    for e in entries:
+                        if e.name == f"{DEFAULT_TEST_BUNDLE}/LICENSE":
+                            e.data = payload.encode("utf-8")
+                    self._assert_rejected(
+                        self._verify_entries(
+                            f"lic-malformed-{label}",
+                            entries,
+                            plugin_set="priority",
+                            require_awslc_notices=True,
+                        ),
+                        needle,
+                    )
+
+    def test_stage_release_awslc_license_provenance_fail_closed(self) -> None:
+        bash_exe = _find_bash_executable()
+        self.assertIsNotNone(bash_exe, "no usable Bash 4+ executable found")
+        assert bash_exe is not None
+        stage_arg = _to_bash_path(bash_exe, self.STAGE_SCRIPT)
+
+        bin_dir = os.path.join(self.root, "awslc-bins")
+        os.makedirs(bin_dir, mode=0o755)
+        dummy_elf = _make_dummy_elf(62)
+        for name in ("xbeichen", "xbeichen_proxy", "xb_pregen"):
+            _write_dummy_exec(os.path.join(bin_dir, name), dummy_elf)
+        bin_arg = _to_bash_path(bash_exe, bin_dir)
+
+        def run_stage(label: str, *, pkg_cache: Optional[str], arch: str = "linux-x86_64") -> subprocess.CompletedProcess[str]:
+            out_dir = os.path.join(self.root, f"out-{label}")
+            env = dict(os.environ)
+            env.pop("BLOOD_PKG_CACHE", None)
+            if pkg_cache is not None:
+                env["BLOOD_PKG_CACHE"] = _to_bash_path(bash_exe, pkg_cache)
+            return subprocess.run(
+                [
+                    bash_exe,
+                    stage_arg,
+                    "--version",
+                    "v0.0.0-lictest",
+                    "--arch",
+                    arch,
+                    "--skip-build",
+                    "--bin-dir",
+                    bin_arg,
+                    "--out",
+                    _to_bash_path(bash_exe, out_dir),
+                    "--no-strip",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+
+        def make_cache(
+            label: str,
+            sha: str = AWSLC_LINUX_X64_SHA256,
+            *,
+            receipt_bytes: Optional[bytes] = None,
+            write_receipt: bool = True,
+            write_notice: bool = True,
+            write_license: bool = True,
+            notice_bytes: bytes = b"bad-notice\n",
+            license_bytes: bytes = b"bad-license\n",
+            metadata_text: Optional[str] = None,
+            symlink_slot: bool = False,
+            symlink_license: bool = False,
+            symlink_meta: bool = False,
+        ) -> str:
+            cache = os.path.join(self.root, f"cache-{label}")
+            native = os.path.join(cache, "native")
+            os.makedirs(native, mode=0o755)
+            slot = os.path.join(native, sha)
+            if symlink_slot:
+                real_slot = os.path.join(self.root, f"real-slot-{label}")
+                os.makedirs(os.path.join(real_slot, "lib"), mode=0o755)
+                os.makedirs(os.path.join(real_slot, "licenses"), mode=0o755)
+                os.symlink(real_slot, slot)
+                return cache
+            os.makedirs(os.path.join(slot, "lib"), mode=0o755)
+            os.makedirs(os.path.join(slot, "licenses"), mode=0o755)
+            if write_receipt:
+                raw_rcpt = receipt_bytes if receipt_bytes is not None else (sha + "\n").encode("ascii")
+                with open(os.path.join(slot, ".archive-sha256"), "wb") as fh:
+                    fh.write(raw_rcpt)
+            if write_notice:
+                with open(os.path.join(slot, "licenses", "NOTICE.aws-lc"), "wb") as fh:
+                    fh.write(notice_bytes)
+            if write_license:
+                lic_path = os.path.join(slot, "licenses", "LICENSE.aws-lc")
+                if symlink_license:
+                    real_lic = os.path.join(self.root, f"real-lic-{label}")
+                    with open(real_lic, "wb") as fh:
+                        fh.write(license_bytes)
+                    os.symlink(real_lic, lic_path)
+                else:
+                    with open(lic_path, "wb") as fh:
+                        fh.write(license_bytes)
+            if symlink_meta:
+                real_meta = os.path.join(self.root, f"real-meta-{label}.json")
+                with open(real_meta, "w", encoding="utf-8") as fh:
+                    fh.write('{"target": "linux-x64"}')
+                os.symlink(real_meta, os.path.join(slot, "metadata.json"))
+            elif metadata_text is not None:
+                with open(os.path.join(slot, "metadata.json"), "w", encoding="utf-8") as fh:
+                    fh.write(metadata_text)
+            return cache
+
+        cases: list[tuple[str, Optional[str], str, str]] = [
+            ("unset-cache", None, "linux-x86_64", "BLOOD_PKG_CACHE"),
+            ("missing-slot", os.path.join(self.root, "empty-cache"), "linux-x86_64", "native cache directory"),
+            ("wrong-arch-slot", make_cache("wrong-arch", sha=AWSLC_LINUX_ARM64_SHA256), "linux-x86_64", AWSLC_LINUX_X64_SHA256),
+            ("symlink-slot", make_cache("sym-slot", symlink_slot=True) + "/", "linux-x86_64", "non-symlink"),
+            ("missing-receipt", make_cache("no-rcpt", write_receipt=False), "linux-x86_64", ".archive-sha256"),
+            ("bad-receipt", make_cache("bad-rcpt", receipt_bytes=(AWSLC_LINUX_ARM64_SHA256 + "\n").encode("ascii")), "linux-x86_64", "receipt mismatch"),
+            ("nul-receipt", make_cache("nul-rcpt", receipt_bytes=(AWSLC_LINUX_X64_SHA256 + "\x00\n").encode("ascii")), "linux-x86_64", "NUL byte"),
+            ("oversize-receipt", make_cache("big-rcpt", receipt_bytes=b"a" * 200), "linux-x86_64", "size out of bounds"),
+            ("bad-meta-target", make_cache("bad-meta", metadata_text='{"version":"5.19.0-1","target":"linux-arm64"}'), "linux-x86_64", "metadata.json target mismatch"),
+            ("symlink-meta", make_cache("sym-meta", symlink_meta=True), "linux-x86_64", "symlinked AWS-LC metadata.json"),
+            ("missing-notice", make_cache("no-notice", write_notice=False), "linux-x86_64", "NOTICE.aws-lc"),
+            ("missing-license", make_cache("no-lic", write_license=False), "linux-x86_64", "LICENSE.aws-lc"),
+            ("symlink-license", make_cache("sym-lic", symlink_license=True), "linux-x86_64", "regular non-symlink"),
+            ("bad-notice-sha", make_cache("bad-notice-sha"), "linux-x86_64", "NOTICE.aws-lc SHA-256 mismatch"),
+        ]
+        # Slot without include/ or lib/ must fail closed.
+        no_inc_lib = make_cache("no-inc-lib")
+        shutil.rmtree(os.path.join(no_inc_lib, "native", AWSLC_LINUX_X64_SHA256, "lib"))
+        cases.append(("missing-inc-lib", no_inc_lib, "linux-x86_64", "missing include/ and lib/"))
+        # Assert no archive or SHA256SUMS was emitted in any failing case.
+        os.makedirs(os.path.join(self.root, "empty-cache"), mode=0o755)
+        for label, cache_path, arch, needle in cases:
+            with self.subTest(case=label):
+                proc = run_stage(label, pkg_cache=cache_path, arch=arch)
+                self.assertNotEqual(proc.returncode, 0, f"{label}: unexpectedly succeeded")
+                self.assertIn(needle.lower(), (proc.stdout + proc.stderr).lower(), f"{label}: output={proc.stderr!r}")
+                out_dir = os.path.join(self.root, f"out-{label}")
+                if os.path.isdir(out_dir):
+                    leaked = [f for f in os.listdir(out_dir) if f.endswith(".tar.gz") or f == "SHA256SUMS"]
+                    self.assertEqual(leaked, [], f"{label}: unexpectedly emitted {leaked}")
+
+        # Trailing-slash symlinked cache check and '0'+LF hex-boundary receipt regression check.
+        real_cache = make_cache("real-for-symcache")
+        sym_cache = os.path.join(self.root, "sym-cache")
+        os.symlink(real_cache, sym_cache)
+        proc_sym_cache = run_stage("sym-cache-slash", pkg_cache=sym_cache + "/")
+        self.assertNotEqual(proc_sym_cache.returncode, 0)
+        self.assertIn("non-symlink", proc_sym_cache.stderr.lower())
+
+        # '0' (0x30) followed by LF (0x0a) must NOT false-positive as a NUL byte (0x00).
+        zero_lf_cache = make_cache("zero-lf-rcpt", receipt_bytes=("0" * 64 + "\n").encode("ascii"))
+        proc_zero_lf = run_stage("zero-lf-rcpt", pkg_cache=zero_lf_cache)
+        self.assertNotEqual(proc_zero_lf.returncode, 0)
+        self.assertIn("receipt mismatch", proc_zero_lf.stderr.lower())
+        self.assertNotIn("nul byte", proc_zero_lf.stderr.lower())
 
 
 def _default_windows_entries(
@@ -2662,6 +3230,10 @@ def _write_synthetic_zip(
     with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for ent in entries:
             zi = zipfile.ZipInfo(filename=ent.name)
+            # Preserve literal member bytes (e.g. backslashes or NULs) because
+            # ZipInfo.__init__ normalizes os.sep to "/" on Windows.
+            zi.orig_filename = ent.name
+            zi.filename = ent.name
             zi.compress_type = zipfile.ZIP_DEFLATED
             if ent.name in attrs:
                 zi.external_attr = attrs[ent.name]
@@ -2703,6 +3275,7 @@ class WindowsReleaseArchiveSelfTest(unittest.TestCase):
         write_sums: bool = True,
         plugin_set: str = "priority",
         external_attrs: Optional[dict[str, int]] = None,
+        require_awslc_notices: bool = False,
     ) -> VerificationReport:
         out_dir = self._next_dir(label)
         archive_path, sums_path = _write_synthetic_zip(
@@ -2719,6 +3292,7 @@ class WindowsReleaseArchiveSelfTest(unittest.TestCase):
             check_pe=True,
             verify_sums=True,
             plugin_set=plugin_set,
+            require_awslc_notices=require_awslc_notices,
         )
 
     def _assert_rejected(self, report: VerificationReport, needle: str) -> None:
@@ -2850,12 +3424,161 @@ class WindowsReleaseArchiveSelfTest(unittest.TestCase):
                 e.data = b"PK\x03\x04fakejar"
         self._assert_rejected(self._verify_entries("jar-in-win", jar_in_win), "zip/jar")
 
+    def test_windows_zip_backslash_and_nul_rejected_with_win32_sep(self) -> None:
+        from unittest import mock
+
+        def win32_sanitize(filename: str) -> str:
+            null_byte = filename.find("\x00")
+            if null_byte >= 0:
+                filename = filename[:null_byte]
+            return filename.replace("\\", "/")
+
+        for label, bad_name in (
+            ("winsep-backslash", f"{DEFAULT_TEST_WINDOWS_BUNDLE}\\evil.txt"),
+            ("winsep-nul", f"{DEFAULT_TEST_WINDOWS_BUNDLE}/evil\x00.txt"),
+        ):
+            with self.subTest(case=label):
+                with mock.patch("zipfile._sanitize_filename", side_effect=win32_sanitize):
+                    entries = _default_windows_entries()
+                    entries.append(SyntheticEntry(bad_name, data=b"x"))
+                    self._assert_rejected(
+                        self._verify_entries(label, entries),
+                        "unsafe characters",
+                    )
+
+        # Also reject unsafe paths hidden in Info-ZIP Unicode Path (0x7075) extra fields.
+        out_dir = self._next_dir("zip-0x7075-backslash")
+        os.makedirs(out_dir, exist_ok=True)
+        archive_path = os.path.join(out_dir, f"{DEFAULT_TEST_WINDOWS_BUNDLE}.zip")
+        import zlib
+
+        base_name = f"{DEFAULT_TEST_WINDOWS_BUNDLE}/safe.txt"
+        bad_uni = f"{DEFAULT_TEST_WINDOWS_BUNDLE}\\evil.txt".encode("utf-8")
+        crc = zlib.crc32(base_name.encode("ascii")) & 0xFFFFFFFF
+        payload = struct.pack("<BL", 1, crc) + bad_uni
+        extra = struct.pack("<HH", 0x7075, len(payload)) + payload
+        with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for ent in _default_windows_entries():
+                zi = zipfile.ZipInfo(filename=ent.name)
+                zi.orig_filename = ent.name
+                zi.filename = ent.name
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(zi, b"" if ent.entry_type == tarfile.DIRTYPE else ent.data)
+            zi_bad = zipfile.ZipInfo(filename=base_name)
+            zi_bad.extra = extra
+            zf.writestr(zi_bad, b"x")
+        sums_path = os.path.join(out_dir, "SHA256SUMS")
+        with open(sums_path, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(f"{_sha256_file(archive_path)}  {DEFAULT_TEST_WINDOWS_BUNDLE}.zip\n")
+        self._assert_rejected(
+            verify_zip_archive(archive_path, sums_path=sums_path, check_pe=True, verify_sums=True, plugin_set="priority"),
+            "unsafe characters",
+        )
+
+    def test_find_bash_executable_skips_windows_wsl_stub(self) -> None:
+        from unittest import mock
+
+        wsl_stub = r"C:\Windows\System32\bash.exe"
+        git_exe = r"C:\Program Files\Git\cmd\git.exe"
+        git_bash = r"C:\Program Files\Git\bin\bash.exe"
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch("shutil.which", side_effect=lambda cmd: wsl_stub if cmd == "bash" else (git_exe if cmd == "git" else None)),
+            mock.patch.object(os.path, "isfile", side_effect=lambda p: p.replace("/", "\\").lower() == git_bash.lower()),
+            mock.patch.object(os.path, "abspath", side_effect=lambda p: p),
+            mock.patch.object(os.path, "dirname", side_effect=lambda p: p.rsplit("\\", 1)[0] if "\\" in p else p),
+            mock.patch.object(os.path, "join", side_effect=lambda *parts: "\\".join(parts)),
+            mock.patch.object(os.path, "normcase", side_effect=lambda p: p.lower()),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch(f"{__name__}._bash_supports_v4", return_value=True),
+        ):
+            self.assertEqual(_find_bash_executable(), git_bash)
+
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch("shutil.which", side_effect=lambda cmd: wsl_stub if cmd == "bash" else None),
+            mock.patch.object(os.path, "isfile", return_value=False),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            self.assertIsNone(_find_bash_executable())
+
     def test_windows_sha256sums_mismatch_rejected(self) -> None:
         bad_digest = ("0" * 64 + f"  {DEFAULT_TEST_WINDOWS_BUNDLE}.zip\n").encode("ascii")
         self._assert_rejected(
             self._verify_entries("win-sums-mismatch", _default_windows_entries(), sums_override=bad_digest),
             "mismatch",
         )
+
+    def test_windows_license_awslc_sections_validated(self) -> None:
+        from unittest import mock
+
+        mit_prefix = "MIT License\n\nCopyright (c) 2026 XBeichen Contributors\n"
+        fake_notice = "Synthetic Notice\nAll Rights Reserved. \n"
+        sample_email = "".join(["example-author", "@", "example", ".invalid"])
+        sample_dual = "".join(["GNU ", "General Public ", "License", " Version 2"])
+        fake_lic = (
+            "Synthetic Third-Party License\n"
+            f"Contact: {sample_email}\n"
+            f"Dual-licensed with {sample_dual}; BSD-3-Clause elected.\n"
+        )
+        fake_notice_sha = hashlib.sha256(fake_notice.replace("\n", "\r\n").encode()).hexdigest()
+        fake_lic_sha = hashlib.sha256(fake_lic.replace("\n", "\r\n").encode()).hexdigest()
+
+        self._assert_rejected(
+            self._verify_entries(
+                "win-lic-missing-awslc",
+                _default_windows_entries(),
+                require_awslc_notices=True,
+            ),
+            "missing appended aws-lc",
+        )
+
+        with (
+            mock.patch(f"{__name__}.AWSLC_WINDOWS_NOTICE_SHA256", fake_notice_sha),
+            mock.patch(f"{__name__}.AWSLC_WINDOWS_LICENSE_SHA256", fake_lic_sha),
+        ):
+            crlf_entries = _default_windows_entries()
+            for e in crlf_entries:
+                if e.name == f"{DEFAULT_TEST_WINDOWS_BUNDLE}/LICENSE":
+                    e.data = (
+                        mit_prefix
+                        + AWSLC_NOTICE_HEADER
+                        + fake_notice.replace("\n", "\r\n")
+                        + AWSLC_LICENSE_HEADER
+                        + fake_lic.replace("\n", "\r\n")
+                    ).encode("utf-8")
+            ok_rep = self._verify_entries(
+                "win-lic-awslc-crlf",
+                crlf_entries,
+                require_awslc_notices=True,
+            )
+            self.assertTrue(ok_rep.ok, ok_rep.issues)
+            for entry in crlf_entries:
+                if entry.name == f"{DEFAULT_TEST_WINDOWS_BUNDLE}/LICENSE":
+                    entry.data = entry.data.replace(b"\r\n", b"\n", 1)
+            self._assert_rejected(
+                self._verify_entries("win-lic-mixed", crlf_entries, require_awslc_notices=True),
+                "notice.aws-lc content does not match",
+            )
+
+            bare_cr_entries = _default_windows_entries()
+            for e in bare_cr_entries:
+                if e.name == f"{DEFAULT_TEST_WINDOWS_BUNDLE}/LICENSE":
+                    e.data = (
+                        mit_prefix
+                        + AWSLC_NOTICE_HEADER
+                        + fake_notice.replace("\n", "\r")
+                        + AWSLC_LICENSE_HEADER
+                        + fake_lic
+                    ).encode("utf-8")
+            self._assert_rejected(
+                self._verify_entries(
+                    "win-lic-awslc-bare-cr",
+                    bare_cr_entries,
+                    require_awslc_notices=True,
+                ),
+                "notice.aws-lc content does not match",
+            )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2919,6 +3642,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     check_pe=True,
                     verify_sums=True,
                     plugin_set=args.plugin_set,
+                    require_awslc_notices=True,
                 )
                 issues = report.issues
         elif args.archive.endswith(".tar.gz"):
@@ -2927,6 +3651,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 sums_path=args.sums,
                 stage_script=os.path.abspath(args.stage_script),
                 plugin_set=args.plugin_set,
+                require_awslc_notices=True,
             )
         else:
             issues = [f"unsupported archive extension (expected .tar.gz or .zip): {args.archive}"]

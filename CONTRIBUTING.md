@@ -6,20 +6,20 @@ We don't take pull requests from outside right now. The project moves fast, and 
 
 Please describe Minecraft's behavior from playing or testing it. Don't paste decompiled Minecraft code or attach Mojang files.
 
-It's [MIT](LICENSE), so forks are welcome. The rest of this guide is for collaborators and for anyone building their own fork. Everything in this repository is pure Blood (`0.0.26`).
+It's [MIT](LICENSE), so forks are welcome. The rest of this guide is for collaborators and for anyone building their own fork. Everything in this repository is pure Blood (`0.0.28`).
 
 ---
 
 ## 1. Environment Setup
 
-Install the pinned Blood `0.0.26` toolchain (pre-alpha):
+Install the pinned Blood `0.0.28` toolchain (pre-alpha):
 
 Linux prerequisites: glibc 2.27+, Clang 16+, and a Haswell/Zen or newer CPU (set `BLOOD_CPU=generic` for older/mixed CPUs).
 
 ```bash
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh -o /tmp/blood-install.sh
-echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  /tmp/blood-install.sh" | sha256sum -c -
-sh /tmp/blood-install.sh --version 0.0.26
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.28/tools/install/install.sh -o /tmp/blood-install.sh
+echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.28
 rm -f /tmp/blood-install.sh
 blood --version
 ```
@@ -46,8 +46,8 @@ blood test --all-reaching --skip-tag vanilla
 ```
 
 What each gate enforces:
-- **`blood check --all-errors`** — type checking, effect checking, and capability checking across the 78-package workspace.
-- **`./tools/check-arch.sh`** — Tier 0–5 acyclic DAG, `caps: []` on every `plugins/*/package.blood`, `<= 3,000` LOC cap (no growing ratcheted legacy files, no new monoliths), and zero-warning `blood lint` on `pkg/xb_server` and `pkg/xb_net`.
+- **`blood check --all-errors`** — type checking, effect checking, and capability checking across the 86-package workspace (`48` under `pkg/`, `30` under `plugins/`, `8` under `apps/`).
+- **`./tools/check-arch.sh`** — Tier 0–5 acyclic DAG, `caps: []` on every `plugins/*/package.blood`, `<= 3,000` LOC cap (no growing ratcheted legacy files, no new monoliths), zero-warning `blood lint` on `pkg/xb_server`, `pkg/xb_net`, `pkg/xb_ossl`, `pkg/xb_proxy_addons`, `pkg/xb_via`, `pkg/xb_proxy_core`, and `apps/xbeichen_proxy`, and FFI, leaf, and Java-only proxy contract checks.
 - **`./tools/check-eula.sh`** — MIT `LICENSE`, zero Mojang assets, noreply git authors, and zero forbidden internal strings.
 - **`python3 tools/pre_public_audit.py --repo .`** — full open-source hygiene audit across tracked files, docs, and remotes.
 - **`blood test --all-reaching`** — full workspace tests. The `vanilla` tag requires locally extracted `vanilla-data/` (see the README). Source-only CI excludes those tests. Some additional comparisons use local oracle JSON under `tests/fixtures/` when available.

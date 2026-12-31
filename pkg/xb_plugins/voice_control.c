@@ -23,9 +23,25 @@ typedef int xb_voice_sock_t;
 #include <stdint.h>
 #include <string.h>
 
+#include <openssl/base.h>
+#include <openssl/aead.h>
 #include <openssl/crypto.h>
-#include <openssl/evp.h>
+#include <openssl/err.h>
+#include <openssl/mem.h>
 #include <openssl/rand.h>
+
+#ifndef OPENSSL_IS_AWSLC
+#error "voice_control.c requires AWS-LC headers"
+#endif
+#ifndef BORINGSSL_PREFIX
+#error "voice_control.c requires symbol-prefixed AWS-LC headers"
+#endif
+#if !defined(AWSLC_API_VERSION) || AWSLC_API_VERSION < 38
+#error "voice_control.c requires AWS-LC API version >= 38"
+#endif
+#ifdef OPENSSL_NO_THREADS
+#error "voice_control.c requires AWS-LC built with thread support"
+#endif
 
 #define XB_VOICE_MAGIC_BYTE          0xFFu
 #define XB_VOICE_UUID_LEN            16u
@@ -65,6 +81,10 @@ typedef int xb_voice_sock_t;
 
 #define XB_VOICE_AUTH_INNER_LEN      (1u + XB_VOICE_UUID_LEN + XB_VOICE_SECRET_LEN)
 #define XB_VOICE_PING_INNER_LEN      (1u + XB_VOICE_UUID_LEN + 8u)
+
+_Static_assert(XB_VOICE_SECRET_LEN <= EVP_AEAD_MAX_KEY_LENGTH, "voice key exceeds EVP_AEAD_MAX_KEY_LENGTH");
+_Static_assert(XB_VOICE_IV_LEN <= EVP_AEAD_MAX_NONCE_LENGTH, "voice IV exceeds EVP_AEAD_MAX_NONCE_LENGTH");
+_Static_assert(XB_VOICE_TAG_LEN <= EVP_AEAD_MAX_OVERHEAD, "voice tag exceeds EVP_AEAD_MAX_OVERHEAD");
 
 typedef struct {
     double max_voice_distance;
@@ -667,55 +687,60 @@ static int xb_voice_decrypt_gcm(
     size_t pt_cap,
     size_t *pt_len_out
 ) {
+    if (!secret || !enc || !pt_len_out) {
+        return 0;
+    }
     if (enc_len < XB_VOICE_IV_LEN + XB_VOICE_TAG_LEN) {
         return 0;
     }
     size_t ct_len = enc_len - XB_VOICE_IV_LEN - XB_VOICE_TAG_LEN;
-    if (ct_len > pt_cap) {
+    if (ct_len > pt_cap || (ct_len > 0u && !pt_out)) {
         return 0;
     }
 
     const uint8_t *iv = enc;
     const uint8_t *ct = enc + XB_VOICE_IV_LEN;
     const uint8_t *tag = enc + XB_VOICE_IV_LEN + ct_len;
+    uint8_t empty = 0u;
+    const uint8_t *ct_ptr = ct_len == 0u ? &empty : ct;
+    uint8_t *dst_ptr = ct_len == 0u ? &empty : pt_out;
 
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) {
-        return 0;
-    }
-
+    ERR_clear_error();
+    EVP_AEAD_CTX ctx;
+    EVP_AEAD_CTX_zero(&ctx);
     int ok = 0;
-    int len = 0;
-    int total = 0;
 
-    if (EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+    if (EVP_AEAD_CTX_init(
+            &ctx,
+            EVP_aead_aes_128_gcm(),
+            secret,
+            XB_VOICE_SECRET_LEN,
+            XB_VOICE_TAG_LEN,
+            NULL
+        ) != 1) {
         goto done;
     }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)XB_VOICE_IV_LEN, NULL) != 1) {
+    if (EVP_AEAD_CTX_open_gather(
+            &ctx,
+            dst_ptr,
+            iv,
+            XB_VOICE_IV_LEN,
+            ct_ptr,
+            ct_len,
+            tag,
+            XB_VOICE_TAG_LEN,
+            &empty,
+            0u
+        ) != 1) {
         goto done;
     }
-    if (EVP_DecryptInit_ex(ctx, NULL, NULL, secret, iv) != 1) {
-        goto done;
-    }
-    if (ct_len > 0) {
-        if (EVP_DecryptUpdate(ctx, pt_out, &len, ct, (int)ct_len) != 1) {
-            goto done;
-        }
-        total = len;
-    }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, (int)XB_VOICE_TAG_LEN, (void *)tag) != 1) {
-        goto done;
-    }
-    if (EVP_DecryptFinal_ex(ctx, pt_out + total, &len) != 1) {
-        goto done;
-    }
-    total += len;
-    *pt_len_out = (size_t)total;
+    *pt_len_out = ct_len;
     ok = 1;
 
 done:
-    EVP_CIPHER_CTX_free(ctx);
-    if (!ok && pt_cap > 0) {
+    EVP_AEAD_CTX_cleanup(&ctx);
+    ERR_clear_error();
+    if (!ok && pt_out && pt_cap > 0u) {
         OPENSSL_cleanse(pt_out, pt_cap);
     }
     return ok;
@@ -729,6 +754,9 @@ static int xb_voice_send_s2c(
     size_t inner_len
 ) {
     if (g_voice_sock == XB_VOICE_INVALID_SOCK || !sess || !peer || peer_len == 0) {
+        return 0;
+    }
+    if (inner_len > 0u && !inner) {
         return 0;
     }
     if (inner_len > XB_VOICE_MAX_ENC_SIZE - XB_VOICE_IV_LEN - XB_VOICE_TAG_LEN) {
@@ -746,47 +774,51 @@ static int xb_voice_send_s2c(
 
     uint8_t *iv = frame + pos;
     uint8_t *ct = iv + XB_VOICE_IV_LEN;
-    uint8_t *tag = ct + inner_len;
-    if (RAND_bytes(iv, (int)XB_VOICE_IV_LEN) != 1) {
+    size_t seal_cap = inner_len + XB_VOICE_TAG_LEN;
+    ERR_clear_error();
+    if (RAND_bytes(iv, XB_VOICE_IV_LEN) != 1) {
+        ERR_clear_error();
         return 0;
     }
 
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) {
-        return 0;
-    }
+    uint8_t empty = 0u;
+    const uint8_t *in_ptr = inner_len == 0u ? &empty : inner;
 
+    EVP_AEAD_CTX ctx;
+    EVP_AEAD_CTX_zero(&ctx);
     int ok = 0;
-    int len = 0;
-    int fin_len = 0;
+    size_t sealed_len = 0u;
 
-    if (EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+    if (EVP_AEAD_CTX_init(
+            &ctx,
+            EVP_aead_aes_128_gcm(),
+            sess->secret,
+            XB_VOICE_SECRET_LEN,
+            XB_VOICE_TAG_LEN,
+            NULL
+        ) != 1) {
         goto done;
     }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)XB_VOICE_IV_LEN, NULL) != 1) {
-        goto done;
-    }
-    if (EVP_EncryptInit_ex(ctx, NULL, NULL, sess->secret, iv) != 1) {
-        goto done;
-    }
-    if (inner_len > 0) {
-        if (EVP_EncryptUpdate(ctx, ct, &len, inner, (int)inner_len) != 1) {
-            goto done;
-        }
-    }
-    if (EVP_EncryptFinal_ex(ctx, ct + len, &fin_len) != 1) {
-        goto done;
-    }
-    if ((size_t)(len + fin_len) != inner_len) {
-        goto done;
-    }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, (int)XB_VOICE_TAG_LEN, tag) != 1) {
+    if (EVP_AEAD_CTX_seal(
+            &ctx,
+            ct,
+            &sealed_len,
+            seal_cap,
+            iv,
+            XB_VOICE_IV_LEN,
+            in_ptr,
+            inner_len,
+            &empty,
+            0u
+        ) != 1 ||
+        sealed_len != seal_cap) {
         goto done;
     }
     ok = 1;
 
 done:
-    EVP_CIPHER_CTX_free(ctx);
+    EVP_AEAD_CTX_cleanup(&ctx);
+    ERR_clear_error();
     if (!ok) {
         OPENSSL_cleanse(frame, sizeof(frame));
         return 0;
@@ -967,13 +999,16 @@ int32_t xb_hot_voice_register(
     }
 
     uint8_t secret[XB_VOICE_SECRET_LEN];
-    if (RAND_bytes(secret, (int)XB_VOICE_SECRET_LEN) != 1) {
+    ERR_clear_error();
+    if (RAND_bytes(secret, XB_VOICE_SECRET_LEN) != 1) {
+        ERR_clear_error();
         OPENSSL_cleanse(secret, sizeof(secret));
         if (!xb_voice_any_active()) {
             xb_voice_close_socket();
         }
         return 0;
     }
+    ERR_clear_error();
 
     xb_voice_clear_session(sess);
     sess->active = 1;

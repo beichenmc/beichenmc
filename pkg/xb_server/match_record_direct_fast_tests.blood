@@ -1,0 +1,387 @@
+/// Targeted regression tests for direct attack and swing callback fast paths:
+/// contiguous shadow-index lookup with map fallback, shared-dimension reuse,
+/// repeat same-tick burst/pending idempotency, multi-recording isolation, and
+/// eligibility/detached guards across >32 players and sentinel connection IDs.
+namespace xb_server
+
+priv fn mrdf_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 48u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrdf_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrdf_test/replays"
+    srv
+}
+
+priv fn mrdf_slot_of(rec: MrActiveRecording, conn_raw: u64) -> u16 {
+    let idx = rec.shadow_idx_by_cid.lookup(conn_raw) ?? 0u64
+    rec.shadows[idx].slot
+}
+
+test "direct fast path handles custom dims same-dim reuse sentinel fallback and multi-recording" {
+    let srv = mrdf_test_server(811i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+        let spec = join_offline_player(mut srv, hub, "Spec")
+        let _ = test_drain_packets(hub, spec)
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move s)
+        }
+
+        // Case 1: player_dims empty, recording covers Nether only while victim_dim_known passes Nether (1u8)
+        // and attacker is implicitly Overworld (0u8) -> attacker must stay MR_NO_ACTOR.
+        match_record_action(
+            mut srv,
+            "mrdf",
+            .Begin { id: "df-nether-only", worlds: ["world_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        srv.stage10.player_dims.insert(carol.raw, .Nether)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let alice_n_slot = mrdf_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_n_slot = mrdf_slot_of(srv.match_recorder.active[0u64], bob.raw)
+        let carol_n_slot = mrdf_slot_of(srv.match_recorder.active[0u64], carol.raw)
+
+        // Clear player_dims so dims_empty is true while victim_dim_val is 1u8.
+        let _ = srv.stage10.player_dims.remove(alice.raw)
+        let _ = srv.stage10.player_dims.remove(bob.raw)
+        let _ = srv.stage10.player_dims.remove(carol.raw)
+        assert srv.stage10.player_dims.is_empty()
+        match_record_damage_known(
+            mut srv,
+            bob.raw,
+            false,
+            true,
+            1u8,
+            alice.raw,
+            true,
+            false,
+            false,
+            2.5f32,
+            false,
+            false,
+        )
+        let saw_no_actor = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Damage { victim, attacker, amount_tenths, .. } {
+                if victim == bob_n_slot && attacker == MR_NO_ACTOR && amount_tenths == 25u16 {
+                    saw_no_actor = true
+                }
+            }
+        }
+        assert saw_no_actor
+        match_record_action(mut srv, "mrdf", .Discard { id: "df-nether-only" })
+
+        // Case 2: non-empty player_dims, two concurrent recordings:
+        // rec 0 records [world, world_nether]; rec 1 records [world_nether].
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.stage10.player_dims.insert(bob.raw, .Nether)
+        match_record_action(
+            mut srv,
+            "mrdf",
+            .Begin { id: "df-both", worlds: ["world", "world_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        match_record_action(
+            mut srv,
+            "mrdf",
+            .Begin { id: "df-neth", worlds: ["world_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let both_a = mrdf_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let both_b = mrdf_slot_of(srv.match_recorder.active[0u64], bob.raw)
+        let both_c = mrdf_slot_of(srv.match_recorder.active[0u64], carol.raw)
+        let neth_a = mrdf_slot_of(srv.match_recorder.active[1u64], alice.raw)
+        let neth_b = mrdf_slot_of(srv.match_recorder.active[1u64], bob.raw)
+        let _ = carol_n_slot
+
+        // Same-dim Nether hit via apply_hurt_resolution_from_player (att_same_dim = true)
+        // plus repeat same-tick swings keep direct_pending and combat_until_tick exact.
+        match_record_swing_known(mut srv, alice.raw, false, false)
+        match_record_swing_known(mut srv, alice.raw, false, true)
+        if srv.sessions.remove(bob.raw) is .Some(bob_s) {
+            let alice_eid: i32 = match srv.sessions.get_view(alice.raw) {
+                .Some(s) => s.entity_id,
+                .None => -1i32,
+            }
+            let hit_res = xb_combat.DamageResolution {
+                applied: true,
+                blocked_by_shield: false,
+                shield_disabled: false,
+                shield_durability_cost: 0u16,
+                final_damage: 3.0f32,
+                new_health: 17.0f32,
+                new_absorption: 0.0f32,
+                new_invuln_ticks: 10u8,
+                new_last_hurt_raw: 3.0f32,
+                died: false,
+                totem_triggered: false,
+                knockback_allowed: false,
+            }
+            apply_hurt_resolution_from_player(
+                mut srv,
+                mut bob_s,
+                hit_res,
+                .PlayerAttack,
+                alice_eid,
+                alice.raw,
+                false,
+                true,
+                alice_eid,
+                .None,
+                0.0f32,
+                "bob hurt",
+            )
+            srv.sessions.insert(bob.raw, move bob_s)
+        }
+        // Cross-dim Overworld Carol hitting Nether Bob: Carol attributed in rec 0 only, MR_NO_ACTOR in rec 1.
+        match_record_damage_known(
+            mut srv,
+            bob.raw,
+            false,
+            true,
+            1u8,
+            carol.raw,
+            true,
+            false,
+            false,
+            1.5f32,
+            true,
+            false,
+        )
+        // Overworld Carol swing: recorded in rec 0 only.
+        match_record_swing_known(mut srv, carol.raw, false, false)
+        // Unknown and sentinel connection IDs emit nothing and never match fast_cids filler.
+        match_record_swing(mut srv, std.u64.MAX, false)
+        match_record_damage(mut srv, std.u64.MAX, alice.raw, 4.0f32, false, false)
+        // Spectator swing emits nothing.
+        match_record_swing(mut srv, spec.raw, false)
+        // Blocked hit with att_same_dim = true and victim_dim_known = false attributes attacker in both recs.
+        match_record_damage_known(
+            mut srv,
+            bob.raw,
+            false,
+            false,
+            0u8,
+            alice.raw,
+            true,
+            false,
+            true,
+            5.0f32,
+            false,
+            true,
+        )
+
+        let r0_sw_a: u64 = 0u64
+        let r0_sw_c: u64 = 0u64
+        let r0_same_dmg = false
+        let r0_cross_dmg = false
+        let r0_blk_dmg = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Swing { slot, .. } => {
+                    if slot == both_a { r0_sw_a += 1u64 } else if slot == both_c { r0_sw_c += 1u64 }
+                },
+                .Damage { victim, attacker, amount_tenths, is_crit, blocked, .. } => {
+                    if victim == both_b && attacker == both_a && amount_tenths == 30u16 && !blocked {
+                        r0_same_dmg = true
+                    } else if victim == both_b && attacker == both_c && amount_tenths == 15u16 && is_crit {
+                        r0_cross_dmg = true
+                    } else if victim == both_b && attacker == both_a && amount_tenths == 50u16 && blocked {
+                        r0_blk_dmg = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert r0_sw_a == 2u64 && r0_sw_c == 1u64 && r0_same_dmg && r0_cross_dmg && r0_blk_dmg
+
+        let r1_sw_a: u64 = 0u64
+        let r1_sw_other: u64 = 0u64
+        let r1_same_dmg = false
+        let r1_cross_no_actor = false
+        let r1_blk_dmg = false
+        for i in 0u64..srv.match_recorder.active[1u64].events.len() {
+            match srv.match_recorder.active[1u64].events[i] {
+                .Swing { slot, .. } => {
+                    if slot == neth_a { r1_sw_a += 1u64 } else { r1_sw_other += 1u64 }
+                },
+                .Damage { victim, attacker, amount_tenths, is_crit, blocked, .. } => {
+                    if victim == neth_b && attacker == neth_a && amount_tenths == 30u16 && !blocked {
+                        r1_same_dmg = true
+                    } else if victim == neth_b && attacker == MR_NO_ACTOR && amount_tenths == 15u16 && is_crit {
+                        r1_cross_no_actor = true
+                    } else if victim == neth_b && attacker == neth_a && amount_tenths == 50u16 && blocked {
+                        r1_blk_dmg = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert r1_sw_a == 2u64 && r1_sw_other == 0u64 && r1_same_dmg && r1_cross_no_actor && r1_blk_dmg
+
+        let b_sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(bob.raw) ?? 0u64
+        let a_sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        assert srv.match_recorder.active[0u64].shadows[b_sidx].direct_pending == (MR_DIRECT_DAMAGE | MR_DIRECT_BLOCKED)
+        assert srv.match_recorder.active[0u64].shadows[a_sidx].direct_pending == MR_DIRECT_SWING
+        let expect_until = mr_rel_tick(srv.match_recorder.active[0u64], srv.tick) + MR_COMBAT_BURST_TICKS
+        assert srv.match_recorder.active[0u64].shadows[a_sidx].has_combat
+            && srv.match_recorder.active[0u64].shadows[a_sidx].combat_until_tick == expect_until
+        assert srv.match_recorder.active[0u64].shadows[b_sidx].has_combat
+            && srv.match_recorder.active[0u64].shadows[b_sidx].combat_until_tick == expect_until
+        let _ = alice_n_slot
+
+        match_record_action(mut srv, "mrdf", .Discard { id: "df-both" })
+        match_record_action(mut srv, "mrdf", .Discard { id: "df-neth" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, carol)
+        xb_net.client_close(hub, spec)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "direct fast path falls back accurately above 32 players and when player_dims shifts between ticks" {
+    let srv = mrdf_test_server(812i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let conns: Vec<xb_net.ConnId> = Vec.with_capacity(35u64)
+        for i in 0u64..35u64 {
+            let cid = join_offline_player(mut srv, hub, "P$i")
+            let _ = test_drain_packets(hub, cid)
+            conns.push(cid)
+        }
+        match_record_action(
+            mut srv,
+            "mrdf",
+            .Begin { id: "df-35", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].fast_cids.len() == 35u64
+
+        let c_first = conns[0u64].raw
+        let c_last = conns[34u64].raw
+        let s_first = mrdf_slot_of(srv.match_recorder.active[0u64], c_first)
+        let s_last = mrdf_slot_of(srv.match_recorder.active[0u64], c_last)
+
+        // Direct attribution also works for connections beyond the first 32.
+        match_record_swing_known(mut srv, c_last, false, true)
+        match_record_damage_known(
+            mut srv,
+            c_first,
+            false,
+            false,
+            0u8,
+            c_last,
+            true,
+            false,
+            true,
+            4.0f32,
+            false,
+            false,
+        )
+
+        // Moving c_last into unrecorded Nether between ticks must suppress its direct swing
+        // even though last_dim_code in its shadow is still Overworld.
+        srv.stage10.player_dims.insert(c_last, .Nether)
+        match_record_swing_known(mut srv, c_last, false, false)
+
+        let last_swings: u64 = 0u64
+        let last_off = false
+        let dmg_ok = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Swing { slot, offhand, .. } => {
+                    if slot == s_last {
+                        last_swings += 1u64
+                        last_off = offhand
+                    }
+                },
+                .Damage { victim, attacker, amount_tenths, .. } => {
+                    if victim == s_first && attacker == s_last && amount_tenths == 40u16 {
+                        dmg_ok = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert last_swings == 1u64 && last_off && dmg_ok
+
+        match_record_action(mut srv, "mrdf", .Discard { id: "df-35" })
+        for i in 0u64..conns.len() {
+            xb_net.client_close(hub, conns[i])
+        }
+
+        // A shifted or evicted connection must still resolve to the right roster entry.
+        let m_a = join_offline_player(mut srv, hub, "MissA")
+        let _ = test_drain_packets(hub, m_a)
+        let m_b = join_offline_player(mut srv, hub, "MissB")
+        let _ = test_drain_packets(hub, m_b)
+        match_record_action(
+            mut srv,
+            "mrdf",
+            .Begin { id: "df-miss", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let ma_slot = mrdf_slot_of(srv.match_recorder.active[0u64], m_a.raw)
+        let mb_slot = mrdf_slot_of(srv.match_recorder.active[0u64], m_b.raw)
+        assert srv.match_recorder.active[0u64].fast_cids.len() == 2u64
+        srv.match_recorder.active[0u64].fast_cids[0u64] = std.u64.MAX
+        match_record_swing_known(mut srv, m_a.raw, false, false)
+        match_record_damage_known(
+            mut srv,
+            m_a.raw,
+            false,
+            false,
+            0u8,
+            m_b.raw,
+            true,
+            false,
+            true,
+            2.0f32,
+            false,
+            false,
+        )
+        let miss_sw = false
+        let miss_dmg = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Swing { slot, offhand, .. } => {
+                    if slot == ma_slot && !offhand { miss_sw = true }
+                },
+                .Damage { victim, attacker, amount_tenths, .. } => {
+                    if victim == ma_slot && attacker == mb_slot && amount_tenths == 20u16 {
+                        miss_dmg = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert miss_sw && miss_dmg
+        match_record_action(mut srv, "mrdf", .Discard { id: "df-miss" })
+        xb_net.client_close(hub, m_a)
+        xb_net.client_close(hub, m_b)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

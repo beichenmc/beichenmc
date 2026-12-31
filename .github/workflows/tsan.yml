@@ -26,9 +26,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.26"
-  BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-  BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_ARCHIVE_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
   BLOOD_CPU: "generic"
   BLOOD_JOBS: ${{ vars.BLOOD_JOBS || '4' }}
   BLOOD_CACHE_MAX_GB: ${{ vars.BLOOD_CACHE_MAX_GB || '40' }}
@@ -86,6 +85,7 @@ jobs:
           set -euo pipefail
           echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
           echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+          echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-cache/v1/pkgs" >> "$GITHUB_ENV"
 
       - name: Install system prerequisites
         run: |
@@ -93,7 +93,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
-            libssl-dev \
             libcrypt-dev \
             pkg-config \
             binutils \
@@ -125,32 +124,31 @@ jobs:
             ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
             ~/.blood/bin
             ~/.blood/default
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-5e39bf1d
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_ARCHIVE_SHA256 }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
-          trap 'rm -f "$installer"' EXIT
-          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
-          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
-          sh "$installer" --version "$BLOOD_VERSION"
+          ./tools/install_blood.sh \
+            --version "$BLOOD_VERSION" \
+            --arch linux-x86_64 \
+            --sha256 "$BLOOD_ARCHIVE_SHA256"
 
       - name: Add Blood to PATH and verify version and --tsan support
         run: |
           set -euo pipefail
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          blood_bin="$HOME/.blood/bin/blood"
+          tc="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          test -x "$tc/blood"
+          blood_bin="$tc/blood"
           ver="$("$blood_bin" --version)"
-          echo "$ver"
-          case "$ver" in
-            *"$BLOOD_VERSION"*) ;;
-            *)
-              echo "FAIL: expected Blood $BLOOD_VERSION, got: $ver" >&2
-              exit 1
-              ;;
-          esac
+          printf '%s\n' "$ver"
+          if ! grep -Fq "blood ${BLOOD_VERSION} (" <<< "$ver"; then
+            echo "FAIL: expected blood ${BLOOD_VERSION}, got: $ver" >&2
+            exit 1
+          fi
+          PATH="$tc:$HOME/.blood/bin:$PATH" command -v blood-dev
+          printf '%s\n' "$tc" "$HOME/.blood/bin" >> "$GITHUB_PATH"
           if ! help_text="$("$blood_bin" test --help-all 2>&1)"; then
             help_text="$("$blood_bin" test -h 2>&1 || true)"
           fi
@@ -166,12 +164,15 @@ jobs:
           path: |
             ${{ env.BLOOD_CACHE_DIR }}
             ${{ env.BLOOD_DB }}
-          key: blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          key: blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_ARCHIVE_SHA256 }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
           restore-keys: |
-            blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+            blood-tsan-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_ARCHIVE_SHA256 }}-
 
       - name: Fetch locked test dependencies
-        run: blood pkg fetch
+        run: |
+          set -euo pipefail
+          # Fetches locked dependencies and host-target Ffi.archives into BLOOD_PKG_CACHE.
+          blood pkg fetch
 
       - name: Run bounded concurrency workload under --tsan
         env:

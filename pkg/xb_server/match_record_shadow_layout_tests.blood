@@ -1,0 +1,310 @@
+/// Behavioral controls for separated hot player shadows and cold inventory storage:
+/// immediate offhand/armor pose updates, spectator reactivation, UUID reuse reset,
+/// rename stability, and zero-allocation equip/inventory primitives.
+namespace xb_server
+
+priv fn mrsl_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrsl_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrsl_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrsl_refresh_equip_no_alloc(mut rec: MrActiveRecording, sidx: u64, sel_hb: u8) {
+    mr_refresh_shadow_equip_cache(mut rec, sidx, sel_hb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrsl_sync_inv_no_alloc(
+    mut rec: MrActiveRecording,
+    sidx: u64,
+    slot: u16,
+    inv: xb_menu.PlayerInventory,
+    tick: u32,
+) {
+    mr_sync_player_inv(mut rec, sidx, slot, inv, tick)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrsl_intern_no_alloc(
+    mut rec: MrActiveRecording,
+    uuid: xb_proto.Uuid,
+    name: str,
+    team_rgb: u32,
+) -> Option<u16> {
+    mr_intern_player_uuid(mut rec, uuid, name, team_rgb)
+}
+
+test "separated cold inventory drives immediate offhand and armor updates without calm-tick allocations" {
+    assert std.mem.size_of<xb_replay.BcItemSlot>() == 6u64
+    assert std.mem.size_of<MrPlayerInvShadow>() == 246u64
+    assert std.mem.size_of<MrPlayerShadow>() <= 128u64
+    assert std.mem.align_of<MrPlayerShadow>() == 8u64
+    let srv = mrsl_test_server(4101i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        match_record_action(
+            mut srv,
+            "mrsl",
+            .Begin { id: "equip-imm", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        let slot = srv.match_recorder.active[0u64].shadows[sidx].slot
+        assert srv.match_recorder.active[0u64].shadow_invs.len() == srv.match_recorder.active[0u64].roster.len()
+
+        // Tick 1: equip offhand shield/item and chestplate+boots; pose must emit immediately (before 5-tick calm interval).
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.state_id = 10
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64] = xb_menu.ItemStack.new(31u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64] = xb_menu.ItemStack.new(33u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(45u32, 1u8, 1u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+
+        let saw_t1 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == slot {
+                saw_t1 = true
+                assert p.off_hand == 45u16
+                assert p.armor[0u64] == 0u16
+                assert p.armor[1u64] == 31u16
+                assert p.armor[2u64] == 0u16
+                assert p.armor[3u64] == 33u16
+            }
+        }
+        assert saw_t1
+        assert srv.match_recorder.active[0u64].shadow_invs[slot.to_u64()].slots[MR_INV_CHESTPLATE_SLOT].item_id == 31u16
+        assert srv.match_recorder.active[0u64].shadow_invs[slot.to_u64()].slots[MR_INV_BOOTS_SLOT].item_id == 33u16
+        assert srv.match_recorder.active[0u64].shadow_invs[slot.to_u64()].slots[MR_INV_OFFHAND_SLOT].item_id == 45u16
+
+        // No-allocation check for unchanged sync and equip cache refresh.
+        let recs = std.mem.replace(mut srv.match_recorder.active, [])
+        recs[0u64].inv_deltas.reserve(8u64)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let deltas_before = recs[0u64].inv_deltas.len()
+            mrsl_sync_inv_no_alloc(mut recs[0u64], sidx, slot, s.inventory, 1u32)
+            assert recs[0u64].inv_deltas.len() == deltas_before
+            mrsl_refresh_equip_no_alloc(mut recs[0u64], sidx, s.inventory.selected)
+            assert recs[0u64].shadows[sidx].cached_off_hand == 45u16
+            assert recs[0u64].shadows[sidx].cached_armor[1u64] == 31u16
+            assert recs[0u64].shadows[sidx].cached_armor[3u64] == 33u16
+            assert mrsl_intern_no_alloc(mut recs[0u64], s.uuid, s.name, recs[0u64].shadows[sidx].cached_team_rgb) == .Some(slot)
+        }
+        srv.match_recorder.active = move recs
+
+        // Tick 2: replace offhand only; pose must emit immediately with updated offhand and retained armor.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.state_id = 11
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(46u32, 2u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+
+        let saw_t2 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 2u32 && p.slot == slot {
+                saw_t2 = true
+                assert p.off_hand == 46u16
+                assert p.armor[1u64] == 31u16
+                assert p.armor[3u64] == 33u16
+            }
+        }
+        assert saw_t2
+
+        // Tick 3: unchanged hotbar/armor/offhand skips calm pose emission (no spurious pose at tick 3).
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let saw_t3 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 3u32 && p.slot == slot {
+                saw_t3 = true
+            }
+        }
+        assert !saw_t3
+
+        match_record_action(mut srv, "mrsl", .Discard { id: "equip-imm" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "reactivation preserves inv shadow rename keeps slot and reused conn UUID resets cold inv" {
+    let srv = mrsl_test_server(4102i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.state_id = 1
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(21u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(22u32, 1u8, 1u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "mrsl",
+            .Begin { id: "react-ren", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        let alice_slot = srv.match_recorder.active[0u64].shadows[sidx].slot
+        let inv_deltas_t0 = srv.match_recorder.active[0u64].inv_deltas.len()
+
+        // Tick 1: enter Spectator and record a stale pending flag that must clear.
+        match_record_damage(mut srv, alice.raw, 0u64, 2.0f32, false, false)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[sidx].spectating
+        assert srv.match_recorder.active[0u64].shadows[sidx].direct_pending == 0u8
+
+        // Tick 2: reactivate with renamed player, unchanged hotbar slot 0, and new helmet armor.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.name = xb_api.own_str("AliceRenamed")
+            s.inventory.state_id = 2
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(23u32, 1u8, 1u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        assert !srv.match_recorder.active[0u64].shadows[sidx].spectating
+        assert srv.match_recorder.active[0u64].shadows[sidx].slot == alice_slot
+        assert srv.match_recorder.active[0u64].roster[alice_slot.to_u64()].name == "AliceRenamed"
+        assert srv.match_recorder.active[0u64].roster.len() == 1u64
+        // Reactivation emits only the new helmet delta, not phantom deltas for preserved hotbar/offhand.
+        let post_react_deltas = srv.match_recorder.active[0u64].inv_deltas.len() - inv_deltas_t0
+        assert post_react_deltas == 1u64
+        let helm_delta = srv.match_recorder.active[0u64].inv_deltas[inv_deltas_t0]
+        assert helm_delta.tick == 2u32 && helm_delta.inv_slot == MR_INV_HELMET_SLOT.to_u8() && helm_delta.new_item.item_id == 23u16
+        let saw_react_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 2u32 && p.slot == alice_slot {
+                saw_react_pose = true
+                assert p.held_item == 21u16 && p.off_hand == 22u16 && p.armor[0u64] == 23u16
+            }
+        }
+        assert saw_react_pose
+
+        let alice_uuid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.uuid,
+            .None => xb_proto.Uuid.nil(),
+        }
+        // Tick 3: mutate session UUID in place on the same connection ID with empty inventory;
+        // both hot shadow and cold slot binding must isolate BobNew from Alice's items.
+        let deltas_before_reuse = srv.match_recorder.active[0u64].inv_deltas.len()
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.uuid = xb_proto.Uuid.new(0x0102030405060708u64, 0x1112131415161718u64)
+            s.name = xb_api.own_str("BobNew")
+            s.inventory = xb_menu.PlayerInventory.new()
+            s.inventory.state_id = 1
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let bob_slot = srv.match_recorder.active[0u64].shadows[sidx].slot
+        assert bob_slot != alice_slot
+        assert srv.match_recorder.active[0u64].roster.len() == 2u64
+        assert srv.match_recorder.active[0u64].roster[bob_slot.to_u64()].name == "BobNew"
+        assert srv.match_recorder.active[0u64].shadow_invs.len() == srv.match_recorder.active[0u64].roster.len()
+        assert srv.match_recorder.active[0u64].shadow_invs[bob_slot.to_u64()].slots[MR_INV_HOTBAR_BASE].item_id == 0u16
+        assert srv.match_recorder.active[0u64].shadow_invs[bob_slot.to_u64()].slots[MR_INV_OFFHAND_SLOT].item_id == 0u16
+        assert srv.match_recorder.active[0u64].shadow_invs[bob_slot.to_u64()].slots[MR_INV_HELMET_SLOT].item_id == 0u16
+        // Alice's slot inventory remains preserved for reconnects on a new connection ID.
+        assert srv.match_recorder.active[0u64].shadow_invs[alice_slot.to_u64()].slots[MR_INV_HOTBAR_BASE].item_id == 21u16
+        // Empty new player emits zero removal deltas from Alice's prior inventory.
+        assert srv.match_recorder.active[0u64].inv_deltas.len() == deltas_before_reuse
+        let saw_bob_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 3u32 && p.slot == bob_slot {
+                saw_bob_pose = true
+                assert p.held_item == 0u16 && p.off_hand == 0u16 && p.armor[0u64] == 0u16
+            }
+        }
+        assert saw_bob_pose
+
+        // Joining advances the server clock and records the temporary offline
+        // UUID. Reconnecting Alice must reuse her slot without phantom deltas.
+        let deltas_before_reconn = srv.match_recorder.active[0u64].inv_deltas.len()
+        let alice2 = join_offline_player(mut srv, hub, "AliceTemp")
+        let _ = test_drain_packets(hub, alice2)
+        if srv.sessions.remove(alice2.raw) is .Some(s) {
+            s.uuid = alice_uuid
+            s.name = xb_api.own_str("AliceRenamed")
+            s.inventory.state_id = 5
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(21u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(22u32, 1u8, 1u8)
+            s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(23u32, 1u8, 1u8)
+            srv.sessions.insert(alice2.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let alice2_sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice2.raw) ?? 0u64
+        assert srv.match_recorder.active[0u64].shadows[alice2_sidx].slot == alice_slot
+        assert srv.match_recorder.active[0u64].inv_deltas.len() == deltas_before_reconn
+        assert srv.match_recorder.active[0u64].roster[alice_slot.to_u64()].name == "AliceRenamed"
+        let temp_slot_count = srv.match_recorder.active[0u64].roster.len()
+        assert temp_slot_count == 3u64
+
+        // At Finish, mutate Alice2's UUID in place while marked spectating;
+        // mr_finish_final_poses must reset the shadow and emit Carol's final pose cleanly.
+        if srv.sessions.remove(alice2.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice2.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[alice2_sidx].spectating
+        if srv.sessions.remove(alice2.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.uuid = xb_proto.Uuid.new(0x1020304050607080u64, 0x90a0b0c0d0e0f001u64)
+            s.name = xb_api.own_str("CarolFinish")
+            s.inventory = xb_menu.PlayerInventory.new()
+            s.inventory.state_id = 1
+            srv.sessions.insert(alice2.raw, move s)
+        }
+        let elapsed = srv.tick - srv.match_recorder.active[0u64].start_tick
+        match_record_action(mut srv, "mrsl", .Finish { id: "react-ren", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.header.roster.len() == temp_slot_count + 1u64
+        let carol_slot = temp_slot_count
+        assert pf.header.roster[carol_slot].name == "CarolFinish"
+        assert pf.inv_deltas.len() == deltas_before_reconn
+        let last_pose = pf.poses[pf.poses.len() - 1u64]
+        assert last_pose.tick.to_u64() == elapsed && last_pose.slot == carol_slot.to_u16()
+        assert last_pose.held_item == 0u16 && last_pose.off_hand == 0u16 && last_pose.armor[0u64] == 0u16
+
+        xb_net.client_close(hub, alice2)
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

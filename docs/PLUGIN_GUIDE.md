@@ -1,6 +1,6 @@
 # BeichenMC Plugin Guide
 
-BeichenMC (`xbeichen`, Blood **`0.0.26`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
+BeichenMC (`xbeichen`, Blood **`0.0.28`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
 
 > **Looking for custom items, blocks, entities, synced registries, or automatic SHA-1 resource packs?** See the dedicated [Pure-Blood Native Modding Guide (`docs/MODDING_GUIDE.md`)](MODDING_GUIDE.md) for `.xbmod` bundles.
 
@@ -34,7 +34,7 @@ In `pkg/xb_plugins/dispatch.blood`, Tier-A hooks are invoked through narrow-effe
 
 ## 2. ABI Version & 64-bit `ABI_SCHEMA_HASH` (`pkg/xb_api/hot_abi.blood`)
 
-**Alpha.9 changes the plugin layout.** Rebuild the complete plugin set with Blood `0.0.26` and this release's SDK (`0xEC1469A00FE4AB28`) before starting a new process. Do not mix host and plugin builds from different alphas.
+**Alpha.10 requires a complete native rebuild.** The SDK schema is still `0xEC1469A00FE4AB28`, but Blood `0.0.28` changes both the hot-state fingerprint and the unwind ABI. Rebuild the host and all plugins together, deploy matching state sidecars and start a new process. Do not hot-reload older libraries across this boundary.
 
 - `ctx.emit_log(text)` writes a bounded, single-line message to the server log, not chat. The loader binds it to the calling plugin.
 - In a player death callback, use `ctx.emit_transfer_marked_death_loot(target, x, y, z, marker)` for one-shot delayed activation. Pass the same marker and world to `WorldEditOp.PrimeMarkedChest`. Only a new chest owned by this plugin is eligible; do not rely on marks surviving reload.
@@ -110,7 +110,7 @@ Load an unlocked cell with `ctx.emit_set_menu_stack(target, menu_id, slot, encod
 
 ---
 
-## 4. Building & Hot-Reload Lifecycle (Blood `0.0.26`)
+## 4. Building & Hot-Reload Lifecycle (Blood `0.0.28`)
 
 Build the host with `--export-rt` so loaded `.so` plugins share the host Blood runtime heap:
 
@@ -146,7 +146,7 @@ Load at startup with `--plugin <name=path.so>` or `--plugin-dir <dir>`, or manag
 
 - **Linux (`linux-x86_64` and `linux-arm64`):** `tools/stage_release.sh` (`--arch linux-x86_64` or `--arch linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`) defaults to `--plugin-set full` (all **27** MIT `.so` plugins, **0** deferred). Pass `--plugin-set priority` to ship only the **14** Tier-1 `.so` plugins (**13** deferred, not shipped).
 - **Windows (`windows-x86_64`, unverified):** `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred, not shipped) and accepts `-PluginSet full` (**27** `.dll` plugins). Both bundlers prepend an accurate plugin-set manifest header to the staged archive copy of `README.md` so the archive never misstates how many plugins are shipped.
-- **Windows native (unverified):** Experimental on Windows 10/11 x86-64-v3 with PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK (plus OpenSSL 3 for `xbeichen_proxy`). Native Windows `.dll` building and hot-reload are **unverified**; no native Windows success is claimed:
+- **Windows native (unverified):** Experimental on Windows 10/11 x86-64-v3 with PowerShell 7, Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. Native Windows `.dll` building and hot-reload are **unverified**; no native Windows success is claimed:
 
 ```powershell
 blood build --release --export-rt xbeichen.main -o .\dist\xbeichen.exe

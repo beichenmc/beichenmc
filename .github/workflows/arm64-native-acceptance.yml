@@ -3,15 +3,14 @@ on: workflow_dispatch
 permissions:
   contents: read
 env:
-  RELEASE_VERSION: 'v1.0.0-alpha.9'
-  EXPECTED_CLI_VERSION: '1.0.0-alpha.9'
+  RELEASE_VERSION: 'v1.0.0-alpha.10'
+  EXPECTED_CLI_VERSION: '1.0.0-alpha.10'
   TARGET_ARCH: 'linux-arm64'
   PLUGIN_SET: 'priority'
   EXPECTED_PLUGIN_COUNT: '14'
   MAX_GLIBC: '2.38'
-  BLOOD_VERSION: '0.0.26'
-  BLOOD_INSTALLER_REF: '5e39bf1df33b6f948a10ad29dc8060682bf0233d'
-  BLOOD_INSTALLER_SHA256: '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3'
+  BLOOD_VERSION: '0.0.28'
+  BLOOD_ARCHIVE_SHA256: '657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce'
   BLOOD_TOOLCHAIN_AUTO: '0'
   BLOOD_OBJ_CACHE: '0'
   BLOOD_JOBS: '3'
@@ -43,50 +42,58 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/commit.txt"
           sudo apt-get update
-          # The native smoke below is authoritative. Blood 0.0.26 additionally
-          # requires its own CPU probe under qemu, even on an AArch64 runner.
-          sudo apt-get install -y --no-install-recommends clang libssl-dev libcrypt-dev pkg-config binutils qemu-user python3
+          # The native smoke below is authoritative. Keep qemu-user available
+          # for Blood's CPU probe on AArch64 runners.
+          sudo apt-get install -y --no-install-recommends clang libcrypt-dev pkg-config binutils cmake ninja-build qemu-user curl ca-certificates tar gzip python3
           qemu-aarch64 --version
-          installer="$RUNNER_TEMP/install.sh"
-          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
-          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
-          sh "$installer" --version "$BLOOD_VERSION"
+          ./tools/install_blood.sh \
+            --version "$BLOOD_VERSION" \
+            --arch "$TARGET_ARCH" \
+            --sha256 "$BLOOD_ARCHIVE_SHA256"
           tc="$HOME/.blood/toolchains/v$BLOOD_VERSION"
           "$tc/blood" --version | tee "$RUNNER_TEMP/toolchain.txt"
           grep -F "blood ${BLOOD_VERSION} (" "$RUNNER_TEMP/toolchain.txt"
+          printf 'archive_sha256=%s\n' "$BLOOD_ARCHIVE_SHA256" >> "$RUNNER_TEMP/toolchain.txt"
           PATH="$tc:$HOME/.blood/bin:$PATH" command -v blood-dev >> "$RUNNER_TEMP/toolchain.txt"
           printf '%s\n' "$tc" "$HOME/.blood/bin" >> "$GITHUB_PATH"
           printf 'BLOOD_DB=%s\nBLOOD_CACHE_DIR=%s\nBLOOD_PKG_CACHE=%s\n' \
             "$RUNNER_TEMP/$PROFILE/db" "$RUNNER_TEMP/$PROFILE/cache" "$RUNNER_TEMP/$PROFILE/pkgs" >> "$GITHUB_ENV"
       - name: Fetch dependencies and run repo hygiene, arch, and plugin-pin gates
         run: |
+          # Fetches locked dependencies and host-target (linux-arm64) Ffi.archives into BLOOD_PKG_CACHE.
           blood pkg fetch
           python3 tools/plugin_sources.py verify
           ./tools/check-arch.sh --self-test
           ./tools/check-arch.sh
           ./tools/check-eula.sh
+      - name: Build portable Linux AWS-LC provider
+        run: |
+          set -euo pipefail
+          provider_out="$(mktemp -d "$RUNNER_TEMP/awslc-provider.XXXXXX")"
+          ./tools/build_linux_awslc.sh \
+            --arch "$TARGET_ARCH" \
+            --pkg-cache "$BLOOD_PKG_CACHE" \
+            --out "$provider_out" \
+            --jobs "$BLOOD_JOBS"
+          test ! -L "$provider_out/cc"
+          test -f "$provider_out/cc"
+          test -x "$provider_out/cc"
+          test ! -L "$provider_out/lib/libanomaly_awslc_ssl.a"
+          test -s "$provider_out/lib/libanomaly_awslc_ssl.a"
+          test ! -L "$provider_out/lib/libanomaly_awslc_crypto.a"
+          test -s "$provider_out/lib/libanomaly_awslc_crypto.a"
+          printf 'BLOOD_CC=%s\nBLOOD_OBJ_CACHE=0\n' "$provider_out/cc" >> "$GITHUB_ENV"
       - name: C11 and native release binaries
         run: |
-          shopt -s nullglob
-          c_sources=(pkg/*/*.c pkg/*/c_shim/*.c)
-          test "${#c_sources[@]}" -gt 0
-          for src in "${c_sources[@]}"; do
-            clang -std=c11 -D_POSIX_C_SOURCE=200809L -fsyntax-only "$src"
-          done
-          # Match the Linux release link policy, not Ubuntu's packed-relocation
-          # default. Pass compiler probes and compile-only arguments unchanged.
-          export BLOOD_CC="$RUNNER_TEMP/cc-host"
-          cat >"$BLOOD_CC" <<'DRIVER'
-          #!/bin/bash
-          set -eu
-          for arg in "$@"; do
-            case "$arg" in
-              -c|-S|-E|-fsyntax-only|--version|-dumpmachine|-v|-###) exec clang "$@" ;;
-            esac
-          done
-          exec clang "$@" -Wl,-z,nopack-relative-relocs
-          DRIVER
-          chmod 700 "$BLOOD_CC"
+          python3 tools/check_c11_syntax.py \
+            --repo-root . \
+            --target linux-arm64 \
+            --cc clang \
+            --pkg-cache "$BLOOD_PKG_CACHE"
+          test -n "${BLOOD_CC:-}"
+          test ! -L "$BLOOD_CC"
+          test -f "$BLOOD_CC"
+          test -x "$BLOOD_CC"
           unset BLOOD_CPU
           cpu_label='armv8.2-a (default)'
           if [[ "$PROFILE" = generic ]]; then
@@ -117,7 +124,7 @@ jobs:
         run: |
           dist="$RUNNER_TEMP/dist"
           bundle_name="beichenmc-${RELEASE_VERSION}-${TARGET_ARCH}"
-          test "$bundle_name" = "beichenmc-v1.0.0-alpha.9-linux-arm64"
+          test "$bundle_name" = "beichenmc-v1.0.0-alpha.10-linux-arm64"
           [[ "$bundle_name" != *native* ]]
           ./tools/stage_release.sh \
             --version "$RELEASE_VERSION" \
@@ -140,6 +147,10 @@ jobs:
             hdr="$(readelf -h -- "$file")"
             grep -q 'Machine:.*AArch64' <<< "$hdr"
             dyn="$(readelf -d -- "$file")"
+            if grep -Eq 'NEEDED.*lib(ssl|crypto)\.so' <<< "$dyn"; then
+              echo "FAIL: dynamic OpenSSL linkage forbidden in $file" >&2
+              exit 1
+            fi
             if grep -Eq '\((RELR|RELRSZ|RELRENT|RELRCOUNT)\)|DT_RELR' <<< "$dyn"; then
               echo "FAIL: packed relative relocation tag (DT_RELR) in $file" >&2
               exit 1
@@ -173,7 +184,7 @@ jobs:
           mkdir -p -- "$reports"
           ./tools/release_check_candidate.sh \
             --target "$TARGET_ARCH" \
-            --profile shared-openssl3 \
+            --profile awslc \
             --max-glibc "$MAX_GLIBC" \
             --aarch64-sysroot / \
             --plugin-set "$PLUGIN_SET" \

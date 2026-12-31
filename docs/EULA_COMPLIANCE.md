@@ -47,7 +47,7 @@ Agreement must be explicit and preexisting — scripts, containers, and installe
 - **`xbeichen_proxy`** (`pkg/xb_proxy_core/config.blood`, `load_config`): checks `--accept-eula`, `BEICHEN_ACCEPT_EULA` (`1`, `true`, or `yes`, case-insensitive), or `eula=true` in `<config_dir>/eula.txt` (lines starting with `eula=`).
   - If none is set, writes `eula=false` beside the config file (if missing) and exits with code `1`.
   - `eula` / `accept-eula` are rejected inside `proxy.toml`.
-  - `--check-config`, `--help`, `--generate-config`, and `--generate-gate-config` do not prompt or write `eula.txt`.
+  - Direct `xbeichen_proxy` `--check-config`, `--help`, `--generate-config`, and `--generate-gate-config` do not prompt or write `eula.txt` (the `./beichenmc --proxy` launcher still checks preexisting acceptance read-only for `--check-config` and exits `2` if missing or false).
 
 ---
 
@@ -64,7 +64,7 @@ Together, these checks verify:
 
 1. Root MIT `LICENSE` is present.
 2. Zero forbidden asset extensions or directories are tracked in git.
-3. The runtime `check_or_create_eula` gate exists in `apps/xbeichen` or `pkg/xb_server` *(note: `pre_public_audit.py` does not yet assert `xbeichen_proxy`'s separate EULA check)*.
+3. The runtime `check_or_create_eula` gate exists in `apps/xbeichen` or `pkg/xb_server`, and `xbeichen_proxy`'s runtime EULA gate tokens (`eula.txt`, `eula_accepted_file`, `BEICHEN_ACCEPT_EULA`, and `--accept-eula`) exist in `apps/xbeichen_proxy` or `pkg/xb_proxy_core`.
 4. Commit history uses only PII-free noreply author/committer identities.
 5. Zero forbidden internal strings, hostnames, or secrets appear in tracked files.
 

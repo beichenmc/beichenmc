@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Independent offline edge-case tests for 0.0.26 blood-dev release-check handling.
+"""Independent offline edge-case tests for blood-dev release-check AWS-LC handling.
 
 Runs strictly offline using Python stdlib only (no Blood CLI, no native binaries,
 no network, no store/daemon access). All paths and byte buffers are synthetic.
@@ -39,7 +39,7 @@ SYNTH_TARGET_PREGEN = "/opt/release/beichenmc-v1.0.0-linux-x86_64/xb_pregen"
 MOJANG_URL = "https://api.mojang.com/users/profiles/minecraft"
 MOJANG_PATH = "/users/profiles/minecraft/"
 
-OBSERVED_XBEICHEN_026 = (
+OBSERVED_XBEICHEN_LEGACY_OSSL = (
     "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
     "which is not a system library a portable asset may need\n"
     "ok    xbeichen [leak] no private reference in xbeichen's strings\n"
@@ -49,7 +49,7 @@ OBSERVED_XBEICHEN_026 = (
     "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
 )
 
-OBSERVED_PROXY_026 = (
+OBSERVED_PROXY_LEGACY_OSSL = (
     "FAIL  xbeichen_proxy [deps] DT_NEEDED names libssl.so.3, "
     "which is not a system library a portable asset may need\n"
     "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
@@ -57,6 +57,24 @@ OBSERVED_PROXY_026 = (
     "ok    xbeichen_proxy [leak] docs name no unreleased tooling\n"
     "ok    xbeichen_proxy [isa] zero AVX/VEX/BMI instructions (694614 decoded)\n"
     "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
+)
+
+OBSERVED_XBEICHEN_026 = (
+    "ok    xbeichen [leak] no private reference in xbeichen's strings\n"
+    "ok    xbeichen [leak] no private reference in 0 text doc(s)\n"
+    "ok    xbeichen [leak] docs name no unreleased tooling\n"
+    "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (5493971 decoded)\n"
+    "ok    xbeichen [deps] 4 DT_NEEDED entr(y/ies) are the C runtime, "
+    "libm/libdl/libpthread/librt or libgcc_s\n"
+    "blood-dev release-check: ok: 1 asset(s), 0 check(s) skipped\n"
+)
+
+OBSERVED_PROXY_026 = (
+    "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
+    "ok    xbeichen_proxy [leak] no private reference in 0 text doc(s)\n"
+    "ok    xbeichen_proxy [leak] docs name no unreleased tooling\n"
+    "ok    xbeichen_proxy [isa] zero AVX/VEX/BMI instructions (694614 decoded)\n"
+    "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
 )
 
 OBSERVED_PREGEN_026_OK = (
@@ -102,12 +120,11 @@ FULL_XBEICHEN_026 = (
     "ok    xbeichen [relr] no DT_RELR or GLIBC_ABI_DT_RELR\n"
     "ok    xbeichen [glibc] max GLIBC 2.38 <= 2.38\n"
     "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (5579977 decoded)\n"
-    "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-    "which is not a system library a portable asset may need\n"
+    f"ok    xbeichen [deps] 4 {EXACT_026_OK_DEPS_SUFFIX}\n"
     "ok    xbeichen [cpu] boots under qemu-x86_64 -cpu Nehalem\n"
     "ok    xbeichen [cpu] boots under qemu-x86_64 -cpu qemu64\n"
     "\n"
-    "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
+    f"{EXACT_026_OK_FOOTER}\n"
 )
 
 FULL_PROXY_026 = (
@@ -122,12 +139,10 @@ FULL_PROXY_026 = (
     "ok    xbeichen_proxy [relr] no DT_RELR or GLIBC_ABI_DT_RELR\n"
     "ok    xbeichen_proxy [glibc] max GLIBC 2.34 <= 2.38\n"
     "ok    xbeichen_proxy [isa] zero AVX/VEX/BMI instructions (694614 decoded)\n"
-    "FAIL  xbeichen_proxy [deps] DT_NEEDED names libssl.so.3, "
-    "which is not a system library a portable asset may need\n"
     "ok    xbeichen_proxy [cpu] boots under qemu-x86_64 -cpu Nehalem\n"
     "ok    xbeichen_proxy [cpu] boots under qemu-x86_64 -cpu qemu64\n"
     "\n"
-    "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
+    "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
 )
 
 PROOF_REQUIRED_KEYS = (
@@ -174,27 +189,27 @@ def _make_valid_proxy_proof() -> dict[str, Any]:
 
 def _make_apps(
     *,
-    ossl_needed: list[str],
-    static_detected: bool,
+    dyn_ossl_needed: list[str],
+    awslc_detected: bool,
 ) -> list[dict[str, Any]]:
     return [
         {
             "name": "xbeichen",
-            "kind": "app_openssl",
-            "openssl3_needed": list(ossl_needed),
-            "static_openssl3_evidence": {"detected": static_detected},
+            "kind": "app_awslc",
+            "dynamic_openssl_needed": list(dyn_ossl_needed),
+            "static_awslc_evidence": {"detected": awslc_detected},
         },
         {
             "name": "xbeichen_proxy",
-            "kind": "app_openssl",
-            "openssl3_needed": list(ossl_needed),
-            "static_openssl3_evidence": {"detected": static_detected},
+            "kind": "app_awslc",
+            "dynamic_openssl_needed": list(dyn_ossl_needed),
+            "static_awslc_evidence": {"detected": awslc_detected},
         },
         {
             "name": "xb_pregen",
             "kind": "app_pure",
-            "openssl3_needed": [],
-            "static_openssl3_evidence": {"detected": False},
+            "dynamic_openssl_needed": [],
+            "static_awslc_evidence": {"detected": False},
         },
     ]
 
@@ -208,20 +223,21 @@ def _classify_proxy_026(
     mojang_hits: list[str] | None = None,
     unexpected_hits: list[str] | None = None,
     private_hits: list[str] | None = None,
-    ossl_needed: list[str] | None = None,
+    dyn_ossl_needed: list[str] | None = None,
     artifact_name: str = "xbeichen_proxy",
-    is_openssl_app: bool = True,
+    is_awslc_app: bool = True,
     target_bin_paths: tuple[str, ...] = (SYNTH_TARGET_PROXY,),
 ) -> dict[str, Any]:
     effective_proof = _make_valid_proxy_proof() if (use_default_proof and proof is None) else proof
     return pl.classify_blood_dev_output(
         artifact_name=artifact_name,
-        is_openssl_app=is_openssl_app,
+        is_awslc_app=is_awslc_app,
+        is_proxy_app=(artifact_name == "xbeichen_proxy"),
         exit_code=exit_code,
         combined_output=combined_output,
         binary_mojang_users_hits=[MOJANG_URL, MOJANG_PATH] if mojang_hits is None else mojang_hits,
         binary_unexpected_users_hits=[] if unexpected_hits is None else unexpected_hits,
-        binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"] if ossl_needed is None else ossl_needed,
+        binary_dynamic_openssl_needed=[] if dyn_ossl_needed is None else dyn_ossl_needed,
         target_bin_paths=target_bin_paths,
         binary_private_path_hits=[] if private_hits is None else private_hits,
         binary_users_proof=effective_proof,
@@ -231,10 +247,10 @@ def _classify_proxy_026(
 def _classify_xbeichen_026(
     combined_output: str = OBSERVED_XBEICHEN_026,
     *,
-    exit_code: int = 1,
-    ossl_needed: list[str] | None = None,
+    exit_code: int = 0,
+    dyn_ossl_needed: list[str] | None = None,
     artifact_name: str = "xbeichen",
-    is_openssl_app: bool = True,
+    is_awslc_app: bool = True,
     mojang_hits: list[str] | None = None,
     unexpected_hits: list[str] | None = None,
     private_hits: list[str] | None = None,
@@ -243,12 +259,13 @@ def _classify_xbeichen_026(
 ) -> dict[str, Any]:
     return pl.classify_blood_dev_output(
         artifact_name=artifact_name,
-        is_openssl_app=is_openssl_app,
+        is_awslc_app=is_awslc_app,
+        is_proxy_app=(artifact_name == "xbeichen_proxy"),
         exit_code=exit_code,
         combined_output=combined_output,
         binary_mojang_users_hits=[] if mojang_hits is None else mojang_hits,
         binary_unexpected_users_hits=[] if unexpected_hits is None else unexpected_hits,
-        binary_ossl_needed=["libcrypto.so.3", "libssl.so.3"] if ossl_needed is None else ossl_needed,
+        binary_dynamic_openssl_needed=[] if dyn_ossl_needed is None else dyn_ossl_needed,
         target_bin_paths=target_bin_paths,
         binary_private_path_hits=[] if private_hits is None else private_hits,
         binary_users_proof=proof,
@@ -259,9 +276,9 @@ def _classify_pregen_026(
     combined_output: str = FULL_PREGEN_026_OK,
     *,
     exit_code: int = 0,
-    ossl_needed: list[str] | None = None,
+    dyn_ossl_needed: list[str] | None = None,
     artifact_name: str = "xb_pregen",
-    is_openssl_app: bool = False,
+    is_awslc_app: bool = False,
     mojang_hits: list[str] | None = None,
     unexpected_hits: list[str] | None = None,
     private_hits: list[str] | None = None,
@@ -270,12 +287,13 @@ def _classify_pregen_026(
 ) -> dict[str, Any]:
     return pl.classify_blood_dev_output(
         artifact_name=artifact_name,
-        is_openssl_app=is_openssl_app,
+        is_awslc_app=is_awslc_app,
+        is_proxy_app=False,
         exit_code=exit_code,
         combined_output=combined_output,
         binary_mojang_users_hits=[] if mojang_hits is None else mojang_hits,
         binary_unexpected_users_hits=[] if unexpected_hits is None else unexpected_hits,
-        binary_ossl_needed=[] if ossl_needed is None else ossl_needed,
+        binary_dynamic_openssl_needed=[] if dyn_ossl_needed is None else dyn_ossl_needed,
         target_bin_paths=target_bin_paths,
         binary_private_path_hits=[] if private_hits is None else private_hits,
         binary_users_proof=proof,
@@ -284,20 +302,40 @@ def _classify_pregen_026(
 
 class TestObservedReceipt026Replay(unittest.TestCase):
     def test_observed_026_receipt_replay_all_three_apps(self) -> None:
+        # Legacy dynamic OpenSSL receipts MUST now fail closed under AWS-LC policy.
+        leg_main = _classify_xbeichen_026(
+            OBSERVED_XBEICHEN_LEGACY_OSSL,
+            exit_code=1,
+            dyn_ossl_needed=["libcrypto.so.3", "libssl.so.3"],
+        )
+        self.assertEqual(leg_main["status"], "unclassified_failure", leg_main)
+        self.assertEqual(len(leg_main["rejected_dynamic_openssl"]), 1)
+        self.assertTrue(leg_main["unclassified_failures"])
+        leg_proxy = _classify_proxy_026(
+            OBSERVED_PROXY_LEGACY_OSSL,
+            exit_code=1,
+            dyn_ossl_needed=["libcrypto.so.3", "libssl.so.3"],
+        )
+        self.assertEqual(leg_proxy["status"], "unclassified_failure", leg_proxy)
+        self.assertEqual(len(leg_proxy["rejected_dynamic_openssl"]), 1)
+        self.assertTrue(leg_proxy["unclassified_failures"])
+
         r_main = _classify_xbeichen_026()
-        self.assertEqual(r_main["raw_exit_code"], 1)
-        self.assertEqual(r_main["status"], "classified_blockers_only", r_main)
-        self.assertEqual(len(r_main["classified_shared_openssl3"]), 1)
+        r_main["artifact"] = "xbeichen"
+        self.assertEqual(r_main["raw_exit_code"], 0)
+        self.assertEqual(r_main["status"], "pass", r_main)
+        self.assertEqual(r_main["rejected_dynamic_openssl"], [])
         self.assertEqual(len(r_main["classified_mojang_users_fp"]), 0)
-        self.assertEqual(len(r_main["classified_ok_records"]), 4)
+        self.assertEqual(len(r_main["classified_ok_records"]), 5)
         self.assertEqual(len(r_main["classified_summary_footers"]), 1)
         self.assertEqual(r_main["unclassified_failures"], [])
         self.assertIn("footer_validation", r_main)
 
         r_proxy = _classify_proxy_026()
+        r_proxy["artifact"] = "xbeichen_proxy"
         self.assertEqual(r_proxy["raw_exit_code"], 1)
         self.assertEqual(r_proxy["status"], "classified_blockers_only", r_proxy)
-        self.assertEqual(len(r_proxy["classified_shared_openssl3"]), 1)
+        self.assertEqual(r_proxy["rejected_dynamic_openssl"], [])
         self.assertEqual(len(r_proxy["classified_mojang_users_fp"]), 1)
         self.assertEqual(len(r_proxy["classified_ok_records"]), 3)
         self.assertEqual(len(r_proxy["classified_summary_footers"]), 1)
@@ -306,22 +344,24 @@ class TestObservedReceipt026Replay(unittest.TestCase):
 
         r_pregen = pl.classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output=OBSERVED_PREGEN_026_OK,
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=(SYNTH_TARGET_PREGEN,),
             binary_private_path_hits=[],
             binary_users_proof=None,
         )
+        r_pregen["artifact"] = "xb_pregen"
         self.assertEqual(r_pregen["raw_exit_code"], 0)
         self.assertEqual(r_pregen["status"], "pass", r_pregen)
         self.assertEqual(len(r_pregen["classified_ok_records"]), 4)
         self.assertEqual(r_pregen["unclassified_failures"], [])
 
-        # End-to-end evaluate_profiles matrix on the classified 0.0.26 reports.
+        # End-to-end evaluate_profiles matrix on clean AWS-LC + proxy Mojang FP only.
         bd_reports = [r_main, r_proxy, r_pregen]
         common_issues = [
             line
@@ -329,32 +369,28 @@ class TestObservedReceipt026Replay(unittest.TestCase):
             for line in bd.get("unclassified_failures", [])
         ]
         self.assertEqual(common_issues, [])
-        apps = _make_apps(ossl_needed=["libssl.so.3", "libcrypto.so.3"], static_detected=False)
+        apps = _make_apps(dyn_ossl_needed=[], awslc_detected=True)
 
-        v_shared = pl.evaluate_profiles(
-            profile="shared-openssl3",
+        v_awslc = pl.evaluate_profiles(
+            profile="awslc",
             common_issues=common_issues,
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
             app_reports=apps,
             plugin_reports=[],
             blood_dev_reports=bd_reports,
         )
-        self.assertEqual(v_shared["shared_verdict"], "PASS")
-        self.assertEqual(v_shared["strict_verdict"], "HOLD")
-        self.assertEqual(v_shared["exit_code"], pl.EXIT_OK)
-        self.assertFalse(v_shared["all_bd_native_zero"])
+        self.assertEqual(v_awslc["awslc_verdict"], "PASS")
+        self.assertEqual(v_awslc["strict_verdict"], "HOLD")
+        self.assertEqual(v_awslc["exit_code"], pl.EXIT_OK)
+        self.assertFalse(v_awslc["all_bd_native_zero"])
 
         v_strict = pl.evaluate_profiles(
             profile="strict",
             common_issues=common_issues,
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
             app_reports=apps,
             plugin_reports=[],
             blood_dev_reports=bd_reports,
         )
-        self.assertEqual(v_strict["shared_verdict"], "PASS")
+        self.assertEqual(v_strict["awslc_verdict"], "PASS")
         self.assertEqual(v_strict["strict_verdict"], "HOLD")
         self.assertEqual(v_strict["exit_code"], pl.EXIT_STRICT_HOLD)
         self.assertFalse(v_strict["all_bd_native_zero"])
@@ -362,28 +398,25 @@ class TestObservedReceipt026Replay(unittest.TestCase):
         v_both = pl.evaluate_profiles(
             profile="both",
             common_issues=common_issues,
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
             app_reports=apps,
             plugin_reports=[],
             blood_dev_reports=bd_reports,
         )
-        self.assertEqual(v_both["shared_verdict"], "PASS")
+        self.assertEqual(v_both["awslc_verdict"], "PASS")
         self.assertEqual(v_both["strict_verdict"], "HOLD")
         self.assertEqual(v_both["exit_code"], pl.EXIT_STRICT_HOLD)
         self.assertFalse(v_both["all_bd_native_zero"])
 
     def test_nonzero_raw_exit_never_yields_strict_pass(self) -> None:
         r_proxy = _classify_proxy_026()
+        r_proxy["artifact"] = "xbeichen_proxy"
         self.assertEqual(r_proxy["status"], "classified_blockers_only")
-        static_apps = _make_apps(ossl_needed=[], static_detected=True)
-        for prof in ("strict", "both", "shared-openssl3"):
+        static_apps = _make_apps(dyn_ossl_needed=[], awslc_detected=True)
+        for prof, exp_rc in (("awslc", pl.EXIT_OK), ("strict", pl.EXIT_STRICT_HOLD), ("both", pl.EXIT_STRICT_HOLD)):
             with self.subTest(profile=prof):
                 res = pl.evaluate_profiles(
                     profile=prof,
                     common_issues=[],
-                    openssl_probe_ok=True,
-                    openssl_probe_issues=[],
                     app_reports=static_apps,
                     plugin_reports=[],
                     blood_dev_reports=[r_proxy],
@@ -391,39 +424,36 @@ class TestObservedReceipt026Replay(unittest.TestCase):
                 self.assertNotEqual(res["strict_verdict"], "PASS")
                 self.assertFalse(res["strict_ok"])
                 self.assertFalse(res["all_bd_native_zero"])
-                self.assertEqual(res["exit_code"], pl.EXIT_FAIL)
+                self.assertEqual(res["exit_code"], exp_rc)
 
-        # Even a contradictory dict claiming status="pass" with raw_exit_code=1 must not pass strict.
-        bogus_bd = [{"raw_exit_code": 1, "status": "pass", "unclassified_failures": []}]
+        # Even a contradictory dict claiming status="pass" with raw_exit_code=1 must not pass strict or awslc.
+        bogus_bd = [{"artifact": "xbeichen_proxy", "raw_exit_code": 1, "status": "pass", "unclassified_failures": []}]
         res_bogus = pl.evaluate_profiles(
             profile="strict",
             common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
             app_reports=static_apps,
             plugin_reports=[],
             blood_dev_reports=bogus_bd,
         )
         self.assertNotEqual(res_bogus["strict_verdict"], "PASS")
+        self.assertEqual(res_bogus["exit_code"], pl.EXIT_FAIL)
         self.assertFalse(res_bogus["all_bd_native_zero"])
 
     def test_crlf_line_endings_and_target_path_basename(self) -> None:
         r_main = _classify_xbeichen_026(OBSERVED_XBEICHEN_026.replace("\n", "\r\n"))
-        self.assertEqual(r_main["status"], "classified_blockers_only", r_main)
-        self.assertEqual(len(r_main["classified_ok_records"]), 4)
+        self.assertEqual(r_main["status"], "pass", r_main)
+        self.assertEqual(len(r_main["classified_ok_records"]), 5)
         self.assertEqual(len(r_main["classified_summary_footers"]), 1)
 
         # Target path with synthetic home prefix must not mask a separate leaked path.
         synth_target = SYNTH_HOME_PREFIX + "runner/bundle/xbeichen_proxy"
         leaked = SYNTH_HOME_PREFIX + "builder/other/file.c"
         out = (
-            f"FAIL  {synth_target} [deps] DT_NEEDED names libssl.so.3, "
-            "which is not a system library a portable asset may need\n"
             f"FAIL  {synth_target} [leak] a private reference in {synth_target}'s strings: {leaked}\n"
             f"ok    {synth_target} [leak] no private reference in 0 text doc(s)\n"
             f"ok    {synth_target} [leak] docs name no unreleased tooling\n"
             f"ok    {synth_target} [isa] zero AVX/VEX/BMI instructions (694614 decoded)\n"
-            "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
+            "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
         )
         r_leak = _classify_proxy_026(out, target_bin_paths=(synth_target,))
         self.assertEqual(r_leak["status"], "unclassified_failure", r_leak)
@@ -433,17 +463,18 @@ class TestObservedReceipt026Replay(unittest.TestCase):
         mojang = [MOJANG_URL, MOJANG_PATH]
         unexp: list[str] = []
         priv: list[str] = []
-        ossl = ["libssl.so.3", "libcrypto.so.3"]
+        dyn_ossl: list[str] = []
         proof = _make_valid_proxy_proof()
         proof_copy = dict(proof)
         pl.classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=OBSERVED_PROXY_026,
             binary_mojang_users_hits=mojang,
             binary_unexpected_users_hits=unexp,
-            binary_ossl_needed=ossl,
+            binary_dynamic_openssl_needed=dyn_ossl,
             target_bin_paths=(SYNTH_TARGET_PROXY,),
             binary_private_path_hits=priv,
             binary_users_proof=proof,
@@ -451,7 +482,7 @@ class TestObservedReceipt026Replay(unittest.TestCase):
         self.assertEqual(mojang, [MOJANG_URL, MOJANG_PATH])
         self.assertEqual(unexp, [])
         self.assertEqual(priv, [])
-        self.assertEqual(ossl, ["libssl.so.3", "libcrypto.so.3"])
+        self.assertEqual(dyn_ossl, [])
         self.assertEqual(proof, proof_copy)
 
 
@@ -459,18 +490,19 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
     def test_isa_decoded_count_bounds(self) -> None:
         # 0 decoded MUST be rejected on both rc=1 and rc=0.
         out_zero = OBSERVED_XBEICHEN_026.replace("(5493971 decoded)", "(0 decoded)")
-        r_zero_1 = _classify_xbeichen_026(out_zero, exit_code=1)
-        self.assertEqual(r_zero_1["status"], "unclassified_failure", r_zero_1)
+        r_zero_0x = _classify_xbeichen_026(out_zero, exit_code=0)
+        self.assertEqual(r_zero_0x["status"], "unclassified_failure", r_zero_0x)
 
         out_zero_rc0 = OBSERVED_PREGEN_026_OK.replace("(123456 decoded)", "(0 decoded)")
         r_zero_0 = pl.classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output=out_zero_rc0,
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(r_zero_0["status"], "unclassified_failure", r_zero_0)
         self.assertTrue(r_zero_0["unclassified_failures"])
@@ -480,8 +512,8 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
             with self.subTest(decoded=count):
                 out = OBSERVED_XBEICHEN_026.replace("(5493971 decoded)", f"({count} decoded)")
                 res = _classify_xbeichen_026(out)
-                self.assertEqual(res["status"], "classified_blockers_only", res)
-                self.assertEqual(len(res["classified_ok_records"]), 4)
+                self.assertEqual(res["status"], "pass", res)
+                self.assertEqual(len(res["classified_ok_records"]), 5)
 
     def test_text_docs_count_bounds(self) -> None:
         for doc_count in (0, 1, 7):
@@ -490,7 +522,7 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
                     "in 0 text doc(s)", f"in {doc_count} text doc(s)"
                 )
                 res = _classify_xbeichen_026(out)
-                self.assertEqual(res["status"], "classified_blockers_only", res)
+                self.assertEqual(res["status"], "pass", res)
 
         out_neg = OBSERVED_XBEICHEN_026.replace("in 0 text doc(s)", "in -1 text doc(s)")
         self.assertEqual(_classify_xbeichen_026(out_neg)["status"], "unclassified_failure")
@@ -505,12 +537,7 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
         )
         for bad in bad_lines:
             with self.subTest(bad=bad):
-                out = (
-                    "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-                    "which is not a system library a portable asset may need\n"
-                    f"{bad}\n"
-                    "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
-                )
+                out = f"{bad}\n{EXACT_026_OK_FOOTER}\n"
                 res = _classify_xbeichen_026(out)
                 self.assertEqual(res["status"], "unclassified_failure", (bad, res))
 
@@ -538,8 +565,6 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
         for bad in bad_ok_lines:
             with self.subTest(bad=bad, rc=1):
                 out = (
-                    "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-                    "which is not a system library a portable asset may need\n"
                     f"{bad}\n"
                     "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
                 )
@@ -549,12 +574,13 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
             with self.subTest(bad=bad, rc=0):
                 res0 = pl.classify_blood_dev_output(
                     artifact_name="xbeichen",
-                    is_openssl_app=True,
+                    is_awslc_app=True,
+                    is_proxy_app=False,
                     exit_code=0,
                     combined_output=f"{bad}\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=["libcrypto.so.3", "libssl.so.3"],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res0["status"], "unclassified_failure", (bad, res0))
 
@@ -564,6 +590,7 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
             "skip  xb_pregen [leak] skipped text docs",
             "WARN  xb_pregen [glibc] could not verify",
             "warn  xb_pregen [deps] unknown entry",
+            "WARN  xb_pregen [isa] dispatched AVX2/VEX/BMI instructions",
             "ERROR xb_pregen [isa] decoder error",
             "FAIL  xb_pregen [leak] unexpected finding",
         )
@@ -571,24 +598,24 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
             with self.subTest(bad=bad, rc=0):
                 res0 = pl.classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=0,
                     combined_output=OBSERVED_PREGEN_026_OK + f"{bad}\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res0["status"], "unclassified_failure", (bad, res0))
                 self.assertTrue(res0["unclassified_failures"])
 
             with self.subTest(bad=bad, rc=1):
                 out1 = (
-                    "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-                    "which is not a system library a portable asset may need\n"
-                    f"{bad.replace('xb_pregen', 'xbeichen')}\n"
+                    f"{bad.replace('xb_pregen', 'xbeichen_proxy')}\n"
+                    "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
                     "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
                 )
-                res1 = _classify_xbeichen_026(out1, exit_code=1)
+                res1 = _classify_proxy_026(out1, exit_code=1)
                 self.assertEqual(res1["status"], "unclassified_failure", (bad, res1))
 
     def test_rc0_anomalies_fail_both_profiles(self) -> None:
@@ -620,78 +647,53 @@ class TestPositiveRecordsAndSkipRejection(unittest.TestCase):
                 OBSERVED_PREGEN_026_OK.replace("(123456 decoded)", "(0 decoded)"),
             ),
         )
-        apps = _make_apps(ossl_needed=["libssl.so.3", "libcrypto.so.3"], static_detected=False)
+        apps = _make_apps(dyn_ossl_needed=[], awslc_detected=True)
         for label, out in cases:
             with self.subTest(case=label):
                 bd = pl.classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=0,
                     combined_output=out,
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(bd["status"], "unclassified_failure", (label, bd))
                 self.assertTrue(bd["unclassified_failures"], (label, bd))
 
                 # Even with empty common_issues, evaluate_profiles MUST fail both profiles!
-                for prof in ("shared-openssl3", "strict", "both"):
+                for prof in ("awslc", "strict", "both"):
                     verdict = pl.evaluate_profiles(
                         profile=prof,
                         common_issues=[],
-                        openssl_probe_ok=True,
-                        openssl_probe_issues=[],
                         app_reports=apps,
                         plugin_reports=[],
                         blood_dev_reports=[bd],
                     )
-                    self.assertEqual(verdict["shared_verdict"], "FAIL", (label, prof, verdict))
+                    self.assertEqual(verdict["awslc_verdict"], "FAIL", (label, prof, verdict))
                     self.assertEqual(verdict["strict_verdict"], "FAIL", (label, prof, verdict))
                     self.assertEqual(verdict["exit_code"], pl.EXIT_FAIL, (label, prof, verdict))
 
 
 class TestFooterValidationAndDiscrepancies(unittest.TestCase):
     def test_exact_counts_accepted(self) -> None:
-        self.assertEqual(_classify_xbeichen_026()["status"], "classified_blockers_only")
+        self.assertEqual(_classify_xbeichen_026()["status"], "pass")
         self.assertEqual(_classify_proxy_026()["status"], "classified_blockers_only")
 
-        # 2 deps FAIL lines + footer 2 == accepted.
-        two_deps = (
-            "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-            "which is not a system library a portable asset may need\n"
-            "FAIL  xbeichen [deps] DT_NEEDED names libssl.so.3, "
-            "which is not a system library a portable asset may need\n"
-            "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (100 decoded)\n"
-            "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
-        )
-        res = _classify_xbeichen_026(two_deps)
-        self.assertEqual(res["status"], "classified_blockers_only", res)
-        self.assertEqual(len(res["classified_shared_openssl3"]), 2)
-
     def test_count_mismatches_rejected(self) -> None:
-        # Higher than classified: 2 vs 1 on xbeichen.
-        out_2v1 = OBSERVED_XBEICHEN_026.replace("1 failing check(s)", "2 failing check(s)")
-        self.assertEqual(_classify_xbeichen_026(out_2v1)["status"], "unclassified_failure")
+        # Higher than classified: 2 vs 1 on xbeichen_proxy.
+        out_2v1 = OBSERVED_PROXY_026.replace("1 failing check(s)", "2 failing check(s)")
+        self.assertEqual(_classify_proxy_026(out_2v1)["status"], "unclassified_failure")
 
-        # Higher than classified: 3 vs 2 on xbeichen_proxy.
-        out_3v2 = OBSERVED_PROXY_026.replace("2 failing check(s)", "3 failing check(s)")
-        self.assertEqual(_classify_proxy_026(out_3v2)["status"], "unclassified_failure")
-
-        # Lower than classified: 1 vs 2 on xbeichen_proxy.
-        out_1v2 = OBSERVED_PROXY_026.replace("2 failing check(s)", "1 failing check(s)")
-        self.assertEqual(_classify_proxy_026(out_1v2)["status"], "unclassified_failure")
-
-        # Zero failing count on exit_code == 1.
-        out_0 = OBSERVED_XBEICHEN_026.replace("1 failing check(s)", "0 failing check(s)")
-        self.assertEqual(_classify_xbeichen_026(out_0)["status"], "unclassified_failure")
+        # Lower than classified: 0 vs 1 on xbeichen_proxy.
+        out_0 = OBSERVED_PROXY_026.replace("1 failing check(s)", "0 failing check(s)")
+        self.assertEqual(_classify_proxy_026(out_0)["status"], "unclassified_failure")
 
     def test_nonzero_skipped_rejected(self) -> None:
-        out_skip_1 = OBSERVED_XBEICHEN_026.replace("0 skipped", "1 skipped")
-        self.assertEqual(_classify_xbeichen_026(out_skip_1)["status"], "unclassified_failure")
-
-        out_skip_3 = OBSERVED_PROXY_026.replace("0 skipped", "3 skipped")
-        self.assertEqual(_classify_proxy_026(out_skip_3)["status"], "unclassified_failure")
+        out_skip_1 = OBSERVED_PROXY_026.replace("0 skipped", "1 skipped")
+        self.assertEqual(_classify_proxy_026(out_skip_1)["status"], "unclassified_failure")
 
         out_pass_skip = (
             OBSERVED_PREGEN_026_OK
@@ -699,50 +701,47 @@ class TestFooterValidationAndDiscrepancies(unittest.TestCase):
         )
         res = pl.classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output=out_pass_skip,
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(res["status"], "unclassified_failure", res)
 
     def test_missing_026_footer_when_structured_lines_present_rejected(self) -> None:
-        no_footer_main = "\n".join(OBSERVED_XBEICHEN_026.splitlines()[:-1]) + "\n"
-        self.assertEqual(_classify_xbeichen_026(no_footer_main)["status"], "unclassified_failure")
-
         no_footer_proxy = "\n".join(OBSERVED_PROXY_026.splitlines()[:-1]) + "\n"
         self.assertEqual(_classify_proxy_026(no_footer_proxy)["status"], "unclassified_failure")
 
         fail_only_no_footer = (
-            "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-            "which is not a system library a portable asset may need\n"
+            "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
         )
-        self.assertEqual(_classify_xbeichen_026(fail_only_no_footer)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(fail_only_no_footer)["status"], "unclassified_failure")
 
     def test_duplicate_and_conflicting_footers_rejected(self) -> None:
         dup_same = (
-            OBSERVED_XBEICHEN_026
+            OBSERVED_PROXY_026
             + "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
         )
-        self.assertEqual(_classify_xbeichen_026(dup_same)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(dup_same)["status"], "unclassified_failure")
 
         dup_conflict = (
-            OBSERVED_XBEICHEN_026
+            OBSERVED_PROXY_026
             + "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
         )
-        self.assertEqual(_classify_xbeichen_026(dup_conflict)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(dup_conflict)["status"], "unclassified_failure")
 
-        mixed_026_legacy = OBSERVED_XBEICHEN_026 + "release-check: failed (1 error)\n"
-        self.assertEqual(_classify_xbeichen_026(mixed_026_legacy)["status"], "unclassified_failure")
+        mixed_026_legacy = OBSERVED_PROXY_026 + "release-check: failed (1 error)\n"
+        self.assertEqual(_classify_proxy_026(mixed_026_legacy)["status"], "unclassified_failure")
 
         dup_legacy = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
+            "FAIL: private path pattern matched: /users/profiles/minecraft/\n"
             "release-check: failed (1 error)\n"
             "release-check: failed (1 error)\n"
         )
-        self.assertEqual(_classify_xbeichen_026(dup_legacy)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(dup_legacy)["status"], "unclassified_failure")
 
     def test_footer_with_extra_or_novel_text_rejected(self) -> None:
         bad_footers = (
@@ -751,10 +750,10 @@ class TestFooterValidationAndDiscrepancies(unittest.TestCase):
             "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload; libz.so.1",
             "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload; partial ISA",
         )
-        base = "\n".join(OBSERVED_XBEICHEN_026.splitlines()[:-1]) + "\n"
+        base = "\n".join(OBSERVED_PROXY_026.splitlines()[:-1]) + "\n"
         for footer in bad_footers:
             with self.subTest(footer=footer):
-                res = _classify_xbeichen_026(base + footer + "\n")
+                res = _classify_proxy_026(base + footer + "\n")
                 self.assertEqual(res["status"], "unclassified_failure", (footer, res))
 
         bad_pass_footers = (
@@ -768,12 +767,13 @@ class TestFooterValidationAndDiscrepancies(unittest.TestCase):
             with self.subTest(pass_footer=footer):
                 res_pf = pl.classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=0,
                     combined_output=OBSERVED_PREGEN_026_OK + footer + "\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res_pf["status"], "unclassified_failure", (footer, res_pf))
 
@@ -785,47 +785,41 @@ class TestFooterValidationAndDiscrepancies(unittest.TestCase):
             with self.subTest(good_pass_footer=footer):
                 res_ok = pl.classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=0,
                     combined_output=OBSERVED_PREGEN_026_OK + footer + "\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res_ok["status"], "pass", (footer, res_ok))
 
     def test_legacy_footer_count_cross_validation(self) -> None:
         ok_1 = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
+            "FAIL: private path pattern matched: /users/profiles/minecraft/\n"
             "release-check: failed (1 error)\n"
         )
-        self.assertEqual(_classify_xbeichen_026(ok_1)["status"], "classified_blockers_only")
-
-        ok_2 = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
-            "FAIL: dynamic library not portable: libcrypto.so.3\n"
-            "release-check: failed (2 errors)\n"
-        )
-        self.assertEqual(_classify_xbeichen_026(ok_2)["status"], "classified_blockers_only")
+        self.assertEqual(_classify_proxy_026(ok_1)["status"], "classified_blockers_only")
 
         mismatch_high = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
+            "FAIL: private path pattern matched: /users/profiles/minecraft/\n"
             "release-check: failed (2 errors)\n"
         )
-        self.assertEqual(_classify_xbeichen_026(mismatch_high)["status"], "unclassified_failure")
-
-        mismatch_low = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
-            "FAIL: dynamic library not portable: libcrypto.so.3\n"
-            "release-check: failed (1 error)\n"
-        )
-        self.assertEqual(_classify_xbeichen_026(mismatch_low)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(mismatch_high)["status"], "unclassified_failure")
 
         mismatch_zero = (
-            "FAIL: dynamic library not portable: libssl.so.3\n"
+            "FAIL: private path pattern matched: /users/profiles/minecraft/\n"
             "release-check: failed (0 errors)\n"
         )
-        self.assertEqual(_classify_xbeichen_026(mismatch_zero)["status"], "unclassified_failure")
+        self.assertEqual(_classify_proxy_026(mismatch_zero)["status"], "unclassified_failure")
+
+        # Dynamic OpenSSL is ALWAYS rejected even with matching legacy footer.
+        dyn_1 = (
+            "FAIL: dynamic library not portable: libssl.so.3\n"
+            "release-check: failed (1 error)\n"
+        )
+        self.assertEqual(_classify_xbeichen_026(dyn_1, exit_code=1)["status"], "unclassified_failure")
 
 
 class TestUsersPartialMarkerAndBinaryProof(unittest.TestCase):
@@ -1078,13 +1072,31 @@ class TestUsersPartialMarkerAndBinaryProof(unittest.TestCase):
     def test_partial_marker_wrong_artifact_or_extra_blocker_rejected(self) -> None:
         # : /users/p on xbeichen or xb_pregen (zero Mojang hits) -> REJECT.
         out_main = (
-            "FAIL  xbeichen [deps] DT_NEEDED names libcrypto.so.3, "
-            "which is not a system library a portable asset may need\n"
             "FAIL  xbeichen [leak] a private reference in xbeichen's strings: /users/p\n"
             "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (5493971 decoded)\n"
-            "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
+            "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
         )
-        self.assertEqual(_classify_xbeichen_026(out_main)["status"], "unclassified_failure")
+        self.assertEqual(_classify_xbeichen_026(out_main, exit_code=1)["status"], "unclassified_failure")
+
+        # Even WITH forged valid proof + Mojang hits, non-proxy xbeichen MUST reject!
+        valid_proof = _make_valid_proxy_proof()
+        self.assertEqual(
+            _classify_xbeichen_026(
+                out_main,
+                exit_code=1,
+                mojang_hits=[MOJANG_URL, MOJANG_PATH],
+                proof=valid_proof,
+            )["status"],
+            "unclassified_failure",
+        )
+        # Spoofed artifact name plugins/xbeichen_proxy MUST reject!
+        self.assertEqual(
+            _classify_proxy_026(
+                out_main.replace("xbeichen", "plugins/xbeichen_proxy"),
+                artifact_name="plugins/xbeichen_proxy",
+            )["status"],
+            "unclassified_failure",
+        )
 
         out_pregen = (
             "FAIL  xb_pregen [leak] a private reference in xb_pregen's strings: /users/p\n"
@@ -1092,12 +1104,13 @@ class TestUsersPartialMarkerAndBinaryProof(unittest.TestCase):
         )
         r_pregen = pl.classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=1,
             combined_output=out_pregen,
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
             binary_private_path_hits=[],
             binary_users_proof=None,
         )
@@ -1200,9 +1213,8 @@ class TestNovelFailuresAndPolicyHardening(unittest.TestCase):
                     "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (100 decoded)\n"
                     "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
                 )
-                res = _classify_xbeichen_026(out)
+                res = _classify_xbeichen_026(out, exit_code=1)
                 self.assertEqual(res["status"], "unclassified_failure", (bad, res))
-                self.assertEqual(res["classified_shared_openssl3"], [])
 
     def test_openssl3_deps_on_pure_app_or_plugin_rejected(self) -> None:
         for artifact in ("xb_pregen", "plugins/xb_plugin_chat.so"):
@@ -1215,36 +1227,46 @@ class TestNovelFailuresAndPolicyHardening(unittest.TestCase):
                 )
                 res = pl.classify_blood_dev_output(
                     artifact_name=artifact,
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=1,
                     combined_output=out,
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res["status"], "unclassified_failure", res)
 
-    def test_openssl3_soname_must_be_in_binary_ossl_needed(self) -> None:
-        out_ssl = (
-            "FAIL  xbeichen [deps] DT_NEEDED names libssl.so.3, "
-            "which is not a system library a portable asset may need\n"
-            "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (100 decoded)\n"
-            "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
-        )
-        res_ssl = _classify_xbeichen_026(out_ssl, ossl_needed=["libcrypto.so.3"])
-        self.assertEqual(res_ssl["status"], "unclassified_failure", res_ssl)
-
-        out_crypto = out_ssl.replace("libssl.so.3", "libcrypto.so.3")
-        res_crypto = _classify_xbeichen_026(out_crypto, ossl_needed=["libssl.so.3"])
-        self.assertEqual(res_crypto["status"], "unclassified_failure", res_crypto)
+    def test_dynamic_openssl_and_awslc_deps_always_rejected(self) -> None:
+        for soname in (
+            "libssl.so.3",
+            "libcrypto.so.3",
+            "libssl.so.1.1",
+            "libcrypto.so",
+            "libanomaly_awslc_ssl.so",
+            "libanomaly_awslc_crypto.so.1",
+        ):
+            with self.subTest(soname=soname):
+                out = (
+                    f"FAIL  xbeichen [deps] DT_NEEDED names {soname}, "
+                    "which is not a system library a portable asset may need\n"
+                    "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (100 decoded)\n"
+                    "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
+                )
+                res = _classify_xbeichen_026(out, exit_code=1, dyn_ossl_needed=[soname])
+                self.assertEqual(res["status"], "unclassified_failure", res)
+                self.assertEqual(len(res["rejected_dynamic_openssl"]), 1, res)
 
     def test_novel_isa_glibc_rpath_leak_and_unknown_tag_rejected(self) -> None:
         bad_lines = (
             "FAIL  xbeichen [isa] found 3 AVX2 instructions",
+            "WARN  xbeichen [isa] dispatched AVX2/VEX/BMI instructions detected",
             "FAIL  xbeichen [glibc] symbol requires GLIBC_2.39 (max 2.38)",
             "FAIL  xbeichen [rpath] embedded DT_RUNPATH found",
             "FAIL  xbeichen [leak] docs name unreleased tooling",
             "FAIL  xbeichen [leak] a private reference in 1 text doc(s): " + SYNTH_HOME_PATH,
+            "FAIL  xbeichen [leak] a private reference in xbeichen's strings: "
+            + SYNTH_HOME_PREFIX + "runner/work/awslc/awslc/.build/src/aws-lc/crypto/asn1/a_bitstr.c",
             "FAIL  xbeichen [check] unexpected failure condition",
         )
         for bad in bad_lines:
@@ -1254,7 +1276,7 @@ class TestNovelFailuresAndPolicyHardening(unittest.TestCase):
                     "ok    xbeichen [isa] zero AVX/VEX/BMI instructions (100 decoded)\n"
                     "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
                 )
-                res = _classify_xbeichen_026(out)
+                res = _classify_xbeichen_026(out, exit_code=1)
                 self.assertEqual(res["status"], "unclassified_failure", (bad, res))
 
     def test_scan_strings_text_does_not_skip_unexpected_users_on_private_match(self) -> None:
@@ -1341,6 +1363,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
 
     def test_full_realistic_026_three_app_replay_evaluate_profiles(self) -> None:
         r_pregen = _classify_pregen_026(FULL_PREGEN_026_OK)
+        r_pregen["artifact"] = "xb_pregen"
         self.assertEqual(r_pregen["raw_exit_code"], 0)
         self.assertEqual(r_pregen["status"], "pass", r_pregen)
         self.assertEqual(len(r_pregen["classified_ok_records"]), 13)
@@ -1350,24 +1373,28 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
 
         r_main = _classify_xbeichen_026(
             FULL_XBEICHEN_026,
+            exit_code=0,
             target_bin_paths=(SYNTH_TARGET_MAIN,),
         )
-        self.assertEqual(r_main["raw_exit_code"], 1)
-        self.assertEqual(r_main["status"], "classified_blockers_only", r_main)
-        self.assertEqual(len(r_main["classified_shared_openssl3"]), 1)
+        r_main["artifact"] = "xbeichen"
+        self.assertEqual(r_main["raw_exit_code"], 0)
+        self.assertEqual(r_main["status"], "pass", r_main)
+        self.assertEqual(r_main["rejected_dynamic_openssl"], [])
         self.assertEqual(len(r_main["classified_mojang_users_fp"]), 0)
-        self.assertEqual(len(r_main["classified_ok_records"]), 12)
+        self.assertEqual(len(r_main["classified_ok_records"]), 13)
         self.assertEqual(len(r_main["classified_summary_footers"]), 1)
         self.assertIs(r_main["footer_validation"]["valid"], True)
         self.assertEqual(r_main["unclassified_failures"], [])
 
         r_proxy = _classify_proxy_026(
             FULL_PROXY_026,
+            exit_code=1,
             target_bin_paths=(SYNTH_TARGET_PROXY,),
         )
+        r_proxy["artifact"] = "xbeichen_proxy"
         self.assertEqual(r_proxy["raw_exit_code"], 1)
         self.assertEqual(r_proxy["status"], "classified_blockers_only", r_proxy)
-        self.assertEqual(len(r_proxy["classified_shared_openssl3"]), 1)
+        self.assertEqual(r_proxy["rejected_dynamic_openssl"], [])
         self.assertEqual(len(r_proxy["classified_mojang_users_fp"]), 1)
         self.assertEqual(len(r_proxy["classified_ok_records"]), 11)
         self.assertEqual(len(r_proxy["classified_summary_footers"]), 1)
@@ -1379,25 +1406,23 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
             line for bd in bd_reports for line in bd.get("unclassified_failures", [])
         ]
         self.assertEqual(common_issues, [])
-        apps = _make_apps(ossl_needed=["libssl.so.3", "libcrypto.so.3"], static_detected=False)
+        apps = _make_apps(dyn_ossl_needed=[], awslc_detected=True)
 
         expected = (
-            ("shared-openssl3", "PASS", "HOLD", pl.EXIT_OK),
+            ("awslc", "PASS", "HOLD", pl.EXIT_OK),
             ("strict", "PASS", "HOLD", pl.EXIT_STRICT_HOLD),
             ("both", "PASS", "HOLD", pl.EXIT_STRICT_HOLD),
         )
-        for prof, exp_shared, exp_strict, exp_rc in expected:
+        for prof, exp_awslc, exp_strict, exp_rc in expected:
             with self.subTest(profile=prof):
                 verdict = pl.evaluate_profiles(
                     profile=prof,
                     common_issues=common_issues,
-                    openssl_probe_ok=True,
-                    openssl_probe_issues=[],
                     app_reports=apps,
                     plugin_reports=[],
                     blood_dev_reports=bd_reports,
                 )
-                self.assertEqual(verdict["shared_verdict"], exp_shared, verdict)
+                self.assertEqual(verdict["awslc_verdict"], exp_awslc, verdict)
                 self.assertEqual(verdict["strict_verdict"], exp_strict, verdict)
                 self.assertEqual(verdict["exit_code"], exp_rc, verdict)
                 self.assertFalse(verdict["all_bd_native_zero"], verdict)
@@ -1416,7 +1441,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
                 self.assertIs(res["footer_validation"]["valid"], True, (count, res))
                 self.assertEqual(res["unclassified_failures"], [], (count, res))
 
-        # Static-OpenSSL xbeichen with empty binary_ossl_needed and exit_code=0 must pass.
+        # Static AWS-LC xbeichen with empty binary_dynamic_openssl_needed and exit_code=0 must pass.
         ossl_empty: list[str] = []
         static_main = (
             FULL_PREGEN_026_OK.replace("xb_pregen", "xbeichen").replace(
@@ -1427,7 +1452,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
         res_static = _classify_xbeichen_026(
             static_main,
             exit_code=0,
-            ossl_needed=ossl_empty,
+            dyn_ossl_needed=ossl_empty,
             target_bin_paths=(SYNTH_TARGET_MAIN,),
         )
         self.assertEqual(res_static["status"], "pass", res_static)
@@ -1456,7 +1481,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
         res_main = _classify_xbeichen_026(
             static_main,
             exit_code=0,
-            ossl_needed=[],
+            dyn_ossl_needed=[],
             target_bin_paths=(SYNTH_TARGET_MAIN,),
         )
         self.assertEqual(res_main["status"], "unclassified_failure", res_main)
@@ -1539,7 +1564,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
         res_main = _classify_xbeichen_026(
             static_main,
             exit_code=0,
-            ossl_needed=["libcrypto.so.3"],
+            dyn_ossl_needed=["libcrypto.so.3"],
             target_bin_paths=(SYNTH_TARGET_MAIN,),
         )
         self.assertEqual(res_main["status"], "unclassified_failure", res_main)
@@ -1549,7 +1574,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
         res_pregen = _classify_pregen_026(
             FULL_PREGEN_026_OK,
             exit_code=0,
-            ossl_needed=["libssl.so.3"],
+            dyn_ossl_needed=["libssl.so.3"],
         )
         self.assertEqual(res_pregen["status"], "unclassified_failure", res_pregen)
         self.assertTrue(res_pregen["unclassified_failures"], res_pregen)
@@ -1575,7 +1600,7 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
             "WARN  xb_pregen [glibc] version check uncertain",
             "ERROR xb_pregen [isa] decoder error",
         )
-        apps = _make_apps(ossl_needed=["libssl.so.3", "libcrypto.so.3"], static_detected=False)
+        apps = _make_apps(dyn_ossl_needed=[], awslc_detected=True)
         for bad_line in contradictory_lines:
             with self.subTest(bad_line=bad_line):
                 out = FULL_PREGEN_026_OK.replace(
@@ -1588,17 +1613,15 @@ class TestPregen026DepsAndPassFooter(unittest.TestCase):
                 self.assertIs(bd["footer_validation"]["valid"], False, (bad_line, bd))
                 self.assertEqual(bd["classified_summary_footers"], [], (bad_line, bd))
 
-                for prof in ("shared-openssl3", "strict", "both"):
+                for prof in ("awslc", "strict", "both"):
                     verdict = pl.evaluate_profiles(
                         profile=prof,
                         common_issues=[],
-                        openssl_probe_ok=True,
-                        openssl_probe_issues=[],
                         app_reports=apps,
                         plugin_reports=[],
                         blood_dev_reports=[bd],
                     )
-                    self.assertEqual(verdict["shared_verdict"], "FAIL", (bad_line, prof, verdict))
+                    self.assertEqual(verdict["awslc_verdict"], "FAIL", (bad_line, prof, verdict))
                     self.assertEqual(verdict["strict_verdict"], "FAIL", (bad_line, prof, verdict))
                     self.assertEqual(verdict["exit_code"], pl.EXIT_FAIL, (bad_line, prof, verdict))
 

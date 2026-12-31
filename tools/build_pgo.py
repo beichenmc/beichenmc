@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end Blood 0.0.26 PGO + LTO build pipeline for XBeichen.
+"""End-to-end Blood 0.0.28 PGO + LTO build pipeline for XBeichen.
 
 Steps:
   1. Build an instrumented release binary with `--pgo generate=<prof_dir>`.
@@ -188,7 +188,7 @@ def run_training_workload(
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Build XBeichen with Blood 0.0.26 PGO + LTO")
+    ap = argparse.ArgumentParser(description="Build XBeichen with Blood 0.0.28 PGO + LTO")
     ap.add_argument("--entry", default="xbeichen.main")
     ap.add_argument("--out", default="/tmp/xb_pgo_build/xbeichen_pgo")
     ap.add_argument("--work-dir", default="/tmp/xb_pgo_work")

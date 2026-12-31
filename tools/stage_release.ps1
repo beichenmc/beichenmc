@@ -115,6 +115,16 @@ $PeMachineAmd64 = 0x8664
 $PeOptMagicPe32Plus = 0x020B
 $PeCharExecutableImage = 0x0002
 $PeCharDll = 0x2000
+$RequiredBloodVersion = '0.0.28'
+$AwslcVersion = '5.19.0-1'
+$AwslcTarget = 'windows-x64'
+$AwslcCommit = '99ba05918ab9a80159d7404f8aefc2c21fb668ed'
+$AwslcSymbolPrefix = 'anomaly_awslc'
+$AwslcArchiveSha256 = '8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3'
+$AwslcNoticeSha256 = '189242987a9aa493747fa59f048457f2badb51ae1dfa84c9a7980eabb784c0c1'
+$AwslcLicenseSha256 = 'd7abc14ed5b655bb850448e9f85de786611a9d7a44038768cef0d3af98c5a657'
+$AwslcNoticeHeader = "`n--- Third-Party Notice: AWS-LC (NOTICE.aws-lc) ---`n`n"
+$AwslcLicenseHeader = "`n--- Third-Party License: AWS-LC (LICENSE.aws-lc) ---`n`n"
 
 $ForbiddenPathComponents = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
@@ -154,6 +164,212 @@ function Copy-RegularFile([string]$Src, [string]$Dst) {
         [void](New-Item -ItemType Directory -Path $parent -Force)
     }
     [System.IO.File]::Copy($Src, $Dst, $true)
+}
+
+function Assert-RealDirNoReparse([string]$Path, [string]$Label) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        throw "FAIL: expected real non-symlink directory for ${Label}: $Path"
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "FAIL: refusing symlink or reparse point directory for ${Label}: $Path"
+    }
+}
+
+function Get-ValidatedBloodPkgCache {
+    if ([string]::IsNullOrWhiteSpace($env:BLOOD_PKG_CACHE)) {
+        throw 'FAIL: BLOOD_PKG_CACHE must be set to the verified Blood package cache directory'
+    }
+    $pkgCache = if ([System.IO.Path]::IsPathRooted($env:BLOOD_PKG_CACHE)) {
+        [System.IO.Path]::GetFullPath($env:BLOOD_PKG_CACHE)
+    } else {
+        [System.IO.Path]::GetFullPath($env:BLOOD_PKG_CACHE, $CallerPwd)
+    }
+    $pkgRoot = [System.IO.Path]::GetPathRoot($pkgCache)
+    while ($pkgCache.Length -gt $pkgRoot.Length -and ($pkgCache.EndsWith('\') -or $pkgCache.EndsWith('/'))) {
+        $pkgCache = $pkgCache.Substring(0, $pkgCache.Length - 1)
+    }
+    if ($pkgCache -eq $pkgRoot) {
+        throw "FAIL: refusing root path as BLOOD_PKG_CACHE: $pkgCache"
+    }
+    return $pkgCache
+}
+
+function Get-BytesSha256Lower([byte[]]$Data) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($Data)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Assert-Utf8BytesNoNul([byte[]]$Data, [string]$Path, [string]$Label) {
+    if ($null -eq $Data -or $Data.Length -le 0) {
+        throw "FAIL: $Label is empty: $Path"
+    }
+    if ([Array]::IndexOf($Data, [byte]0) -ge 0) {
+        throw "FAIL: $Label contains NUL byte: $Path"
+    }
+    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+    try {
+        [void]$utf8Strict.GetString($Data)
+    } catch {
+        throw "FAIL: $Label is not valid UTF-8 text: $Path"
+    }
+}
+
+function Assert-PinnedUtf8Bytes([byte[]]$Data, [string]$ExpectedSha256, [string]$Path, [string]$Label) {
+    Assert-Utf8BytesNoNul -Data $Data -Path $Path -Label $Label
+    $actualSha = Get-BytesSha256Lower -Data $Data
+    if ($actualSha -cne $ExpectedSha256) {
+        throw "FAIL: pinned $Label SHA-256 mismatch in $Path (expected $ExpectedSha256, got $actualSha)"
+    }
+}
+
+function Assert-Utf8TextNoNul([string]$Path, [string]$Label) {
+    [byte[]]$raw = [System.IO.File]::ReadAllBytes($Path)
+    Assert-Utf8BytesNoNul -Data $raw -Path $Path -Label $Label
+}
+
+function Read-PinnedUtf8FileBytes([string]$Path, [string]$ExpectedSha256, [string]$Label) {
+    Assert-RegularNonEmpty $Path
+    [byte[]]$raw = [System.IO.File]::ReadAllBytes($Path)
+    Assert-PinnedUtf8Bytes -Data $raw -ExpectedSha256 $ExpectedSha256 -Path $Path -Label $Label
+    return ,$raw
+}
+
+function Resolve-AwslcLicenses {
+    $pkgCache = Get-ValidatedBloodPkgCache
+    Assert-RealDirNoReparse $pkgCache 'BLOOD_PKG_CACHE'
+    $nativeDir = Join-Path $pkgCache 'native'
+    Assert-RealDirNoReparse $nativeDir 'AWS-LC native cache directory'
+    $slot = Join-Path $nativeDir $AwslcArchiveSha256
+    Assert-RealDirNoReparse $slot "pinned AWS-LC $AwslcTarget archive slot ($AwslcArchiveSha256)"
+
+    $incDir = Join-Path $slot 'include'
+    $libDir = Join-Path $slot 'lib'
+    $incItem = Get-Item -LiteralPath $incDir -Force -ErrorAction SilentlyContinue
+    $libItem = Get-Item -LiteralPath $libDir -Force -ErrorAction SilentlyContinue
+    if (($null -ne $incItem -and ($incItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -or
+        ($null -ne $libItem -and ($libItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint))) {
+        throw "FAIL: refusing symlink or reparse include/lib directory inside AWS-LC slot: $slot"
+    }
+    $hasInc = ($null -ne $incItem -and $incItem.PSIsContainer)
+    $hasLib = ($null -ne $libItem -and $libItem.PSIsContainer)
+    if (-not ($hasInc -or $hasLib)) {
+        throw "FAIL: AWS-LC archive slot missing include/ and lib/ directories: $slot"
+    }
+
+    $receipt = Join-Path $slot '.archive-sha256'
+    Assert-RegularNonEmpty $receipt
+    $receiptItem = Get-Item -LiteralPath $receipt -Force
+    if ($receiptItem.Length -le 0 -or $receiptItem.Length -gt 128) {
+        throw "FAIL: AWS-LC archive receipt size out of bounds ($($receiptItem.Length) bytes): $receipt"
+    }
+    [byte[]]$receiptBytes = [System.IO.File]::ReadAllBytes($receipt)
+    foreach ($b in $receiptBytes) {
+        if ($b -eq 0) {
+            throw "FAIL: AWS-LC archive receipt contains NUL byte: $receipt"
+        }
+        if ($b -ge 128) {
+            throw "FAIL: AWS-LC archive receipt is not valid ASCII: $receipt"
+        }
+    }
+    $receiptVal = [System.Text.Encoding]::ASCII.GetString($receiptBytes).Trim()
+    if ($receiptVal -cne $AwslcArchiveSha256) {
+        throw "FAIL: AWS-LC archive receipt mismatch in $receipt (expected $AwslcArchiveSha256)"
+    }
+
+    $metaPath = Join-Path $slot 'metadata.json'
+    $metaItem = Get-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $metaItem) {
+        if ($metaItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "FAIL: refusing symlink or reparse AWS-LC metadata.json: $metaPath"
+        }
+        Assert-RegularNonEmpty $metaPath
+        $meta = [System.IO.File]::ReadAllText($metaPath, [System.Text.UTF8Encoding]::new($false, $true)) | ConvertFrom-Json -AsHashtable
+        if ($null -eq $meta -or -not ($meta -is [System.Collections.IDictionary])) {
+            throw "FAIL: invalid AWS-LC metadata.json payload: $metaPath"
+        }
+        if (-not $meta.ContainsKey('version') -or -not ($meta['version'] -is [string]) -or $meta['version'] -cne $AwslcVersion) {
+            throw "FAIL: AWS-LC metadata.json version mismatch in $metaPath (expected $AwslcVersion)"
+        }
+        if (-not $meta.ContainsKey('target') -or -not ($meta['target'] -is [string]) -or $meta['target'] -cne $AwslcTarget) {
+            throw "FAIL: AWS-LC metadata.json target mismatch in $metaPath (expected $AwslcTarget)"
+        }
+        if (-not $meta.ContainsKey('upstream') -or -not ($meta['upstream'] -is [System.Collections.IDictionary]) -or -not $meta['upstream'].ContainsKey('aws-lc')) {
+            throw "FAIL: AWS-LC metadata.json missing upstream.aws-lc in $metaPath"
+        }
+        $awslcMeta = $meta['upstream']['aws-lc']
+        if (-not ($awslcMeta -is [System.Collections.IDictionary]) -or
+            -not $awslcMeta.ContainsKey('commit') -or -not ($awslcMeta['commit'] -is [string]) -or $awslcMeta['commit'] -cne $AwslcCommit -or
+            -not $awslcMeta.ContainsKey('symbol_prefix') -or -not ($awslcMeta['symbol_prefix'] -is [string]) -or $awslcMeta['symbol_prefix'] -cne $AwslcSymbolPrefix) {
+            throw "FAIL: AWS-LC metadata.json commit/symbol_prefix mismatch in $metaPath"
+        }
+    }
+
+    $licensesDir = Join-Path $slot 'licenses'
+    Assert-RealDirNoReparse $licensesDir 'AWS-LC licenses directory'
+    $noticePath = Join-Path $licensesDir 'NOTICE.aws-lc'
+    $licensePath = Join-Path $licensesDir 'LICENSE.aws-lc'
+    [byte[]]$noticeBytes = Read-PinnedUtf8FileBytes -Path $noticePath -ExpectedSha256 $AwslcNoticeSha256 -Label 'AWS-LC NOTICE.aws-lc'
+    [byte[]]$licenseBytes = Read-PinnedUtf8FileBytes -Path $licensePath -ExpectedSha256 $AwslcLicenseSha256 -Label 'AWS-LC LICENSE.aws-lc'
+
+    return [pscustomobject]@{
+        NoticePath   = $noticePath
+        LicensePath  = $licensePath
+        NoticeBytes  = $noticeBytes
+        LicenseBytes = $licenseBytes
+    }
+}
+
+function Write-PackagedLicense(
+    [string]$RootLicensePath,
+    [string]$NoticePath,
+    [string]$AwslcLicensePath,
+    [string]$DestPath,
+    [byte[]]$NoticeBytes = $null,
+    [byte[]]$AwslcLicenseBytes = $null
+) {
+    Assert-RegularNonEmpty $RootLicensePath
+    [byte[]]$rootBytes = [System.IO.File]::ReadAllBytes($RootLicensePath)
+    if ($null -eq $NoticeBytes) {
+        [byte[]]$NoticeBytes = Read-PinnedUtf8FileBytes -Path $NoticePath -ExpectedSha256 $AwslcNoticeSha256 -Label 'AWS-LC NOTICE.aws-lc'
+    } else {
+        Assert-PinnedUtf8Bytes -Data $NoticeBytes -ExpectedSha256 $AwslcNoticeSha256 -Path $NoticePath -Label 'AWS-LC NOTICE.aws-lc'
+    }
+    if ($null -eq $AwslcLicenseBytes) {
+        [byte[]]$AwslcLicenseBytes = Read-PinnedUtf8FileBytes -Path $AwslcLicensePath -ExpectedSha256 $AwslcLicenseSha256 -Label 'AWS-LC LICENSE.aws-lc'
+    } else {
+        Assert-PinnedUtf8Bytes -Data $AwslcLicenseBytes -ExpectedSha256 $AwslcLicenseSha256 -Path $AwslcLicensePath -Label 'AWS-LC LICENSE.aws-lc'
+    }
+    Assert-NotReparseOrDir $DestPath
+    [byte[]]$sepNotice = [System.Text.Encoding]::ASCII.GetBytes($AwslcNoticeHeader)
+    [byte[]]$sepLicense = [System.Text.Encoding]::ASCII.GetBytes($AwslcLicenseHeader)
+    $tmpPath = Join-Path $WorkDir 'LICENSE.archive'
+    $createdTmp = $false
+    $moved = $false
+    try {
+        $outFs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        $createdTmp = $true
+        try {
+            $outFs.Write($rootBytes, 0, $rootBytes.Length)
+            $outFs.Write($sepNotice, 0, $sepNotice.Length)
+            $outFs.Write($NoticeBytes, 0, $NoticeBytes.Length)
+            $outFs.Write($sepLicense, 0, $sepLicense.Length)
+            $outFs.Write($AwslcLicenseBytes, 0, $AwslcLicenseBytes.Length)
+        } finally {
+            $outFs.Dispose()
+        }
+        [System.IO.File]::Move($tmpPath, $DestPath, $true)
+        $moved = $true
+    } finally {
+        if ($createdTmp -and -not $moved -and (Test-Path -LiteralPath $tmpPath)) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Assert-NotReparseOrDir([string]$Path) {
@@ -245,9 +461,21 @@ function Test-PeAmd64([string]$Path, [bool]$ExpectDll, [string]$Label) {
     $numRvaAndSizes = [System.BitConverter]::ToUInt32($data, $optOff + 108)
     $exportRva = [uint32]0
     $exportSize = [uint32]0
+    $importRva = [uint32]0
+    $importSize = [uint32]0
+    $delayImportRva = [uint32]0
+    $delayImportSize = [uint32]0
     if ($numRvaAndSizes -ge 1 -and $optSize -ge 120) {
         $exportRva = [System.BitConverter]::ToUInt32($data, $optOff + 112)
         $exportSize = [System.BitConverter]::ToUInt32($data, $optOff + 116)
+    }
+    if ($numRvaAndSizes -ge 2 -and $optSize -ge 128) {
+        $importRva = [System.BitConverter]::ToUInt32($data, $optOff + 120)
+        $importSize = [System.BitConverter]::ToUInt32($data, $optOff + 124)
+    }
+    if ($numRvaAndSizes -ge 14 -and $optSize -ge 224) {
+        $delayImportRva = [System.BitConverter]::ToUInt32($data, $optOff + 216)
+        $delayImportSize = [System.BitConverter]::ToUInt32($data, $optOff + 220)
     }
 
     $secTableOff = $optOff + $optSize
@@ -297,9 +525,66 @@ function Test-PeAmd64([string]$Path, [bool]$ExpectDll, [string]$Label) {
         }
     }
 
+    $imports = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $secArray = $sections.ToArray()
+    if ($importRva -ne 0 -and $importSize -ge 20) {
+        $impOff = RvaToFileOffset -Rva $importRva -Sections $secArray -FileLen $data.Length
+        if ($impOff -lt 0 -or ($impOff + 20) -gt $data.Length) {
+            throw "FAIL: $Label invalid import directory RVA"
+        }
+        $maxImp = [Math]::Min(4096, [int][Math]::Floor(($data.Length - $impOff) / 20))
+        for ($i = 0; $i -lt $maxImp; $i++) {
+            $desc = $impOff + ($i * 20)
+            $oft = [System.BitConverter]::ToUInt32($data, $desc)
+            $ts = [System.BitConverter]::ToUInt32($data, $desc + 4)
+            $fwd = [System.BitConverter]::ToUInt32($data, $desc + 8)
+            $dllNameRva = [System.BitConverter]::ToUInt32($data, $desc + 12)
+            $ft = [System.BitConverter]::ToUInt32($data, $desc + 16)
+            if ($oft -eq 0 -and $ts -eq 0 -and $fwd -eq 0 -and $dllNameRva -eq 0 -and $ft -eq 0) {
+                break
+            }
+            if ($dllNameRva -ne 0) {
+                $dllNameOff = RvaToFileOffset -Rva $dllNameRva -Sections $secArray -FileLen $data.Length
+                if ($dllNameOff -lt 0) {
+                    throw "FAIL: $Label invalid imported DLL name RVA"
+                }
+                $dllName = Read-AsciiZ -Data $data -Offset $dllNameOff
+                if (-not [string]::IsNullOrEmpty($dllName)) {
+                    [void]$imports.Add($dllName)
+                }
+            }
+        }
+    }
+    if ($delayImportRva -ne 0 -and $delayImportSize -ge 32) {
+        $dimpOff = RvaToFileOffset -Rva $delayImportRva -Sections $secArray -FileLen $data.Length
+        if ($dimpOff -lt 0 -or ($dimpOff + 32) -gt $data.Length) {
+            throw "FAIL: $Label invalid delay-import directory RVA"
+        }
+        $maxDimp = [Math]::Min(4096, [int][Math]::Floor(($data.Length - $dimpOff) / 32))
+        for ($i = 0; $i -lt $maxDimp; $i++) {
+            $desc = $dimpOff + ($i * 32)
+            $attrs = [System.BitConverter]::ToUInt32($data, $desc)
+            $dllNameRva = [System.BitConverter]::ToUInt32($data, $desc + 4)
+            if ($dllNameRva -eq 0) {
+                break
+            }
+            if (($attrs -band 1) -ne 0) {
+                $dllNameOff = RvaToFileOffset -Rva $dllNameRva -Sections $secArray -FileLen $data.Length
+                if ($dllNameOff -lt 0) {
+                    throw "FAIL: $Label invalid delay-imported DLL name RVA"
+                }
+                $dllName = Read-AsciiZ -Data $data -Offset $dllNameOff
+                if (-not [string]::IsNullOrEmpty($dllName)) {
+                    [void]$imports.Add($dllName)
+                }
+            }
+        }
+    }
+
     return [pscustomobject]@{
         Bytes   = $data
         Exports = $exports
+        Imports = $imports
     }
 }
 
@@ -410,6 +695,16 @@ if (-not [string]::IsNullOrEmpty($BinDir)) {
     }
 }
 
+$AwslcLicenses = $null
+if (-not $SkipBuild) {
+    [void](Get-ValidatedBloodPkgCache)
+} else {
+    Assert-RegularNonEmpty (Join-Path $BinDir 'xbeichen.exe')
+    Assert-RegularNonEmpty (Join-Path $BinDir 'xbeichen_proxy.exe')
+    Assert-RegularNonEmpty (Join-Path $BinDir 'xb_pregen.exe')
+    $AwslcLicenses = Resolve-AwslcLicenses
+}
+
 [void](New-Item -ItemType Directory -Path $OutDir -Force)
 
 $BundleName = "beichenmc-$Version-$Arch"
@@ -462,6 +757,11 @@ try {
         }
 
         Write-Host "=== Building BeichenMC Windows release bundle ($BundleName, plugin-set=$PluginSet) ==="
+        $bloodVer = (& $bloodExe --version 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $bloodVer -notmatch ('^blood\s+' + [regex]::Escape($RequiredBloodVersion) + '(\s|$)')) {
+            throw "FAIL: expected Blood $RequiredBloodVersion, got: $bloodVer"
+        }
+        Write-Host "blood version: $bloodVer"
         Write-Host "BLOOD_CPU: $($env:BLOOD_CPU)"
 
         Push-Location -LiteralPath $Root
@@ -559,9 +859,60 @@ try {
     if (-not $stagedReadmeCheck.Contains($expectedReadmeLine, [System.StringComparison]::Ordinal)) {
         throw 'FAIL: staged archive README.md missing expected plugin-set manifest line'
     }
-    $licenseText = [System.IO.File]::ReadAllText((Join-Path $StagingDir 'LICENSE'))
-    if (-not $licenseText.Contains('MIT License')) {
+    $rootLicensePath = Join-Path $Root 'LICENSE'
+    $rootLicenseText = [System.IO.File]::ReadAllText($rootLicensePath, [System.Text.Encoding]::UTF8)
+    if (-not $rootLicenseText.Contains('MIT License')) {
         throw "FAIL: LICENSE does not contain 'MIT License'"
+    }
+    if ($null -eq $AwslcLicenses) {
+        $AwslcLicenses = Resolve-AwslcLicenses
+    }
+    $stagedLicensePath = Join-Path $StagingDir 'LICENSE'
+    Write-PackagedLicense -RootLicensePath $rootLicensePath -NoticePath $AwslcLicenses.NoticePath -AwslcLicensePath $AwslcLicenses.LicensePath -DestPath $stagedLicensePath -NoticeBytes $AwslcLicenses.NoticeBytes -AwslcLicenseBytes $AwslcLicenses.LicenseBytes
+    [byte[]]$rootLicBytes = [System.IO.File]::ReadAllBytes($rootLicensePath)
+    [byte[]]$noticeLicBytes = $AwslcLicenses.NoticeBytes
+    [byte[]]$awslcLicBytes = $AwslcLicenses.LicenseBytes
+    [byte[]]$sepNoticeBytes = [System.Text.Encoding]::ASCII.GetBytes($AwslcNoticeHeader)
+    [byte[]]$sepLicenseBytes = [System.Text.Encoding]::ASCII.GetBytes($AwslcLicenseHeader)
+    [byte[]]$stagedLicBytes = [System.IO.File]::ReadAllBytes($stagedLicensePath)
+    $expectedLicLen = $rootLicBytes.Length + $sepNoticeBytes.Length + $noticeLicBytes.Length + $sepLicenseBytes.Length + $awslcLicBytes.Length
+    if ($stagedLicBytes.Length -ne $expectedLicLen) {
+        throw "FAIL: staged archive LICENSE byte length mismatch (expected $expectedLicLen, got $($stagedLicBytes.Length))"
+    }
+    $offset = 0
+    for ($i = 0; $i -lt $rootLicBytes.Length; $i++) {
+        if ($stagedLicBytes[$i] -ne $rootLicBytes[$i]) {
+            throw 'FAIL: staged archive LICENSE does not preserve exact root MIT LICENSE prefix'
+        }
+    }
+    $offset += $rootLicBytes.Length
+    for ($i = 0; $i -lt $sepNoticeBytes.Length; $i++) {
+        if ($stagedLicBytes[$offset + $i] -ne $sepNoticeBytes[$i]) {
+            throw 'FAIL: staged archive LICENSE missing exact AWS-LC NOTICE.aws-lc header'
+        }
+    }
+    $offset += $sepNoticeBytes.Length
+    [byte[]]$stagedNoticeBytes = [byte[]]::new($noticeLicBytes.Length)
+    [Array]::Copy($stagedLicBytes, $offset, $stagedNoticeBytes, 0, $noticeLicBytes.Length)
+    if ((Get-BytesSha256Lower -Data $stagedNoticeBytes) -cne $AwslcNoticeSha256) {
+        throw 'FAIL: staged archive LICENSE does not preserve exact pinned AWS-LC NOTICE.aws-lc bytes'
+    }
+    $offset += $noticeLicBytes.Length
+    for ($i = 0; $i -lt $sepLicenseBytes.Length; $i++) {
+        if ($stagedLicBytes[$offset + $i] -ne $sepLicenseBytes[$i]) {
+            throw 'FAIL: staged archive LICENSE missing exact AWS-LC LICENSE.aws-lc header'
+        }
+    }
+    $offset += $sepLicenseBytes.Length
+    [byte[]]$stagedAwslcLicBytes = [byte[]]::new($awslcLicBytes.Length)
+    [Array]::Copy($stagedLicBytes, $offset, $stagedAwslcLicBytes, 0, $awslcLicBytes.Length)
+    if ((Get-BytesSha256Lower -Data $stagedAwslcLicBytes) -cne $AwslcLicenseSha256) {
+        throw 'FAIL: staged archive LICENSE does not preserve exact pinned AWS-LC LICENSE.aws-lc bytes'
+    }
+    $stagedLicenseText = [System.Text.Encoding]::UTF8.GetString($stagedLicBytes)
+    if (-not $stagedLicenseText.Contains('--- Third-Party Notice: AWS-LC (NOTICE.aws-lc) ---', [System.StringComparison]::Ordinal) -or
+        -not $stagedLicenseText.Contains('--- Third-Party License: AWS-LC (LICENSE.aws-lc) ---', [System.StringComparison]::Ordinal)) {
+        throw 'FAIL: staged archive LICENSE missing expected AWS-LC notice/license headers'
     }
     foreach ($doc in $OptionalRootDocs) {
         $src = Join-Path $Root $doc
@@ -604,7 +955,9 @@ try {
 
     $pathLeakCount = 0
     $bedrockSymPattern = 'xb_geyser|xb_bedrock_(?:proto|raknet|nethernet)|bedrock/mappings\.bin\.zlib'
-    $forbiddenDepPattern = '(?i)\b(?:libjvm|jvm\.dll|libpython|python3\d*\.dll|libbedrock|libgeyser)\b'
+    $tlsDll = '(?:lib(?:ssl|crypto)|(?:lib)?anomaly_awslc_(?:ssl|crypto))\d*(?:[._-][A-Za-z0-9]+)*'
+    $forbiddenDepPattern = '(?i)\b(?:libjvm|jvm\.dll|libpython|python3\d*\.dll|libbedrock|libgeyser|' + $tlsDll + '\.dll)\b'
+    $forbiddenImportDllPattern = '(?i)^(?:libjvm|jvm|libpython|python3\d*|libbedrock|libgeyser|' + $tlsDll + ')(?:[.-].*)?(?:\.dll)?$'
 
     foreach ($pe in $allPePaths) {
         $parsed = Test-PeAmd64 -Path $pe.Path -ExpectDll $pe.IsDll -Label $pe.Label
@@ -624,6 +977,11 @@ try {
         foreach ($sym in $parsed.Exports) {
             if ($sym -match $bedrockSymPattern) {
                 throw "FAIL: native Bedrock export symbol detected in $($pe.Label): $sym"
+            }
+        }
+        foreach ($imp in $parsed.Imports) {
+            if ($imp -match $forbiddenImportDllPattern) {
+                throw "FAIL: forbidden imported DLL dependency detected in $($pe.Label): $imp"
             }
         }
 

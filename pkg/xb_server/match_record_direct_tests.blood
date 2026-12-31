@@ -1,0 +1,674 @@
+/// Regression tests for direct event recording, intertick suppression,
+/// repeated multi-actor hits, unobserved fallback preservation, and hooks.
+namespace xb_server
+
+priv fn mrd_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrd_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrd_test/replays"
+    srv
+}
+
+priv fn mrd_slot_of(rec: MrActiveRecording, conn_raw: u64) -> u16 {
+    let idx = rec.shadow_idx_by_cid.lookup(conn_raw) ?? 0u64
+    rec.shadows[idx].slot
+}
+
+priv fn mrd_set_hp(mut srv: ServerState, conn_raw: u64, hp: f32, invuln: u8) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.vitals.health = hp
+        s.hurt_invuln_ticks = invuln
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn mrd_set_tsa(mut srv: ServerState, conn_raw: u64, tsa: u32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.ticks_since_attack = tsa
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn mrd_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.z = z
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+test "intertick combat suppresses duplicate fallbacks while preserving direct counts and pose swing flag" {
+    let srv = mrd_test_server(701i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        mrd_set_pos(mut srv, alice.raw, 0.0, 0.0)
+        mrd_set_pos(mut srv, bob.raw, 2.0, 0.0)
+
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-single", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+
+        // Attack right after Begin (srv.tick == start_tick), before srv.tick advances to start_tick + 1.
+        match_record_swing(mut srv, alice.raw, false)
+        match_record_swing(mut srv, alice.raw, false)
+        match_record_damage(mut srv, bob.raw, alice.raw, 6.0f32, false, false)
+        mrd_set_tsa(mut srv, alice.raw, 0u32)
+        mrd_set_hp(mut srv, bob.raw, 14.0f32, 10u8)
+
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let dmg_total: u64 = 0u64
+        let dmg_attributed: u64 = 0u64
+        let swing_total: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Damage { tick, victim, attacker, amount_tenths, .. } => {
+                    dmg_total += 1u64
+                    if tick == 0u32 && victim == bob_slot && attacker == alice_slot && amount_tenths == 60u16 {
+                        dmg_attributed += 1u64
+                    }
+                },
+                .Swing { tick, slot, offhand } => {
+                    swing_total += 1u64
+                    assert tick == 0u32 && slot == alice_slot && !offhand
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert dmg_total == 1u64 && dmg_attributed == 1u64
+        assert swing_total == 2u64
+
+        let alice_swing_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == alice_slot && (p.flags & MR_POSE_SWINGING) != 0u16 {
+                alice_swing_pose = true
+            }
+        }
+        assert alice_swing_pose
+
+        // Next tick with no direct event: real unobserved HP drop and swing must still emit fallback events.
+        mrd_set_hp(mut srv, bob.raw, 10.0f32, 0u8)
+        mrd_set_tsa(mut srv, alice.raw, 10u32)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        mrd_set_tsa(mut srv, alice.raw, 0u32)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let fb_dmg = false
+        let fb_swing = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Damage { tick, victim, attacker, amount_tenths, .. } => {
+                    if tick == 2u32 && victim == bob_slot && attacker == MR_NO_ACTOR && amount_tenths == 40u16 {
+                        fb_dmg = true
+                    }
+                },
+                .Swing { tick, slot, offhand } => {
+                    if tick == 3u32 && slot == alice_slot && !offhand {
+                        fb_swing = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert fb_dmg && fb_swing
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-single" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "repeated multi-actor intertick hits emit zero duplicates and match direct hook counts" {
+    let srv = mrd_test_server(702i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+        let dave = join_offline_player(mut srv, hub, "Dave")
+        let _ = test_drain_packets(hub, dave)
+
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-multi", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+        let carol_slot = mrd_slot_of(srv.match_recorder.active[0u64], carol.raw)
+        let dave_slot = mrd_slot_of(srv.match_recorder.active[0u64], dave.raw)
+
+        // Seed tick 1 first so subsequent hits mirror process_io_once after match_record_tick(T).
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let bob_hp: f32 = 20.0f32
+        let dave_hp: f32 = 20.0f32
+        for round in 0u64..4u64 {
+            match_record_swing(mut srv, alice.raw, false)
+            match_record_damage(mut srv, bob.raw, alice.raw, 2.0f32, false, false)
+            bob_hp -= 2.0f32
+            mrd_set_tsa(mut srv, alice.raw, 0u32)
+            mrd_set_hp(mut srv, bob.raw, bob_hp, 10u8)
+
+            match_record_swing(mut srv, carol.raw, true)
+            match_record_damage(mut srv, dave.raw, carol.raw, 3.0f32, true, false)
+            dave_hp -= 3.0f32
+            mrd_set_tsa(mut srv, carol.raw, 0u32)
+            mrd_set_hp(mut srv, dave.raw, dave_hp, 10u8)
+
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+            mrd_set_tsa(mut srv, alice.raw, 10u32)
+            mrd_set_tsa(mut srv, carol.raw, 10u32)
+        }
+
+        let ab_dmg: u64 = 0u64
+        let cd_dmg: u64 = 0u64
+        let no_actor_dmg: u64 = 0u64
+        let a_swings: u64 = 0u64
+        let c_swings: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Damage { victim, attacker, is_crit, .. } => {
+                    if attacker == MR_NO_ACTOR {
+                        no_actor_dmg += 1u64
+                    } else if victim == bob_slot && attacker == alice_slot && !is_crit {
+                        ab_dmg += 1u64
+                    } else if victim == dave_slot && attacker == carol_slot && is_crit {
+                        cd_dmg += 1u64
+                    }
+                },
+                .Swing { slot, offhand, .. } => {
+                    if slot == alice_slot && !offhand {
+                        a_swings += 1u64
+                    } else if slot == carol_slot && offhand {
+                        c_swings += 1u64
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert ab_dmg == 4u64 && cd_dmg == 4u64 && no_actor_dmg == 0u64
+        assert a_swings == 4u64 && c_swings == 4u64
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-multi" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, carol)
+        xb_net.client_close(hub, dave)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "same-tick damage does not suppress next-tick fallback and death-only preserves HP-drop fallback" {
+    let srv = mrd_test_server(703i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-same-then-fb", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+
+        // Tick 1: same-tick direct damage (20 -> 16).
+        srv.tick += 1u64
+        match_record_damage(mut srv, bob.raw, alice.raw, 4.0f32, false, false)
+        mrd_set_hp(mut srv, bob.raw, 16.0f32, 10u8)
+        match_record_tick(mut srv)
+
+        // Tick 2: unobserved direct HP drop (16 -> 10) MUST emit fallback damage.
+        srv.tick += 1u64
+        mrd_set_hp(mut srv, bob.raw, 10.0f32, 0u8)
+        match_record_tick(mut srv)
+
+        // Tick 3: blocked hit with simultaneous unobserved HP drop (10 -> 6) MUST NOT mask HP drop.
+        match_record_damage(mut srv, bob.raw, alice.raw, 5.0f32, false, true)
+        mrd_set_hp(mut srv, bob.raw, 6.0f32, 0u8)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Tick 4: death-only direct hook with HP 6 -> 0 MUST suppress Death fallback while keeping Damage fallback.
+        srv.tick += 1u64
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.vitals.health = 0.0f32
+            s.vitals.dead = true
+            srv.sessions.insert(bob.raw, move s)
+        }
+        match_record_death(mut srv, bob.raw, alice.raw, 0u8, 0.0, 64.0, 0.0)
+        match_record_tick(mut srv)
+
+        let t1_direct = false
+        let t2_fb = false
+        let t2_blocked = false
+        let t3_fb = false
+        let t4_dmg_fb = false
+        let t4_deaths: u64 = 0u64
+        let t4_death_attr = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Damage { tick, victim, attacker, amount_tenths, blocked, .. } => {
+                    if tick == 1u32 && victim == bob_slot && attacker == alice_slot && amount_tenths == 40u16 && !blocked {
+                        t1_direct = true
+                    } else if tick == 2u32 && victim == bob_slot && attacker == MR_NO_ACTOR && amount_tenths == 60u16 && !blocked {
+                        t2_fb = true
+                    } else if tick == 2u32 && victim == bob_slot && attacker == alice_slot && amount_tenths == 50u16 && blocked {
+                        t2_blocked = true
+                    } else if tick == 3u32 && victim == bob_slot && attacker == MR_NO_ACTOR && amount_tenths == 40u16 && !blocked {
+                        t3_fb = true
+                    } else if tick == 4u32 && victim == bob_slot && attacker == MR_NO_ACTOR && amount_tenths == 60u16 && !blocked {
+                        t4_dmg_fb = true
+                    }
+                },
+                .Death { tick, victim, killer, .. } => {
+                    if tick == 4u32 && victim == bob_slot {
+                        t4_deaths += 1u64
+                        if killer == alice_slot {
+                            t4_death_attr = true
+                        }
+                    }
+                },
+                .Swing { .. } | .Border { .. } => {},
+            }
+        }
+        assert t1_direct && t2_fb && t2_blocked && t3_fb && t4_dmg_fb
+        assert t4_deaths == 1u64 && t4_death_attr
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-same-then-fb" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "blocked shield hit deduplicates intertick fallback and idle control emits zero combat events" {
+    let srv = mrd_test_server(704i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-shield", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+
+        // Idle control: 5 ticks with zero combat -> only initial border event.
+        for _ in 0u64..5u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].events.len() == 1u64
+
+        // Blocked hit right after tick 5 sample; tick 6 sees shield_blocking + bumped hurt_invuln.
+        match_record_damage(mut srv, bob.raw, alice.raw, 5.0f32, false, true)
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.shield_blocking = true
+            s.hurt_invuln_ticks = 10u8
+            s.last_hurt_raw = 5.0f32
+            srv.sessions.insert(bob.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        let dmg_count: u64 = 0u64
+        let blocked_attr = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Damage { victim, attacker, blocked, .. } {
+                dmg_count += 1u64
+                if victim == bob_slot && attacker == alice_slot && blocked {
+                    blocked_attr = true
+                }
+            }
+        }
+        assert dmg_count == 1u64 && blocked_attr
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-shield" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "wire_sync and pvp_bridge hooks skip nonparticipants zero hits and spectators cleanly" {
+    let srv = mrd_test_server(705i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let spec = join_offline_player(mut srv, hub, "Spec")
+        let _ = test_drain_packets(hub, spec)
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move s)
+        }
+        let alice_eid: i32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        let bob_eid: i32 = match srv.sessions.get_view(bob.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        let spec_eid: i32 = match srv.sessions.get_view(spec.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-hooks", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+
+        // Unknown / negative / spectator swings emit zero events.
+        broadcast_swing(mut srv, -1i32, 0i32, .None)
+        observer_swing(mut srv, 999999i32, 0i32)
+        broadcast_swing(mut srv, spec_eid, 0i32, .None)
+
+        // Real player broadcast_swing followed by intertick tsa reset emits exactly 1 Swing.
+        broadcast_swing(mut srv, alice_eid, 0i32, .Some(alice.raw))
+        mrd_set_tsa(mut srv, alice.raw, 0u32)
+
+        // Detached victim & attacker sessions via apply_hurt_resolution_with_direct:
+        // zero-damage hit records 0 Damage; positive hit records 1 attributed Damage.
+        if srv.sessions.remove(bob.raw) is .Some(bob_s) {
+            let zero_res = xb_combat.DamageResolution {
+                applied: true,
+                blocked_by_shield: false,
+                shield_disabled: false,
+                shield_durability_cost: 0u16,
+                final_damage: 0.0f32,
+                new_health: bob_s.vitals.health,
+                new_absorption: bob_s.vitals.absorption,
+                new_invuln_ticks: 0u8,
+                new_last_hurt_raw: 0.0f32,
+                died: false,
+                totem_triggered: false,
+                knockback_allowed: false,
+            }
+            apply_hurt_resolution_with_direct(
+                mut srv,
+                mut bob_s,
+                zero_res,
+                .PlayerAttack,
+                alice_eid,
+                alice_eid,
+                .None,
+                0.0f32,
+                "bob hurt",
+                "player_attack",
+                "player_attack",
+                true,
+            )
+            let hit_res = xb_combat.DamageResolution {
+                applied: true,
+                blocked_by_shield: false,
+                shield_disabled: false,
+                shield_durability_cost: 0u16,
+                final_damage: 4.0f32,
+                new_health: 16.0f32,
+                new_absorption: 0.0f32,
+                new_invuln_ticks: 10u8,
+                new_last_hurt_raw: 4.0f32,
+                died: false,
+                totem_triggered: false,
+                knockback_allowed: true,
+            }
+            apply_hurt_resolution_with_direct(
+                mut srv,
+                mut bob_s,
+                hit_res,
+                .PlayerAttack,
+                alice_eid,
+                alice_eid,
+                .None,
+                0.0f32,
+                "bob hurt",
+                "player_attack",
+                "player_attack",
+                true,
+            )
+            srv.sessions.insert(bob.raw, move bob_s)
+        }
+        assert bob_eid >= 0i32
+
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Direct damage pending on a player moving to an unrecorded dimension must clear cleanly.
+        match_record_damage(mut srv, alice.raw, bob.raw, 2.0f32, false, false)
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64].direct_pending == 0u8
+
+        let swing_count: u64 = 0u64
+        let dmg_count: u64 = 0u64
+        let dmg_attr = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Swing { tick, slot, .. } => {
+                    swing_count += 1u64
+                    assert tick == 0u32 && slot == alice_slot
+                },
+                .Damage { tick, victim, attacker, amount_tenths, .. } => {
+                    dmg_count += 1u64
+                    if tick == 0u32 && victim == bob_slot && attacker == alice_slot && amount_tenths == 40u16 {
+                        dmg_attr = true
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert swing_count == 1u64
+        assert dmg_count == 2u64 && dmg_attr
+
+        // Unrecorded-dim Alice returning to Overworld after clearing must emit no leaked damage suppression.
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64].direct_pending == 0u8
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-hooks" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, spec)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "known direct callbacks match rounding and preserve spectator dimension and detached guards" {
+    let edges: [f32; 12] = [0.0f32, -0.0f32, -1.0f32, 0.049999997f32, 0.05f32, 0.15f32, 0.25f32, 0.5f32, 1.05f32, 6553.45f32, 6553.5f32, 1.0e20f32]
+    for i in 0u64..12u64 {
+        let expected = std.f64.round(edges[i].to_f64() * 10.0)
+        assert mr_damage_to_tenths(edges[i]) == std.num.clamp(expected, 0.0, 65535.0).to_u16()
+    }
+    let srv = mrd_test_server(706i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+        let spec = join_offline_player(mut srv, hub, "Spec")
+        let _ = test_drain_packets(hub, spec)
+        if srv.sessions.remove(spec.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(spec.raw, move s)
+        }
+        let alice_eid: i32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        let spec_eid: i32 = match srv.sessions.get_view(spec.raw) {
+            .Some(s) => s.entity_id,
+            .None => -1i32,
+        }
+        match_record_action(
+            mut srv,
+            "mrd",
+            .Begin { id: "it-known", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrd_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let bob_slot = mrd_slot_of(srv.match_recorder.active[0u64], bob.raw)
+
+        // Known spectator swings and negative entity_id swings emit zero events.
+        broadcast_swing_known(mut srv, spec_eid, spec.raw, true, 0i32, .Some(spec.raw))
+        observer_swing_known(mut srv, spec_eid, spec.raw, true, 0i32)
+        broadcast_swing_known(mut srv, -1i32, alice.raw, false, 0i32, .Some(alice.raw))
+        observer_swing_known(mut srv, -1i32, alice.raw, false, 1i32)
+
+        // Detached attacker session still records known swing and known player hit.
+        if srv.sessions.remove(alice.raw) is .Some(att_s) {
+            broadcast_swing_known(mut srv, alice_eid, alice.raw, att_s.vitals.gamemode == .Spectator, 0i32, .Some(alice.raw))
+            observer_swing_known(mut srv, alice_eid, alice.raw, att_s.vitals.gamemode == .Spectator, 1i32)
+            srv.sessions.insert(alice.raw, move att_s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(bob_s) {
+            let hit_res = xb_combat.DamageResolution {
+                applied: true,
+                blocked_by_shield: false,
+                shield_disabled: false,
+                shield_durability_cost: 0u16,
+                final_damage: 3.5f32,
+                new_health: 16.5f32,
+                new_absorption: 0.0f32,
+                new_invuln_ticks: 10u8,
+                new_last_hurt_raw: 3.5f32,
+                died: false,
+                totem_triggered: false,
+                knockback_allowed: true,
+            }
+            apply_hurt_resolution_from_player(
+                mut srv,
+                mut bob_s,
+                hit_res,
+                .PlayerAttack,
+                alice_eid,
+                alice.raw,
+                false,
+                false,
+                alice_eid,
+                .None,
+                0.0f32,
+                "bob hurt",
+            )
+            // Known spectator attacker records damage with MR_NO_ACTOR instead of attacker slot.
+            let spec_hit = xb_combat.DamageResolution {
+                applied: true,
+                blocked_by_shield: false,
+                shield_disabled: false,
+                shield_durability_cost: 0u16,
+                final_damage: 1.5f32,
+                new_health: 15.0f32,
+                new_absorption: 0.0f32,
+                new_invuln_ticks: 10u8,
+                new_last_hurt_raw: 1.5f32,
+                died: false,
+                totem_triggered: false,
+                knockback_allowed: false,
+            }
+            apply_hurt_resolution_from_player(
+                mut srv,
+                mut bob_s,
+                spec_hit,
+                .PlayerAttack,
+                spec_eid,
+                spec.raw,
+                true,
+                false,
+                spec_eid,
+                .None,
+                0.0f32,
+                "bob hurt",
+            )
+            srv.sessions.insert(bob.raw, move bob_s)
+        }
+        // Unrecorded known victim dimension emits zero damage events.
+        match_record_damage_known(mut srv, alice.raw, false, true, 1u8, bob.raw, true, false, false, 2.0f32, false, false)
+
+        let sw_main: u64 = 0u64
+        let sw_off: u64 = 0u64
+        let dmg_attr: u64 = 0u64
+        let dmg_spec_no_actor: u64 = 0u64
+        let dmg_total: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            match srv.match_recorder.active[0u64].events[i] {
+                .Swing { slot, offhand, .. } => {
+                    assert slot == alice_slot
+                    if offhand { sw_off += 1u64 } else { sw_main += 1u64 }
+                },
+                .Damage { victim, attacker, amount_tenths, .. } => {
+                    dmg_total += 1u64
+                    if victim == bob_slot && attacker == alice_slot && amount_tenths == 35u16 {
+                        dmg_attr += 1u64
+                    } else if victim == bob_slot && attacker == MR_NO_ACTOR && amount_tenths == 15u16 {
+                        dmg_spec_no_actor += 1u64
+                    }
+                },
+                .Death { .. } | .Border { .. } => {},
+            }
+        }
+        assert sw_main == 1u64 && sw_off == 1u64
+        assert dmg_total == 2u64 && dmg_attr == 1u64 && dmg_spec_no_actor == 1u64
+
+        match_record_action(mut srv, "mrd", .Discard { id: "it-known" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+        xb_net.client_close(hub, spec)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

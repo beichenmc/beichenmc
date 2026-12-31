@@ -1,0 +1,329 @@
+/// Regression tests for death killer eligibility and pending direct-event state
+/// across same-tick dimension, role, participant, and UUID transitions.
+namespace xb_server
+
+priv fn mde_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mde_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mde_test/replays"
+    srv
+}
+
+priv fn mde_slot_of(rec: MrActiveRecording, conn_raw: u64) -> u16 {
+    let idx = rec.shadow_idx_by_cid.lookup(conn_raw) ?? 0u64
+    rec.shadows[idx].slot
+}
+
+priv fn mde_push_death(mut srv: ServerState, victim_raw: u64, killer_raw: u64, kname: str) {
+    srv.pending_plugin_events.push(.PlayerDeath {
+        conn_raw: victim_raw,
+        death_world: "minecraft:overworld",
+        death_pos: (0.0, 64.0, 0.0),
+        name: "Victim",
+        uuid: "00000000-0000-0000-0000-000000000000",
+        detail: "died",
+        inv_snap: "",
+        killer_conn: killer_raw,
+        screen: .None,
+        killer_name: xb_api.own_str(kname),
+    })
+}
+
+priv fn mde_kill_victim(mut srv: ServerState, victim_raw: u64) {
+    if srv.sessions.remove(victim_raw) is .Some(s) {
+        s.vitals.health = 0.0f32
+        s.vitals.dead = true
+        srv.sessions.insert(victim_raw, move s)
+    }
+}
+
+priv fn mde_revive_victim(mut srv: ServerState, victim_raw: u64) {
+    if srv.sessions.remove(victim_raw) is .Some(s) {
+        s.vitals.health = 20.0f32
+        s.vitals.dead = false
+        srv.sessions.insert(victim_raw, move s)
+    }
+}
+
+priv fn mde_find_death_killer(rec: MrActiveRecording, tick_q: u32, victim_slot: u16) -> Option<u16> {
+    for i in 0u64..rec.events.len() {
+        if rec.events[i] is .Death { tick, victim, killer, .. } {
+            if tick == tick_q && victim == victim_slot {
+                return .Some(killer)
+            }
+        }
+    }
+    .None
+}
+
+test "same-tick killer ineligibility suppresses fallback and direct death attribution across play_conns order" {
+    let alt_uuid = xb_proto.Uuid.from_bytes([9u8; 16])?
+    let srv = mde_test_server(901i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Victims appear before all killers in play_conns.
+        let v_dim = join_offline_player(mut srv, hub, "VDim")
+        let _ = test_drain_packets(hub, v_dim)
+        let v_blk = join_offline_player(mut srv, hub, "VBlk")
+        let _ = test_drain_packets(hub, v_blk)
+        let v_wl = join_offline_player(mut srv, hub, "VWl")
+        let _ = test_drain_packets(hub, v_wl)
+        let v_spec = join_offline_player(mut srv, hub, "VSpec")
+        let _ = test_drain_packets(hub, v_spec)
+        let v_uuid = join_offline_player(mut srv, hub, "VUuid")
+        let _ = test_drain_packets(hub, v_uuid)
+        let v_ok = join_offline_player(mut srv, hub, "VOk")
+        let _ = test_drain_packets(hub, v_ok)
+        let v_dir = join_offline_player(mut srv, hub, "VDir")
+        let _ = test_drain_packets(hub, v_dir)
+
+        let k_dim = join_offline_player(mut srv, hub, "KDim")
+        let _ = test_drain_packets(hub, k_dim)
+        let k_blk = join_offline_player(mut srv, hub, "KBlk")
+        let _ = test_drain_packets(hub, k_blk)
+        let k_wl = join_offline_player(mut srv, hub, "KWl")
+        let _ = test_drain_packets(hub, k_wl)
+        let k_spec = join_offline_player(mut srv, hub, "KSpec")
+        let _ = test_drain_packets(hub, k_spec)
+        let k_uuid = join_offline_player(mut srv, hub, "KUuid")
+        let _ = test_drain_packets(hub, k_uuid)
+        let k_ok = join_offline_player(mut srv, hub, "KOk")
+        let _ = test_drain_packets(hub, k_ok)
+
+        match_record_action(
+            mut srv,
+            "mde",
+            .Begin { id: "elig-ow", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        match_record_action(
+            mut srv,
+            "mde_m",
+            .Begin { id: "elig-multi", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        match_record_action(
+            mut srv,
+            "mde",
+            .Marker { id: "elig-ow", kind: "participant.spectator", label: "ShadowBlocked" },
+        )
+        match_record_action(
+            mut srv,
+            "mde",
+            .Begin {
+                id: "elig-wl",
+                worlds: ["world"],
+                mode: "arena",
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 128u16,
+                meta_json: "{\"roster\":[{\"name\":\"VWl\"},{\"name\":\"KWl\"},{\"name\":\"VOk\"},{\"name\":\"KOk\"}]}",
+            },
+        )
+
+        let ow_v_dim = mde_slot_of(srv.match_recorder.active[0u64], v_dim.raw)
+        let ow_v_blk = mde_slot_of(srv.match_recorder.active[0u64], v_blk.raw)
+        let ow_v_spec = mde_slot_of(srv.match_recorder.active[0u64], v_spec.raw)
+        let ow_v_uuid = mde_slot_of(srv.match_recorder.active[0u64], v_uuid.raw)
+        let ow_v_ok = mde_slot_of(srv.match_recorder.active[0u64], v_ok.raw)
+        let ow_v_dir = mde_slot_of(srv.match_recorder.active[0u64], v_dir.raw)
+        let ow_k_ok = mde_slot_of(srv.match_recorder.active[0u64], k_ok.raw)
+        let m_v_dim = mde_slot_of(srv.match_recorder.active[1u64], v_dim.raw)
+        let m_v_dir = mde_slot_of(srv.match_recorder.active[1u64], v_dir.raw)
+        let m_k_dim = mde_slot_of(srv.match_recorder.active[1u64], k_dim.raw)
+        let wl_v_wl = mde_slot_of(srv.match_recorder.active[2u64], v_wl.raw)
+        let wl_v_ok = mde_slot_of(srv.match_recorder.active[2u64], v_ok.raw)
+        let wl_k_ok = mde_slot_of(srv.match_recorder.active[2u64], k_ok.raw)
+
+        // Ensure all killers transition in the exact same tick before sampling runs.
+        srv.tick += 1u64
+        srv.stage10.player_dims.insert(k_dim.raw, .Nether)
+        if srv.sessions.remove(k_blk.raw) is .Some(s) {
+            s.name = "ShadowBlocked"
+            srv.sessions.insert(k_blk.raw, move s)
+        }
+        if srv.sessions.remove(k_wl.raw) is .Some(s) {
+            s.name = "NotListed"
+            srv.sessions.insert(k_wl.raw, move s)
+        }
+        if srv.sessions.remove(k_spec.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(k_spec.raw, move s)
+        }
+        if srv.sessions.remove(k_uuid.raw) is .Some(s) {
+            s.uuid = alt_uuid
+            srv.sessions.insert(k_uuid.raw, move s)
+        }
+
+        // Direct death on multi-recording must reject unrecorded-dim killer only in elig-ow.
+        match_record_death(mut srv, v_dir.raw, k_dim.raw, 0u8, 0.0, 64.0, 0.0)
+        assert !srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(k_dim.raw) ?? 0u64].has_combat
+        assert srv.match_recorder.active[1u64].shadows[srv.match_recorder.active[1u64].shadow_idx_by_cid.lookup(k_dim.raw) ?? 0u64].has_combat
+
+        mde_kill_victim(mut srv, v_dim.raw)
+        mde_kill_victim(mut srv, v_blk.raw)
+        mde_kill_victim(mut srv, v_wl.raw)
+        mde_kill_victim(mut srv, v_spec.raw)
+        mde_kill_victim(mut srv, v_uuid.raw)
+        mde_kill_victim(mut srv, v_ok.raw)
+
+        mde_push_death(mut srv, v_dim.raw, k_dim.raw, "KDim")
+        mde_push_death(mut srv, v_blk.raw, k_blk.raw, "ShadowBlocked")
+        mde_push_death(mut srv, v_wl.raw, k_wl.raw, "NotListed")
+        mde_push_death(mut srv, v_spec.raw, k_spec.raw, "KSpec")
+        mde_push_death(mut srv, v_uuid.raw, k_uuid.raw, "KUuid")
+        mde_push_death(mut srv, v_ok.raw, k_ok.raw, "KOk")
+
+        match_record_tick(mut srv)
+        srv.pending_plugin_events.clear()
+
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_dir) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_dim) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_blk) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_spec) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_uuid) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 1u32, ow_v_ok) == .Some(ow_k_ok)
+
+        assert mde_find_death_killer(srv.match_recorder.active[1u64], 1u32, m_v_dir) == .Some(m_k_dim)
+        assert mde_find_death_killer(srv.match_recorder.active[1u64], 1u32, m_v_dim) == .Some(m_k_dim)
+
+        assert mde_find_death_killer(srv.match_recorder.active[2u64], 1u32, wl_v_wl) == .Some(MR_NO_ACTOR)
+        assert mde_find_death_killer(srv.match_recorder.active[2u64], 1u32, wl_v_ok) == .Some(wl_k_ok)
+
+        match_record_action(mut srv, "mde", .Discard { id: "elig-wl" })
+        match_record_action(mut srv, "mde_m", .Discard { id: "elig-multi" })
+        match_record_action(mut srv, "mde", .Discard { id: "elig-ow" })
+        xb_net.client_close(hub, v_dim)
+        xb_net.client_close(hub, v_blk)
+        xb_net.client_close(hub, v_wl)
+        xb_net.client_close(hub, v_spec)
+        xb_net.client_close(hub, v_uuid)
+        xb_net.client_close(hub, v_ok)
+        xb_net.client_close(hub, v_dir)
+        xb_net.client_close(hub, k_dim)
+        xb_net.client_close(hub, k_blk)
+        xb_net.client_close(hub, k_wl)
+        xb_net.client_close(hub, k_spec)
+        xb_net.client_close(hub, k_uuid)
+        xb_net.client_close(hub, k_ok)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pending direct flags clear across role and dimension transitions and keep valid reactivation" {
+    let srv = mde_test_server(902i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+
+        match_record_action(
+            mut srv,
+            "mde",
+            .Begin { id: "pend-ow", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        match_record_action(
+            mut srv,
+            "mde_m",
+            .Begin { id: "pend-multi", worlds: ["world", "the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_ow_idx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        let alice_ow_slot = srv.match_recorder.active[0u64].shadows[alice_ow_idx].slot
+        let alice_m_idx = srv.match_recorder.active[1u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        let alice_m_slot = srv.match_recorder.active[1u64].shadows[alice_m_idx].slot
+
+        // 1. Direct hit followed by spectator transition clears direct_pending without leaking fallback.
+        match_record_damage(mut srv, alice.raw, bob.raw, 4.0f32, false, false)
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].direct_pending != 0u8
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].direct_pending == 0u8
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].spectating
+
+        // Return to Survival, then take an unobserved HP drop on the following tick.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert !srv.match_recorder.active[0u64].shadows[alice_ow_idx].spectating
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 16.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let saw_spec_fb = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Damage { tick, victim, attacker, amount_tenths, .. } {
+                if tick == 3u32 && victim == alice_ow_slot && attacker == MR_NO_ACTOR && amount_tenths == 40u16 {
+                    saw_spec_fb = true
+                }
+            }
+        }
+        assert saw_spec_fb
+
+        // 2. Direct hit followed by Nether move: clears in pend-ow, deduplicates in pend-multi.
+        match_record_damage(mut srv, alice.raw, bob.raw, 3.0f32, false, false)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 13.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].direct_pending == 0u8
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].spectating
+        assert srv.match_recorder.active[1u64].shadows[alice_m_idx].direct_pending == 0u8
+        assert !srv.match_recorder.active[1u64].shadows[alice_m_idx].spectating
+        let multi_t4_no_actor: u64 = 0u64
+        let multi_t3_direct: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[1u64].events.len() {
+            if srv.match_recorder.active[1u64].events[i] is .Damage { tick, victim, attacker, .. } {
+                if victim == alice_m_slot && tick == 3u32 && attacker != MR_NO_ACTOR { multi_t3_direct += 1u64 }
+                if victim == alice_m_slot && tick == 4u32 && attacker == MR_NO_ACTOR { multi_t4_no_actor += 1u64 }
+            }
+        }
+        assert multi_t3_direct == 1u64 && multi_t4_no_actor == 0u64
+
+        // 3. Participant pause followed by immediate reactivation clears direct_pending before fallback.
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        match_record_damage(mut srv, alice.raw, bob.raw, 2.0f32, false, false)
+        match_record_action(mut srv, "mde", .Marker { id: "pend-ow", kind: "participant.spectator", label: "Alice" })
+        // Paused shadow must refuse direct death attribution immediately even before next tick.
+        mde_revive_victim(mut srv, bob.raw)
+        match_record_death(mut srv, bob.raw, alice.raw, 0u8, 0.0, 64.0, 0.0)
+        assert mde_find_death_killer(srv.match_recorder.active[0u64], 5u32, srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(bob.raw) ?? 0u64].slot) == .Some(MR_NO_ACTOR)
+        match_record_action(mut srv, "mde", .Marker { id: "pend-ow", kind: "participant.active", label: "Alice" })
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadows[alice_ow_idx].direct_pending == 0u8
+        assert !srv.match_recorder.active[0u64].shadows[alice_ow_idx].spectating
+
+        match_record_action(mut srv, "mde_m", .Discard { id: "pend-multi" })
+        match_record_action(mut srv, "mde", .Discard { id: "pend-ow" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

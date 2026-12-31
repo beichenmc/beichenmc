@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""ELF RELR/glibc/ldd policy and Blood 0.0.26 diagnostic validators.
+"""ELF RELR/glibc/ldd policy, dynamic OpenSSL rejection, and release-check validators.
 
 Pure stdlib helpers shared by tools/portable_lab/portable_lab.py and tests.
 Keeps release-check parsing strict and fail-closed on skipped or unrecognized
-diagnostics, RELR relocations, GLIBC symbol-version drift, and target mismatches.
+diagnostics, dynamic OpenSSL/AWS-LC linkage, RELR relocations, GLIBC
+symbol-version drift, and target mismatches.
 """
 
 from __future__ import annotations
@@ -36,7 +37,14 @@ LDD_ARROW_RE = re.compile(r"^\s*(\S+)\s*=>\s*(.+?)(?:\s+\(0x[0-9a-fA-F]+\))?\s*$
 LDD_DIRECT_RE = re.compile(r"^\s*(\S+)\s+\(0x[0-9a-fA-F]+\)\s*$")
 LDD_STATIC_RE = re.compile(r"^\s*statically linked\s*$")
 
-# Blood 0.0.26 release-check header and positive `ok` diagnostic patterns.
+# Any dynamic OpenSSL or dynamic AWS-LC SONAME is forbidden under static AWS-LC policy.
+DYNAMIC_OPENSSL_OR_AWSLC_RE = re.compile(
+    r"^(?:lib(?:ssl|crypto)(?:[-_][A-Za-z0-9.+_-]+)?\.so(?:\.[A-Za-z0-9.+_-]+)*|"
+    r"libanomaly_awslc(?:_[A-Za-z0-9.+_-]+)?\.so(?:\.[A-Za-z0-9.+_-]+)*)$",
+    re.IGNORECASE,
+)
+
+# Blood structured release-check header and positive `ok` diagnostic patterns.
 BLOOD_DEV_026_HEADER_RE = re.compile(
     r"^(?P<path>\S+)\s+\((?P<art>\S+),\s+(?P<target>linux-x86_64-baseline|linux-arm64),\s+binary\)$"
 )
@@ -90,6 +98,12 @@ TARGET_EXPECTED_INTERP: dict[str, str] = {
     "linux-arm64": "/lib/ld-linux-aarch64.so.1",
 }
 MAX_GLIBC_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+
+
+def is_dynamic_openssl_or_awslc_lib(soname: str) -> bool:
+    """Return True if soname denotes any dynamic OpenSSL or dynamic AWS-LC library."""
+    base = soname.rsplit("/", 1)[-1]
+    return bool(DYNAMIC_OPENSSL_OR_AWSLC_RE.match(base))
 
 
 def normalize_target(raw: str) -> tuple[str, str]:

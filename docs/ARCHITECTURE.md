@@ -1,6 +1,6 @@
 # BeichenMC Architecture
 
-BeichenMC (`xbeichen` / 血染北辰) and the edge proxy (`xbeichen_proxy`) share one Blood `0.0.26` repository and release archive. The Linux Java playtest targets Minecraft 26.4.1 (protocol `779`). The proxy and server run in separate processes, even in standalone mode.
+BeichenMC (`xbeichen` / 血染北辰) and the edge proxy (`xbeichen_proxy`) share one Blood `0.0.28` repository and release archive. The Linux Java playtest targets Minecraft 26.4.1 (protocol `779`). The proxy and server run in separate processes, even in standalone mode.
 
 ---
 
@@ -8,7 +8,7 @@ BeichenMC (`xbeichen` / 血染北辰) and the edge proxy (`xbeichen_proxy`) shar
 
 ```mermaid
 flowchart LR
-    JC["Java Clients (1.20-26.4.1 / 763-779 via BVIA0002)"] --> P["xbeichen_proxy (Pure Blood 0.0.26 + OpenSSL 3)"]
+    JC["Java Clients (1.20-26.4.1 / 763-779 via BVIA0002)"] --> P["xbeichen_proxy (Pure Blood 0.0.28 + AWS-LC)"]
     BC["Bedrock Clients"] --> G["Real Java GeyserMC Add-On (docs/GEYSER.md, not native)"]
     G --> P
     P -- "Velocity Modern Forwarding v1-v4\n(HMAC-SHA256 over IPv4 loopback / private net)" --> XB["xbeichen (MC 26.4/26.4.1 Backend, IPv4 only)"]
@@ -22,7 +22,7 @@ flowchart LR
 | Responsibility | Owner |
 |---|---|
 | Public TCP listener, rate limits, anti-bot, limbo, `SIGHUP` reload | `xbeichen_proxy` (`apps/xbeichen_proxy`, `pkg/xb_proxy_core`, `pkg/xb_proxy_addons`) |
-| Mojang online-mode auth, TLS/HTTPS & Java stream encryption | `xbeichen_proxy` (`OpenSSL 3` via `pkg/xb_ossl`) |
+| Mojang online-mode auth, TLS/HTTPS & Java stream encryption | `xbeichen_proxy` (`AWS-LC` via `pkg/xb_ossl`) |
 | Java `763–779` translation (operator-supplied `BVIA0002`) | `xbeichen_proxy` (`pkg/xb_via`, `caps: []`) |
 | Bedrock crossplay (not native) | Real Java GeyserMC add-on ([`docs/GEYSER.md`](GEYSER.md)) |
 | Signed identity handoff (`velocity:player_info` v1–v4) | `xbeichen_proxy` -> `xb_proto` (IPv4 backend listener) |
@@ -33,44 +33,45 @@ flowchart LR
 | Optional unguarded native JVM bridge host | `xbeichen` (`xb_native_host` + `native_bridge.blood`) |
 | Source RCON administration, profiler `/metrics`, optional TUI | `xbeichen` (`xb_rcon`, `xb_profiler`, `xb_tui`) |
 
-*Note on current proxy packages in `wt-26/core`:* `apps/xbeichen_proxy`, `pkg/xb_proxy_core`, `pkg/xb_proxy_addons`, `pkg/xb_via`, and `pkg/xb_ossl` are present in this workspace. `apps/xbeichen_proxy/package.blood` and `main.blood` still reference a missing `xb_geyser` package (cleanup pending), and `pkg/xb_ossl/package.blood` links `ssl` and `crypto` only (DB/password libs for `[auth]` `hybrid`/`offline` are still pending).
+*Proxy packages in this workspace:* `apps/xbeichen_proxy`, `pkg/xb_proxy_core`, `pkg/xb_proxy_addons`, `pkg/xb_via`, and `pkg/xb_ossl` are integrated into this workspace with no `xb_geyser` dependency. `pkg/xb_ossl/package.blood` links pinned, symbol-prefixed static AWS-LC libraries (`anomaly_awslc_ssl`, `anomaly_awslc_crypto`), never system `ssl` or `crypto`. For `[auth]` `hybrid`/`offline`, `pkg/xb_ossl/c_shim/xb_ossl.c` includes `xb_login_db.inc` and `xb_login_password.inc`, which lazily load `libmariadb.so.3`, `libcrypt.so.1`, and `libargon2.so.1` at runtime via `dlopen` on Linux (`libmariadb.dll` and `libargon2.dll` via `LoadLibraryExW` on Windows; PBKDF2-SHA256, AuthMe SHA-256, and TOTP use AWS-LC directly).
 
 ---
 
-## 2. Package Tier DAG & 4 Architectural Gates (`tools/check-arch.sh`)
+## 2. Package Tier DAG & 5 Architectural Gates (`tools/check-arch.sh`)
 
-On the **pre-merge backend**, `tools/check-arch.sh` tracked **78 packages** across **6 strict acyclic tiers** (`44` in `pkg/`, `30` in `plugins/`, `4` in `apps/`). Adding the 5 proxy workspace members (`xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, `xbeichen_proxy`) to `TIER_MAP` and re-running all gates on the combined workspace is **still pending**:
+`tools/check-arch.sh` tracks **86 packages** across **6 strict acyclic tiers** (`48` in `pkg/`, `30` in `plugins/`, `8` in `apps/`), including all 5 proxy workspace members (`xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, `xbeichen_proxy`) plus `xb_plugin_smoke`, `xb_replay_fixtures`, and `fuzz_codecs`:
 
 | Tier | Role | Packages |
 |---|---|---|
-| **Tier 0** | Core math, RNG, compat, ABI, telemetry, TLS/hot-restart primitives | `xb_compat`, `xb_math`, `xb_rng`, `xb_native_abi`, `xb_tui`, `xb_profiler`, `xb_replay`, `xb_datapack`, `xb_hot_restart`, `xb_http_tls` |
-| **Tier 1** | Wire codecs, NBT, registries, proto, net, RCON, config, extract, plugin/mod API & loader | `xb_nbt`, `xb_data`, `xb_synced_reg`, `xb_proto`, `xb_net`, `xb_rcon`, `xb_config`, `xb_extract`, `xb_api`, `xb_mod`, `xb_plugins` |
+| **Tier 0** | Core math, RNG, compat, ABI, telemetry, TLS/AWS-LC & hot-restart primitives | `xb_compat`, `xb_math`, `xb_rng`, `xb_native_abi`, `xb_tui`, `xb_profiler`, `xb_replay`, `xb_datapack`, `xb_hot_restart`, `xb_http_tls`, `xb_ossl` |
+| **Tier 1** | Wire codecs, NBT, registries, proto, net, RCON, config, extract, Via, plugin/mod API & loader | `xb_nbt`, `xb_data`, `xb_synced_reg`, `xb_proto`, `xb_net`, `xb_rcon`, `xb_config`, `xb_extract`, `xb_api`, `xb_mod`, `xb_plugins`, `xb_via` |
 | **Tier 2** | World core, Anvil storage, lighting, rules, world sim, noise, entity, menu | `xb_world_core`, `xb_anvil`, `xb_light`, `xb_rules`, `xb_world_sim`, `xb_worldgen_noise`, `xb_entity`, `xb_menu` |
-| **Tier 3** | Domain simulation engines + all `plugins/*` | `xb_advancements`, `xb_ai`, `xb_block_entities`, `xb_blocks`, `xb_combat`, `xb_commands`, `xb_fluids`, `xb_loot`, `xb_mobs`, `xb_player`, `xb_redstone`, `xb_survival`, `xb_worldgen`, plus all **30** packages under `plugins/*` |
-| **Tier 4** | Server orchestration & native addon host | `xb_server`, `xb_native_host` |
-| **Tier 5** | Executables / applications | `xbeichen`, `xb_pregen`, `xb_probe`, `xb_seedmap` |
+| **Tier 3** | Domain simulation engines, proxy addons & all `plugins/*` | `xb_advancements`, `xb_ai`, `xb_block_entities`, `xb_blocks`, `xb_combat`, `xb_commands`, `xb_fluids`, `xb_loot`, `xb_mobs`, `xb_player`, `xb_redstone`, `xb_survival`, `xb_worldgen`, `xb_proxy_addons`, plus all **30** packages under `plugins/*` |
+| **Tier 4** | Server/proxy orchestration & native addon host | `xb_server`, `xb_native_host`, `xb_proxy_core` |
+| **Tier 5** | Executables / applications | `xbeichen`, `xbeichen_proxy`, `xb_plugin_smoke`, `xb_pregen`, `xb_probe`, `xb_replay_fixtures`, `xb_seedmap`, `fuzz_codecs` |
 
 ```mermaid
 flowchart TD
-    T5["Tier 5: Apps (xbeichen, xb_pregen, xb_probe, xb_seedmap)"] --> T4["Tier 4: Orchestration (xb_server, xb_native_host)"]
-    T4 --> T3["Tier 3: Domain Engines + 30 plugins/* (caps: [])"]
+    T5["Tier 5: Apps (xbeichen, xbeichen_proxy, xb_pregen, xb_probe, xb_seedmap, helpers)"] --> T4["Tier 4: Orchestration (xb_server, xb_proxy_core, xb_native_host)"]
+    T4 --> T3["Tier 3: Domain Engines, xb_proxy_addons + 30 plugins/* (caps: [])"]
     T3 --> T2["Tier 2: World Core, Anvil, Light, Entity, Menu, Noise"]
-    T2 --> T1["Tier 1: NBT, Proto, Net, SyncedReg, API, Mod SDK, Plugins"]
-    T1 --> T0["Tier 0: Compat, Math, RNG, ABI, TUI, Profiler, Replay, TLS"]
+    T2 --> T1["Tier 1: NBT, Proto, Net, SyncedReg, Via, API, Mod SDK, Plugins"]
+    T1 --> T0["Tier 0: Compat, Math, RNG, ABI, TUI, Profiler, Replay, TLS, AWS-LC"]
 ```
 
-`./tools/check-arch.sh` enforces **4 mandatory gates** (numbers below are from the pre-merge backend `TIER_MAP`; proxy packages are pending registration):
+`./tools/check-arch.sh` enforces **5 mandatory gates**:
 
-1. **`[a] Tier DAG`:** Parses every `package.blood` across `pkg/*`, `plugins/*`, and `apps/*`. Rejects cycles, upward tier dependencies, and unassigned packages (`78` packages, `270` edges, `31` acyclic same-tier edges, `0` violations on the pre-merge backend).
+1. **`[a] Tier DAG`:** Parses every `package.blood` across `pkg/*`, `plugins/*`, and `apps/*` (`86` packages currently assigned in `TIER_MAP`). Rejects cycles, upward tier dependencies, and unassigned packages (historical pre-merge backend baseline: `78` packages, `270` edges, `31` acyclic same-tier edges, `0` violations).
 2. **`[b] Plugin caps: []`:** Verifies all `30` `plugins/*/package.blood` manifests declare `caps: []`.
-3. **`[c] Monolith LOC`:** Enforces a `3,000` LOC ceiling across source files (`542` checked files pre-merge). A small ratcheted allowlist (`16` untouched legacy files) permits shrinking only — never growth or new monoliths.
-4. **`[d] Blood lint`:** Runs `blood lint --format json pkg/xb_server pkg/xb_net` requiring zero errors and zero warnings.
+3. **`[c] Monolith LOC`:** Enforces a `3,000` LOC ceiling for new modules. The checker lists the exceptions and limits for legacy files.
+4. **`[d] Blood lint`:** Runs `blood lint --format json` across `pkg/xb_server`, `pkg/xb_net`, `pkg/xb_ossl`, `pkg/xb_proxy_addons`, `pkg/xb_via`, `pkg/xb_proxy_core`, and `apps/xbeichen_proxy`, requiring zero errors and zero warnings.
+5. **`[e] FFI contracts`:** Verifies approved FFI owners (`xb_http_tls`, `xb_hot_restart`, `xb_ossl`, `xb_plugins`, `xb_native_host`, `xbeichen`), empty `Ffi {}` forwarders (`xb_proxy_addons`, `xb_proxy_core`, `xbeichen_proxy`), `allow_ffi: true` edges, `xb_ossl` leaf status, `xb_via` pure `caps: []`, pinned AWS-LC `5.19.0-1` archives with no system `ssl`/`crypto`/`libssl`/`libcrypto` link libs, export-only guest plugin FFI symbols, and absence of retired native Bedrock packages.
 
 ---
 
 ## 3. De-Staged `pkg/xb_server` Domain Layout
 
-`pkg/xb_server` is organized into **103 focused `.blood` modules** (`<= 3,000` LOC for all refactored/new modules) rather than monolithic stage bridges:
+`pkg/xb_server` separates simulation, network and persistence work into focused modules:
 
 | Domain | Representative Modules |
 |---|---|
@@ -139,5 +140,6 @@ In parallel, `apps/xbeichen_proxy` (`pkg/xb_proxy_core/serve.blood`) runs up to 
 
 ## 8. Verified vs Still Pending
 
-- **Previously recorded (pre-merge backend):** `78` packages, `988/988` tests, `42/42` `xb_probe` checks, `tools/check-arch.sh` 4/4 gates.
-- **Still pending in the unified repo:** staging `xbeichen_proxy` in `tools/stage_release.sh` / `.github/workflows/release.yml`, removing the stale `xb_geyser` reference in `apps/xbeichen_proxy/`, registering proxy packages in `tools/check-arch.sh`, linking DB/password libraries in `pkg/xb_ossl/package.blood` if enabling `[auth]` `hybrid`/`offline`, and running combined-workspace checks and parity tests. See [PROXY_SETUP.md](PROXY_SETUP.md) and [`docs/GEYSER.md`](GEYSER.md).
+- **Previously recorded (historical pre-merge backend):** `78` packages, `988/988` tests, `42/42` `xb_probe` checks, `tools/check-arch.sh` `4/4` gates at the time.
+- **Implemented in this checkout:** staging and checks for `xbeichen_proxy` in `tools/stage_release.sh` and `.github/workflows/release.yml`, removal of `xb_geyser` from `apps/xbeichen_proxy/`, registration of all 5 proxy packages in `tools/check-arch.sh` (now `5` gates, `86` packages), symbol-prefixed static AWS-LC `5.19.0-1` linking (`anomaly_awslc_ssl` / `anomaly_awslc_crypto` in `pkg/xb_ossl` and `pkg/xb_http_tls`; `anomaly_awslc_crypto` in `pkg/xb_plugins`), and lazy runtime `dlopen` loading for `hybrid`/`offline` auth helpers (`libmariadb.so.3`, `libcrypt.so.1`, `libargon2.so.1`).
+- **Still pending / not claimed:** combined-workspace runtime verification, live MariaDB/`hybrid`/`offline` auth testing, and full multi-version (`763–779`) and Vanilla `26.4.1` parity verification. Manual release assets on this tag are Linux-only (`SHA256SUMS` + `linux-x86_64` tarball and `SHA256SUMS-linux-arm64` + `linux-arm64` tarball). See [PROXY_SETUP.md](PROXY_SETUP.md) and [`docs/GEYSER.md`](GEYSER.md).

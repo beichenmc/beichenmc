@@ -44,14 +44,6 @@ priv enum MrWorkerResult {
     Deleted(MrWorkerDeleteOutcome)
 }
 
-@derive(Copy, Eq, Show)
-priv enum MrWorkerSendStatus {
-    Accepted
-    Full
-    Closed
-    NoPool
-}
-
 priv struct MrWorkerQueues {
     input: std.sync.Channel<MrWorkerJob>,
     output: std.sync.Channel<MrWorkerResult>,
@@ -136,28 +128,122 @@ priv fn mr_snapshot_worker_cfg(
     }
 }
 
-priv fn mr_worker_max_inflight_bytes(key: u64) -> u64 {
-    let queues = match move mr_take_shared_queues(key) {
-        .Some(q) => move q,
-        .None => return 0u64,
+priv fn mr_drain_worker_results(queues: std.sync.Shared<MrWorkerQueues>) -> Vec<MrWorkerResult> {
+    let results: Vec<MrWorkerResult> = []
+    std.sync.Shared.with(queues) { q =>
+        loop {
+            let r = q.output.try_recv()
+            match move r {
+                .Ok(res) => results.push(move res),
+                .Err(_) => break,
+            }
+        }
     }
-    let cap = std.sync.Shared.with(queues) { q => q.max_inflight_bytes }
-    mr_release_shared_queues(move queues)
-    cap
+    move results
 }
 
-priv fn mr_worker_is_closed(key: u64) -> bool {
-    let queues = match move mr_take_shared_queues(key) {
-        .Some(q) => move q,
-        .None => return true,
-    }
-    let closed = std.sync.Shared.with(queues) { q =>
-        std.sync.WaitFlag.is_set(q.stop_flag)
+priv fn mr_dispatch_worker_batch(
+    queues: std.sync.Shared<MrWorkerQueues>,
+    move pending_finish: Vec<MrPendingFinish>,
+    move pending_delete: Vec<MrPendingDelete>,
+    inflight_count_start: u64,
+    inflight_bytes_start: u64,
+) -> (Vec<MrPendingFinish>, Vec<MrPendingDelete>, Vec<MrInflightMeta>) {
+    let kept_finish: Vec<MrPendingFinish> = []
+    let kept_delete: Vec<MrPendingDelete> = []
+    let accepted_metas: Vec<MrInflightMeta> = []
+    let fin_opt: Option<Vec<MrPendingFinish>> = .Some(move pending_finish)
+    let del_opt: Option<Vec<MrPendingDelete>> = .Some(move pending_delete)
+    std.sync.Shared.with(queues) { q =>
+        if std.sync.WaitFlag.is_set(q.stop_flag)
             || std.sync.Channel.is_closed(q.input)
             || std.sync.Channel.is_closed(q.output)
+        {
+            if std.mem.replace(mut fin_opt, .None) is .Some(pf) {
+                kept_finish = move pf
+            }
+            if std.mem.replace(mut del_opt, .None) is .Some(pd) {
+                kept_delete = move pd
+            }
+        } else {
+            let max_bytes = q.max_inflight_bytes
+            let inflight_count = inflight_count_start
+            let inflight_bytes = inflight_bytes_start
+            if std.mem.replace(mut fin_opt, .None) is .Some(pf) {
+                let stop_dispatch = false
+                for item in move pf {
+                    if stop_dispatch || inflight_count >= MR_WORKER_QUEUE_CAP {
+                        kept_finish.push(move item)
+                        continue
+                    }
+                    let fits_bytes = inflight_bytes == 0u64
+                        || mr_sat_add(inflight_bytes, item.approx_bytes) <= max_bytes
+                    if !fits_bytes {
+                        kept_finish.push(move item)
+                        stop_dispatch = true
+                        continue
+                    }
+                    let meta = MrInflightMeta {
+                        owner: item.owner.clone(),
+                        result_id: item.result_id.clone(),
+                        safe_mode: item.safe_mode.clone(),
+                        safe_id: item.safe_id.clone(),
+                        approx_bytes: item.approx_bytes,
+                    }
+                    let sr = std.sync.Channel.try_send(q.input, .Finish(move item))
+                    match move sr {
+                        .Ok(()) => {
+                            inflight_bytes = mr_sat_add(inflight_bytes, meta.approx_bytes)
+                            inflight_count += 1u64
+                            accepted_metas.push(move meta)
+                        },
+                        .Err(err) => {
+                            stop_dispatch = true
+                            match move err {
+                                .Full { item: back } | .Closed { item: back } => match move back {
+                                    .Finish(pf_back) => kept_finish.push(move pf_back),
+                                    _ => {},
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+            if std.mem.replace(mut del_opt, .None) is .Some(pd) {
+                let stop_del = false
+                for item in move pd {
+                    if stop_del || inflight_count >= MR_WORKER_QUEUE_CAP {
+                        kept_delete.push(move item)
+                        continue
+                    }
+                    let meta = MrInflightMeta {
+                        owner: item.owner.clone(),
+                        result_id: item.result_id.clone(),
+                        safe_mode: item.stage_flat_mode.clone(),
+                        safe_id: item.safe_id.clone(),
+                        approx_bytes: 0u64,
+                    }
+                    let sr = std.sync.Channel.try_send(q.input, .Delete(move item))
+                    match move sr {
+                        .Ok(()) => {
+                            inflight_count += 1u64
+                            accepted_metas.push(move meta)
+                        },
+                        .Err(err) => {
+                            stop_del = true
+                            match move err {
+                                .Full { item: back } | .Closed { item: back } => match move back {
+                                    .Delete(pd_back) => kept_delete.push(move pd_back),
+                                    _ => {},
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        }
     }
-    mr_release_shared_queues(move queues)
-    closed
+    (move kept_finish, move kept_delete, move accepted_metas)
 }
 
 priv fn mr_recv_next_worker_job(queues: std.sync.Shared<MrWorkerQueues>) -> Option<MrWorkerJob> {
@@ -349,65 +435,6 @@ pub fn MatchRecordPool.run(pool: MatchRecordPool) -> () needs { std.sys.Fs, Matc
     mr_run_worker_loop(pool.queues)
 }
 
-priv fn mr_worker_try_send(
-    key: u64,
-    move job: MrWorkerJob,
-) -> (MrWorkerSendStatus, Option<MrWorkerJob>) {
-    if key == 0u64 {
-        return (.NoPool, .Some(move job))
-    }
-    let queues = match move mr_take_shared_queues(key) {
-        .Some(q) => move q,
-        .None => return (.NoPool, .Some(move job)),
-    }
-    let slot: Option<MrWorkerJob> = .Some(move job)
-    let out: (MrWorkerSendStatus, Option<MrWorkerJob>) = std.sync.Shared.with(queues) { q =>
-        if std.sync.WaitFlag.is_set(q.stop_flag)
-            || std.sync.Channel.is_closed(q.input)
-            || std.sync.Channel.is_closed(q.output)
-        {
-            let back = std.mem.replace(mut slot, .None)
-            (.Closed, move back)
-        } else {
-            let taken = std.mem.replace(mut slot, .None)
-            match move taken {
-                .Some(item) => {
-                    let sr = std.sync.Channel.try_send(q.input, move item)
-                    match move sr {
-                        .Ok(()) => (.Accepted, .None),
-                        .Err(err) => match move err {
-                            .Full { item: back } => (.Full, .Some(move back)),
-                            .Closed { item: back } => (.Closed, .Some(move back)),
-                        },
-                    }
-                },
-                .None => (.NoPool, .None),
-            }
-        }
-    }
-    mr_release_shared_queues(move queues)
-    out
-}
-
-priv fn mr_worker_try_recv(key: u64) -> Option<MrWorkerResult> {
-    if key == 0u64 {
-        return .None
-    }
-    let queues = match move mr_take_shared_queues(key) {
-        .Some(q) => move q,
-        .None => return .None,
-    }
-    let out: Option<MrWorkerResult> = std.sync.Shared.with(queues) { q =>
-        let r = q.output.try_recv()
-        match move r {
-            .Ok(res) => .Some(move res),
-            .Err(_) => .None,
-        }
-    }
-    mr_release_shared_queues(move queues)
-    out
-}
-
 priv fn mr_sub_sat(cur: u64, delta: u64) -> u64 {
     if cur > delta { cur - delta } else { 0u64 }
 }
@@ -419,14 +446,19 @@ priv fn mr_remove_inflight_meta(
     safe_mode: str,
     safe_id: str,
 ) {
-    for i in 0u64..srv.match_recorder.inflight_jobs.len() {
+    let n = srv.match_recorder.inflight_jobs.len()
+    for i in 0u64..n {
         let hit = if srv.match_recorder.inflight_jobs.get_view(i) is .Some(m) {
             m.owner == owner && m.result_id == result_id && m.safe_mode == safe_mode && m.safe_id == safe_id
         } else {
             false
         }
         if hit {
-            let _ = try { srv.match_recorder.inflight_jobs.remove(i)? } catch { NotFound { .. } => { return } }
+            if i + 1u64 == n {
+                let _ = try { srv.match_recorder.inflight_jobs.pop()? } catch { NotFound { .. } => { return } }
+            } else {
+                let _ = try { srv.match_recorder.inflight_jobs.remove(i)? } catch { NotFound { .. } => { return } }
+            }
             return
         }
     }
@@ -453,117 +485,69 @@ pub fn match_record_pump_key(mut srv: ServerState, key: u64) {
         && srv.match_recorder.pending_delete.is_empty()) {
         return
     }
+    let queues = match move mr_take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return,
+    }
 
-    // Drain completed results first to reclaim queue slots and byte budget headroom.
-    while mr_worker_try_recv(key) is .Some(res) {
-        match move res {
-            .Finished(out) => {
-                mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.safe_mode, out.safe_id)
-                match move out.outcome {
-                    .Ok(delivery) => {
-                        mr_apply_delivery_ok(
-                            mut srv,
-                            out.owner,
-                            out.result_id,
-                            out.safe_mode,
-                            out.safe_id,
-                            delivery,
-                        )
-                    },
-                    .Err(err) => {
-                        mr_apply_delivery_err(mut srv, out.owner, out.result_id, err)
-                    },
-                }
-            },
-            .Deleted(out) => {
-                mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.stage_flat_mode, out.safe_id)
-                mr_apply_delete_outcome(
-                    mut srv,
-                    out.owner,
-                    out.result_id,
-                    out.safe_id,
-                    out.stage_flat_mode,
-                    out.outcome,
-                )
-            },
+    // Drain completed results first (under one lock) to reclaim queue slots and byte headroom.
+    if !srv.match_recorder.inflight_jobs.is_empty() {
+        let results = mr_drain_worker_results(queues)
+        for res in move results {
+            match move res {
+                .Finished(out) => {
+                    mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.safe_mode, out.safe_id)
+                    match move out.outcome {
+                        .Ok(delivery) => {
+                            mr_apply_delivery_ok(
+                                mut srv,
+                                out.owner,
+                                out.result_id,
+                                out.safe_mode,
+                                out.safe_id,
+                                delivery,
+                            )
+                        },
+                        .Err(err) => {
+                            mr_apply_delivery_err(mut srv, out.owner, out.result_id, err)
+                        },
+                    }
+                },
+                .Deleted(out) => {
+                    mr_remove_inflight_meta(mut srv, out.owner, out.result_id, out.stage_flat_mode, out.safe_id)
+                    mr_apply_delete_outcome(
+                        mut srv,
+                        out.owner,
+                        out.result_id,
+                        out.safe_id,
+                        out.stage_flat_mode,
+                        out.outcome,
+                    )
+                },
+            }
         }
     }
 
-    if srv.match_recorder.pending_finish.is_empty() && srv.match_recorder.pending_delete.is_empty() {
-        return
-    }
-    if mr_worker_is_closed(key) {
-        return
-    }
-    let max_bytes = mr_worker_max_inflight_bytes(key)
-    let inflight_bytes = mr_current_inflight_bytes(srv.match_recorder)
-
-    if !srv.match_recorder.pending_finish.is_empty() {
-        let queue = std.mem.replace(mut srv.match_recorder.pending_finish, [])
-        let kept: Vec<MrPendingFinish> = []
-        let stop_dispatch = false
-        for item in move queue {
-            if stop_dispatch || srv.match_recorder.inflight_jobs.len() >= MR_WORKER_QUEUE_CAP {
-                kept.push(move item)
-                continue
-            }
-            let fits_bytes = inflight_bytes == 0u64
-                || mr_sat_add(inflight_bytes, item.approx_bytes) <= max_bytes
-            if !fits_bytes {
-                kept.push(move item)
-                stop_dispatch = true
-                continue
-            }
-            let meta = MrInflightMeta {
-                owner: item.owner.clone(),
-                result_id: item.result_id.clone(),
-                safe_mode: item.safe_mode.clone(),
-                safe_id: item.safe_id.clone(),
-                approx_bytes: item.approx_bytes,
-            }
-            let (status, back_opt) = mr_worker_try_send(key, .Finish(move item))
-            if status is .Accepted {
+    if !srv.match_recorder.pending_finish.is_empty() || !srv.match_recorder.pending_delete.is_empty() {
+        let inflight_count = srv.match_recorder.inflight_jobs.len()
+        let inflight_bytes = mr_current_inflight_bytes(srv.match_recorder)
+        let pending_finish = std.mem.replace(mut srv.match_recorder.pending_finish, [])
+        let pending_delete = std.mem.replace(mut srv.match_recorder.pending_delete, [])
+        let (kept_finish, kept_delete, accepted_metas) = mr_dispatch_worker_batch(
+            queues,
+            move pending_finish,
+            move pending_delete,
+            inflight_count,
+            inflight_bytes,
+        )
+        srv.match_recorder.pending_finish = move kept_finish
+        srv.match_recorder.pending_delete = move kept_delete
+        for meta in move accepted_metas {
+            if meta.approx_bytes > 0u64 {
                 srv.match_recorder.pending_bytes = mr_sub_sat(srv.match_recorder.pending_bytes, meta.approx_bytes)
-                inflight_bytes = mr_sat_add(inflight_bytes, meta.approx_bytes)
-                srv.match_recorder.inflight_jobs.push(move meta)
-            } else {
-                stop_dispatch = true
-                match move back_opt {
-                    .Some(.Finish(back)) => kept.push(move back),
-                    _ => {},
-                }
             }
+            srv.match_recorder.inflight_jobs.push(move meta)
         }
-        srv.match_recorder.pending_finish = move kept
     }
-
-    if !srv.match_recorder.pending_delete.is_empty() {
-        let del_queue = std.mem.replace(mut srv.match_recorder.pending_delete, [])
-        let kept_del: Vec<MrPendingDelete> = []
-        let stop_del = false
-        for item in move del_queue {
-            if stop_del || srv.match_recorder.inflight_jobs.len() >= MR_WORKER_QUEUE_CAP {
-                kept_del.push(move item)
-                continue
-            }
-            let meta = MrInflightMeta {
-                owner: item.owner.clone(),
-                result_id: item.result_id.clone(),
-                safe_mode: item.stage_flat_mode.clone(),
-                safe_id: item.safe_id.clone(),
-                approx_bytes: 0u64,
-            }
-            let (status, back_opt) = mr_worker_try_send(key, .Delete(move item))
-            if status is .Accepted {
-                srv.match_recorder.inflight_jobs.push(move meta)
-            } else {
-                stop_del = true
-                match move back_opt {
-                    .Some(.Delete(back)) => kept_del.push(move back),
-                    _ => {},
-                }
-            }
-        }
-        srv.match_recorder.pending_delete = move kept_del
-    }
+    mr_release_shared_queues(move queues)
 }

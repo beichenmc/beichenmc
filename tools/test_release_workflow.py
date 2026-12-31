@@ -27,6 +27,9 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+ARM64_ACCEPTANCE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "arm64-native-acceptance.yml"
+PROVIDER_SCRIPT_PATH = REPO_ROOT / "tools" / "build_linux_awslc.sh"
 VALID_SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 MAIN_REF = "refs/heads/main"
@@ -240,12 +243,33 @@ def _read_calls(calls_log: Path) -> list[list[str]]:
         return []
     return [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line]
 
-def _load_workflow() -> dict[str, Any]:
-    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+def _load_yaml_file(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
     data = yaml.safe_load(raw)
     if not isinstance(data, dict):
-        raise AssertionError("release.yml did not parse to a mapping")
+        raise AssertionError(f"{path.name} did not parse to a mapping")
     return data
+
+
+def _load_workflow() -> dict[str, Any]:
+    return _load_yaml_file(WORKFLOW_PATH)
+
+
+def _extract_bash_function(script_text: str, name: str) -> str:
+    lines = script_text.splitlines()
+    header = f"{name}() {{"
+    start: int | None = None
+    for idx, line in enumerate(lines):
+        if line == header:
+            if start is not None:
+                raise AssertionError(f"duplicate bash function {name!r} in {PROVIDER_SCRIPT_PATH}")
+            start = idx
+    if start is None:
+        raise AssertionError(f"bash function {name!r} not found in {PROVIDER_SCRIPT_PATH}")
+    for idx in range(start + 1, len(lines)):
+        if lines[idx] == "}":
+            return "\n".join(lines[start : idx + 1]) + "\n"
+    raise AssertionError(f"closing brace for bash function {name!r} not found in {PROVIDER_SCRIPT_PATH}")
 
 
 def _find_step(wf: dict[str, Any], job_id: str, step_name_prefix: str) -> dict[str, Any]:
@@ -294,27 +318,36 @@ def _extract_inline_elf_python(script: str) -> str:
 
 class TestExtractedLinuxStepsBehavior(unittest.TestCase):
     def test_all_linux_run_steps_pass_bash_n(self) -> None:
-        for jid in ("build-and-stage", "publish-release"):
-            for step in _load_workflow()["jobs"][jid]["steps"]:
-                run_text = step.get("run")
-                if not run_text:
-                    continue
-                proc = subprocess.run(
-                    ["bash", "-n"],
-                    input=run_text,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(
-                    proc.returncode,
-                    0,
-                    f"bash -n failed in {jid} / {step.get('name')}: {proc.stderr}",
-                )
+        targets = (
+            (WORKFLOW_PATH, ("build-and-stage", "publish-release")),
+            (CI_WORKFLOW_PATH, ("hygiene-and-build", "test-shards", "verify-test-union", "ci-gate")),
+            (ARM64_ACCEPTANCE_WORKFLOW_PATH, ("acceptance",)),
+        )
+        for path, job_ids in targets:
+            wf = _load_yaml_file(path)
+            for jid in job_ids:
+                for step in wf["jobs"][jid]["steps"]:
+                    run_text = step.get("run")
+                    if not run_text:
+                        continue
+                    proc = subprocess.run(
+                        ["bash", "-n"],
+                        input=run_text,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"bash -n failed in {path.name} / {jid} / {step.get('name')}: {proc.stderr}",
+                    )
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.wf = _load_workflow()
+        cls.ci_wf = _load_yaml_file(CI_WORKFLOW_PATH)
+        cls.arm64_wf = _load_yaml_file(ARM64_ACCEPTANCE_WORKFLOW_PATH)
         cls.meta_script = _find_step(cls.wf, "build-and-stage", "Determine release version")["run"]
         cls.pub_meta_script = _find_step(cls.wf, "publish-release", "Compute release metadata")["run"]
         cls.overwrite_script = _find_step(
@@ -323,7 +356,15 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
         cls.create_script = _find_step(
             cls.wf, "publish-release", "Create GitHub Release without updating an existing release"
         )["run"]
-        cls.cc_step_script = _find_step(cls.wf, "build-and-stage", "Configure no-RELR compiler wrapper")["run"]
+        cls.provider_step_script = _find_step(
+            cls.wf, "build-and-stage", "Build portable Linux AWS-LC provider"
+        )["run"]
+        cls.ci_provider_step_script = _find_step(
+            cls.ci_wf, "hygiene-and-build", "Build portable Linux AWS-LC provider"
+        )["run"]
+        cls.arm64_provider_step_script = _find_step(
+            cls.arm64_wf, "acceptance", "Build portable Linux AWS-LC provider"
+        )["run"]
         cls.sums_script = _find_step(cls.wf, "build-and-stage", "Verify SHA256SUMS")["run"]
         cls.portable_script = _find_step(cls.wf, "build-and-stage", "Check portable Linux candidates")["run"]
         cls.verify_script = _find_step(cls.wf, "build-and-stage", "Verify archived release bundle")["run"]
@@ -471,6 +512,7 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
     def test_semver_prerelease_build_metadata_and_gates_linux_meta(self) -> None:
         valid_cases = [
             ("v1.0.0", "false", "1.0.0", "priority", "14", "linux-x86_64", "x86_64"),
+            ("v1.0.0-alpha.10", "true", "1.0.0-alpha.10", "priority", "14", "linux-x86_64", "x86_64"),
             ("v0.1.0", "false", "0.1.0", "full", "27", "linux-arm64", "aarch64"),
             ("v1.0.0+build-1", "false", "1.0.0", "priority", "14", "linux-x86_64", "x86_64"),
             ("v1.2.3-rc.1", "true", "1.2.3-rc.1", "priority", "14", "linux-arm64", "aarch64"),
@@ -914,49 +956,203 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
                 self.assertNotEqual(proc_bad.returncode, 0, f"unexpected pass for {bad}")
 
     def test_no_relr_cc_wrapper_behavior(self) -> None:
+        self.assertTrue(
+            PROVIDER_SCRIPT_PATH.is_file() and not PROVIDER_SCRIPT_PATH.is_symlink(),
+            f"missing real provider script {PROVIDER_SCRIPT_PATH}; refusing to test a shim",
+        )
+        script_text = PROVIDER_SCRIPT_PATH.read_text(encoding="utf-8")
+        helper_src = (
+            _extract_bash_function(script_text, "escape_sq")
+            + "\n"
+            + _extract_bash_function(script_text, "write_cc_wrapper")
+        )
+        probe_cases = (
+            [],
+            ["-c", "a.c", "-o", "a.o"],
+            ["-S", "a.c"],
+            ["-E", "a.c"],
+            ["-fsyntax-only", "a.c"],
+            ["-M", "a.c"],
+            ["-MM", "a.c"],
+            ["--version"],
+            ["-dumpversion"],
+            ["-dumpfullversion"],
+            ["-dumpmachine"],
+            ["-dumpbase", "a"],
+            ["-print-search-dirs"],
+            ["--print-resource-dir"],
+            ["-v"],
+            ["-###"],
+            ["-help"],
+            ["--help"],
+        )
+        link_cases = (
+            ["a.o", "-o", "app"],
+            ["-shared", "p.o", "-o", "p.so"],
+            ["-L/other/lib", "a.o", "-o", "app"],
+        )
         with tempfile.TemporaryDirectory(prefix="relwf-cc-") as td:
             tmp = Path(td)
             fake_bin = tmp / "bin"
             fake_bin.mkdir()
-            gh_env = tmp / "gh_env"
-            gh_env.write_text("", encoding="utf-8")
-            proc = subprocess.run(
-                ["bash", "-c", self.cc_step_script],
-                env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(tmp), "GITHUB_ENV": str(gh_env)},
-                capture_output=True,
-                text=True,
-                check=True,
+            log_file = tmp / "cc_args.jsonl"
+            fake_cc_stub = (
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             )
-            self.assertEqual(proc.returncode, 0)
-            cc_path = _parse_kv(gh_env)["BLOOD_CC"]
-            log_file = tmp / "clang_args.txt"
-            _write_exec(
-                fake_bin / "clang",
-                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {log_file!s}\n",
-            )
-            for args in (
-                ["-c", "a.c", "-o", "a.o"],
-                ["-S", "a.c"],
-                ["-E", "a.c"],
-                ["-fsyntax-only", "a.c"],
-                ["--version"],
-                ["-dumpmachine"],
-                ["-v"],
-                ["-###"],
-                ["a.o", "-o", "app"],
-                ["-shared", "p.o", "-o", "p.so"],
+            _write_exec(fake_bin / "clang", fake_cc_stub)
+            alt_cc = fake_bin / "alt-clang"
+            _write_exec(alt_cc, fake_cc_stub)
+
+            for label, dir_name, base_cc_env in (
+                ("default_clang", "provider-out", None),
+                ("space_and_quote_alt_cc", "provider out'1", str(alt_cc)),
             ):
-                subprocess.run(
-                    [cc_path, *args],
-                    env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
-                    check=True,
-                )
-            lines = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 10)
-            for probe_line in lines[:8]:
-                self.assertNotIn("-Wl,-z,nopack-relative-relocs", probe_line)
-            for link_line in lines[8:]:
-                self.assertIn("-Wl,-z,nopack-relative-relocs", link_line)
+                with self.subTest(case=label):
+                    out_dir = tmp / dir_name
+                    out_dir.mkdir()
+                    log_file.write_text("", encoding="utf-8")
+                    gen = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", helper_src + '\nwrite_cc_wrapper "$1"\n', "_", str(out_dir)],
+                        env={"PATH": "/usr/bin:/bin"},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(gen.returncode, 0, gen.stderr)
+                    cc_path = out_dir / "cc"
+                    self.assertTrue(cc_path.is_file())
+                    self.assertFalse(cc_path.is_symlink())
+                    self.assertNotEqual(cc_path.stat().st_mode & stat.S_IXUSR, 0)
+                    syntax = subprocess.run(["bash", "-n", str(cc_path)], capture_output=True, text=True, check=False)
+                    self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+                    run_env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+                    if base_cc_env is not None:
+                        run_env["BEICHEN_BASE_CC"] = base_cc_env
+
+                    for args in (*probe_cases, *link_cases):
+                        res = subprocess.run([str(cc_path), *args], env=run_env, capture_output=True, text=True, check=False)
+                        self.assertEqual(res.returncode, 0, f"{args!r}: {res.stderr}")
+
+                    recorded = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+                    self.assertEqual(len(recorded), len(probe_cases) + len(link_cases))
+                    expected_lib_flag = f"-L{out_dir / 'lib'}"
+                    for args, got in zip(probe_cases, recorded[: len(probe_cases)]):
+                        self.assertEqual(got, args, f"probe/compile args altered: {args!r} -> {got!r}")
+                    for args, got in zip(link_cases, recorded[len(probe_cases) :]):
+                        self.assertEqual(got[0], expected_lib_flag, got)
+                        self.assertEqual(got[1:-1], args, got)
+                        self.assertEqual(got[-1], "-Wl,-z,nopack-relative-relocs", got)
+                        self.assertFalse(any("rpath" in item.lower() for item in got), got)
+
+    def test_portable_provider_step_cli_env_and_fail_closed(self) -> None:
+        step_cases = (
+            ("release_x64", self.provider_step_script, "linux-x86_64", "4"),
+            ("release_arm64", self.provider_step_script, "linux-arm64", "4"),
+            ("ci_x64", self.ci_provider_step_script, "linux-x86_64", "4"),
+            ("ci_arm64", self.ci_provider_step_script, "linux-arm64", "4"),
+            ("arm64_accept", self.arm64_provider_step_script, "linux-arm64", "3"),
+        )
+        mutations = (
+            "ok",
+            "exit_fail",
+            "missing_cc",
+            "symlink_cc",
+            "nonexec_cc",
+            "missing_ssl",
+            "empty_ssl",
+            "symlink_ssl",
+            "missing_crypto",
+            "empty_crypto",
+            "symlink_crypto",
+        )
+        for label, script, arch, jobs in step_cases:
+            for mode in mutations:
+                if label != "release_x64" and mode != "ok":
+                    continue
+                with self.subTest(step=label, mode=mode):
+                    with tempfile.TemporaryDirectory(prefix="relwf-prov-") as td:
+                        tmp = Path(td)
+                        repo = tmp / "repo"
+                        (repo / "tools").mkdir(parents=True)
+                        runner_temp = tmp / "rtmp"
+                        runner_temp.mkdir()
+                        pkg_cache = tmp / "pkgs"
+                        pkg_cache.mkdir()
+                        gh_env = tmp / "gh_env"
+                        gh_env.write_text("", encoding="utf-8")
+                        args_log = tmp / "prov_args.json"
+                        stub = (
+                            f"#!{sys.executable}\n"
+                            "import json, os, pathlib, sys\n"
+                            "args = sys.argv[1:]\n"
+                            f"pathlib.Path({str(args_log)!r}).write_text(json.dumps(args), encoding='utf-8')\n"
+                            f"mode = {mode!r}\n"
+                            "if mode == 'exit_fail':\n"
+                            "    sys.exit(1)\n"
+                            "out = pathlib.Path(args[args.index('--out') + 1])\n"
+                            "lib = out / 'lib'\n"
+                            "lib.mkdir(exist_ok=True)\n"
+                            "real_dir = out.parent / 'real'\n"
+                            "real_dir.mkdir(exist_ok=True)\n"
+                            "if mode == 'symlink_cc':\n"
+                            "    t = real_dir / 'cc'\n"
+                            "    t.write_text('#!/bin/sh\\n', encoding='utf-8')\n"
+                            "    os.chmod(t, 0o755)\n"
+                            "    (out / 'cc').symlink_to(t)\n"
+                            "elif mode != 'missing_cc':\n"
+                            "    (out / 'cc').write_text('#!/bin/sh\\n', encoding='utf-8')\n"
+                            "    os.chmod(out / 'cc', 0o644 if mode == 'nonexec_cc' else 0o755)\n"
+                            "for name, miss, empty, sym in (\n"
+                            "    ('libanomaly_awslc_ssl.a', 'missing_ssl', 'empty_ssl', 'symlink_ssl'),\n"
+                            "    ('libanomaly_awslc_crypto.a', 'missing_crypto', 'empty_crypto', 'symlink_crypto'),\n"
+                            "):\n"
+                            "    dst = lib / name\n"
+                            "    if mode == sym:\n"
+                            "        t = real_dir / name\n"
+                            "        t.write_bytes(b'a')\n"
+                            "        dst.symlink_to(t)\n"
+                            "    elif mode == empty:\n"
+                            "        dst.write_bytes(b'')\n"
+                            "    elif mode != miss:\n"
+                            "        dst.write_bytes(b'archive')\n"
+                        )
+                        _write_exec(repo / "tools" / "build_linux_awslc.sh", stub)
+                        proc = subprocess.run(
+                            ["bash", "-c", script],
+                            cwd=str(repo),
+                            env={
+                                "PATH": "/usr/bin:/bin",
+                                "RUNNER_TEMP": str(runner_temp),
+                                "GITHUB_ENV": str(gh_env),
+                                "TARGET_ARCH": arch,
+                                "BLOOD_PKG_CACHE": str(pkg_cache),
+                                "BLOOD_JOBS": jobs,
+                            },
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if mode == "ok":
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            argv = json.loads(args_log.read_text(encoding="utf-8"))
+                            self.assertEqual(len(argv), 8, argv)
+                            out_path = Path(argv[argv.index("--out") + 1])
+                            self.assertEqual(
+                                argv,
+                                ["--arch", arch, "--pkg-cache", str(pkg_cache), "--out", str(out_path), "--jobs", jobs],
+                            )
+                            self.assertEqual(out_path.parent, runner_temp)
+                            self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o700)
+                            kv = _parse_kv(gh_env)
+                            self.assertEqual(kv["BLOOD_CC"], str(out_path / "cc"))
+                            self.assertEqual(kv["BLOOD_OBJ_CACHE"], "0")
+                        else:
+                            self.assertNotEqual(proc.returncode, 0, f"unexpected pass for {mode}")
+                            self.assertNotIn("BLOOD_CC=", gh_env.read_text(encoding="utf-8"))
 
     def test_verify_sha256sums_step_strict_and_exact_name(self) -> None:
         artifact = "beichenmc-v1.0.0-rc.1+build.1-linux-x86_64"
@@ -1029,9 +1225,14 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
                     check=False,
                 )
 
-        # Positive controls for both architectures.
-        self.assertEqual(run_case(machine=62, stub_machine=62).returncode, 0)
-        self.assertEqual(run_case(machine=183, stub_machine=183).returncode, 0)
+        # Positive controls for both architectures (incl. non-OpenSSL runtime libs).
+        ok_dyn = (
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libdl.so.2]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libpthread.so.0]\n"
+        )
+        self.assertEqual(run_case(machine=62, stub_machine=62, dyn_out=ok_dyn).returncode, 0)
+        self.assertEqual(run_case(machine=183, stub_machine=183, dyn_out=ok_dyn).returncode, 0)
 
         # Negative controls.
         negatives = [
@@ -1040,6 +1241,10 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
             ("dt_relr", {"machine": 62, "stub_machine": 62, "dyn_out": " 0x0000000000000024 (RELR) 0x1000\n"}),
             ("dt_relrcount", {"machine": 183, "stub_machine": 183, "dyn_out": " 0x000000006ffffff8 (RELRCOUNT) 2\n"}),
             ("sht_relr", {"machine": 183, "stub_machine": 183, "sec_out": "  [ 2] .relr.dyn RELR 0000000000001000\n"}),
+            ("needed_libssl3", {"machine": 62, "stub_machine": 62, "dyn_out": " 0x0000000000000001 (NEEDED) Shared library: [libssl.so.3]\n"}),
+            ("needed_libcrypto3", {"machine": 183, "stub_machine": 183, "dyn_out": " 0x0000000000000001 (NEEDED) Shared library: [libcrypto.so.3]\n"}),
+            ("needed_libssl11", {"machine": 62, "stub_machine": 62, "dyn_out": " 0x0000000000000001 (NEEDED) Shared library: [libssl.so.1.1]\n"}),
+            ("needed_dynamic_awslc", {"machine": 62, "stub_machine": 62, "dyn_out": " 0x0000000000000001 (NEEDED) Shared library: [libanomaly_awslc_crypto.so]\n"}),
             (
                 "glibc_abi_dt_relr",
                 {
@@ -1114,7 +1319,8 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
                     argv = args_log.read_text(encoding="utf-8").splitlines()
                     self.assertIn("--target", argv)
                     self.assertEqual(argv[argv.index("--target") + 1], ptarget)
-                    self.assertEqual(argv[argv.index("--profile") + 1], "shared-openssl3")
+                    self.assertEqual(argv[argv.index("--profile") + 1], "awslc")
+                    self.assertNotIn("--openssl-prefix", argv)
                     self.assertEqual(argv[argv.index("--max-glibc") + 1], "2.38")
                     self.assertEqual(argv[argv.index("--plugin-set") + 1], pset)
                     if expect_sysroot:
@@ -1122,6 +1328,228 @@ class TestExtractedLinuxStepsBehavior(unittest.TestCase):
                         self.assertEqual(argv[argv.index("--aarch64-sysroot") + 1], "/")
                     else:
                         self.assertNotIn("--aarch64-sysroot", argv)
+
+    def test_linux_install_blood_step_delegates_pinned_sha256(self) -> None:
+        install_script = _find_step(self.wf, "build-and-stage", "Install Blood ")["run"]
+        env_base = self.wf["env"]
+        cases = [
+            ("linux-x86_64", env_base["BLOOD_LINUX_X64_SHA256"], 0),
+            ("linux-arm64", env_base["BLOOD_LINUX_ARM64_SHA256"], 0),
+            ("macos-arm64", "", 1),
+        ]
+        for arch, want_sha, want_rc in cases:
+            with self.subTest(arch=arch):
+                with tempfile.TemporaryDirectory(prefix="relwf-inst-") as td:
+                    tmp = Path(td)
+                    (tmp / "tools").mkdir()
+                    args_log = tmp / "install_args.txt"
+                    _write_exec(
+                        tmp / "tools" / "install_blood.sh",
+                        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {args_log!s}\n",
+                    )
+                    run_env = {
+                        "PATH": "/usr/bin:/bin",
+                        "BLOOD_VERSION": env_base["BLOOD_VERSION"],
+                        "BLOOD_LINUX_X64_SHA256": env_base["BLOOD_LINUX_X64_SHA256"],
+                        "BLOOD_LINUX_ARM64_SHA256": env_base["BLOOD_LINUX_ARM64_SHA256"],
+                        "TARGET_ARCH": arch,
+                    }
+                    proc = subprocess.run(
+                        ["bash", "-c", install_script],
+                        cwd=str(tmp),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, want_rc, proc.stderr)
+                    if want_rc == 0:
+                        self.assertEqual(
+                            args_log.read_text(encoding="utf-8").splitlines(),
+                            ["--version", "0.0.28", "--arch", arch, "--sha256", want_sha],
+                        )
+                    else:
+                        self.assertFalse(args_log.exists())
+
+    def test_linux_add_blood_to_path_and_verify_step(self) -> None:
+        step_script = _find_step(self.wf, "build-and-stage", "Add Blood to PATH and verify")["run"]
+
+        def run_case(
+            *,
+            ver_output: str = "blood 0.0.28 (#01234567, store vintage #89abcdef)",
+            with_bdev: bool = True,
+            with_std_store: bool = True,
+            symlink_blood: bool = False,
+            symlink_std_store: bool = False,
+        ) -> tuple[subprocess.CompletedProcess[str], str]:
+            with tempfile.TemporaryDirectory(prefix="relwf-bpath-") as td:
+                tmp = Path(td)
+                home = tmp / "home"
+                tc = home / ".blood" / "toolchains" / "v0.0.28"
+                tc.mkdir(parents=True)
+                gh_path = tmp / "gh_path"
+                gh_path.write_text("", encoding="utf-8")
+                real_blood = tmp / "real-blood"
+                _write_exec(real_blood, f"#!/usr/bin/env bash\nprintf '%s\\n' '{ver_output}'\n")
+                if symlink_blood:
+                    (tc / "blood").symlink_to(real_blood)
+                else:
+                    (tc / "blood").write_bytes(real_blood.read_bytes())
+                    (tc / "blood").chmod(0o755)
+                if with_bdev:
+                    _write_exec(tc / "blood-dev", "#!/usr/bin/env bash\necho blood-dev 0.4.0\n")
+                if with_std_store:
+                    if symlink_std_store:
+                        real_store = tmp / "real-store"
+                        real_store.mkdir()
+                        (tc / "std-store").symlink_to(real_store)
+                    else:
+                        (tc / "std-store").mkdir()
+                proc = subprocess.run(
+                    ["bash", "-c", step_script],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(home),
+                        "BLOOD_VERSION": "0.0.28",
+                        "GITHUB_PATH": str(gh_path),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc, gh_path.read_text(encoding="utf-8")
+
+        proc_ok, path_out = run_case()
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        lines = path_out.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith("/.blood/toolchains/v0.0.28"))
+        self.assertTrue(lines[1].endswith("/.blood/bin"))
+
+        for label, kwargs in (
+            ("wrong_version", {"ver_output": "blood 0.0.26 (#00000000)"}),
+            ("missing_blood_dev", {"with_bdev": False}),
+            ("missing_std_store", {"with_std_store": False}),
+            ("symlink_blood", {"symlink_blood": True}),
+            ("symlink_std_store", {"symlink_std_store": True}),
+        ):
+            with self.subTest(case=label):
+                proc_bad, _ = run_case(**kwargs)
+                self.assertNotEqual(proc_bad.returncode, 0, f"unexpected pass for {label}")
+
+        # Verify no silent `test A && test B` chains remain in Linux bash steps (under set -e,
+        # a failing LHS of `&&` is ignored).
+        for jid in ("build-and-stage", "publish-release"):
+            for step in self.wf["jobs"][jid]["steps"]:
+                run_text = step.get("run") or ""
+                self.assertNotIn(
+                    "&& test ",
+                    run_text,
+                    f"set -e-unsafe `&& test` chain in {jid} / {step.get('name')}",
+                )
+
+    def test_linux_prefetch_verifies_host_awslc_archives_before_gates(self) -> None:
+        step_script = _find_step(self.wf, "build-and-stage", "Fetch locked dependencies and run repo gates")["run"]
+        env_base = self.wf["env"]
+
+        def run_case(
+            *,
+            arch: str,
+            cache_sha: str,
+            create_ssl: bool = True,
+            create_crypto: bool = True,
+            symlink_dir: bool = False,
+            symlink_crypto: bool = False,
+        ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            with tempfile.TemporaryDirectory(prefix="relwf-fetch-") as td:
+                tmp = Path(td)
+                repo = tmp / "repo"
+                (repo / "tools").mkdir(parents=True)
+                pkg_cache = tmp / "pkg-cache"
+                native_dir = pkg_cache / "native"
+                native_dir.mkdir(parents=True)
+                slot = native_dir / cache_sha
+                if symlink_dir:
+                    real_dir = tmp / "real-awslc"
+                    (real_dir / "lib").mkdir(parents=True)
+                    slot.symlink_to(real_dir)
+                else:
+                    (slot / "lib").mkdir(parents=True)
+                if create_ssl:
+                    (slot / "lib" / "libanomaly_awslc_ssl.a").write_bytes(b"ssl")
+                if create_crypto:
+                    crypto_path = slot / "lib" / "libanomaly_awslc_crypto.a"
+                    if symlink_crypto:
+                        real_crypto = tmp / "real-crypto.a"
+                        real_crypto.write_bytes(b"crypto")
+                        crypto_path.symlink_to(real_crypto)
+                    else:
+                        crypto_path.write_bytes(b"crypto")
+                order_log = tmp / "order.txt"
+                fake_bin = tmp / "bin"
+                fake_bin.mkdir()
+                _write_exec(
+                    fake_bin / "blood",
+                    f"#!/usr/bin/env bash\nprintf 'blood %s\\n' \"$*\" >> {order_log!s}\n",
+                )
+                _write_exec(
+                    fake_bin / "python3",
+                    f"#!/usr/bin/env bash\nprintf 'python3 %s\\n' \"$*\" >> {order_log!s}\n",
+                )
+                _write_exec(
+                    repo / "tools" / "check-arch.sh",
+                    f"#!/usr/bin/env bash\nprintf 'check-arch %s\\n' \"$*\" >> {order_log!s}\n",
+                )
+                _write_exec(
+                    repo / "tools" / "check-eula.sh",
+                    f"#!/usr/bin/env bash\nprintf 'check-eula %s\\n' \"$*\" >> {order_log!s}\n",
+                )
+                proc = subprocess.run(
+                    ["bash", "-c", step_script],
+                    cwd=str(repo),
+                    env={
+                        "PATH": f"{fake_bin}:/usr/bin:/bin",
+                        "TARGET_ARCH": arch,
+                        "BLOOD_PKG_CACHE": str(pkg_cache),
+                        "AWSLC_LINUX_X64_SHA256": env_base["AWSLC_LINUX_X64_SHA256"],
+                        "AWSLC_LINUX_ARM64_SHA256": env_base["AWSLC_LINUX_ARM64_SHA256"],
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                calls = order_log.read_text(encoding="utf-8").splitlines() if order_log.exists() else []
+                return proc, calls
+
+        x64_sha = env_base["AWSLC_LINUX_X64_SHA256"]
+        arm64_sha = env_base["AWSLC_LINUX_ARM64_SHA256"]
+        for arch, sha in (("linux-x86_64", x64_sha), ("linux-arm64", arm64_sha)):
+            with self.subTest(ok_arch=arch):
+                proc, calls = run_case(arch=arch, cache_sha=sha)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(
+                    calls,
+                    [
+                        "blood pkg fetch",
+                        "python3 tools/plugin_sources.py verify",
+                        "check-arch --self-test",
+                        "check-arch ",
+                        "check-eula ",
+                    ],
+                )
+
+        for label, kwargs in (
+            ("wrong_arch_sha", {"arch": "linux-x86_64", "cache_sha": arm64_sha}),
+            ("missing_ssl", {"arch": "linux-x86_64", "cache_sha": x64_sha, "create_ssl": False}),
+            ("missing_crypto", {"arch": "linux-arm64", "cache_sha": arm64_sha, "create_crypto": False}),
+            ("symlink_dir", {"arch": "linux-x86_64", "cache_sha": x64_sha, "symlink_dir": True}),
+            ("symlink_crypto", {"arch": "linux-arm64", "cache_sha": arm64_sha, "symlink_crypto": True}),
+            ("unsupported_arch", {"arch": "macos-arm64", "cache_sha": x64_sha}),
+        ):
+            with self.subTest(negative=label):
+                proc, calls = run_case(**kwargs)
+                self.assertNotEqual(proc.returncode, 0, f"unexpected pass for {label}")
+                self.assertFalse(any(c.startswith("check-arch") for c in calls))
 
 
 if __name__ == "__main__":

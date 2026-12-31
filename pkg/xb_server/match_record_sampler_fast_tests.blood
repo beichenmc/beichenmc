@@ -1,0 +1,319 @@
+/// Regression tests for sampler fast paths: chunk-range reuse, bitmask finiteness,
+/// packed combat-center cells, prefix-preserving bystander merge, and steady combat ticks.
+namespace xb_server
+
+priv fn mrsf_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrsf_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrsf_test/replays"
+    srv
+}
+
+priv fn mrsf_slot_of(rec: MrActiveRecording, conn_raw: u64) -> u16 {
+    let idx = rec.shadow_idx_by_cid.lookup(conn_raw) ?? 0u64
+    rec.shadows[idx].slot
+}
+
+test "sampler fast primitives match exact edge semantics and chunk-range updates track boundaries" {
+    // Bitmask finiteness matches std classification for all IEEE-754 special classes.
+    let f32_cases: [f32; 10] = [
+        0.0f32,
+        -0.0f32,
+        std.f32.from_bits(1u32),
+        1.5f32,
+        std.f32.from_bits(0x7F7F_FFFFu32),
+        std.f32.from_bits(0xFF7F_FFFFu32),
+        std.f32.from_bits(0x7F80_0000u32),
+        std.f32.from_bits(0xFF80_0000u32),
+        std.f32.from_bits(0x7FC0_0000u32),
+        std.f32.from_bits(0x7F80_0001u32),
+    ]
+    for i in 0u64..10u64 {
+        let v = f32_cases[i]
+        assert mr_fast_finite_f32(v).to_bits() == mr_finite_f32(v).to_bits()
+    }
+    let f64_cases: [f64; 9] = [
+        0.0,
+        -0.0,
+        std.f64.from_bits(1u64),
+        -16.0001,
+        1.0e300,
+        std.f64.from_bits(0x7FF0_0000_0000_0000u64),
+        std.f64.from_bits(0xFFF0_0000_0000_0000u64),
+        std.f64.from_bits(0x7FF8_0000_0000_0000u64),
+        std.f64.from_bits(0x7FF0_0000_0000_0001u64),
+    ]
+    for i in 0u64..9u64 {
+        let v = f64_cases[i]
+        assert mr_fast_f64_to_f32(v).to_bits() == mr_f64_to_f32(v).to_bits()
+    }
+    let hp_cases: [f32; 7] = [
+        -1.0f32,
+        0.0f32,
+        std.f32.from_bits(0x3EFF_FFFFu32),
+        0.5f32,
+        20.0f32,
+        254.5f32,
+        300.0f32,
+    ]
+    for i in 0u64..7u64 {
+        let h = hp_cases[i]
+        assert mr_finite_hp_to_half(h) == mr_mob_hp_to_half(h)
+    }
+
+    assert mr_clamp_food(std.i32.MIN) == 0u8
+    assert mr_clamp_food(-1i32) == 0u8
+    assert mr_clamp_food(0i32) == 0u8
+    assert mr_clamp_food(20i32) == 20u8
+    assert mr_clamp_food(21i32) == 20u8
+    assert mr_clamp_food(std.i32.MAX) == 20u8
+
+    assert mr_clamp_xp_u16(std.i32.MIN) == 0u16
+    assert mr_clamp_xp_u16(-1i32) == 0u16
+    assert mr_clamp_xp_u16(0i32) == 0u16
+    assert mr_clamp_xp_u16(65535i32) == 65535u16
+    assert mr_clamp_xp_u16(65536i32) == 65535u16
+    assert mr_clamp_xp_u16(std.i32.MAX) == 65535u16
+
+    // Packed cell key coordinate unpacking covers full signed range without collision.
+    let coords: [i32; 7] = [0i32, 1i32, -1i32, -134217728i32, 134217727i32, -536870912i32, 536870911i32]
+    for i in 0u64..7u64 {
+        let cx = coords[i]
+        let cz = coords[6u64 - i]
+        let key = mr_pack_cell(3u8, cx, cz)
+        assert mr_unpack_cell_coord(key >> 30u64) == cx
+        assert mr_unpack_cell_coord(key) == cz
+    }
+
+    // Negative-coordinate combat center radius check and dimension isolation.
+    let cc = mr_new_combat_centers()
+    mr_add_combat_center_key(mut cc, mr_pack_cell(0u8, -10i32, -20i32))
+    assert mr_combat_center_hit_cell(cc, 0u8, -9i32, -21i32)
+    assert !mr_combat_center_hit_cell(cc, 0u8, -8i32, -20i32)
+    assert !mr_combat_center_hit_cell(cc, 1u8, -10i32, -20i32)
+
+    let srv = mrsf_test_server(901i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = -0.0001
+            s.y = -60.0
+            s.z = -16.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "mrsf",
+            .Begin { id: "fast-chunk", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        let alice_slot = mrsf_slot_of(srv.match_recorder.active[0u64], alice.raw)
+        let sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bx >> 4i32) == -1i32
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bz >> 4i32) == -1i32
+
+        // Tick 1: trigger combat burst and stay inside chunk (-1, -1) with negative-zero and edge coords.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = -16.0
+            s.z = -0.0001
+            s.is_using_item = true
+            s.use_item_hand = 1
+            s.shield_blocking = true
+            s.hurt_invuln_ticks = 10u8
+            s.last_hurt_raw = 3.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].max_recorded_tick == 1u32
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bx >> 4i32) == -1i32
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bz >> 4i32) == -1i32
+        let saw_blocked = false
+        for i in 0u64..srv.match_recorder.active[0u64].events.len() {
+            if srv.match_recorder.active[0u64].events[i] is .Damage { tick, victim, blocked, amount_tenths, .. } {
+                if tick == 1u32 && victim == alice_slot && blocked && amount_tenths == 30u16 {
+                    saw_blocked = true
+                }
+            }
+        }
+        assert saw_blocked
+
+        // Tick 2: cross chunk boundary to (0, 0), verify chunk update, rename in place, and steady 20 Hz pose.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            s.name = "AliceRenamed"
+            s.is_using_item = false
+            s.shield_blocking = false
+            s.hurt_invuln_ticks = 0u8
+            s.vitals.food.food = 17
+            s.xp_level = 9
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster[alice_slot.to_u64()].name == "AliceRenamed"
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bx >> 4i32) == 0i32
+        assert (srv.match_recorder.active[0u64].shadows[sidx].last_bz >> 4i32) == 0i32
+        assert srv.match_recorder.active[0u64].max_recorded_tick == 2u32
+        let saw_t2_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 2u32 && p.slot == alice_slot {
+                saw_t2_pose = true
+                assert (p.flags & MR_POSE_USING_OFFHAND) == 0u16
+                assert (p.flags & MR_POSE_USING_ITEM) == 0u16
+            }
+        }
+        assert saw_t2_pose
+
+        // Tick 3: inject NaN x and NaN health during combat burst; fast range check must fall back safely.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = (0.0) / (0.0)
+            s.vitals.health = (0.0f32) / (0.0f32)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+        let saw_t3_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 3u32 && p.slot == alice_slot {
+                saw_t3_pose = true
+                assert p.x == 0.0f32
+                assert p.hp_half == 0u8
+            }
+        }
+        assert saw_t3_pose
+
+        match_record_action(mut srv, "mrsf", .Discard { id: "fast-chunk" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "prefix-preserving bystander merge and overflow cell dedup keep exact play_conns order" {
+    // Prefix popcount crosses 64-bit word boundaries accurately.
+    let mask: [u64; 4] = [
+        (1u64 << 0u64) | (1u64 << 63u64),
+        (1u64 << 0u64) | (1u64 << 5u64),
+        (1u64 << 1u64),
+        (1u64 << 63u64),
+    ]
+    assert mr_popcount_prefix(mask, 0u64) == 0u64
+    assert mr_popcount_prefix(mask, 1u64) == 1u64
+    assert mr_popcount_prefix(mask, 63u64) == 1u64
+    assert mr_popcount_prefix(mask, 64u64) == 2u64
+    assert mr_popcount_prefix(mask, 65u64) == 3u64
+    assert mr_popcount_prefix(mask, 129u64) == 4u64
+    assert mr_popcount_prefix(mask, 255u64) == 5u64
+
+    let srv = mrsf_test_server(902i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Order: lead (pass1 pose), mid_bys (promoted calm), tail_a & tail_b (pass1 combat in same cell),
+        // plus 8 more distinct cells to overflow MR_LOCAL_COMBAT_CENTERS (8).
+        let lead = join_offline_player(mut srv, hub, "Lead")
+        let _ = test_drain_packets(hub, lead)
+        if srv.sessions.remove(lead.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(lead.raw, move s)
+        }
+        let mid_bys = join_offline_player(mut srv, hub, "MidBys")
+        let _ = test_drain_packets(hub, mid_bys)
+        if srv.sessions.remove(mid_bys.raw) is .Some(s) {
+            s.x = 1604.0
+            s.z = 2.0
+            srv.sessions.insert(mid_bys.raw, move s)
+        }
+        let fighters: Vec<xb_net.ConnId> = Vec.with_capacity(11u64)
+        for k in 0u64..11u64 {
+            let cid = join_offline_player(mut srv, hub, "F$k")
+            let _ = test_drain_packets(hub, cid)
+            // Fighters 9 and 10 share the same cell (1600, 0) to exercise overflow cell dedup.
+            let cell_k = if k == 10u64 { 9u64 } else { k }
+            if srv.sessions.remove(cid.raw) is .Some(s) {
+                s.x = (cell_k.to_i32() * 160).to_f64() + (if k == 10u64 { 1.0 } else { 0.0 })
+                s.z = 0.0
+                srv.sessions.insert(cid.raw, move s)
+            }
+            fighters.push(cid)
+        }
+        // Shift fighter 9/10 to x=1600 so only MidBys is adjacent to them (cell 100 vs cell 90).
+        if srv.sessions.remove(fighters[9u64].raw) is .Some(s) {
+            s.x = 1600.0
+            srv.sessions.insert(fighters[9u64].raw, move s)
+        }
+        if srv.sessions.remove(fighters[10u64].raw) is .Some(s) {
+            s.x = 1601.0
+            srv.sessions.insert(fighters[10u64].raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "mrsf",
+            .Begin { id: "prefix-merge", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 4096u16, meta_json: "{}" },
+        )
+        let lead_slot = mrsf_slot_of(srv.match_recorder.active[0u64], lead.raw)
+        let mid_slot = mrsf_slot_of(srv.match_recorder.active[0u64], mid_bys.raw)
+        let f0_slot = mrsf_slot_of(srv.match_recorder.active[0u64], fighters[0u64].raw)
+        let f9_slot = mrsf_slot_of(srv.match_recorder.active[0u64], fighters[9u64].raw)
+        let f10_slot = mrsf_slot_of(srv.match_recorder.active[0u64], fighters[10u64].raw)
+
+        // Tick 1: lead emits pass1 pose via HUD/sneak flag change (not combat); all 11 fighters take damage.
+        srv.tick += 1u64
+        if srv.sessions.remove(lead.raw) is .Some(s) {
+            s.sneaking = true
+            srv.sessions.insert(lead.raw, move s)
+        }
+        for k in 0u64..11u64 {
+            match_record_damage(mut srv, fighters[k].raw, 0u64, 1.0f32, false, false)
+        }
+        match_record_tick(mut srv)
+
+        assert !srv.match_recorder.active[0u64].combat_cells_dirty
+        assert srv.match_recorder.active[0u64].scratch_combat_cells.is_empty()
+
+        let lead_pos: u64 = 99999u64
+        let mid_pos: u64 = 99999u64
+        let f0_pos: u64 = 99999u64
+        let f9_pos: u64 = 99999u64
+        let f10_pos: u64 = 99999u64
+        let t1_count: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 {
+                t1_count += 1u64
+                if p.slot == lead_slot { lead_pos = i }
+                if p.slot == mid_slot { mid_pos = i }
+                if p.slot == f0_slot { f0_pos = i }
+                if p.slot == f9_slot { f9_pos = i }
+                if p.slot == f10_slot { f10_pos = i }
+            }
+        }
+        assert t1_count == 13u64
+        assert lead_pos < mid_pos && mid_pos < f0_pos && f0_pos < f9_pos && f9_pos < f10_pos && f10_pos < 99999u64
+
+        match_record_action(mut srv, "mrsf", .Discard { id: "prefix-merge" })
+        xb_net.client_close(hub, lead)
+        xb_net.client_close(hub, mid_bys)
+        for k in 0u64..fighters.len() {
+            xb_net.client_close(hub, fighters[k])
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

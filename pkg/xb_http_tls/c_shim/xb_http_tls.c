@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * xb_http_tls.c — clean OpenSSL 3 TLS 1.2/1.3 HTTPS client shim for XBeichen.
+ * xb_http_tls.c — clean AWS-LC TLS 1.2/1.3 HTTPS client shim for XBeichen.
  *
  * Capabilities:
  *   - GET: exact lowercase `https://piston-meta.mojang.com[:443]/...` and
@@ -19,8 +19,10 @@
  *   - TLS 1.2 minimum, TLS 1.3 maximum, SSL_VERIFY_PEER, no compression.
  *   - System CA trust via SSL_CTX_set_default_verify_paths, or strict
  *     SSL_CERT_FILE-only loading when SSL_CERT_FILE is set and non-empty
- *     (fail-closed, zero fallback trust).
- *   - Strict SNI, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, SSL_set1_host,
+ *     (fail-closed, zero fallback trust), or strict SSL_CERT_DIR-only loading
+ *     when SSL_CERT_DIR is set and non-empty (fail-closed, zero fallback).
+ *   - Strict SNI, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+ *     X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, SSL_set1_host,
  *     SSL_get_verify_result == X509_V_OK, and non-NULL peer certificate.
  *   - Bounded DNS (detached capped helper pool, never SIGALRM), bounded TCP
  *     connect, bounded handshake, idle and overall monotonic deadlines.
@@ -35,7 +37,6 @@
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#define OPENSSL_API_COMPAT 0x30000000L
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -51,9 +52,24 @@
 #include <process.h>
 #endif
 
+#include <openssl/base.h>
+#ifndef OPENSSL_IS_AWSLC
+#error "xb_http_tls.c requires AWS-LC headers"
+#endif
+#ifndef BORINGSSL_PREFIX
+#error "xb_http_tls.c requires symbol-prefixed AWS-LC headers"
+#endif
+#if !defined(AWSLC_API_VERSION) || AWSLC_API_VERSION < 38
+#error "xb_http_tls.c requires AWS-LC API version >= 38"
+#endif
+#ifdef OPENSSL_NO_THREADS
+#error "xb_http_tls.c requires threaded AWS-LC"
+#endif
+
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/mem.h>
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #include <openssl/x509.h>
@@ -152,6 +168,7 @@ static int xb_wsa_ensure(void) {
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1117,35 +1134,102 @@ static int xb_tcp_connect_addrs(const XbResolvedAddrs *addrs, xb_sock_t wake_fd,
     return XB_ERR_CONNECT;
 }
 
+static int xb_store_has_cert(X509_STORE *store) {
+    if (!store) {
+        return 0;
+    }
+    STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+    if (!objs) {
+        return 0;
+    }
+    size_t n = sk_X509_OBJECT_num(objs);
+    for (size_t i = 0u; i < n; i++) {
+        const X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
+        if (obj && X509_OBJECT_get_type(obj) == X509_LU_X509) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int xb_configure_explicit_trust_file(SSL_CTX *ctx, const char *ca_file) {
+    if (!ctx || !ca_file || ca_file[0] == '\0') {
+        return 0;
+    }
+    if (SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
+        ERR_clear_error();
+        return 0;
+    }
+    if (!xb_store_has_cert(SSL_CTX_get_cert_store(ctx))) {
+        ERR_clear_error();
+        return 0;
+    }
+    return 1;
+}
+
+static int xb_configure_explicit_trust_dir(SSL_CTX *ctx, const char *ca_dir) {
+    if (!ctx || !ca_dir || ca_dir[0] == '\0') {
+        return 0;
+    }
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    size_t valid_dirs = 0u;
+    const char *p = ca_dir;
+    for (;;) {
+        const char *end = strchr(p, sep);
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len > 0u) {
+            if (len > XB_MAX_CA_PATH) {
+                return 0;
+            }
+            char *entry = (char *)malloc(len + 1u);
+            if (!entry) {
+                return 0;
+            }
+            memcpy(entry, p, len);
+            entry[len] = '\0';
+#ifdef _WIN32
+            DWORD attrs = GetFileAttributesA(entry);
+            int is_dir = (attrs != INVALID_FILE_ATTRIBUTES &&
+                          (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#else
+            struct stat st;
+            int is_dir = (stat(entry, &st) == 0 && S_ISDIR(st.st_mode));
+#endif
+            free(entry);
+            if (!is_dir) {
+                return 0;
+            }
+            valid_dirs++;
+        }
+        if (!end) {
+            break;
+        }
+        p = end + 1;
+    }
+    if (valid_dirs == 0u) {
+        return 0;
+    }
+    if (SSL_CTX_load_verify_locations(ctx, NULL, ca_dir) != 1) {
+        ERR_clear_error();
+        return 0;
+    }
+    return 1;
+}
+
 static int xb_configure_trust_store(SSL_CTX *ctx) {
     const char *cert_file = getenv("SSL_CERT_FILE");
     if (cert_file != NULL && cert_file[0] != '\0') {
         /* Explicit SSL_CERT_FILE: strict load, fail closed, zero fallback. */
-        if (SSL_CTX_load_verify_file(ctx, cert_file) != 1) {
-            ERR_clear_error();
-            return 0;
-        }
-        X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-        if (!store) {
-            ERR_clear_error();
-            return 0;
-        }
-        STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
-        int cert_count = 0;
-        if (objs) {
-            int n = sk_X509_OBJECT_num(objs);
-            for (int i = 0; i < n; i++) {
-                const X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
-                if (obj && X509_OBJECT_get_type(obj) == X509_LU_X509) {
-                    cert_count++;
-                }
-            }
-        }
-        if (cert_count == 0) {
-            ERR_clear_error();
-            return 0;
-        }
-        return 1;
+        return xb_configure_explicit_trust_file(ctx, cert_file);
+    }
+    const char *cert_dir = getenv("SSL_CERT_DIR");
+    if (cert_dir != NULL && cert_dir[0] != '\0') {
+        /* Explicit SSL_CERT_DIR: strict dir check, fail closed, zero fallback. */
+        return xb_configure_explicit_trust_dir(ctx, cert_dir);
     }
 #ifdef _WIN32
     HCERTSTORE hstore = CertOpenSystemStoreW(0, L"ROOT");
@@ -1335,7 +1419,7 @@ static int xb_connect_tls(const char *logical_host, uint16_t loopback_port,
         *err_msg = "tls fd attach failed";
         return XB_ERR_TLS;
     }
-    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (SSL_set_tlsext_host_name(ssl, logical_host) != 1 ||
         SSL_set1_host(ssl, logical_host) != 1) {
         ERR_clear_error();
@@ -2602,37 +2686,6 @@ done:
     return handle;
 }
 
-static int xb_configure_explicit_trust_file(SSL_CTX *ctx, const char *ca_file) {
-    if (!ca_file || ca_file[0] == '\0') {
-        return 0;
-    }
-    if (SSL_CTX_load_verify_file(ctx, ca_file) != 1) {
-        ERR_clear_error();
-        return 0;
-    }
-    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-    if (!store) {
-        ERR_clear_error();
-        return 0;
-    }
-    STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
-    int cert_count = 0;
-    if (objs) {
-        int n = sk_X509_OBJECT_num(objs);
-        for (int i = 0; i < n; i++) {
-            const X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
-            if (obj && X509_OBJECT_get_type(obj) == X509_LU_X509) {
-                cert_count++;
-            }
-        }
-    }
-    if (cert_count == 0) {
-        ERR_clear_error();
-        return 0;
-    }
-    return 1;
-}
-
 static int xb_connect_tls_replay(const char *host, uint16_t port,
                                  const char *ca_file,
                                  uint64_t overall_deadline_ms,
@@ -2738,7 +2791,7 @@ static int xb_connect_tls_replay(const char *host, uint16_t port,
         SSL_CTX_free(ctx);
         return XB_ERR_TLS;
     }
-    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (is_loopback_ip) {
         X509_VERIFY_PARAM *vparam = SSL_get0_param(ssl);
         if (!vparam || X509_VERIFY_PARAM_set1_ip_asc(vparam, "127.0.0.1") != 1) {

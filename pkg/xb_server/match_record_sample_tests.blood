@@ -1,0 +1,279 @@
+/// Edge regression tests for single-pass player sampling, lazy combat-center overflow,
+/// deferred-pose promotion ordering, NaN safety, and reconnect play_conns ordering.
+namespace xb_server
+
+priv fn mrs_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrs_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrs_test/replays"
+    srv
+}
+
+priv fn mrs_slot_of(rec: MrActiveRecording, conn_raw: u64) -> u16 {
+    let idx = rec.shadow_idx_by_cid.lookup(conn_raw) ?? 0u64
+    rec.shadows[idx].slot
+}
+
+test "combat center overflow materializes lazy set and preserves bystander promotion order" {
+    let srv = mrs_test_server(801i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Place calm bystander first in play_conns near fighter #9 (cell (90, 0)),
+        // while fighters 0..9 occupy 10 distinct 16x16 combat cells (triggering overflow > 8).
+        let bystander = join_offline_player(mut srv, hub, "Bystander")
+        let _ = test_drain_packets(hub, bystander)
+        if srv.sessions.remove(bystander.raw) is .Some(s) {
+            s.x = 1444.0
+            s.y = -60.0
+            s.z = 2.0
+            srv.sessions.insert(bystander.raw, move s)
+        }
+        let fighters: Vec<xb_net.ConnId> = Vec.with_capacity(10u64)
+        for k in 0u64..10u64 {
+            let cid = join_offline_player(mut srv, hub, "Fighter$k")
+            let _ = test_drain_packets(hub, cid)
+            if srv.sessions.remove(cid.raw) is .Some(s) {
+                s.x = (k.to_i32() * 160).to_f64()
+                s.y = -60.0
+                s.z = 0.0
+                srv.sessions.insert(cid.raw, move s)
+            }
+            fighters.push(cid)
+        }
+
+        match_record_action(
+            mut srv,
+            "mrs",
+            .Begin { id: "cc-overflow", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 2048u16, meta_json: "{}" },
+        )
+        let bys_slot = mrs_slot_of(srv.match_recorder.active[0u64], bystander.raw)
+        let f9_slot = mrs_slot_of(srv.match_recorder.active[0u64], fighters[9u64].raw)
+
+        // Tick 1: all 10 fighters enter direct damage across 10 cells (> 8 local slots).
+        srv.tick += 1u64
+        for k in 0u64..10u64 {
+            match_record_damage(mut srv, fighters[k].raw, 0u64, 1.0f32, false, false)
+        }
+        match_record_tick(mut srv)
+
+        // Overflow set must be cleared immediately after promotion.
+        assert !srv.match_recorder.active[0u64].combat_cells_dirty
+        assert srv.match_recorder.active[0u64].scratch_combat_cells.is_empty()
+
+        let bys_idx: u64 = 99999u64
+        let f9_idx: u64 = 99999u64
+        let tick1_count: u64 = 0u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 {
+                tick1_count += 1u64
+                if p.slot == bys_slot { bys_idx = i }
+                if p.slot == f9_slot { f9_idx = i }
+            }
+        }
+        assert tick1_count == 11u64
+        assert bys_idx < f9_idx && f9_idx < 99999u64
+
+        // Tick 2: steady all-fighter burst with no calm players never dirties combat cell set.
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert !srv.match_recorder.active[0u64].combat_cells_dirty
+        assert srv.match_recorder.active[0u64].scratch_combat_cells.is_empty()
+
+        match_record_action(mut srv, "mrs", .Discard { id: "cc-overflow" })
+        xb_net.client_close(hub, bystander)
+        for k in 0u64..fighters.len() {
+            xb_net.client_close(hub, fighters[k])
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "hud-only change on earlier player is promoted in play_conns order by later nearby combat" {
+    let srv = mrs_test_server(802i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let eater = join_offline_player(mut srv, hub, "Eater")
+        let _ = test_drain_packets(hub, eater)
+        let fighter = join_offline_player(mut srv, hub, "Fighter")
+        let _ = test_drain_packets(hub, fighter)
+        if srv.sessions.remove(eater.raw) is .Some(s) {
+            s.x = 4.0
+            s.z = 0.0
+            srv.sessions.insert(eater.raw, move s)
+        }
+        if srv.sessions.remove(fighter.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(fighter.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "mrs",
+            .Begin { id: "deferred-pose", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let eater_slot = mrs_slot_of(srv.match_recorder.active[0u64], eater.raw)
+        let fighter_slot = mrs_slot_of(srv.match_recorder.active[0u64], fighter.raw)
+
+        // Tick 1: Eater emits only a HUD delta during Pass 1; Fighter emits combat nearby.
+        srv.tick += 1u64
+        if srv.sessions.remove(eater.raw) is .Some(s) {
+            s.vitals.food.food = 15
+            srv.sessions.insert(eater.raw, move s)
+        }
+        match_record_damage(mut srv, fighter.raw, 0u64, 2.0f32, false, false)
+        match_record_tick(mut srv)
+
+        let eater_pos: u64 = 99999u64
+        let fighter_pos: u64 = 99999u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == eater_slot { eater_pos = i }
+            if p.tick == 1u32 && p.slot == fighter_slot { fighter_pos = i }
+        }
+        assert eater_pos < fighter_pos && fighter_pos < 99999u64
+
+        let saw_food = false
+        for i in 0u64..srv.match_recorder.active[0u64].hud_deltas.len() {
+            let h = srv.match_recorder.active[0u64].hud_deltas[i]
+            if h.tick == 1u32 && h.player_slot == eater_slot && h.new.food == 15u8 {
+                saw_food = true
+            }
+        }
+        assert saw_food
+
+        match_record_action(mut srv, "mrs", .Discard { id: "deferred-pose" })
+        xb_net.client_close(hub, eater)
+        xb_net.client_close(hub, fighter)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "non-finite position and health bypass calm skip safely without emitting NaN" {
+    let srv = mrs_test_server(803i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        match_record_action(
+            mut srv,
+            "mrs",
+            .Begin { id: "nan-guard", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let alice_slot = mrs_slot_of(srv.match_recorder.active[0u64], alice.raw)
+
+        // Tick 1: inject NaN health and NaN x; calm skip must NOT match, and output must be finite.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = (0.0) / (0.0)
+            s.vitals.health = (0.0f32) / (0.0f32)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+
+        let saw_t1 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == alice_slot {
+                saw_t1 = true
+                assert p.x == 0.0f32
+                assert p.hp_half == 0u8
+            }
+        }
+        assert saw_t1
+
+        // Restore valid finite state; tick 2 emits clean recovery pose.
+        srv.tick += 1u64
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.0
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_tick(mut srv)
+        let saw_t2 = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 2u32 && p.slot == alice_slot {
+                saw_t2 = true
+                assert p.x == 2.0f32
+                assert p.hp_half == 20u8
+            }
+        }
+        assert saw_t2
+
+        match_record_action(mut srv, "mrs", .Discard { id: "nan-guard" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "reordered play_conns after reconnect preserves connection order rather than slot order" {
+    let srv = mrs_test_server(804i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let first = join_offline_player(mut srv, hub, "First")
+        let _ = test_drain_packets(hub, first)
+        let second = join_offline_player(mut srv, hub, "Second")
+        let _ = test_drain_packets(hub, second)
+        if srv.sessions.remove(first.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(first.raw, move s)
+        }
+        if srv.sessions.remove(second.raw) is .Some(s) {
+            s.x = 3.0
+            s.z = 0.0
+            srv.sessions.insert(second.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "mrs",
+            .Begin { id: "reorder-pc", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let first_slot = mrs_slot_of(srv.match_recorder.active[0u64], first.raw)
+        let second_slot = mrs_slot_of(srv.match_recorder.active[0u64], second.raw)
+        assert first_slot < second_slot
+
+        // Reverse play_conns order so Second (higher slot) precedes First (lower slot).
+        srv.play_conns.clear()
+        let _ = srv.play_conns.insert(second.raw)
+        let _ = srv.play_conns.insert(first.raw)
+
+        // Tick 1: Second is calm-skipped before First emits combat nearby; Second must precede First!
+        srv.tick += 1u64
+        match_record_damage(mut srv, first.raw, 0u64, 2.0f32, false, false)
+        match_record_tick(mut srv)
+
+        let second_pos: u64 = 99999u64
+        let first_pos: u64 = 99999u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == second_slot { second_pos = i }
+            if p.tick == 1u32 && p.slot == first_slot { first_pos = i }
+        }
+        assert second_pos < first_pos && first_pos < 99999u64
+
+        match_record_action(mut srv, "mrs", .Discard { id: "reorder-pc" })
+        xb_net.client_close(hub, first)
+        xb_net.client_close(hub, second)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

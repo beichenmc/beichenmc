@@ -7,6 +7,9 @@ priv const MR_GZIP_MAGIC: [u8; 3] = [0x1fu8, 0x8bu8, 0x08u8]
 priv const MR_BCRP_V8_MAGIC: [u8; 6] = [0x42u8, 0x43u8, 0x52u8, 0x50u8, 0x08u8, 0x00u8]
 priv const MR_MS_PER_TICK: u64 = 50u64
 priv const MR_MAX_PARTIAL_ATTEMPTS: u64 = 64u64
+priv const MR_MAX_ARENA_INFLATE: u64 = 268_435_456u64
+priv const MR_MAX_ARENA_GZIP_BYTES: u64 = 269_484_032u64
+priv const MR_STREAM_CHUNK_BYTES: u64 = 65_536u64
 
 priv fn mr_is_slug_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
@@ -1006,9 +1009,318 @@ priv fn mr_resolve_verify_magic(
     .Err("unsafe_target_path")
 }
 
-/// Generalized atomic, fsynced, symlink-safe, confinement-checked, readback-verified writer
-/// supporting both `.bcreplay` (BCRP v8 or gzip) and `.bcarena` (gzip). Never clobbers an
-/// existing committed file on validation or I/O error.
+priv fn mr_sync_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let target = if dir.is_empty() { "." } else { dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            .Err("sync_dir_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
+        },
+    }
+}
+
+priv fn mr_is_dir_sep(b: u8, is_win: bool, verbatim: bool) -> bool {
+    if is_win {
+        if verbatim { b == 92u8 } else { b == 47u8 || b == 92u8 }
+    } else {
+        b == 47u8
+    }
+}
+
+priv fn mr_ensure_one_dir_durable(
+    path: str,
+    follow_symlinks: bool,
+    is_root: bool,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    if follow_symlinks {
+        let probed: Result<std.sys.FileKind, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.stat_follow_os(os_path)?.kind)
+        } catch {
+            e => .Err(e),
+        }
+        match probed {
+            .Ok(kind) => {
+                if kind is .Dir {
+                    return .Ok(false)
+                }
+                return .Err("mkdir_failed_not_dir")
+            },
+            .Err(err) => {
+                if !(err.kind is .NotFound) {
+                    return .Err("mkdir_failed_${mr_io_err_tag(err)}")
+                }
+            },
+        }
+    } else {
+        match mr_lstat_opt(path) {
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink || !(st.kind is .Dir) {
+                    return .Err(if is_root { "unsafe_root_target" } else { "unsafe_dir_target" })
+                }
+                return .Ok(false)
+            },
+            .Ok(.None) => {},
+            .Err(tag) => return .Err(if is_root { "stat_root_$tag" } else { "stat_dir_$tag" }),
+        }
+    }
+
+    let created_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_os(os_path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match created_res {
+        .Ok(()) => .Ok(true),
+        .Err(err) => {
+            if !(err.kind is .Exists) {
+                return .Err("mkdir_failed_${mr_io_err_tag(err)}")
+            }
+            if follow_symlinks {
+                let st = try {
+                    std.sys.Fs.stat_follow_os(os_path)?
+                } catch {
+                    se => return .Err("mkdir_failed_${mr_io_err_tag(se)}"),
+                }
+                if !(st.kind is .Dir) {
+                    return .Err("mkdir_failed_not_dir")
+                }
+            } else {
+                let st = match mr_lstat_opt(path) {
+                    .Ok(.Some(s)) => s,
+                    .Ok(.None) => return .Err("dir_vanished"),
+                    .Err(tag) => return .Err(if is_root { "stat_root_$tag" } else { "stat_dir_$tag" }),
+                }
+                if st.kind is .Symlink || !(st.kind is .Dir) {
+                    return .Err(if is_root { "unsafe_root_target" } else { "unsafe_dir_target" })
+                }
+            }
+            // Initial probe saw NotFound before Exists; sync parent so the raced entry is durable.
+            .Ok(true)
+        },
+    }
+}
+
+/// Creates `dir` and any missing parent directories from outermost to innermost, syncing each
+/// parent immediately after its child directory is created (no-op on Windows via `sync_dir_os`).
+/// Does not sync `dir` itself; the caller syncs `dir` after renaming the committed file into it.
+priv fn mr_make_dir_all_durable(dir: str, root_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() || wimp_has_control_or_nul(dir) {
+        return .Err("unsafe_target_path")
+    }
+    let flavor = std.path.host_flavor()
+    let is_win = flavor is .Windows
+    let verbatim = false
+    let root_end: u64 = 0u64
+    let drive_rel = false
+    if is_win {
+        let wp = std.path.parse_win_prefix(dir)
+        if !std.path.win_prefix_is_complete(dir, wp) {
+            return .Err("mkdir_failed_invalid")
+        }
+        verbatim = std.path.win_kind_seps_literal(wp.kind)
+        root_end = wp.root_end
+        drive_rel = wp.kind is .DriveRel
+    } else if dir.byte(0u64) == 47u8 {
+        root_end = 1u64
+    }
+    if verbatim {
+        let u: u64 = root_end
+        while u < dir.len() {
+            if u > 0u64 && dir.byte(u) == 92u8 && dir.byte(u - 1u64) == 92u8 {
+                return .Err("mkdir_failed_invalid")
+            }
+            u += 1u64
+        }
+    }
+    let sep: str = "/"
+    if is_win {
+        let k: u64 = 0u64
+        while k < dir.len() {
+            let b = dir.byte(k)
+            if mr_is_dir_sep(b, true, verbatim) {
+                if b == 92u8 {
+                    sep = "\\"
+                }
+                break
+            }
+            k += 1u64
+        }
+    }
+    let norm_root = std.path.normalize(root_dir)
+    let root_slice = dir[0u64..root_end]
+    let cur = std.text.with_capacity(dir.len())
+    if !root_slice.is_empty() {
+        cur.push(root_slice)
+    }
+    let has_seg = false
+    let i: u64 = root_end
+    while i < dir.len() {
+        while i < dir.len() && mr_is_dir_sep(dir.byte(i), is_win, verbatim) {
+            i += 1u64
+        }
+        if i >= dir.len() {
+            break
+        }
+        let start = i
+        while i < dir.len() && !mr_is_dir_sep(dir.byte(i), is_win, verbatim) {
+            i += 1u64
+        }
+        let seg = dir[start..i]
+        if !verbatim && seg == "." {
+            continue
+        }
+        let parent_len = cur.len()
+        if has_seg || (!root_slice.is_empty() && !drive_rel && !mr_is_dir_sep(root_slice.byte(root_slice.len() - 1u64), is_win, verbatim)) {
+            cur.push(sep)
+        }
+        cur.push(seg)
+        let norm_cur = std.path.normalize(cur)
+        let is_root = norm_cur == norm_root
+        let follow_symlinks = !is_root && !std.path.is_under_in(flavor, norm_cur, norm_root)
+        let created = match mr_ensure_one_dir_durable(cur, follow_symlinks, is_root) {
+            .Ok(flag) => flag,
+            .Err(err) => return .Err(err),
+        }
+        if created {
+            let parent = if parent_len > 0u64 { cur[0u64..parent_len] } else { "." }
+            match mr_sync_dir(parent) {
+                .Ok(()) => {},
+                .Err(err) => return .Err(err),
+            }
+        }
+        has_seg = true
+    }
+    .Ok(())
+}
+
+priv fn mr_open_arena_matches_bytes(
+    fd: std.os.Fd,
+    file_len: u64,
+    expected: [u8],
+) -> bool needs { std.sys.Fs } {
+    if file_len != expected.len() {
+        return false
+    }
+    let in_buf = std.bytes.Bytes.with_capacity(MR_STREAM_CHUNK_BYTES)
+    let offset: u64 = 0u64
+    loop {
+        in_buf.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, offset, MR_STREAM_CHUNK_BYTES, mut in_buf)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if got == 0u64 {
+            return offset == expected.len()
+        }
+        if got > expected.len() - offset {
+            return false
+        }
+        let chunk = in_buf.view_of()
+        if chunk.len() != got || !mr_bytes_eq(chunk, expected[offset..offset + got]) {
+            return false
+        }
+        offset += got
+    }
+}
+
+priv fn mr_verify_open_arena_sha256(
+    fd: std.os.Fd,
+    file_len: u64,
+    expected_sha: [u8; 32],
+) -> bool needs { std.sys.Fs } {
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options {
+        max_out: MR_MAX_ARENA_INFLATE,
+    })
+    let hasher = std.crypto.Sha256.new()
+    let in_buf = std.bytes.Bytes.with_capacity(MR_STREAM_CHUNK_BYTES)
+    let out_buf: Vec<u8> = Vec.with_capacity(MR_STREAM_CHUNK_BYTES)
+    let empty: [u8] = b""
+    let offset: u64 = 0u64
+    loop {
+        in_buf.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, offset, MR_STREAM_CHUNK_BYTES, mut in_buf)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if got == 0u64 {
+            break
+        }
+        if got > file_len - offset {
+            return false
+        }
+        let chunk = in_buf.view_of()
+        if chunk.len() != got {
+            return false
+        }
+        offset += got
+        let (_, produced0) = try {
+            dec.push_bounded(chunk, MR_STREAM_CHUNK_BYTES, mut out_buf)?
+        } catch {
+            std.compress.gzip.Error.BadMagic
+            | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch
+            | std.compress.gzip.Error.OutputTooLarge => return false,
+        }
+        if produced0 > 0u64 {
+            hasher.update(out_buf.view_of())
+            out_buf.clear()
+        }
+        loop {
+            let (_, produced) = try {
+                dec.push_bounded(empty, MR_STREAM_CHUNK_BYTES, mut out_buf)?
+            } catch {
+                std.compress.gzip.Error.BadMagic
+                | std.compress.gzip.Error.Corrupt
+                | std.compress.gzip.Error.Truncated
+                | std.compress.gzip.Error.ChecksumMismatch
+                | std.compress.gzip.Error.OutputTooLarge => return false,
+            }
+            if produced == 0u64 {
+                break
+            }
+            hasher.update(out_buf.view_of())
+            out_buf.clear()
+        }
+    }
+    if offset != file_len {
+        return false
+    }
+    loop {
+        if dec.is_finished() {
+            break
+        }
+        let made = try {
+            dec.finish_bounded(MR_STREAM_CHUNK_BYTES, mut out_buf)?
+        } catch {
+            std.compress.gzip.Error.BadMagic
+            | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch
+            | std.compress.gzip.Error.OutputTooLarge => return false,
+        }
+        if made > 0u64 {
+            hasher.update(out_buf.view_of())
+            out_buf.clear()
+        } else if !dec.is_finished() {
+            return false
+        }
+    }
+    let actual = hasher.finish()
+    mr_bytes_eq(actual, expected_sha)
+}
+
+/// Generalized atomic, fsynced, symlink-safe, confinement-checked, header/size/identity-verified
+/// writer supporting both `.bcreplay` (BCRP v8 or gzip) and `.bcarena` (gzip). Syncs newly-created
+/// directory ancestry before staging and syncs `target_dir` after `rename` via
+/// `std.sys.Fs.sync_dir_os`, failing closed on real errors. A post-rename failure leaves the
+/// renamed file in place; pre-rename errors preserve any existing committed file.
 priv fn mr_write_bytes_atomic_verified(
     root_dir: str,
     target_dir: str,
@@ -1055,22 +1367,23 @@ priv fn mr_write_bytes_atomic_verified(
         .Ok(.None) => {},
         .Err(tag) => return .Err("stat_root_$tag"),
     }
+    let target_exists = false
     match mr_lstat_opt(target_dir) {
         .Ok(.Some(dst)) => {
             if dst.kind is .Symlink || !(dst.kind is .Dir) {
                 return .Err("unsafe_dir_target")
             }
+            target_exists = true
         },
         .Ok(.None) => {},
         .Err(tag) => return .Err("stat_dir_$tag"),
     }
 
-    try {
-        std.sys.Fs.make_dir_all(target_dir)?
-    } catch {
-        std.sys.IoError { kind, path: ep } => {
-            return .Err("mkdir_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
-        },
+    if !target_exists {
+        match mr_make_dir_all_durable(target_dir, root_dir) {
+            .Ok(()) => {},
+            .Err(err) => return .Err(err),
+        }
     }
     let root_st = match mr_lstat_opt(root_dir) {
         .Ok(.Some(st)) => st,
@@ -1217,7 +1530,14 @@ priv fn mr_write_bytes_atomic_verified(
         },
     }
 
-    // Confirm published archive stays confined, matches synced inode and length, and reads back with expected magic.
+    // Flush target directory so the rename survives a crash; post-rename sync failure fails closed
+    // without unlinking the renamed file (no-op on Windows via std.sys.Fs.sync_dir_os).
+    match mr_sync_dir(target_dir) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+
+    // Confirm published archive stays confined, matches synced inode and length, and starts with expected magic.
     let vfd = try {
         std.sys.Fs.open(final_path, .ReadNonBlockNoFollow)?
     } catch {
@@ -1273,13 +1593,15 @@ priv fn mr_write_gzip_atomic_verified(
 }
 
 /// Stages a content-addressed `<root_dir>/arenas/<sha_hex>.bcarena` gzipped arena atomically.
-/// If a verified regular non-symlink gzip file already exists inside `root_dir/arenas`, skips rewrite.
+/// Skips rewrite only when an existing regular non-symlink file inside `root_dir/arenas` matches
+/// `gz_arena` byte-for-byte or streams a complete gzip payload whose uncompressed SHA-256 equals
+/// `sha_hex`, and retains the same inode after verification.
 priv fn mr_stage_arena_atomic(
     root_dir: str,
     sha_hex: str,
     gz_arena: [u8],
 ) -> Result<str, str> needs { std.sys.Fs } {
-    if !mr_is_lower_hex_64(sha_hex) {
+    let .Some(expected_sha) = xb_replay.bc_parse_hex_sha256(sha_hex) else {
         return .Err("invalid_arena_sha")
     }
     if !mr_is_valid_gzip(gz_arena) {
@@ -1350,12 +1672,16 @@ priv fn mr_stage_arena_atomic(
                 .Some(fd) => {
                     let check_ok = try {
                         let fst = std.sys.Fs.stat_fd(fd)?
-                        let ok = (fst.kind is .File)
+                        if (fst.kind is .File)
                             && wimp_file_ids_match(est, fst)
                             && fst.len >= 18u64
-                        if ok {
-                            let head = std.sys.Fs.read_exact_at(fd, 0u64, 3u64)?
-                            mr_bytes_eq(head.view_of(), MR_GZIP_MAGIC)
+                            && fst.len <= MR_MAX_ARENA_GZIP_BYTES
+                        {
+                            if mr_open_arena_matches_bytes(fd, fst.len, gz_arena) {
+                                true
+                            } else {
+                                mr_verify_open_arena_sha256(fd, fst.len, expected_sha)
+                            }
                         } else {
                             false
                         }
@@ -1368,7 +1694,18 @@ priv fn mr_stage_arena_atomic(
                 .None => false,
             }
             if existing_ok {
-                return .Ok(move rel_path)
+                match mr_lstat_opt(final_path) {
+                    .Ok(.Some(cur)) => {
+                        if !(cur.kind is .Symlink)
+                            && (cur.kind is .File)
+                            && wimp_file_ids_match(est, cur)
+                        {
+                            return .Ok(move rel_path)
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(tag) => return .Err("stat_target_$tag"),
+                }
             }
         },
         .Ok(.None) => {},
@@ -1446,6 +1783,7 @@ priv fn mr_delete_replay_verified(
     let matched_count: u64 = 0u64
     let matched_path = ""
     let matched_rel = ""
+    let matched_mode_dir = ""
     let matched_res_mode = ""
     let matched_stat_opt: Option<std.sys.Stat> = .None
     let saw_unsafe = false
@@ -1502,6 +1840,7 @@ priv fn mr_delete_replay_verified(
         }
         matched_path = move candidate
         matched_rel = "$safe_owner/$mode_name/$filename"
+        matched_mode_dir = move mode_dir
         matched_res_mode = move res_mode
         matched_stat_opt = .Some(cand_st)
     }
@@ -1547,7 +1886,10 @@ priv fn mr_delete_replay_verified(
             return .Err("remove_failed_${mr_io_err_tag(std.sys.IoError { kind, path: ep })}")
         },
     }
-    .Ok(move matched_rel)
+    match mr_sync_dir(matched_mode_dir) {
+        .Ok(()) => .Ok(move matched_rel),
+        .Err(err) => .Err(err),
+    }
 }
 
 /// Synchronously builds and delivers all queued finish/delete items through the provided

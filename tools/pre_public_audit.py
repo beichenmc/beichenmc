@@ -159,11 +159,58 @@ PROXY_PACKAGE_PREFIXES = (
     "apps/xbeichen_proxy/",
 )
 PROXY_REQUIRED_MANIFESTS = tuple(f"{p}package.blood" for p in PROXY_PACKAGE_PREFIXES)
-OSSL_LIBS = {
-    "linux": {"ssl", "crypto"},
-    "macos": {"ssl", "crypto"},
-    "windows": {"libssl", "libcrypto", "ws2_32", "crypt32"},
+APPROVED_AWSLC_ARCHIVES = (
+    (
+        "linux-x64",
+        "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz",
+        "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597",
+    ),
+    (
+        "linux-arm64",
+        "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz",
+        "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699",
+    ),
+    (
+        "windows-x64",
+        "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip",
+        "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3",
+    ),
+)
+FORBIDDEN_SYSTEM_OPENSSL_LIBS = frozenset({"ssl", "crypto", "libssl", "libcrypto"})
+AWSLC_PACKAGE_SPECS: dict[str, dict[str, object]] = {
+    "xb_ossl": {
+        "manifest": "pkg/xb_ossl/package.blood",
+        "leaf": True,
+        "shim_prefix": "c_shim/",
+        "libs": {
+            "linux": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"),
+            "windows": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": True,
+    },
+    "xb_http_tls": {
+        "manifest": "pkg/xb_http_tls/package.blood",
+        "leaf": False,
+        "shim_prefix": "c_shim/",
+        "libs": {
+            "linux": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"),
+            "windows": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": True,
+    },
+    "xb_plugins": {
+        "manifest": "pkg/xb_plugins/package.blood",
+        "leaf": False,
+        "shim_prefix": None,
+        "libs": {
+            "linux": ("dl", "pthread", "anomaly_awslc_crypto"),
+            "windows": ("ws2_32", "kernel32", "anomaly_awslc_crypto", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": False,
+    },
 }
+AWSLC_MANIFEST_TO_PKG = {str(spec["manifest"]): name for name, spec in AWSLC_PACKAGE_SPECS.items()}
+AWSLC_REQUIRED_MANIFESTS = tuple(str(spec["manifest"]) for spec in AWSLC_PACKAGE_SPECS.values())
 PROXY_FORWARDER_MANIFESTS = (
     "pkg/xb_proxy_addons/package.blood",
     "pkg/xb_proxy_core/package.blood",
@@ -389,11 +436,17 @@ def _strip_blood_comments(text: str) -> str:
                 i += 1
         elif c == "/" and i + 1 < n and text[i + 1] == "*":
             i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+            closed = False
+            while i + 1 < n:
+                if text[i] == "*" and text[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
                 if text[i] == "\n":
                     out.append("\n")
                 i += 1
-            i += 2
+            if not closed:
+                raise ValueError("unterminated block comment")
         else:
             out.append(c)
             i += 1
@@ -561,6 +614,159 @@ def _parse_dep_list(body: str, pos: int) -> list[dict[str, object]]:
     return deps
 
 
+def _parse_plain_string_literal(text: str, pos: int, ctx: str) -> tuple[str, int]:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text) or text[pos] != '"':
+        raise ValueError(f"expected plain string literal for {ctx} at offset {pos}")
+    end = pos + 1
+    while end < len(text):
+        c = text[end]
+        if c == "\\":
+            raise ValueError(f"escape sequence not allowed in {ctx} at offset {end}")
+        if c == '"':
+            return text[pos + 1 : end], end + 1
+        end += 1
+    raise ValueError(f"unterminated string literal in {ctx} at offset {pos}")
+
+
+def _parse_archive_list(body: str, pos: int) -> list[tuple[str, str, str]]:
+    while pos < len(body) and body[pos].isspace():
+        pos += 1
+    if pos >= len(body) or body[pos] != "[":
+        raise ValueError(f"expected '[' for archives list at offset {pos}")
+    end = _find_matching(body, pos, "[", "]")
+    inner = body[pos + 1 : end]
+    archives: list[tuple[str, str, str]] = []
+    i = 0
+    n = len(inner)
+    while True:
+        while i < n and inner[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if not inner.startswith("Archive", i) or (i + 7 < n and (inner[i + 7].isalnum() or inner[i + 7] == "_")):
+            raise ValueError(f"unexpected token in archives list near {inner[i:i+24]!r}")
+        j = i + 7
+        while j < n and inner[j].isspace():
+            j += 1
+        if j >= n or inner[j] != "{":
+            raise ValueError(f"expected '{{' after Archive at offset {j}")
+        arch_end = _find_matching(inner, j, "{", "}")
+        arch_body = inner[j + 1 : arch_end]
+        entry: dict[str, str] = {}
+        a = 0
+        m = len(arch_body)
+        while True:
+            while a < m and arch_body[a].isspace():
+                a += 1
+            if a >= m:
+                break
+            if not (arch_body[a].isalpha() or arch_body[a] == "_"):
+                raise ValueError(f"unexpected token in Archive block near {arch_body[a:a+24]!r}")
+            ak_end = a
+            while ak_end < m and (arch_body[ak_end].isalnum() or arch_body[ak_end] == "_"):
+                ak_end += 1
+            ak = arch_body[a:ak_end]
+            if ak not in ("target", "url", "sha256"):
+                raise ValueError(f"unexpected field '{ak}' in Archive block")
+            if ak in entry:
+                raise ValueError(f"duplicate field '{ak}' in Archive block")
+            colon = ak_end
+            while colon < m and arch_body[colon].isspace():
+                colon += 1
+            if colon >= m or arch_body[colon] != ":":
+                raise ValueError(f"expected ':' after field '{ak}' in Archive block")
+            val, a = _parse_plain_string_literal(arch_body, colon + 1, f"Archive.{ak}")
+            entry[ak] = val
+            while a < m and arch_body[a].isspace():
+                a += 1
+            if a < m and arch_body[a] == ",":
+                a += 1
+        missing = [k for k in ("target", "url", "sha256") if k not in entry]
+        if missing:
+            raise ValueError(f"Archive block missing required field(s): {', '.join(missing)}")
+        archives.append((entry["target"], entry["url"], entry["sha256"]))
+        i = arch_end + 1
+        sep_start = i
+        while i < n and inner[i].isspace():
+            i += 1
+        if i < n:
+            if inner[i] == ",":
+                i += 1
+            elif "\n" not in inner[sep_start:i] and "\r" not in inner[sep_start:i]:
+                raise ValueError(f"expected ',' or newline after Archive block near {inner[i:i+24]!r}")
+    return archives
+
+
+def _is_system_openssl_lib(lib: str) -> bool:
+    norm = lib.strip().lower()
+    if norm.startswith("-l"):
+        norm = norm[2:]
+    return norm in FORBIDDEN_SYSTEM_OPENSSL_LIBS
+
+
+def _validate_awslc_archives(prefix: str, has_archives: bool, archives: list[tuple[str, str, str]]) -> list[str]:
+    expected_targets = [t for t, _, _ in APPROVED_AWSLC_ARCHIVES]
+    if not has_archives:
+        return [f"{prefix}: missing pinned Ffi.archives for {expected_targets}"]
+    errs: list[str] = []
+    got_targets = [t for t, _, _ in archives]
+    expected_by_target = {t: (u, s) for t, u, s in APPROVED_AWSLC_ARCHIVES}
+    seen: set[str] = set()
+    dups: list[str] = []
+    for t in got_targets:
+        if t in seen and t not in dups:
+            dups.append(t)
+        seen.add(t)
+    if dups:
+        errs.append(f"{prefix}: Ffi.archives contains duplicate target(s): {dups}")
+    extra = [t for t in got_targets if t not in expected_by_target]
+    if extra:
+        errs.append(f"{prefix}: Ffi.archives contains unapproved target(s): {extra} (allowed: {expected_targets})")
+    missing = [t for t in expected_targets if t not in seen]
+    if missing:
+        errs.append(f"{prefix}: Ffi.archives missing required target(s): {missing}")
+    if len(archives) != len(APPROVED_AWSLC_ARCHIVES):
+        errs.append(
+            f"{prefix}: Ffi.archives must have exactly {len(APPROVED_AWSLC_ARCHIVES)} entries "
+            f"(got {len(archives)}: {got_targets})"
+        )
+    elif not dups and not extra and not missing and got_targets != expected_targets:
+        errs.append(f"{prefix}: Ffi.archives target order must be {expected_targets} (got {got_targets})")
+    for idx, (t, u, s) in enumerate(archives):
+        exp = expected_by_target.get(t)
+        if exp is None:
+            continue
+        exp_url, exp_sha = exp
+        if u != exp_url:
+            errs.append(f"{prefix}: Ffi.archives[{idx}] ({t}) url mismatch (got {u!r}, expected {exp_url!r})")
+        if s != exp_sha:
+            errs.append(f"{prefix}: Ffi.archives[{idx}] ({t}) sha256 mismatch (got {s!r}, expected {exp_sha!r})")
+    return errs
+
+
+def _validate_link_libs(field: str, libs: list[str], expected: tuple[str, ...], ssl_before_crypto: bool) -> list[str]:
+    errs: list[str] = []
+    sys_hits = sorted({lib for lib in libs if _is_system_openssl_lib(lib)})
+    if sys_hits:
+        errs.append(f"{field}.libs must not link system OpenSSL libs: {sys_hits}")
+    if len(libs) != len(set(libs)):
+        errs.append(f"{field}.libs contains duplicate entries: {libs}")
+    expected_set = set(expected)
+    got_set = set(libs)
+    if got_set != expected_set:
+        missing = sorted(expected_set - got_set)
+        extra = sorted(got_set - expected_set)
+        errs.append(
+            f"{field}.libs must be exactly {list(expected)} "
+            f"(got {libs}; missing={missing}, extra={extra})"
+        )
+    elif ssl_before_crypto and libs.index("anomaly_awslc_ssl") > libs.index("anomaly_awslc_crypto"):
+        errs.append(f"{field}.libs must list 'anomaly_awslc_ssl' before 'anomaly_awslc_crypto' (got {libs})")
+    return errs
+
+
 def _parse_manifest_summary(text: str) -> dict[str, object]:
     clean = _strip_blood_comments(text)
     m = re.search(r"\bPackage\s*\{", clean)
@@ -571,23 +777,39 @@ def _parse_manifest_summary(text: str) -> dict[str, object]:
     body = clean[brace_start + 1 : brace_end]
 
     name: str | None = None
+    has_deps = False
     deps: list[dict[str, object]] = []
+    has_test_deps = False
     test_deps: list[dict[str, object]] = []
     has_caps = False
     caps_raw = ""
     has_ffi = False
     ffi_has_own_surface = False
+    ffi_has_symbols = False
     ffi_symbols: list[str] = []
+    ffi_has_archives = False
+    ffi_archives: list[tuple[str, str, str]] = []
     ffi_links: dict[str, dict[str, list[str]]] = {}
+    ffi_unknown_fields: list[str] = []
 
     for key, val_pos in _iter_top_level_fields(body):
         if key == "name":
+            if name is not None:
+                raise ValueError("duplicate top-level name")
             name, _ = _parse_string_literal(body, val_pos)
         elif key == "deps":
+            if has_deps:
+                raise ValueError("duplicate top-level deps")
+            has_deps = True
             deps = _parse_dep_list(body, val_pos)
         elif key == "test_deps":
+            if has_test_deps:
+                raise ValueError("duplicate top-level test_deps")
+            has_test_deps = True
             test_deps = _parse_dep_list(body, val_pos)
         elif key == "caps":
+            if has_caps:
+                raise ValueError("duplicate top-level caps")
             has_caps = True
             s = val_pos
             while s < len(body) and body[s].isspace():
@@ -597,6 +819,8 @@ def _parse_manifest_summary(text: str) -> dict[str, object]:
             ce = _find_matching(body, s, "[", "]")
             caps_raw = body[s + 1 : ce].strip()
         elif key == "ffi":
+            if has_ffi:
+                raise ValueError("duplicate top-level ffi")
             has_ffi = True
             s = val_pos
             while s < len(body) and body[s].isspace():
@@ -613,8 +837,16 @@ def _parse_manifest_summary(text: str) -> dict[str, object]:
             for fk, fv in _iter_top_level_fields(finner):
                 ffi_has_own_surface = True
                 if fk == "symbols":
+                    if ffi_has_symbols:
+                        raise ValueError("duplicate ffi.symbols")
+                    ffi_has_symbols = True
                     ffi_symbols.extend(_parse_string_list(finner, fv))
-                elif fk in ("linux", "macos", "windows") or finner[fv:].lstrip().startswith("Link"):
+                elif fk == "archives":
+                    if ffi_has_archives:
+                        raise ValueError("duplicate ffi.archives")
+                    ffi_has_archives = True
+                    ffi_archives = _parse_archive_list(finner, fv)
+                elif fk in ("linux", "macos", "windows"):
                     if fk in ffi_links:
                         raise ValueError(f"duplicate ffi.{fk}")
                     link = ffi_links[fk] = {}
@@ -635,6 +867,27 @@ def _parse_manifest_summary(text: str) -> dict[str, object]:
                             if lk in link:
                                 raise ValueError(f"duplicate ffi.{fk}.{lk}")
                             link[lk] = _parse_string_list(linner, lv)
+                        else:
+                            ffi_unknown_fields.append(f"{fk}.{lk}")
+                else:
+                    ffi_unknown_fields.append(fk)
+            trail = fend + 1
+            while trail < len(body) and body[trail].isspace():
+                trail += 1
+            if trail < len(body) and body[trail] == ",":
+                trail += 1
+                while trail < len(body) and body[trail].isspace():
+                    trail += 1
+            if trail < len(body):
+                if not (body[trail].isalpha() or body[trail] == "_"):
+                    raise ValueError(f"unexpected token after Ffi at offset {trail}")
+                tk = trail
+                while tk < len(body) and (body[tk].isalnum() or body[tk] == "_"):
+                    tk += 1
+                while tk < len(body) and body[tk].isspace():
+                    tk += 1
+                if tk >= len(body) or body[tk] != ":":
+                    raise ValueError(f"unexpected token after Ffi at offset {trail}")
     if not name:
         raise ValueError("Package block missing name")
     return {
@@ -646,7 +899,10 @@ def _parse_manifest_summary(text: str) -> dict[str, object]:
         "has_ffi": has_ffi,
         "ffi_has_own_surface": ffi_has_own_surface,
         "ffi_symbols": ffi_symbols,
+        "ffi_has_archives": ffi_has_archives,
+        "ffi_archives": ffi_archives,
         "ffi_links": ffi_links,
+        "ffi_unknown_fields": ffi_unknown_fields,
     }
 
 
@@ -716,9 +972,9 @@ def check_eula_and_assets(repo: str, files: list[str]) -> AuditResult:
 def check_proxy_integration(repo: str, files: list[str]) -> AuditResult:
     issues: list[str] = []
     tracked = {rel.replace("\\", "/") for rel in files}
-    for req in PROXY_REQUIRED_MANIFESTS:
+    for req in dict.fromkeys(PROXY_REQUIRED_MANIFESTS + AWSLC_REQUIRED_MANIFESTS):
         if req not in tracked:
-            issues.append(f"missing tracked proxy manifest: {req}")
+            issues.append(f"missing tracked required manifest: {req}")
 
     manifest_count = 0
     proxy_blood_count = 0
@@ -775,53 +1031,123 @@ def check_proxy_integration(repo: str, files: list[str]) -> AuditResult:
                 if dname == "xb_geyser" or dname.startswith("xb_bedrock_"):
                     issues.append(f"{rel}: stale sibling proxy dependency '{dname}'")
 
-            if rel == "pkg/xb_ossl/package.blood":
-                if all_deps:
-                    issues.append(f"{rel}: xb_ossl must remain a leaf package (zero deps)")
+            spec_name = AWSLC_MANIFEST_TO_PKG.get(rel)
+            if spec_name is None and pkg_name in AWSLC_PACKAGE_SPECS:
+                spec_name = pkg_name
+
+            if spec_name is not None:
+                spec = AWSLC_PACKAGE_SPECS[spec_name]
+                expected_manifest = str(spec["manifest"])
+                if rel != expected_manifest:
+                    issues.append(f"{rel}: AWS-LC package '{spec_name}' must live at {expected_manifest}")
+                if pkg_name != spec_name:
+                    issues.append(f"{rel}: must declare name '{spec_name}' (got '{pkg_name}')")
+                if spec["leaf"] and all_deps:
+                    issues.append(f"{rel}: {spec_name} must remain a leaf package (zero deps)")
                 if not info["has_ffi"]:
-                    issues.append(f"{rel}: xb_ossl must declare its OpenSSL Ffi block")
+                    issues.append(f"{rel}: {spec_name} must declare its AWS-LC Ffi block")
                 else:
+                    unk_fields = list(info["ffi_unknown_fields"])
+                    if unk_fields:
+                        issues.append(f"{rel}: unapproved ffi fields: {', '.join(unk_fields)}")
                     syms = list(info["ffi_symbols"])
                     if not syms or not all(s.startswith("xb_") for s in syms):
-                        issues.append(f"{rel}: xb_ossl ffi.symbols must be non-empty and start with 'xb_'")
-                    if not info["ffi_links"]:
-                        issues.append(f"{rel}: xb_ossl must declare a target Link block")
+                        issues.append(f"{rel}: {spec_name} ffi.symbols must be non-empty and start with 'xb_'")
+                    issues.extend(
+                        _validate_awslc_archives(
+                            f"{rel}: {spec_name}",
+                            bool(info["ffi_has_archives"]),
+                            list(info["ffi_archives"]),
+                        )
+                    )
+                    spec_libs = dict(spec["libs"])
+                    ffi_links = dict(info["ffi_links"])
+                    expected_targets = set(spec_libs)
+                    missing_targets = sorted(expected_targets - set(ffi_links))
+                    if missing_targets:
+                        issues.append(
+                            f"{rel}: {spec_name} missing required Link target(s): {missing_targets}"
+                        )
                     pkg_dir = os.path.dirname(os.path.join(repo, rel))
-                    for target, link in info["ffi_links"].items():
-                        field = f"{rel}: xb_ossl ffi.{target}"
-                        libs = link.get("libs", [])
-                        expected = OSSL_LIBS.get(target)
+                    real_pkg = os.path.realpath(pkg_dir)
+                    shim_prefix = spec["shim_prefix"]
+                    for target, link in sorted(ffi_links.items()):
+                        field = f"{rel}: {spec_name} ffi.{target}"
+                        expected = spec_libs.get(target)
                         if expected is None:
-                            issues.append(f"{field}: unsupported Link target")
+                            issues.append(
+                                f"{field}: unsupported Link target (allowed: {sorted(expected_targets)})"
+                            )
                             continue
-                        if set(libs) != expected:
-                            issues.append(f"{field}.libs must be exactly {sorted(expected)} (got {libs})")
+                        libs = link.get("libs", [])
+                        issues.extend(
+                            _validate_link_libs(
+                                field,
+                                libs,
+                                expected,
+                                bool(spec["ssl_before_crypto"]),
+                            )
+                        )
                         srcs = link.get("c_sources", [])
-                        if not srcs or not all(s.replace("\\", "/").startswith("c_shim/") for s in srcs):
-                            issues.append(f"{field}.c_sources must be non-empty and under c_shim/")
+                        if not srcs:
+                            issues.append(f"{field}.c_sources must be non-empty")
+                        elif shim_prefix and not all(
+                            s.replace("\\", "/").startswith(str(shim_prefix)) for s in srcs
+                        ):
+                            issues.append(f"{field}.c_sources must be non-empty and under {shim_prefix}")
                         for src in srcs:
                             norm_src = src.replace("\\", "/")
-                            if os.path.isabs(src) or ".." in norm_src.split("/"):
+                            if (
+                                not src
+                                or os.path.isabs(src)
+                                or os.path.isabs(norm_src)
+                                or ".." in norm_src.split("/")
+                            ):
                                 issues.append(f"{field}: unsafe c_source path '{src}'")
-                            elif not os.path.isfile(os.path.join(pkg_dir, norm_src)):
+                                continue
+                            full_src = os.path.join(pkg_dir, norm_src)
+                            if os.path.islink(full_src):
+                                issues.append(f"{field}: unsafe c_source symlink '{src}'")
+                            elif not os.path.isfile(full_src):
                                 issues.append(f"{field}: missing c_source '{src}'")
-            elif rel == "pkg/xb_via/package.blood":
-                if not info["has_caps"] or info["caps_raw"] != "":
-                    issues.append(f"{rel}: xb_via must declare caps: []")
-                if info["has_ffi"]:
-                    issues.append(f"{rel}: xb_via must not declare ffi:")
-                if any(bool(dep["allow_ffi"]) for dep in all_deps):
-                    issues.append(f"{rel}: xb_via must not declare allow_ffi: true")
-            elif rel in PROXY_FORWARDER_MANIFESTS:
-                if info["has_ffi"] and info["ffi_has_own_surface"]:
-                    issues.append(f"{rel}: proxy forwarder must declare empty Ffi {{}} with no own C/symbol surface")
+                            else:
+                                real_src = os.path.realpath(full_src)
+                                if os.path.commonpath([real_pkg, real_src]) != real_pkg:
+                                    issues.append(f"{field}: unsafe c_source path escaping package '{src}'")
+            else:
+                unk_fields = list(info["ffi_unknown_fields"])
+                if unk_fields and rel not in PROXY_FORWARDER_MANIFESTS:
+                    issues.append(f"{rel}: unapproved ffi fields: {', '.join(unk_fields)}")
+                if info["ffi_has_archives"] and rel not in PROXY_FORWARDER_MANIFESTS:
+                    issues.append(f"{rel}: unapproved Ffi.archives declaration")
+                for target, link in sorted(dict(info["ffi_links"]).items()):
+                    sys_hits = sorted({lib for lib in link.get("libs", []) if _is_system_openssl_lib(lib)})
+                    if sys_hits:
+                        issues.append(
+                            f"{rel}: ffi.{target}.libs must not link system OpenSSL libs: {sys_hits}"
+                        )
+                if rel == "pkg/xb_via/package.blood":
+                    if not info["has_caps"] or info["caps_raw"] != "":
+                        issues.append(f"{rel}: xb_via must declare caps: []")
+                    if info["has_ffi"]:
+                        issues.append(f"{rel}: xb_via must not declare ffi:")
+                    if any(bool(dep["allow_ffi"]) for dep in all_deps):
+                        issues.append(f"{rel}: xb_via must not declare allow_ffi: true")
+                elif rel in PROXY_FORWARDER_MANIFESTS:
+                    if info["has_ffi"] and info["ffi_has_own_surface"]:
+                        issues.append(f"{rel}: proxy forwarder must declare empty Ffi {{}} with no own C/symbol surface")
 
     if issues:
         return AuditResult("proxy-integration-and-ffi", False, issues)
     return AuditResult(
         "proxy-integration-and-ffi",
         True,
-        [f"{len(PROXY_REQUIRED_MANIFESTS)} proxy manifests, {manifest_count} manifests, {proxy_blood_count} proxy .blood files, {wf_count} workflows verified"],
+        [
+            f"{len(PROXY_REQUIRED_MANIFESTS)} proxy manifests, "
+            f"{len(AWSLC_REQUIRED_MANIFESTS)} awslc manifests, "
+            f"{manifest_count} manifests, {proxy_blood_count} proxy .blood files, "
+            f"{wf_count} workflows verified"
+        ],
     )
 
 

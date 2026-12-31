@@ -1,0 +1,343 @@
+/// Regression tests for same-UUID reconnect inventory delta baselines across
+/// new connections and finish-tick identity replacement handling.
+namespace xb_server
+
+priv fn mr_reconn_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mr_reconn_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mr_reconn_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+priv fn mr_reconn_set_initial_inv(mut srv: ServerState, conn_raw: u64, state_id: i32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.inventory.state_id = state_id
+        s.inventory.selected = 0u8
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(10u32, 1u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 1u64] = xb_menu.ItemStack.new(11u32, 2u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 2u64] = xb_menu.ItemStack.new(12u32, 4u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(21u32, 1u8, 1u8)
+        s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.new(20u32, 1u8, 1u8)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn mr_reconn_set_new_inv(mut srv: ServerState, conn_raw: u64, state_id: i32) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.inventory = xb_menu.PlayerInventory.new()
+        s.inventory.state_id = state_id
+        s.inventory.selected = 0u8
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(10u32, 1u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 2u64] = xb_menu.ItemStack.new(13u32, 3u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_HOTBAR_START + 3u64] = xb_menu.ItemStack.new(14u32, 7u8, 64u8)
+        s.inventory.slots[xb_menu.SLOT_ARMOR_START] = xb_menu.ItemStack.new(21u32, 1u8, 1u8)
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+// Establish the rejoining player's exact state before the next recorder
+// sample. A full login otherwise advances ticks during inventory restoration.
+priv fn mr_reconn_enter_play(mut srv: ServerState, conn: xb_net.ConnId) {
+    let s = Session.new(conn, "127.0.0.1:45001")
+    s.phase = .Play
+    s.loaded = true
+    s.entity_id = 999
+    s.name = "Alice"
+    s.uuid = xb_proto.Uuid.offline_player("Alice")
+    s.x = 6.0
+    s.y = 64.0
+    s.z = 0.0
+    s.vitals.gamemode = .Survival
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.entity_to_conn.insert(s.entity_id, conn.raw)
+    srv.sessions.insert(conn.raw, move s)
+}
+
+test "same-UUID reconnect on new connection diffs inventory against prior slot baseline" {
+    let srv = mr_reconn_test_server(4101i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice1 = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice1)
+        // Reuse the same state_id across reconnect to match a reset session counter.
+        mr_reconn_set_initial_inv(mut srv, alice1.raw, 5)
+
+        match_record_action(
+            mut srv,
+            "mrr",
+            .Begin { id: "reconn-tick", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let start_tick = srv.match_recorder.active[0u64].start_tick
+        let sidx1 = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice1.raw) ?? 0u64
+        let slot1 = srv.match_recorder.active[0u64].shadows[sidx1].slot
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let inv_before = srv.match_recorder.active[0u64].inv_deltas.len()
+        assert inv_before == 5u64
+
+        remove_session(mut srv, alice1.raw)
+        xb_net.client_close(hub, alice1)
+        let alice2 = xb_net.client_connect(hub, "127.0.0.1:45001")
+        assert alice2.raw != alice1.raw
+        mr_reconn_enter_play(mut srv, alice2)
+        mr_reconn_set_initial_inv(mut srv, alice2.raw, 5)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        // Rejoining with restored identical inventory must emit zero phantom deltas.
+        assert srv.match_recorder.active[0u64].inv_deltas.len() == inv_before
+        mr_reconn_set_new_inv(mut srv, alice2.raw, 6)
+
+        srv.tick += 1u64
+        let reconn_tick = (srv.tick - start_tick).to_u32()
+        match_record_tick(mut srv)
+
+        let rec = srv.match_recorder.active.view_of()[0u64]
+        assert rec.roster.len() == 1u64
+        let sidx2 = rec.shadow_idx_by_cid.lookup(alice2.raw) ?? 999u64
+        assert sidx2 < rec.shadows.len()
+        assert rec.shadows[sidx2].slot == slot1
+
+        let new_count: u64 = 0u64
+        let saw_unchanged_hb0 = false
+        let saw_unchanged_armor = false
+        let saw_removed_hb1 = false
+        let saw_removed_offhand = false
+        let saw_changed_hb2 = false
+        let saw_added_hb3 = false
+        for i in inv_before..rec.inv_deltas.len() {
+            let d = rec.inv_deltas[i]
+            new_count += 1u64
+            assert d.player_slot == slot1
+            assert d.tick == reconn_tick
+            if d.inv_slot == 0u8 { saw_unchanged_hb0 = true }
+            if d.inv_slot == 36u8 { saw_unchanged_armor = true }
+            if d.inv_slot == 1u8 && d.old_item.item_id == 11u16 && d.old_item.count == 2u8 && d.new_item.item_id == 0u16 && d.new_item.count == 0u8 {
+                saw_removed_hb1 = true
+            }
+            if d.inv_slot == 40u8 && d.old_item.item_id == 20u16 && d.old_item.count == 1u8 && d.new_item.item_id == 0u16 && d.new_item.count == 0u8 {
+                saw_removed_offhand = true
+            }
+            if d.inv_slot == 2u8 && d.old_item.item_id == 12u16 && d.old_item.count == 4u8 && d.new_item.item_id == 13u16 && d.new_item.count == 3u8 {
+                saw_changed_hb2 = true
+            }
+            if d.inv_slot == 3u8 && d.old_item.item_id == 0u16 && d.new_item.item_id == 14u16 && d.new_item.count == 7u8 {
+                saw_added_hb3 = true
+            }
+        }
+        assert !saw_unchanged_hb0 && !saw_unchanged_armor
+        assert saw_removed_hb1 && saw_removed_offhand && saw_changed_hb2 && saw_added_hb3
+        assert new_count == 4u64
+
+        // Next unchanged tick must emit zero additional inventory deltas.
+        srv.tick += 1u64
+        let fin_tick = (srv.tick - start_tick).to_u32()
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].inv_deltas.len() == inv_before + 4u64
+
+        // Verify pose at reconnect tick reflects the new inventory on the same slot.
+        let saw_reconn_pose = false
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == reconn_tick && p.slot == slot1 && p.held_item == 10u16 && p.armor[0u64] == 21u16 && p.off_hand == 0u16 {
+                saw_reconn_pose = true
+            }
+        }
+        assert saw_reconn_pose
+
+        match_record_action(mut srv, "mrr", .Finish { id: "reconn-tick", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.header.roster.len() == 1u64
+        let final_pose = pf.poses[pf.poses.len() - 1u64]
+        assert final_pose.tick == fin_tick && final_pose.slot == slot1 && final_pose.held_item == 10u16 && final_pose.off_hand == 0u16
+
+        xb_net.client_close(hub, alice2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "same-UUID reconnect on finish tick preserves slot baseline and emits final pose" {
+    let srv = mr_reconn_test_server(4102i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice1 = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice1)
+        mr_reconn_set_initial_inv(mut srv, alice1.raw, 5)
+
+        match_record_action(
+            mut srv,
+            "mrr",
+            .Begin { id: "reconn-fin", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        let start_tick = srv.match_recorder.active[0u64].start_tick
+        let sidx1 = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice1.raw) ?? 0u64
+        let slot1 = srv.match_recorder.active[0u64].shadows[sidx1].slot
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let inv_before = srv.match_recorder.active[0u64].inv_deltas.len()
+        assert inv_before == 5u64
+
+        remove_session(mut srv, alice1.raw)
+        xb_net.client_close(hub, alice1)
+        // Enter play on a fresh connection id before Finish without an intervening tick sample.
+        let alice2 = xb_net.client_connect(hub, "127.0.0.1:45001")
+        assert alice2.raw != alice1.raw
+        mr_reconn_enter_play(mut srv, alice2)
+        // Reuse state_id 5 to verify reconnect ignores stale state_id from the prior connection.
+        mr_reconn_set_new_inv(mut srv, alice2.raw, 5)
+
+        srv.tick += 1u64
+        let fin_tick = (srv.tick - start_tick).to_u32()
+        match_record_action(mut srv, "mrr", .Finish { id: "reconn-fin", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.header.roster.len() == 1u64
+        let final_pose = pf.poses[pf.poses.len() - 1u64]
+        assert final_pose.tick == fin_tick && final_pose.slot == slot1 && final_pose.x == 6.0f32
+        assert final_pose.held_item == 10u16 && final_pose.armor[0u64] == 21u16 && final_pose.off_hand == 0u16
+
+        let new_count: u64 = 0u64
+        let saw_unchanged_hb0 = false
+        let saw_unchanged_armor = false
+        let saw_removed_hb1 = false
+        let saw_removed_offhand = false
+        let saw_changed_hb2 = false
+        let saw_added_hb3 = false
+        for i in inv_before..pf.inv_deltas.len() {
+            let d = pf.inv_deltas[i]
+            new_count += 1u64
+            assert d.player_slot == slot1 && d.tick == fin_tick
+            if d.inv_slot == 0u8 { saw_unchanged_hb0 = true }
+            if d.inv_slot == 36u8 { saw_unchanged_armor = true }
+            if d.inv_slot == 1u8 && d.old_item.item_id == 11u16 && d.old_item.count == 2u8 && d.new_item.item_id == 0u16 && d.new_item.count == 0u8 {
+                saw_removed_hb1 = true
+            }
+            if d.inv_slot == 40u8 && d.old_item.item_id == 20u16 && d.old_item.count == 1u8 && d.new_item.item_id == 0u16 && d.new_item.count == 0u8 {
+                saw_removed_offhand = true
+            }
+            if d.inv_slot == 2u8 && d.old_item.item_id == 12u16 && d.old_item.count == 4u8 && d.new_item.item_id == 13u16 && d.new_item.count == 3u8 {
+                saw_changed_hb2 = true
+            }
+            if d.inv_slot == 3u8 && d.old_item.item_id == 0u16 && d.new_item.item_id == 14u16 && d.new_item.count == 7u8 {
+                saw_added_hb3 = true
+            }
+        }
+        assert !saw_unchanged_hb0 && !saw_unchanged_armor
+        assert saw_removed_hb1 && saw_removed_offhand && saw_changed_hb2 && saw_added_hb3
+        assert new_count == 4u64
+
+        xb_net.client_close(hub, alice2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "finish final pose resets stale shadow when connection carries a different UUID" {
+    let srv = mr_reconn_test_server(4103i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let conn = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, conn)
+        mr_reconn_set_initial_inv(mut srv, conn.raw, 3)
+
+        match_record_action(
+            mut srv,
+            "mrr",
+            .Begin { id: "fin-uuid-swap", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.vitals.health = 18.0f32
+            srv.sessions.insert(conn.raw, move s)
+        }
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        let sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(conn.raw) ?? 0u64
+        assert srv.match_recorder.active[0u64].shadows[sidx].last_pose_tick == 2u32
+        let inv_before = srv.match_recorder.active[0u64].inv_deltas.len()
+        assert inv_before == 5u64
+
+        // Replace identity on the same connection id before Finish on tick 2.
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.name = "Bob"
+            s.uuid = xb_proto.Uuid.offline_player("Bob")
+            s.inventory = xb_menu.PlayerInventory.new()
+            s.inventory.state_id = 9
+            s.x = 12.0
+            srv.sessions.insert(conn.raw, move s)
+        }
+
+        match_record_action(mut srv, "mrr", .Finish { id: "fin-uuid-swap", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.header.roster.len() == 2u64
+        assert pf.header.roster[1u64].name == "Bob"
+
+        // Bob must receive a final pose at tick 2 despite Alice already having last_pose_tick == 2.
+        let bob_pose = false
+        for i in 0u64..pf.poses.len() {
+            let p = pf.poses[i]
+            if p.tick == 2u32 && p.slot == 1u16 && p.x == 12.0f32 {
+                bob_pose = true
+            }
+        }
+        assert bob_pose
+
+        // Bob's empty inventory must not emit removal deltas against Alice's stored items.
+        assert pf.inv_deltas.len() == inv_before
+
+        xb_net.client_close(hub, conn)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "finish final pose avoids phantom inventory deltas on same-connection UUID swap" {
+    let srv = mr_reconn_test_server(4104i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let conn = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, conn)
+        mr_reconn_set_initial_inv(mut srv, conn.raw, 3)
+
+        match_record_action(
+            mut srv,
+            "mrr",
+            .Begin { id: "fin-uuid-inv", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 2u64
+        match_record_tick(mut srv)
+        let inv_before = srv.match_recorder.active[0u64].inv_deltas.len()
+        assert inv_before == 5u64
+
+        if srv.sessions.remove(conn.raw) is .Some(s) {
+            s.name = "Bob"
+            s.uuid = xb_proto.Uuid.offline_player("Bob")
+            s.inventory = xb_menu.PlayerInventory.new()
+            s.inventory.state_id = 9
+            srv.sessions.insert(conn.raw, move s)
+        }
+
+        match_record_action(mut srv, "mrr", .Finish { id: "fin-uuid-inv", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        let pf = srv.match_recorder.pending_finish.view_of()[0u64]
+        assert pf.inv_deltas.len() == inv_before
+
+        xb_net.client_close(hub, conn)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,62 @@
+namespace xb_server
+
+priv fn mrb_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrb_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrb_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+test "finish final pose fast path refreshes team and name and emits final pose once" {
+    let srv = mrb_test_server(2103i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        assert srv.stage7.scoreboard.add_team("red")
+        if srv.stage7.scoreboard.teams.remove("red") is .Some(t) {
+            t.color = "red"
+            srv.stage7.scoreboard.teams.insert("red", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        assert srv.stage7.scoreboard.add_team_member("red", "Alice")
+
+        match_record_action(
+            mut srv,
+            "mrb",
+            .Begin { id: "fin-fast", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        let sidx = srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64
+        assert srv.match_recorder.active[0u64].shadows[sidx].has_uuid
+
+        // Change team color after last tick before Finish.
+        if srv.stage7.scoreboard.teams.remove("red") is .Some(t) {
+            t.color = "gold"
+            srv.stage7.scoreboard.teams.insert("red", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        srv.tick += 2u64
+        match_record_action(mut srv, "mrb", .Finish { id: "fin-fast", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        assert srv.match_recorder.pending_finish[0u64].header.roster[0u64].team_color_rgb == 0xffaa00u32
+        let poses = srv.match_recorder.pending_finish[0u64].poses.view_of()
+        assert poses.len() >= 2u64
+        assert poses[poses.len() - 1u64].tick == 3u32
+
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

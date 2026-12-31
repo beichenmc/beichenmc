@@ -1,0 +1,520 @@
+/// Player-sampling combat-center tracking, lazy bystander promotion, and proximity
+/// rebuild helpers supporting `mr_sample_players`.
+namespace xb_server
+
+priv const MR_LOCAL_COMBAT_CENTERS: u64 = 8u64
+
+priv struct MrCombatCenters {
+    keys: [u64; 8],
+    count: u64,
+    overflow: bool,
+}
+
+@inline
+priv fn mr_fast_finite_f32(v: f32) -> f32 {
+    if (v.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32 { v } else { 0.0f32 }
+}
+
+@inline
+priv fn mr_fast_f64_to_f32(v: f64) -> f32 {
+    if (v.to_bits() & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64 {
+        v.to_f32()
+    } else {
+        0.0f32
+    }
+}
+
+@inline
+priv fn mr_finite_hp_to_half(hp: f32) -> u8 {
+    if hp <= 0.0f32 {
+        0u8
+    } else if hp >= 254.5f32 {
+        255u8
+    } else {
+        (hp.to_f64() + 0.5).to_u8()
+    }
+}
+
+@inline
+priv fn mr_clamp_food(raw: i32) -> u8 {
+    if raw.cast_unsigned() <= 20u32 {
+        raw.to_u8()
+    } else if raw < 0i32 {
+        0u8
+    } else {
+        20u8
+    }
+}
+
+@inline
+priv fn mr_clamp_xp_u16(raw: i32) -> u16 {
+    if raw.cast_unsigned() <= 65535u32 {
+        raw.to_u16()
+    } else if raw < 0i32 {
+        0u16
+    } else {
+        65535u16
+    }
+}
+
+@inline
+priv fn mr_dim_bits(rdim: u8) -> u16 {
+    let clamped = if rdim <= MR_DIM_LOBBY { rdim } else { MR_DIM_OVERWORLD }
+    clamped.to_u16() << MR_POSE_DIM_SHIFT
+}
+
+@inline
+priv fn mr_player_pose_flags(
+    dead: bool,
+    sneaking: bool,
+    sprinting: bool,
+    swung: bool,
+    is_using_item: bool,
+    shield_blocking: bool,
+    use_offhand: bool,
+    on_fire: bool,
+    on_ground: bool,
+    hurt_invuln: u8,
+    is_riding: bool,
+    rdim_bits: u16,
+) -> u16 {
+    let flags: u16 = rdim_bits
+    if !dead { flags |= MR_POSE_ALIVE }
+    if sneaking { flags |= MR_POSE_SNEAKING }
+    if sprinting { flags |= MR_POSE_SPRINTING }
+    if swung { flags |= MR_POSE_SWINGING }
+    if is_using_item || shield_blocking { flags |= MR_POSE_USING_ITEM }
+    if is_using_item && use_offhand { flags |= MR_POSE_USING_OFFHAND }
+    if on_fire { flags |= MR_POSE_ON_FIRE }
+    if on_ground { flags |= MR_POSE_ON_GROUND }
+    if hurt_invuln > 0u8 { flags |= MR_POSE_HURT }
+    if is_riding { flags |= MR_POSE_RIDING }
+    flags
+}
+
+@inline
+priv fn mr_armor_eq(a: [u16; 4], b: [u16; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+@inline
+priv fn mr_push_event_no_max(mut rec: MrActiveRecording, move ev: xb_replay.BcReplayEvent) {
+    if rec.events.len() < MR_MAX_EVENTS {
+        rec.events.push(move ev)
+    } else if !rec.cap_warned_events {
+        rec.cap_warned_events = true
+        mr_push_marker(mut rec, mr_rel_tick(rec, rec.last_sample_tick), "archive.gap", "event cap reached")
+    }
+}
+
+@inline
+priv fn mr_push_pose_no_max(mut rec: MrActiveRecording, sample: xb_replay.BcPoseSample) {
+    if rec.poses.len() < MR_MAX_POSES {
+        rec.poses.push(sample)
+    } else if !rec.cap_warned_poses {
+        rec.cap_warned_poses = true
+        mr_push_marker(mut rec, sample.tick, "archive.gap", "pose cap reached")
+    }
+}
+
+@inline
+priv fn mr_unpack_cell_coord(bits: u64) -> i32 {
+    ((bits & 0x3FFF_FFFFu64).to_u32() << 2u32).cast_signed() >> 2i32
+}
+
+priv fn mr_new_combat_centers() -> MrCombatCenters {
+    MrCombatCenters {
+        keys: [0u64; 8],
+        count: 0u64,
+        overflow: false,
+    }
+}
+
+priv fn mr_add_combat_center_key(mut cc: MrCombatCenters, key: u64) {
+    if cc.overflow {
+        return
+    }
+    if cc.count > 0u64 {
+        let last = cc.count - 1u64
+        if cc.keys[last] == key {
+            return
+        }
+        for k in 0u64..last {
+            if cc.keys[k] == key {
+                return
+            }
+        }
+    }
+    if cc.count < MR_LOCAL_COMBAT_CENTERS {
+        let idx = cc.count
+        cc.keys[idx] = key
+        cc.count = idx + 1u64
+    } else {
+        cc.overflow = true
+    }
+}
+
+priv fn mr_combat_center_hit_cell(cc: MrCombatCenters, rdim: u8, cx: i32, cz: i32) -> bool {
+    let d_bits = (rdim & 0x0Fu8).to_u64() << 60u64
+    for k in 0u64..cc.count {
+        let key = cc.keys[k]
+        if (key & 0xF000_0000_0000_0000u64) == d_bits {
+            let dx = cx - mr_unpack_cell_coord(key >> 30u64)
+            if dx >= -MR_COMBAT_CELL_RADIUS && dx <= MR_COMBAT_CELL_RADIUS {
+                let dz = cz - mr_unpack_cell_coord(key)
+                if dz >= -MR_COMBAT_CELL_RADIUS && dz <= MR_COMBAT_CELL_RADIUS {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn mr_popcount_prefix(mask: [u64; 4], end_i: u64) -> u64 {
+    let count: u64 = 0u64
+    let end_w = end_i >> 6u64
+    let end_b = end_i & 63u64
+    for pw in 0u64..end_w {
+        let bits = mask[pw]
+        while bits != 0u64 {
+            bits &= bits - 1u64
+            count += 1u64
+        }
+    }
+    if end_b > 0u64 {
+        let partial = mask[end_w] & ((1u64 << end_b) - 1u64)
+        while partial != 0u64 {
+            partial &= partial - 1u64
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Promotes calm-skipped or pose-deferred players within 16 blocks of primary combat
+/// while preserving exact `play_conns` emission order in `rec.poses`.
+priv fn mr_promote_combat_bystanders(
+    srv: ServerState,
+    mut rec: MrActiveRecording,
+    rel_tick: u32,
+    ids: [u64],
+    limit: u64,
+    cc: MrCombatCenters,
+    primary_mask: [u64; 4],
+    skipped_mask: [u64; 4],
+    deferred_mask: [u64; 4],
+    pass1_pose_mask: [u64; 4],
+    pose_start: u64,
+    emitted_any_pose: bool,
+    max_emitted_i: u64,
+    has_mounted: bool,
+    has_riders: bool,
+) {
+    let fast_len = rec.fast_cids.len()
+    if cc.overflow {
+        let last_marked_valid = false
+        let last_marked_key: u64 = 0u64
+        for w in 0u64..4u64 {
+            let pbits = primary_mask[w]
+            if pbits == 0u64 {
+                continue
+            }
+            let base_i = w << 6u64
+            for b in 0u64..64u64 {
+                if ((pbits >> b) & 1u64) == 0u64 {
+                    continue
+                }
+                let pi = base_i + b
+                if pi >= limit {
+                    break
+                }
+                let pcid = ids[pi]
+                let has_psidx = false
+                let psidx: u64 = 0u64
+                if pi < fast_len && rec.fast_cids[pi] == pcid {
+                    has_psidx = true
+                    psidx = rec.fast_sidxs[pi]
+                } else if mr_shadow_idx_for_conn(mut rec, pi, pcid) is .Some(found_idx) {
+                    fast_len = rec.fast_cids.len()
+                    has_psidx = true
+                    psidx = found_idx
+                }
+                if has_psidx {
+                    let prdim = rec.shadows[psidx].last_rdim_cur
+                    let pbx = rec.shadows[psidx].last_bx
+                    let pbz = rec.shadows[psidx].last_bz
+                    let pkey = mr_pack_cell(prdim, pbx >> MR_COMBAT_CELL_SHIFT, pbz >> MR_COMBAT_CELL_SHIFT)
+                    if !last_marked_valid || last_marked_key != pkey {
+                        mr_mark_combat_cells(mut rec.scratch_combat_cells, prdim, pbx, pbz)
+                        last_marked_valid = true
+                        last_marked_key = pkey
+                    }
+                }
+            }
+        }
+        rec.combat_cells_dirty = true
+    }
+
+    let split = rec.poses.len()
+    let promoted_mask: [u64; 4] = [0u64; 4]
+    let promoted_any = false
+    let min_promoted_i: u64 = limit
+    for w in 0u64..4u64 {
+        let bits = skipped_mask[w] | deferred_mask[w]
+        if bits == 0u64 {
+            continue
+        }
+        let base_i = w << 6u64
+        for b in 0u64..64u64 {
+            let bit = 1u64 << b
+            if (bits & bit) == 0u64 {
+                continue
+            }
+            let i = base_i + b
+            if i >= limit {
+                break
+            }
+            let cid = ids[i]
+            let has_sidx = false
+            let sidx: u64 = 0u64
+            if i < fast_len && rec.fast_cids[i] == cid {
+                has_sidx = true
+                sidx = rec.fast_sidxs[i]
+            } else if mr_shadow_idx_for_conn(mut rec, i, cid) is .Some(found_idx) {
+                fast_len = rec.fast_cids.len()
+                has_sidx = true
+                sidx = found_idx
+            }
+            if !has_sidx {
+                continue
+            }
+            let sh_rdim = rec.shadows[sidx].last_rdim_cur
+            let sh_cx = rec.shadows[sidx].last_bx >> MR_COMBAT_CELL_SHIFT
+            let sh_cz = rec.shadows[sidx].last_bz >> MR_COMBAT_CELL_SHIFT
+            let near_hit = if !cc.overflow {
+                mr_combat_center_hit_cell(cc, sh_rdim, sh_cx, sh_cz)
+            } else {
+                rec.scratch_combat_cells.contains(mr_pack_cell(sh_rdim, sh_cx, sh_cz))
+            }
+            if !near_hit {
+                continue
+            }
+            let .Some(s) = srv.sessions.get_view(cid) else { continue }
+            let sh_slot = rec.shadows[sidx].slot
+            let sh_held = rec.shadows[sidx].cached_held_item
+            let sh_off = rec.shadows[sidx].cached_off_hand
+            let sh_armor = rec.shadows[sidx].cached_armor
+            let hp = mr_fast_finite_f32(s.vitals.health)
+            let abs = mr_fast_finite_f32(s.vitals.absorption)
+            let is_riding = (has_mounted && srv.mounted_seats.contains(cid))
+                || (has_riders && srv.stage8.rider_vehicle.contains(s.entity_id))
+            let is_using_item = s.is_using_item
+            let flags = mr_player_pose_flags(
+                s.vitals.dead,
+                s.sneaking,
+                s.sprinting,
+                false,
+                is_using_item,
+                s.shield_blocking,
+                is_using_item && s.use_item_hand != 0,
+                s.vitals.fire_ticks > 0,
+                s.on_ground,
+                s.hurt_invuln_ticks,
+                is_riding,
+                mr_dim_bits(sh_rdim),
+            )
+            mr_push_pose_no_max(mut rec, xb_replay.BcPoseSample {
+                tick: rel_tick,
+                slot: sh_slot,
+                x: mr_fast_f64_to_f32(s.x),
+                y: mr_fast_f64_to_f32(s.y),
+                z: mr_fast_f64_to_f32(s.z),
+                yaw: mr_fast_finite_f32(s.yaw),
+                pitch: mr_fast_finite_f32(s.pitch),
+                flags,
+                hp_half: mr_finite_hp_to_half(hp),
+                absorption: mr_finite_hp_to_half(abs),
+                held_item: sh_held,
+                off_hand: sh_off,
+                armor: sh_armor,
+            })
+            if !rec.shadows[sidx].has_pose {
+                rec.shadows[sidx].has_pose = true
+                rec.shadows[sidx].last_rdim = sh_rdim
+                rec.shadows[sidx].last_pose_flags = flags
+                rec.shadows[sidx].last_held_item = sh_held
+                rec.shadows[sidx].last_off_hand = sh_off
+                rec.shadows[sidx].last_armor = sh_armor
+            } else {
+                if rec.shadows[sidx].last_rdim != sh_rdim { rec.shadows[sidx].last_rdim = sh_rdim }
+                if rec.shadows[sidx].last_pose_flags != flags { rec.shadows[sidx].last_pose_flags = flags }
+                if rec.shadows[sidx].last_held_item != sh_held { rec.shadows[sidx].last_held_item = sh_held }
+                if rec.shadows[sidx].last_off_hand != sh_off { rec.shadows[sidx].last_off_hand = sh_off }
+                if !mr_armor_eq(rec.shadows[sidx].last_armor, sh_armor) { rec.shadows[sidx].last_armor = sh_armor }
+            }
+            rec.shadows[sidx].last_pose_tick = rel_tick
+            promoted_mask[w] |= bit
+            if !promoted_any {
+                min_promoted_i = i
+                promoted_any = true
+            }
+        }
+    }
+    if cc.overflow {
+        rec.scratch_combat_cells.clear()
+        rec.combat_cells_dirty = false
+    }
+    if promoted_any {
+        mr_record_max_tick(mut rec, rel_tick)
+    }
+    let end = rec.poses.len()
+    if promoted_any && emitted_any_pose && min_promoted_i < max_emitted_i && end > split {
+        let keep_prefix = mr_popcount_prefix(pass1_pose_mask, min_promoted_i)
+        let merge_start = pose_start + keep_prefix
+        let merged: Vec<xb_replay.BcPoseSample> = Vec.with_capacity(end - merge_start)
+        let a = merge_start
+        let b = split
+        let merge_end = max_emitted_i + 1u64
+        for k in min_promoted_i..merge_end {
+            let kw = k >> 6u64
+            let kbit = 1u64 << (k & 63u64)
+            if (promoted_mask[kw] & kbit) != 0u64 && b < end {
+                merged.push(rec.poses[b])
+                b += 1u64
+            } else if (pass1_pose_mask[kw] & kbit) != 0u64 && a < split {
+                merged.push(rec.poses[a])
+                a += 1u64
+            }
+        }
+        while a < split {
+            merged.push(rec.poses[a])
+            a += 1u64
+        }
+        while b < end {
+            merged.push(rec.poses[b])
+            b += 1u64
+        }
+        for m in 0u64..merged.len() {
+            rec.poses[merge_start + m] = merged[m]
+        }
+    }
+}
+
+/// Rebuilds proximity centers, cell grid (only when >4 centers), and `player_chunks`
+/// from the already-validated `admitted_mask` without re-reading `srv.sessions`.
+priv fn mr_rebuild_near_centers(
+    mut rec: MrActiveRecording,
+    ids: [u64],
+    limit: u64,
+    admitted_mask: [u64; 4],
+    admitted: u64,
+) {
+    let cur_near = std.mem.replace(mut rec.scratch_cur_near_centers, [])
+    cur_near.clear()
+    let pchunks = std.mem.replace(mut rec.scratch_player_chunks, [])
+    pchunks.clear()
+    let fast_len = rec.fast_cids.len()
+    for w in 0u64..4u64 {
+        let abits = admitted_mask[w]
+        if abits == 0u64 {
+            continue
+        }
+        let base_i = w << 6u64
+        for b in 0u64..64u64 {
+            if ((abits >> b) & 1u64) == 0u64 {
+                continue
+            }
+            let i = base_i + b
+            if i >= limit {
+                break
+            }
+            let cid = ids[i]
+            let has_sidx = false
+            let sidx: u64 = 0u64
+            if i < fast_len && rec.fast_cids[i] == cid {
+                has_sidx = true
+                sidx = rec.fast_sidxs[i]
+            } else if mr_shadow_idx_for_conn(mut rec, i, cid) is .Some(found_idx) {
+                fast_len = rec.fast_cids.len()
+                has_sidx = true
+                sidx = found_idx
+            }
+            if !has_sidx {
+                continue
+            }
+            if rec.shadows[sidx].spectating || rec.shadows[sidx].last_visited_key == std.u64.MAX {
+                continue
+            }
+            let dc = rec.shadows[sidx].last_dim_code
+            let rd = rec.shadows[sidx].last_rdim_cur
+            let sh_bx = rec.shadows[sidx].last_bx
+            let sh_bz = rec.shadows[sidx].last_bz
+            let c32_x = sh_bx >> MR_PROXIMITY_CELL_SHIFT
+            let c32_z = sh_bz >> MR_PROXIMITY_CELL_SHIFT
+            let dup_center = false
+            let nc_len = cur_near.len()
+            if nc_len <= 16u64 {
+                for nci in 0u64..nc_len {
+                    let nc = cur_near[nci]
+                    if nc.0 == rd && nc.1 == c32_x && nc.2 == c32_z {
+                        dup_center = true
+                        break
+                    }
+                }
+            }
+            if !dup_center {
+                cur_near.push((rd, c32_x, c32_z))
+            }
+            let pcx = sh_bx >> 4i32
+            let pcz = sh_bz >> 4i32
+            let dup_chunk = false
+            let pc_len = pchunks.len()
+            if pc_len <= 32u64 {
+                for pci in 0u64..pc_len {
+                    let pc = pchunks[pci]
+                    if pc.0 == dc && pc.1 == pcx && pc.2 == pcz {
+                        dup_chunk = true
+                        break
+                    }
+                }
+            }
+            if !dup_chunk {
+                pchunks.push((dc, pcx, pcz))
+            }
+        }
+    }
+    let last_near = std.mem.replace(mut rec.scratch_last_near_centers, [])
+    let near_same = cur_near.len() == last_near.len()
+    if near_same {
+        for nci in 0u64..cur_near.len() {
+            let a = cur_near[nci]
+            let b = last_near[nci]
+            if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 {
+                near_same = false
+                break
+            }
+        }
+    }
+    if !near_same {
+        if cur_near.len() > 4u64 {
+            let near_cells = std.mem.replace(mut rec.scratch_near_cells, Set.new())
+            near_cells.clear()
+            for nci in 0u64..cur_near.len() {
+                let nc = cur_near[nci]
+                mr_mark_near_cells(mut near_cells, nc.0, nc.1 * 32i32, nc.2 * 32i32)
+            }
+            rec.scratch_near_cells = move near_cells
+        } else if !rec.scratch_near_cells.is_empty() {
+            rec.scratch_near_cells.clear()
+        }
+        rec.scratch_last_near_centers = move cur_near
+        rec.scratch_cur_near_centers = move last_near
+    } else {
+        rec.scratch_last_near_centers = move last_near
+        rec.scratch_cur_near_centers = move cur_near
+    }
+    rec.scratch_player_chunks = move pchunks
+    rec.last_admitted_count = admitted
+    rec.cached_near_valid = true
+}

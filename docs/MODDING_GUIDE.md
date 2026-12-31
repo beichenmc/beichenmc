@@ -375,14 +375,14 @@ if ctx.event_kind == xb_api.HOT_EVENT_MOD_PAYLOAD && ctx.channel == "beichen:mod
 
 It also implements `/bloodmod status`, `/bloodmod blade`, `/bloodmod altar`, `/bloodmod sentinel`, and `/bloodmod fault` (returns `HOT_RET_ERROR` to test quarantine and rollback).
 
-### 7.1 Build Commands (Blood `0.0.26`)
+### 7.1 Build Commands (Blood `0.0.28`)
 
 Set your toolchain environment on Linux/WSL2:
 
 ```bash
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 export BLOOD_CC=clang-19
-blood --version   # 0.0.26
+blood --version   # 0.0.28
 ```
 
 Build the XBeichen host with `--export-rt` and compile the mod as a native `.so`:

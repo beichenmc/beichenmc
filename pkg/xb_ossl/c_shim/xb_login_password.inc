@@ -2,12 +2,12 @@
  * xb_login_password.inc — Password hashing/verification and RFC 6238 TOTP shim
  * for xbeichen-proxy login auth.
  *
- * Included at the bottom of pkg/xb_ossl/c_shim/xb_ossl.c so existing OpenSSL
+ * Included at the bottom of pkg/xb_ossl/c_shim/xb_ossl.c so existing AWS-LC
  * helpers (xb_digest, xb_hmac_sha1, xb_empty_bytes) are in scope.
  *
- * Uses established system libraries only:
- *   - OpenSSL 3.0+ (already linked via xb_ossl): RAND_bytes, EVP digests,
- *     EVP HMAC-SHA1, PKCS5_PBKDF2_HMAC, EVP_EncodeBlock, CRYPTO_memcmp,
+ * Dependencies:
+ *   - AWS-LC (statically linked via xb_ossl): RAND_bytes, EVP digests,
+ *     HMAC-SHA1, PKCS5_PBKDF2_HMAC, EVP_EncodeBlock, CRYPTO_memcmp,
  *     OPENSSL_cleanse.
  *   - libcrypt.so.1 via dlopen/dlsym: crypt_r and crypt_gensalt_rn (bcrypt).
  *   - libargon2.so.1 via dlopen/dlsym: argon2id_hash_encoded,
@@ -779,7 +779,7 @@ static int64_t xb_lp_hash_argon2id(const uint8_t *pw, size_t pw_len,
 }
 
 /* ------------------------------------------------------------------------- */
-/* PBKDF2-HMAC-SHA256 (OpenSSL PKCS5_PBKDF2_HMAC)                            */
+/* PBKDF2-HMAC-SHA256 (AWS-LC PKCS5_PBKDF2_HMAC)                             */
 /* ------------------------------------------------------------------------- */
 
 static int xb_lp_verify_pbkdf2_sha256(const uint8_t *pw, size_t pw_len,
@@ -882,7 +882,7 @@ static int64_t xb_lp_hash_pbkdf2_sha256(const uint8_t *pw, size_t pw_len,
 }
 
 /* ------------------------------------------------------------------------- */
-/* AuthMe / LimboAuth / nLogin / legacy SHA and MD5 (OpenSSL EVP digests)    */
+/* AuthMe / LimboAuth / nLogin / legacy SHA and MD5 (AWS-LC EVP digests)     */
 /* ------------------------------------------------------------------------- */
 
 /* Computes digest(hex_lower(digest(pw)) || salt) and compares constant-time. */
@@ -1113,7 +1113,7 @@ static int xb_lp_verify_plain_hex(const uint8_t *pw, size_t pw_len,
 }
 
 /* ------------------------------------------------------------------------- */
-/* RFC 6238 TOTP (HMAC-SHA1 via OpenSSL, constant-time window check)         */
+/* RFC 6238 TOTP (HMAC-SHA1 via AWS-LC, constant-time window check)          */
 /* ------------------------------------------------------------------------- */
 
 static int xb_lp_base32_decode(const uint8_t *in, size_t in_len,

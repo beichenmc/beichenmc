@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version SemVer tag (for example v1.0.0-alpha.1 or v1.0.0-rc.1+build.1)"
+        description: "Release version SemVer tag (for example v1.0.0-alpha.10 or v1.0.0-rc.1+build.1)"
         required: true
         type: string
       publish_release:
@@ -13,7 +13,7 @@ on:
         default: false
         type: boolean
       portable:
-        description: "Run strict shipping Linux portability verification (shared-openssl3; required when publish_release=true)"
+        description: "Run strict shipping Linux portability verification (awslc; required when publish_release=true)"
         required: false
         default: true
         type: boolean
@@ -34,10 +34,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.26"
-  BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-  BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
-  BLOOD_INSTALLER_PS1_SHA256: "1c80c4dfb0140b60b75ca2821d3651321e045806b4325b7913be9db40be9d156"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_LINUX_X64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BLOOD_LINUX_ARM64_SHA256: "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+  BLOOD_MACOS_ARM64_SHA256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+  BLOOD_WINDOWS_X64_SHA256: "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+  AWSLC_LINUX_X64_SHA256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+  AWSLC_LINUX_ARM64_SHA256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
+  AWSLC_WINDOWS_X64_SHA256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
   BLOOD_CPU: "generic"
   BLOOD_TOOLCHAIN_AUTO: "0"
   BLOOD_OBJ_CACHE: "0"
@@ -107,7 +111,7 @@ jobs:
             exit 1
           fi
           if [ "$PUBLISH_RELEASE" = "true" ] && [ "$PORTABLE" != "true" ]; then
-            echo "FAIL: publish_release requires portable=true (strict shared-openssl3 portability policy)" >&2
+            echo "FAIL: publish_release requires portable=true (strict awslc portability policy)" >&2
             exit 1
           fi
           case "$PLUGIN_SET" in
@@ -120,7 +124,7 @@ jobs:
           esac
           SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
           if ! [[ "$VERSION" =~ $SEMVER_RE ]]; then
-            echo "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.1 or v1.0.0-rc.1+build.1 (got: $VERSION)" >&2
+            echo "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.10 or v1.0.0-rc.1+build.1 (got: $VERSION)" >&2
             exit 1
           fi
           mach="$(uname -m)"
@@ -189,10 +193,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
-            libssl-dev \
             libcrypt-dev \
             pkg-config \
             binutils \
+            cmake \
+            ninja-build \
             qemu-user \
             curl \
             ca-certificates \
@@ -208,23 +213,37 @@ jobs:
           path: |
             ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
             ~/.blood/bin
-            ~/.blood/default
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_INSTALLER_REF }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ matrix.arch == 'linux-x86_64' && env.BLOOD_LINUX_X64_SHA256 || env.BLOOD_LINUX_ARM64_SHA256 }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.cache-blood.outputs.cache-hit != 'true'
+        env:
+          TARGET_ARCH: ${{ steps.meta.outputs.arch }}
         run: |
-          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
-          trap 'rm -f "$installer"' EXIT
-          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
-          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum --strict -c -
-          sh "$installer" --version "$BLOOD_VERSION"
+          set -euo pipefail
+          case "$TARGET_ARCH" in
+            linux-x86_64) blood_sha256="$BLOOD_LINUX_X64_SHA256" ;;
+            linux-arm64)  blood_sha256="$BLOOD_LINUX_ARM64_SHA256" ;;
+            *)
+              echo "FAIL: unsupported Linux target arch: $TARGET_ARCH" >&2
+              exit 1
+              ;;
+          esac
+          ./tools/install_blood.sh \
+            --version "$BLOOD_VERSION" \
+            --arch "$TARGET_ARCH" \
+            --sha256 "$blood_sha256"
 
       - name: Add Blood to PATH and verify
         run: |
           set -euo pipefail
           tc="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
           test -x "$tc/blood"
+          test ! -L "$tc/blood"
+          test -x "$tc/blood-dev"
+          test ! -L "$tc/blood-dev"
+          test -d "$tc/std-store"
+          test ! -L "$tc/std-store"
           ver="$("$tc/blood" --version)"
           printf '%s\n' "$ver"
           if ! grep -Fq "blood ${BLOOD_VERSION} (" <<< "$ver"; then
@@ -244,31 +263,51 @@ jobs:
           restore-keys: |
             blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-
 
-      - name: Configure no-RELR compiler wrapper
-        run: |
-          set -euo pipefail
-          cc_wrap="$RUNNER_TEMP/cc-host"
-          cat >"$cc_wrap" <<'DRIVER'
-          #!/bin/bash
-          set -eu
-          for arg in "$@"; do
-            case "$arg" in
-              -c|-S|-E|-fsyntax-only|--version|-dumpmachine|-v|-###) exec clang "$@" ;;
-            esac
-          done
-          exec clang "$@" -Wl,-z,nopack-relative-relocs
-          DRIVER
-          chmod 700 "$cc_wrap"
-          echo "BLOOD_CC=$cc_wrap" >> "$GITHUB_ENV"
-
       - name: Fetch locked dependencies and run repo gates
+        env:
+          TARGET_ARCH: ${{ steps.meta.outputs.arch }}
         run: |
           set -euo pipefail
           blood pkg fetch
+          case "$TARGET_ARCH" in
+            linux-x86_64) awslc_sha="$AWSLC_LINUX_X64_SHA256" ;;
+            linux-arm64)  awslc_sha="$AWSLC_LINUX_ARM64_SHA256" ;;
+            *)
+              echo "FAIL: unsupported Linux target arch: $TARGET_ARCH" >&2
+              exit 1
+              ;;
+          esac
+          awslc_dir="$BLOOD_PKG_CACHE/native/$awslc_sha"
+          test -d "$awslc_dir"
+          test ! -L "$awslc_dir"
+          test -f "$awslc_dir/lib/libanomaly_awslc_ssl.a"
+          test ! -L "$awslc_dir/lib/libanomaly_awslc_ssl.a"
+          test -f "$awslc_dir/lib/libanomaly_awslc_crypto.a"
+          test ! -L "$awslc_dir/lib/libanomaly_awslc_crypto.a"
           python3 tools/plugin_sources.py verify
           ./tools/check-arch.sh --self-test
           ./tools/check-arch.sh
           ./tools/check-eula.sh
+
+      - name: Build portable Linux AWS-LC provider
+        env:
+          TARGET_ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          set -euo pipefail
+          provider_out="$(mktemp -d "$RUNNER_TEMP/awslc-provider.XXXXXX")"
+          ./tools/build_linux_awslc.sh \
+            --arch "$TARGET_ARCH" \
+            --pkg-cache "$BLOOD_PKG_CACHE" \
+            --out "$provider_out" \
+            --jobs "$BLOOD_JOBS"
+          test ! -L "$provider_out/cc"
+          test -f "$provider_out/cc"
+          test -x "$provider_out/cc"
+          test ! -L "$provider_out/lib/libanomaly_awslc_ssl.a"
+          test -s "$provider_out/lib/libanomaly_awslc_ssl.a"
+          test ! -L "$provider_out/lib/libanomaly_awslc_crypto.a"
+          test -s "$provider_out/lib/libanomaly_awslc_crypto.a"
+          printf 'BLOOD_CC=%s\nBLOOD_OBJ_CACHE=0\n' "$provider_out/cc" >> "$GITHUB_ENV"
 
       - name: Build and stage release bundle
         env:
@@ -321,7 +360,7 @@ jobs:
           cmd=(
             ./tools/release_check_candidate.sh
             --target "$PORTABLE_TARGET"
-            --profile shared-openssl3
+            --profile awslc
             --max-glibc "$MAX_GLIBC"
             --plugin-set "$PLUGIN_SET"
           )
@@ -360,16 +399,22 @@ jobs:
 
           tarball="$PWD/dist/release/${ARTIFACT_NAME}.tar.gz"
           sums="$PWD/dist/release/SHA256SUMS"
-          test -f "$tarball" && test ! -L "$tarball"
-          test -f "$sums" && test ! -L "$sums"
+          test -f "$tarball"
+          test ! -L "$tarball"
+          test -f "$sums"
+          test ! -L "$sums"
 
           # Verify Bash 5.1+ is available for the supervised launcher.
-          test "${BASH_VERSINFO[0]}" -gt 5 || { test "${BASH_VERSINFO[0]}" -eq 5 && test "${BASH_VERSINFO[1]}" -ge 1; }
+          if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 1 ]; }; then
+            echo "FAIL: Bash 5.1+ is required (got: ${BASH_VERSION:-unknown})" >&2
+            exit 1
+          fi
 
           # Extract real archived tarball into a fresh isolated directory.
           tar -xzf "$tarball" -C "$smoke_root"
           pkg_dir="$smoke_root/$ARTIFACT_NAME"
-          test -d "$pkg_dir" && test ! -L "$pkg_dir"
+          test -d "$pkg_dir"
+          test ! -L "$pkg_dir"
 
           # Verify required executables, docs, expected plugin count for plugin_set, and zero symlinks.
           for f in beichenmc beichenmc-geyser xbeichen xbeichen_proxy xb_pregen; do
@@ -419,9 +464,15 @@ jobs:
                   issues.append(f"{rel}: packed relocation count (DT_RELRCOUNT) forbidden")
               if vn.get("glibc_private"):
                   issues.append(f"{rel}: GLIBC_PRIVATE symbol-version requirement forbidden")
+              for needed in re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn_raw):
+                  low = needed.lower()
+                  if low.startswith(("libssl", "libcrypto")):
+                      issues.append(f"{rel}: dynamic system OpenSSL dependency forbidden: {needed}")
+                  elif low.startswith("libanomaly_awslc"):
+                      issues.append(f"{rel}: dynamic AWS-LC dependency forbidden: {needed}")
           if issues:
               raise SystemExit("FAIL:\n" + "\n".join(issues))
-          print(f"ok: {len(paths)} ELF64 LE artifacts match e_machine={want} with zero RELR/GLIBC_ABI_DT_RELR/GLIBC_PRIVATE")
+          print(f"ok: {len(paths)} ELF64 LE artifacts match e_machine={want} with zero RELR/GLIBC_ABI_DT_RELR/GLIBC_PRIVATE/system OpenSSL")
           ' "$pkg_dir" "$EXPECTED_ELF_MACHINE"
 
           # Run strict archive verifier (allowlist, modes, ELF machine, leaks, SHA256SUMS, CLI checks).
@@ -467,7 +518,8 @@ jobs:
             echo "FAIL: expected direct xbeichen without eula.txt to exit 2, got $rc" >&2
             exit 1
           fi
-          test -f "$refusal_dir/eula.txt" && test ! -L "$refusal_dir/eula.txt"
+          test -f "$refusal_dir/eula.txt"
+          test ! -L "$refusal_dir/eula.txt"
           grep -Fx 'eula=false' "$refusal_dir/eula.txt"
 
           # 1. Help outputs for launcher pair and direct role executables.
@@ -658,9 +710,12 @@ jobs:
             --proxy-config sa-ok/proxy.toml \
             --check-config > "$smoke_root/standalone-check-ok.txt"
 
-          test -f "$caller_dir/eula.txt" && test ! -L "$caller_dir/eula.txt"
-          test -f "$proxy_dir/eula.txt" && test ! -L "$proxy_dir/eula.txt"
-          test -f "$caller_dir/sa-ok/eula.txt" && test ! -L "$caller_dir/sa-ok/eula.txt"
+          test -f "$caller_dir/eula.txt"
+          test ! -L "$caller_dir/eula.txt"
+          test -f "$proxy_dir/eula.txt"
+          test ! -L "$proxy_dir/eula.txt"
+          test -f "$caller_dir/sa-ok/eula.txt"
+          test ! -L "$caller_dir/sa-ok/eula.txt"
           test "$(sha256sum "$caller_dir/eula.txt" | awk '{print $1}')" = "$caller_eula_sha"
           test "$(sha256sum "$proxy_dir/eula.txt" | awk '{print $1}')" = "$proxy_eula_sha"
           test "$(sha256sum "$caller_dir/sa-ok/eula.txt" | awk '{print $1}')" = "$sa_eula_sha"
@@ -721,12 +776,12 @@ jobs:
               throw "FAIL: publish_release requires plugin_set=priority (got: $($env:INPUT_PLUGIN_SET))"
             }
             if ($env:INPUT_PORTABLE -cne 'true') {
-              throw "FAIL: publish_release requires portable=true (strict shared-openssl3 portability policy)"
+              throw "FAIL: publish_release requires portable=true (strict awslc portability policy)"
             }
           }
           $semverRe = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?\z'
           if ($version -cnotmatch $semverRe) {
-            throw "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.1 or v1.0.0-rc.1+build.1 (got: $version)"
+            throw "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.10 or v1.0.0-rc.1+build.1 (got: $version)"
           }
           $pluginSet = if ([string]::IsNullOrEmpty($env:INPUT_PLUGIN_SET)) { "priority" } else { $env:INPUT_PLUGIN_SET }
           if ($pluginSet -cne "priority") {
@@ -779,14 +834,14 @@ jobs:
         with:
           path: |
             ~\AppData\Local\Programs\Blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_INSTALLER_REF }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_WINDOWS_X64_SHA256 }}
 
       - name: Configure MSVC and Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Configure LLVM Clang and OpenSSL 3 paths
+      - name: Configure LLVM Clang paths
         run: |
           $ErrorActionPreference = 'Stop'
           $clangCandidates = @(
@@ -817,91 +872,39 @@ jobs:
             throw "FAIL: lld-link.exe not found alongside clang.exe in $clangBin"
           }
 
-          $osslCandidates = @()
-          foreach ($var in @($env:OPENSSL_DIR, $env:OPENSSL_ROOT_DIR)) {
-            if (-not [string]::IsNullOrWhiteSpace($var)) { $osslCandidates += $var }
-          }
-          $osslCandidates += @(
-            "C:\Program Files\OpenSSL-Win64",
-            "C:\Program Files\OpenSSL",
-            "C:\OpenSSL-Win64",
-            "C:\vcpkg\installed\x64-windows"
-          )
-          $osslRoot = $null
-          $osslInclude = $null
-          $osslLib = $null
-          $osslBin = $null
-          foreach ($root in $osslCandidates) {
-            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-            $inc = Join-Path $root "include"
-            $verHdr = Join-Path $inc "openssl\opensslv.h"
-            if (-not (Test-Path -LiteralPath $verHdr -PathType Leaf)) { continue }
-            $verText = Get-Content -LiteralPath $verHdr -Raw
-            if ($verText -notmatch 'OPENSSL_VERSION_MAJOR\s+3\b' -and $verText -notmatch 'OPENSSL_VERSION_STR\s+"3\.') { continue }
-            if (-not (Test-Path -LiteralPath (Join-Path $inc "openssl\ssl.h") -PathType Leaf)) { continue }
-            if (-not (Test-Path -LiteralPath (Join-Path $inc "openssl\evp.h") -PathType Leaf)) { continue }
-
-            $libDir = $null
-            foreach ($ld in @("lib\VC\x64\MD", "lib\VC", "lib")) {
-              $candLib = Join-Path $root $ld
-              if ((Test-Path -LiteralPath (Join-Path $candLib "libssl.lib") -PathType Leaf) -and
-                  (Test-Path -LiteralPath (Join-Path $candLib "libcrypto.lib") -PathType Leaf)) {
-                $libDir = $candLib
-                break
-              }
-            }
-            if ([string]::IsNullOrEmpty($libDir)) { continue }
-
-            $binDir = Join-Path $root "bin"
-            if (-not ((Test-Path -LiteralPath (Join-Path $binDir "libssl-3-x64.dll") -PathType Leaf) -and
-                      (Test-Path -LiteralPath (Join-Path $binDir "libcrypto-3-x64.dll") -PathType Leaf))) {
-              continue
-            }
-
-            $osslRoot = $root
-            $osslInclude = $inc
-            $osslLib = $libDir
-            $osslBin = $binDir
-            break
-          }
-          if ([string]::IsNullOrEmpty($osslRoot)) {
-            throw "FAIL: matching OpenSSL 3 x64 installation (headers, libssl.lib/libcrypto.lib, libssl-3-x64.dll/libcrypto-3-x64.dll) not found"
-          }
-          "OPENSSL_DIR=$osslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "OPENSSL_ROOT_DIR=$osslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "OPENSSL_INCLUDE_DIR=$osslInclude" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "OPENSSL_LIB_DIR=$osslLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "OPENSSL_BIN_DIR=$osslBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $newInclude = if ($env:INCLUDE) { "$osslInclude;$env:INCLUDE" } else { $osslInclude }
-          $newLib = if ($env:LIB) { "$osslLib;$env:LIB" } else { $osslLib }
-          "INCLUDE=$newInclude" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "LIB=$newLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $osslBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          Write-Host "ok: OpenSSL 3 root=$osslRoot include=$osslInclude lib=$osslLib bin=$osslBin"
-
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
-          $installer = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
-          try {
-            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/anomalyco/blood/raw/$($env:BLOOD_INSTALLER_REF)/tools/install/install.ps1" -OutFile $installer
-            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
-            $expectedHash = $env:BLOOD_INSTALLER_PS1_SHA256.ToLowerInvariant()
-            if ($actualHash -ne $expectedHash) {
-              throw "FAIL: install.ps1 SHA-256 mismatch: expected $expectedHash, got $actualHash"
-            }
-            & pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:BLOOD_VERSION
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue $installer
+          if (-not (Test-Path -LiteralPath "tools/install_blood.ps1" -PathType Leaf)) {
+            throw "FAIL: tools/install_blood.ps1 is missing"
+          }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File "tools/install_blood.ps1" `
+            -Version $env:BLOOD_VERSION `
+            -Sha256 $env:BLOOD_WINDOWS_X64_SHA256
+          if ($LASTEXITCODE -ne 0) {
+            throw "FAIL: tools/install_blood.ps1 exited with code $LASTEXITCODE"
           }
 
       - name: Add Blood to PATH and verify
         run: |
           $ErrorActionPreference = 'Stop'
-          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          $bloodRoot = Join-Path $env:LOCALAPPDATA "Programs\Blood"
+          $bloodBin = Join-Path $bloodRoot "bin"
+          $bloodExe = Join-Path $bloodBin "blood.exe"
+          $bdevExe = Join-Path $bloodBin "bdev.exe"
+          $stdStore = Join-Path $bloodRoot "share\blood\std-store"
+          if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) {
+            throw "FAIL: blood.exe not found at $bloodExe"
+          }
+          if (-not (Test-Path -LiteralPath $bdevExe -PathType Leaf)) {
+            throw "FAIL: bdev.exe not found at $bdevExe"
+          }
+          if (-not (Test-Path -LiteralPath $stdStore -PathType Container)) {
+            throw "FAIL: std-store directory not found at $stdStore"
+          }
           $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          $ver = & (Join-Path $bloodBin "blood.exe") --version
+          $ver = & $bloodExe --version
           Write-Host $ver
           if ($LASTEXITCODE -ne 0 -or $ver -cnotmatch ("blood " + [regex]::Escape($env:BLOOD_VERSION) + " \(")) {
             throw "Expected blood $($env:BLOOD_VERSION), got: $ver"
@@ -918,7 +921,24 @@ jobs:
             blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-
 
       - name: Fetch locked dependencies
-        run: blood pkg fetch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) {
+            throw "FAIL: blood pkg fetch exited with code $LASTEXITCODE"
+          }
+          $awslcDir = Join-Path $env:BLOOD_PKG_CACHE (Join-Path "native" $env:AWSLC_WINDOWS_X64_SHA256)
+          $awslcLib = Join-Path $awslcDir "lib"
+          if (-not (Test-Path -LiteralPath $awslcLib -PathType Container)) {
+            throw "FAIL: missing prefetched Windows AWS-LC lib directory: $awslcLib"
+          }
+          $libFiles = @(Get-ChildItem -LiteralPath $awslcLib -File | ForEach-Object { $_.Name })
+          if (-not ($libFiles | Where-Object { $_ -cmatch '^(lib)?anomaly_awslc_ssl\.(lib|a)$' })) {
+            throw "FAIL: missing anomaly_awslc_ssl archive in $awslcLib"
+          }
+          if (-not ($libFiles | Where-Object { $_ -cmatch '^(lib)?anomaly_awslc_crypto\.(lib|a)$' })) {
+            throw "FAIL: missing anomaly_awslc_crypto archive in $awslcLib"
+          }
 
       - name: Build and stage Windows priority bundle
         env:
@@ -1273,8 +1293,10 @@ jobs:
             fname="${pair#*:}"
             expected_names+=("$fname")
             dir="dist/staged/$plat"
-            test -f "$dir/$fname" && test ! -L "$dir/$fname"
-            test -f "$dir/SHA256SUMS" && test ! -L "$dir/SHA256SUMS"
+            test -f "$dir/$fname"
+            test ! -L "$dir/$fname"
+            test -f "$dir/SHA256SUMS"
+            test ! -L "$dir/SHA256SUMS"
             mapfile -t plat_lines < "$dir/SHA256SUMS"
             if [ "${#plat_lines[@]}" -ne 1 ]; then
               echo "FAIL: expected exactly 1 entry in $dir/SHA256SUMS, got ${#plat_lines[@]}" >&2

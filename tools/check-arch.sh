@@ -187,22 +187,87 @@ def make_valid_fixture(root):
     """)
     write_file(root, "pkg/xb_server/server.blood", "fn ok() -> i32 { 0 }\n")
 
+APPROVED_AWSLC_ARCHIVES_TEXT = """
+    archives: [
+        Archive {
+            target: "linux-x64"
+            url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz"
+            sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+        },
+        Archive {
+            target: "linux-arm64"
+            url: "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz"
+            sha256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
+        },
+        Archive {
+            target: "windows-x64"
+            url: "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip"
+            sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
+        },
+    ]
+"""
+
+AWSLC_TLS_LINUX_LIBS = '["anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"]'
+AWSLC_TLS_WINDOWS_LIBS = '["anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32"]'
+AWSLC_PLUGINS_LINUX_LIBS = '["dl", "pthread", "anomaly_awslc_crypto"]'
+AWSLC_PLUGINS_WINDOWS_LIBS = '["ws2_32", "kernel32", "anomaly_awslc_crypto", "advapi32", "bcrypt", "user32"]'
+
+def make_awslc_manifest(
+    name,
+    linux_libs,
+    windows_libs,
+    linux_srcs='["c_shim/xb_ossl.c"]',
+    windows_srcs='["c_shim/xb_ossl.c"]',
+    archives=APPROVED_AWSLC_ARCHIVES_TEXT,
+    deps="",
+    symbols='["xb_*"]',
+    extra_links="",
+    extra_ffi="",
+):
+    return f"""
+        Package {{
+            name: "{name}"
+            version: "0.1.0"
+            {deps}
+            ffi: Ffi {{
+                symbols: {symbols}
+                {archives}
+                {extra_ffi}
+                linux: Link {{
+                    c_sources: {linux_srcs}
+                    libs: {linux_libs}
+                }}
+                windows: Link {{
+                    c_sources: {windows_srcs}
+                    libs: {windows_libs}
+                }}
+                {extra_links}
+            }}
+        }}
+    """
+
 def make_proxy_fixture(root):
     make_valid_fixture(root)
-    write_file(root, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto"]
-                }
-            }
-        }
-    """)
+    write_file(root, "pkg/xb_ossl/package.blood", make_awslc_manifest("xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS))
     write_file(root, "pkg/xb_ossl/c_shim/xb_ossl.c", "int xb_stub(void) { return 0; }\n")
+    write_file(root, "pkg/xb_http_tls/package.blood", make_awslc_manifest(
+        "xb_http_tls",
+        AWSLC_TLS_LINUX_LIBS,
+        AWSLC_TLS_WINDOWS_LIBS,
+        linux_srcs='["c_shim/xb_http_tls.c"]',
+        windows_srcs='["c_shim/xb_http_tls.c"]',
+    ))
+    write_file(root, "pkg/xb_http_tls/c_shim/xb_http_tls.c", "int xb_http_stub(void) { return 0; }\n")
+    write_file(root, "pkg/xb_plugins/package.blood", make_awslc_manifest(
+        "xb_plugins",
+        AWSLC_PLUGINS_LINUX_LIBS,
+        AWSLC_PLUGINS_WINDOWS_LIBS,
+        linux_srcs='["dl_host.c", "voice_control.c"]',
+        windows_srcs='["dl_host.c", "voice_control.c"]',
+        symbols='["xb_hot_open"]',
+    ))
+    write_file(root, "pkg/xb_plugins/dl_host.c", "int xb_dl_stub(void) { return 0; }\n")
+    write_file(root, "pkg/xb_plugins/voice_control.c", "int xb_voice_stub(void) { return 0; }\n")
     write_file(root, "pkg/xb_via/package.blood", """
         Package {
             name: "xb_via"
@@ -408,125 +473,265 @@ try:
     write_file(d10, "pkg/xb_server/commands_extra.blood", "// line\n" * 6000)
     expect("grandfathered legacy exceeding ratchet", run_gate(d10), False, "commands_extra.blood")
 
-    # 10b. Java-only proxy stack & FFI contract cases
+    # 10b. Java-only proxy stack & AWS-LC FFI contract cases
     dp_ok = os.path.join(base, "proxy_valid")
     make_proxy_fixture(dp_ok)
-    expect("valid Java-only proxy stack + FFI leaf/forwarders", run_gate(dp_ok), True, "OVERALL: PASS")
+    expect("valid Java-only proxy stack + AWS-LC FFI/archives", run_gate(dp_ok), True, "OVERALL: PASS")
 
     dp_nonleaf = os.path.join(base, "ossl_nonleaf")
     make_proxy_fixture(dp_nonleaf)
-    write_file(dp_nonleaf, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            deps: [ Dep { name: "xb_compat" } ]
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto"]
-                }
-            }
-        }
-    """)
+    write_file(dp_nonleaf, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, deps='deps: [ Dep { name: "xb_compat" } ]'
+    ))
     expect("xb_ossl non-leaf rejected", run_gate(dp_nonleaf), False, "leaf")
+
+    dp_sys_ssl = os.path.join(base, "ossl_sys_ssl")
+    make_proxy_fixture(dp_sys_ssl)
+    write_file(dp_sys_ssl, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", '["ssl", "crypto"]', AWSLC_TLS_WINDOWS_LIBS
+    ))
+    expect("xb_ossl system ssl/crypto rejected", run_gate(dp_sys_ssl), False, "system OpenSSL")
 
     dp_badlib = os.path.join(base, "ossl_badlib")
     make_proxy_fixture(dp_badlib)
-    write_file(dp_badlib, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto", "mariadb"]
-                }
-            }
-        }
-    """)
+    write_file(dp_badlib, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", '["anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread", "mariadb"]', AWSLC_TLS_WINDOWS_LIBS
+    ))
     expect("xb_ossl unexpected link lib rejected", run_gate(dp_badlib), False, "mariadb")
 
-    dp_win_ok = os.path.join(base, "ossl_win_ok")
-    make_proxy_fixture(dp_win_ok)
-    write_file(dp_win_ok, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto"]
-                }
-                windows: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["libssl", "libcrypto", "ws2_32", "crypt32"]
-                }
-            }
-        }
-    """)
-    expect("xb_ossl valid windows link libs accepted", run_gate(dp_win_ok), True, "OVERALL: PASS")
+    dp_dup_lib = os.path.join(base, "ossl_duplib")
+    make_proxy_fixture(dp_dup_lib)
+    write_file(dp_dup_lib, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", '["anomaly_awslc_ssl", "anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"]', AWSLC_TLS_WINDOWS_LIBS
+    ))
+    expect("xb_ossl duplicate link lib rejected", run_gate(dp_dup_lib), False, "duplicate")
+
+    dp_rev_tls = os.path.join(base, "http_tls_rev")
+    make_proxy_fixture(dp_rev_tls)
+    write_file(dp_rev_tls, "pkg/xb_http_tls/package.blood", make_awslc_manifest(
+        "xb_http_tls",
+        '["anomaly_awslc_crypto", "anomaly_awslc_ssl", "dl", "pthread"]',
+        AWSLC_TLS_WINDOWS_LIBS,
+        linux_srcs='["c_shim/xb_http_tls.c"]',
+        windows_srcs='["c_shim/xb_http_tls.c"]',
+    ))
+    expect("xb_http_tls crypto-before-ssl rejected", run_gate(dp_rev_tls), False, "before")
 
     dp_win_bad = os.path.join(base, "ossl_win_badlib")
     make_proxy_fixture(dp_win_bad)
-    write_file(dp_win_bad, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto"]
-                }
-                windows: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["libssl", "libcrypto", "ws2_32", "crypt32", "wininet"]
-                }
-            }
-        }
-    """)
+    write_file(dp_win_bad, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, '["anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32", "wininet"]'
+    ))
     expect("xb_ossl unexpected windows link lib rejected", run_gate(dp_win_bad), False, "wininet")
+
+    dp_plugins_bad = os.path.join(base, "plugins_badlib")
+    make_proxy_fixture(dp_plugins_bad)
+    write_file(dp_plugins_bad, "pkg/xb_plugins/package.blood", make_awslc_manifest(
+        "xb_plugins",
+        '["dl", "pthread", "crypto"]',
+        AWSLC_PLUGINS_WINDOWS_LIBS,
+        linux_srcs='["dl_host.c", "voice_control.c"]',
+        windows_srcs='["dl_host.c", "voice_control.c"]',
+        symbols='["xb_hot_open"]',
+    ))
+    expect("xb_plugins system crypto rejected", run_gate(dp_plugins_bad), False, "system OpenSSL")
+
+    dp_plugins_missing_win = os.path.join(base, "plugins_missing_win")
+    make_proxy_fixture(dp_plugins_missing_win)
+    write_file(dp_plugins_missing_win, "pkg/xb_plugins/package.blood", f"""
+        Package {{
+            name: "xb_plugins"
+            version: "0.1.0"
+            ffi: Ffi {{
+                symbols: ["xb_hot_open"]
+                {APPROVED_AWSLC_ARCHIVES_TEXT}
+                linux: Link {{
+                    c_sources: ["dl_host.c", "voice_control.c"]
+                    libs: {AWSLC_PLUGINS_LINUX_LIBS}
+                }}
+            }}
+        }}
+    """)
+    expect("xb_plugins missing windows Link rejected", run_gate(dp_plugins_missing_win), False, "windows")
 
     dp_linux_winlib = os.path.join(base, "ossl_linux_winlib")
     make_proxy_fixture(dp_linux_winlib)
-    write_file(dp_linux_winlib, "pkg/xb_ossl/package.blood", """
-        Package {
-            name: "xb_ossl"
-            version: "0.1.0"
-            ffi: Ffi {
-                symbols: ["xb_*"]
-                linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto", "ws2_32"]
-                }
-            }
-        }
-    """)
+    write_file(dp_linux_winlib, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", '["anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread", "ws2_32"]', AWSLC_TLS_WINDOWS_LIBS
+    ))
     expect("xb_ossl windows lib on linux rejected", run_gate(dp_linux_winlib), False, "ws2_32")
 
-    dp_macos_winlib = os.path.join(base, "ossl_macos_winlib")
-    make_proxy_fixture(dp_macos_winlib)
-    write_file(dp_macos_winlib, "pkg/xb_ossl/package.blood", """
+    dp_macos_link = os.path.join(base, "ossl_macos_link")
+    make_proxy_fixture(dp_macos_link)
+    write_file(dp_macos_link, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl",
+        AWSLC_TLS_LINUX_LIBS,
+        AWSLC_TLS_WINDOWS_LIBS,
+        extra_links='macos: Link { c_sources: ["c_shim/xb_ossl.c"] libs: ["ssl", "crypto"] }',
+    ))
+    expect("xb_ossl unapproved macos Link rejected", run_gate(dp_macos_link), False, "macos")
+
+    dp_no_arch = os.path.join(base, "ossl_no_arch")
+    make_proxy_fixture(dp_no_arch)
+    write_file(dp_no_arch, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=""
+    ))
+    expect("xb_ossl missing Ffi.archives rejected", run_gate(dp_no_arch), False, "missing pinned Ffi.archives")
+
+    dp_arch_order = os.path.join(base, "http_tls_arch_order")
+    make_proxy_fixture(dp_arch_order)
+    swapped_archives = """
+        archives: [
+            Archive {
+                target: "linux-arm64"
+                url: "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz"
+                sha256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
+            },
+            Archive {
+                target: "linux-x64"
+                url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            },
+            Archive {
+                target: "windows-x64"
+                url: "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip"
+                sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
+            },
+        ]
+    """
+    write_file(dp_arch_order, "pkg/xb_http_tls/package.blood", make_awslc_manifest(
+        "xb_http_tls",
+        AWSLC_TLS_LINUX_LIBS,
+        AWSLC_TLS_WINDOWS_LIBS,
+        linux_srcs='["c_shim/xb_http_tls.c"]',
+        windows_srcs='["c_shim/xb_http_tls.c"]',
+        archives=swapped_archives,
+    ))
+    expect("xb_http_tls wrong Ffi.archives order rejected", run_gate(dp_arch_order), False, "target order")
+
+    dp_arch_extra = os.path.join(base, "plugins_arch_extra")
+    make_proxy_fixture(dp_arch_extra)
+    extra_archives = APPROVED_AWSLC_ARCHIVES_TEXT.rstrip()[:-1] + """
+        Archive {
+            target: "macos-arm64"
+            url: "https://anoma.ly/release/awslc/files/b9ff7f1cbf1bcceb60e4c78c48d214957379593a1989ffe4d21de87d210dc942/awslc-5.19.0-1-macos-arm64.tar.gz"
+            sha256: "b9ff7f1cbf1bcceb60e4c78c48d214957379593a1989ffe4d21de87d210dc942"
+        },
+    ]
+    """
+    write_file(dp_arch_extra, "pkg/xb_plugins/package.blood", make_awslc_manifest(
+        "xb_plugins",
+        AWSLC_PLUGINS_LINUX_LIBS,
+        AWSLC_PLUGINS_WINDOWS_LIBS,
+        linux_srcs='["dl_host.c", "voice_control.c"]',
+        windows_srcs='["dl_host.c", "voice_control.c"]',
+        symbols='["xb_hot_open"]',
+        archives=extra_archives,
+    ))
+    expect("xb_plugins extra Ffi.archives target rejected", run_gate(dp_arch_extra), False, "macos-arm64")
+
+    dp_arch_sha = os.path.join(base, "ossl_arch_sha")
+    make_proxy_fixture(dp_arch_sha)
+    bad_sha_archives = APPROVED_AWSLC_ARCHIVES_TEXT.replace(
+        'sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"',
+        'sha256: "0000000000000000000000000000000000000000000000000000000000000000"',
+    )
+    write_file(dp_arch_sha, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=bad_sha_archives
+    ))
+    expect("xb_ossl tampered Ffi.archives sha256 rejected", run_gate(dp_arch_sha), False, "sha256 mismatch")
+
+    dp_arch_newline = os.path.join(base, "ossl_arch_newline")
+    make_proxy_fixture(dp_arch_newline)
+    newline_archives = """
+        archives: [
+            Archive {
+                target: "linux-x64"
+                url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            }
+            Archive {
+                target: "linux-arm64"
+                url: "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz"
+                sha256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
+            }
+            Archive {
+                target: "windows-x64"
+                url: "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip"
+                sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
+            }
+        ]
+    """
+    write_file(dp_arch_newline, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=newline_archives
+    ))
+    expect("xb_ossl newline-separated Ffi.archives accepted", run_gate(dp_arch_newline), True, "OVERALL: PASS")
+
+    dp_arch_sameline = os.path.join(base, "ossl_arch_sameline")
+    make_proxy_fixture(dp_arch_sameline)
+    sameline_archives = (
+        'archives: [ '
+        'Archive { target: "linux-x64" url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz" sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597" } '
+        'Archive { target: "linux-arm64" url: "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz" sha256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699" } '
+        'Archive { target: "windows-x64" url: "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip" sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3" } '
+        ']'
+    )
+    write_file(dp_arch_sameline, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=sameline_archives
+    ))
+    expect("xb_ossl same-line unseparated Ffi.archives rejected", run_gate(dp_arch_sameline), False, "expected ',' or newline")
+
+    dp_arch_leadcomma = os.path.join(base, "ossl_arch_leadcomma")
+    make_proxy_fixture(dp_arch_leadcomma)
+    write_file(dp_arch_leadcomma, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=newline_archives.replace("archives: [", "archives: [,")
+    ))
+    expect("xb_ossl leading comma Ffi.archives rejected", run_gate(dp_arch_leadcomma), False, "unexpected token in archives list")
+
+    dp_arch_dblcomma = os.path.join(base, "ossl_arch_dblcomma")
+    make_proxy_fixture(dp_arch_dblcomma)
+    write_file(dp_arch_dblcomma, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=APPROVED_AWSLC_ARCHIVES_TEXT.replace("},", "},,", 1)
+    ))
+    expect("xb_ossl consecutive comma Ffi.archives rejected", run_gate(dp_arch_dblcomma), False, "unexpected token in archives list")
+
+    dp_arch_url = os.path.join(base, "ossl_arch_url")
+    make_proxy_fixture(dp_arch_url)
+    bad_url_archives = APPROVED_AWSLC_ARCHIVES_TEXT.replace("https://anoma.ly/", "https://evil.example/")
+    write_file(dp_arch_url, "pkg/xb_ossl/package.blood", make_awslc_manifest(
+        "xb_ossl", AWSLC_TLS_LINUX_LIBS, AWSLC_TLS_WINDOWS_LIBS, archives=bad_url_archives
+    ))
+    expect("xb_ossl tampered Ffi.archives url rejected", run_gate(dp_arch_url), False, "url mismatch")
+
+    dp_other_arch = os.path.join(base, "other_arch_rejected")
+    make_proxy_fixture(dp_other_arch)
+    write_file(dp_other_arch, "pkg/xb_hot_restart/package.blood", f"""
+        Package {{
+            name: "xb_hot_restart"
+            version: "0.1.0"
+            ffi: Ffi {{
+                symbols: ["xb_hr_close"]
+                {APPROVED_AWSLC_ARCHIVES_TEXT}
+            }}
+        }}
+    """)
+    expect("unapproved package Ffi.archives rejected", run_gate(dp_other_arch), False, "unapproved Ffi.archives")
+
+    dp_other_sys = os.path.join(base, "other_sys_ssl_rejected")
+    make_proxy_fixture(dp_other_sys)
+    write_file(dp_other_sys, "pkg/xb_hot_restart/package.blood", """
         Package {
-            name: "xb_ossl"
+            name: "xb_hot_restart"
             version: "0.1.0"
             ffi: Ffi {
-                symbols: ["xb_*"]
+                symbols: ["xb_hr_close"]
                 linux: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto"]
-                }
-                macos: Link {
-                    c_sources: ["c_shim/xb_ossl.c"]
-                    libs: ["ssl", "crypto", "crypt32"]
+                    libs: ["ssl"]
                 }
             }
         }
     """)
-    expect("xb_ossl windows lib on macos rejected", run_gate(dp_macos_winlib), False, "crypt32")
+    expect("other package system ssl lib rejected", run_gate(dp_other_sys), False, "system OpenSSL")
 
     dp_via_caps = os.path.join(base, "via_caps")
     make_proxy_fixture(dp_via_caps)
@@ -1136,6 +1341,59 @@ ALLOWED_FFI_EDGES = {
     ("xb_plugin_smoke", "xb_plugins"),
 }
 
+# Approved pinned AWS-LC prebuilt archives (exact order and values required).
+APPROVED_AWSLC_ARCHIVES = (
+    (
+        "linux-x64",
+        "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz",
+        "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597",
+    ),
+    (
+        "linux-arm64",
+        "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz",
+        "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699",
+    ),
+    (
+        "windows-x64",
+        "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip",
+        "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3",
+    ),
+)
+FORBIDDEN_SYSTEM_OPENSSL_LIBS = frozenset({"ssl", "crypto", "libssl", "libcrypto"})
+AWSLC_PACKAGE_SPECS = {
+    "xb_ossl": {
+        "manifest": "pkg/xb_ossl/package.blood",
+        "leaf": True,
+        "shim_prefix": "c_shim/",
+        "libs": {
+            "linux": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"),
+            "windows": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": True,
+    },
+    "xb_http_tls": {
+        "manifest": "pkg/xb_http_tls/package.blood",
+        "leaf": False,
+        "shim_prefix": "c_shim/",
+        "libs": {
+            "linux": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "dl", "pthread"),
+            "windows": ("anomaly_awslc_ssl", "anomaly_awslc_crypto", "ws2_32", "crypt32", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": True,
+    },
+    "xb_plugins": {
+        "manifest": "pkg/xb_plugins/package.blood",
+        "leaf": False,
+        "shim_prefix": None,
+        "libs": {
+            "linux": ("dl", "pthread", "anomaly_awslc_crypto"),
+            "windows": ("ws2_32", "kernel32", "anomaly_awslc_crypto", "advapi32", "bcrypt", "user32"),
+        },
+        "ssl_before_crypto": False,
+    },
+}
+AWSLC_MANIFEST_TO_PKG = {spec["manifest"]: name for name, spec in AWSLC_PACKAGE_SPECS.items()}
+
 # Retired sibling proxy packages disallowed in the Java-only unified release.
 FORBIDDEN_PROXY_SIBLINGS = ("xb_geyser",)
 FORBIDDEN_PROXY_SIBLING_PREFIXES = ("xb_bedrock_",)
@@ -1199,11 +1457,17 @@ def strip_comments(text: str) -> str:
                 i += 1
         elif c == "/" and i + 1 < n and text[i + 1] == "*":
             i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+            closed = False
+            while i + 1 < n:
+                if text[i] == "*" and text[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
                 if text[i] == "\n":
                     out.append("\n")
                 i += 1
-            i += 2
+            if not closed:
+                raise ValueError("unterminated block comment")
         else:
             out.append(c)
             i += 1
@@ -1318,6 +1582,154 @@ def parse_string_list(body: str, pos: int):
         items.append(val)
     return items
 
+def parse_plain_string_literal(text: str, pos: int, ctx: str):
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text) or text[pos] != '"':
+        raise ValueError(f"expected plain string literal for {ctx} at offset {pos}")
+    end = pos + 1
+    while end < len(text):
+        c = text[end]
+        if c == "\\":
+            raise ValueError(f"escape sequence not allowed in {ctx} at offset {end}")
+        if c == '"':
+            return text[pos + 1 : end], end + 1
+        end += 1
+    raise ValueError(f"unterminated string literal in {ctx} at offset {pos}")
+
+def parse_archive_list(body: str, pos: int):
+    while pos < len(body) and body[pos].isspace():
+        pos += 1
+    if pos >= len(body) or body[pos] != "[":
+        raise ValueError(f"expected '[' for archives list at offset {pos}")
+    end = find_matching(body, pos, "[", "]")
+    inner = body[pos + 1 : end]
+    archives = []
+    i = 0
+    n = len(inner)
+    while True:
+        while i < n and inner[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if not inner.startswith("Archive", i) or (i + 7 < n and (inner[i + 7].isalnum() or inner[i + 7] == "_")):
+            raise ValueError(f"unexpected token in archives list near {inner[i:i+24]!r}")
+        j = i + 7
+        while j < n and inner[j].isspace():
+            j += 1
+        if j >= n or inner[j] != "{":
+            raise ValueError(f"expected '{{' after Archive at offset {j}")
+        arch_end = find_matching(inner, j, "{", "}")
+        arch_body = inner[j + 1 : arch_end]
+        entry = {}
+        a = 0
+        m = len(arch_body)
+        while True:
+            while a < m and arch_body[a].isspace():
+                a += 1
+            if a >= m:
+                break
+            if not (arch_body[a].isalpha() or arch_body[a] == "_"):
+                raise ValueError(f"unexpected token in Archive block near {arch_body[a:a+24]!r}")
+            ak_end = a
+            while ak_end < m and (arch_body[ak_end].isalnum() or arch_body[ak_end] == "_"):
+                ak_end += 1
+            ak = arch_body[a:ak_end]
+            if ak not in ("target", "url", "sha256"):
+                raise ValueError(f"unexpected field '{ak}' in Archive block")
+            if ak in entry:
+                raise ValueError(f"duplicate field '{ak}' in Archive block")
+            colon = ak_end
+            while colon < m and arch_body[colon].isspace():
+                colon += 1
+            if colon >= m or arch_body[colon] != ":":
+                raise ValueError(f"expected ':' after field '{ak}' in Archive block")
+            val, a = parse_plain_string_literal(arch_body, colon + 1, f"Archive.{ak}")
+            entry[ak] = val
+            while a < m and arch_body[a].isspace():
+                a += 1
+            if a < m and arch_body[a] == ",":
+                a += 1
+        missing = [k for k in ("target", "url", "sha256") if k not in entry]
+        if missing:
+            raise ValueError(f"Archive block missing required field(s): {', '.join(missing)}")
+        archives.append((entry["target"], entry["url"], entry["sha256"]))
+        i = arch_end + 1
+        sep_start = i
+        while i < n and inner[i].isspace():
+            i += 1
+        if i < n:
+            if inner[i] == ",":
+                i += 1
+            elif "\n" not in inner[sep_start:i] and "\r" not in inner[sep_start:i]:
+                raise ValueError(f"expected ',' or newline after Archive block near {inner[i:i+24]!r}")
+    return archives
+
+def is_system_openssl_lib(lib: str) -> bool:
+    norm = lib.strip().lower()
+    if norm.startswith("-l"):
+        norm = norm[2:]
+    return norm in FORBIDDEN_SYSTEM_OPENSSL_LIBS
+
+def validate_awslc_archives(prefix: str, has_archives: bool, archives: list):
+    expected_targets = [t for t, _, _ in APPROVED_AWSLC_ARCHIVES]
+    if not has_archives:
+        return [f"{prefix}: missing pinned Ffi.archives for {expected_targets}"]
+    errs = []
+    got_targets = [t for t, _, _ in archives]
+    expected_by_target = {t: (u, s) for t, u, s in APPROVED_AWSLC_ARCHIVES}
+    seen = set()
+    dups = []
+    for t in got_targets:
+        if t in seen and t not in dups:
+            dups.append(t)
+        seen.add(t)
+    if dups:
+        errs.append(f"{prefix}: Ffi.archives contains duplicate target(s): {dups}")
+    extra = [t for t in got_targets if t not in expected_by_target]
+    if extra:
+        errs.append(f"{prefix}: Ffi.archives contains unapproved target(s): {extra} (allowed: {expected_targets})")
+    missing = [t for t in expected_targets if t not in seen]
+    if missing:
+        errs.append(f"{prefix}: Ffi.archives missing required target(s): {missing}")
+    if len(archives) != len(APPROVED_AWSLC_ARCHIVES):
+        errs.append(
+            f"{prefix}: Ffi.archives must have exactly {len(APPROVED_AWSLC_ARCHIVES)} entries "
+            f"(got {len(archives)}: {got_targets})"
+        )
+    elif not dups and not extra and not missing and got_targets != expected_targets:
+        errs.append(f"{prefix}: Ffi.archives target order must be {expected_targets} (got {got_targets})")
+    for idx, (t, u, s) in enumerate(archives):
+        exp = expected_by_target.get(t)
+        if exp is None:
+            continue
+        exp_url, exp_sha = exp
+        if u != exp_url:
+            errs.append(f"{prefix}: Ffi.archives[{idx}] ({t}) url mismatch (got {u!r}, expected {exp_url!r})")
+        if s != exp_sha:
+            errs.append(f"{prefix}: Ffi.archives[{idx}] ({t}) sha256 mismatch (got {s!r}, expected {exp_sha!r})")
+    return errs
+
+def validate_link_libs(field: str, libs: list, expected: tuple, ssl_before_crypto: bool):
+    errs = []
+    sys_hits = sorted({lib for lib in libs if is_system_openssl_lib(lib)})
+    if sys_hits:
+        errs.append(f"{field}.libs must not link system OpenSSL libs: {sys_hits}")
+    if len(libs) != len(set(libs)):
+        errs.append(f"{field}.libs contains duplicate entries: {libs}")
+    expected_set = set(expected)
+    got_set = set(libs)
+    if got_set != expected_set:
+        missing = sorted(expected_set - got_set)
+        extra = sorted(got_set - expected_set)
+        errs.append(
+            f"{field}.libs must be exactly {list(expected)} "
+            f"(got {libs}; missing={missing}, extra={extra})"
+        )
+    elif ssl_before_crypto and libs.index("anomaly_awslc_ssl") > libs.index("anomaly_awslc_crypto"):
+        errs.append(f"{field}.libs must list 'anomaly_awslc_ssl' before 'anomaly_awslc_crypto' (got {libs})")
+    return errs
+
 def parse_ffi_block(body: str, pos: int):
     while pos < len(body) and body[pos].isspace():
         pos += 1
@@ -1330,10 +1742,14 @@ def parse_ffi_block(body: str, pos: int):
         raise ValueError(f"expected '{{' after Ffi at offset {j}")
     end = find_matching(body, j, "{", "}")
     inner = body[j + 1 : end]
+    has_symbols = False
     symbols = []
+    has_archives = False
+    archives = []
     c_sources = []
     libs = []
     platform_libs = {}
+    platform_links = {}
     unknown_fields = []
     field_keys = []
     has_own_surface = False
@@ -1341,8 +1757,18 @@ def parse_ffi_block(body: str, pos: int):
         has_own_surface = True
         field_keys.append(fk)
         if fk == "symbols":
+            if has_symbols:
+                raise ValueError("duplicate ffi.symbols")
+            has_symbols = True
             symbols.extend(parse_string_list(inner, fv))
+        elif fk == "archives":
+            if has_archives:
+                raise ValueError("duplicate ffi.archives")
+            has_archives = True
+            archives = parse_archive_list(inner, fv)
         elif fk in ("linux", "macos", "windows"):
+            if fk in platform_links:
+                raise ValueError(f"duplicate ffi.{fk}")
             s = fv
             while s < len(inner) and inner[s].isspace():
                 s += 1
@@ -1356,11 +1782,19 @@ def parse_ffi_block(body: str, pos: int):
             lend = find_matching(inner, lb, "{", "}")
             link_inner = inner[lb + 1 : lend]
             plat_libs = platform_libs.setdefault(fk, [])
+            link_info = platform_links[fk] = {}
             for lk, lv in iter_top_level_fields(link_inner):
                 if lk == "c_sources":
-                    c_sources.extend(parse_string_list(link_inner, lv))
+                    if lk in link_info:
+                        raise ValueError(f"duplicate ffi.{fk}.c_sources")
+                    parsed_srcs = parse_string_list(link_inner, lv)
+                    link_info["c_sources"] = parsed_srcs
+                    c_sources.extend(parsed_srcs)
                 elif lk == "libs":
+                    if lk in link_info:
+                        raise ValueError(f"duplicate ffi.{fk}.libs")
                     parsed_libs = parse_string_list(link_inner, lv)
+                    link_info["libs"] = parsed_libs
                     libs.extend(parsed_libs)
                     plat_libs.extend(parsed_libs)
                 else:
@@ -1389,9 +1823,12 @@ def parse_ffi_block(body: str, pos: int):
         "field_keys": field_keys,
         "inner_clean": inner,
         "symbols": symbols,
+        "has_archives": has_archives,
+        "archives": archives,
         "c_sources": c_sources,
         "libs": libs,
         "platform_libs": platform_libs,
+        "platform_links": platform_links,
         "unknown_fields": unknown_fields,
     }
 
@@ -1486,6 +1923,8 @@ def parse_package_manifest(path: str):
     has_test_deps = False
     for key, val_pos in iter_top_level_fields(body):
         if key == "name":
+            if name is not None:
+                raise ValueError("duplicate top-level `name:` declaration")
             name, _ = parse_string_literal(body, val_pos)
         elif key == "deps":
             if has_deps:
@@ -2095,36 +2534,79 @@ for pkg_name, info in sorted(manifests.items()):
                     ffi_errors.append(f"{info['path']}: unapproved FFI forwarding block on '{pkg_name}'")
 
             pkg_dir = os.path.dirname(os.path.join(root, info["path"]))
+            real_pkg = os.path.realpath(pkg_dir)
             for src in ffi["c_sources"]:
                 norm_src = src.replace("\\", "/")
-                if os.path.isabs(src) or ".." in norm_src.split("/"):
+                if not src or os.path.isabs(src) or os.path.isabs(norm_src) or ".." in norm_src.split("/"):
                     ffi_errors.append(f"{info['path']}: unsafe ffi c_source path '{src}'")
-                elif not os.path.isfile(os.path.join(pkg_dir, norm_src)):
-                    ffi_errors.append(f"{info['path']}: missing ffi c_source '{src}'")
-
-            if pkg_name == "xb_ossl":
-                if not ffi["symbols"] or not all(sym.startswith("xb_") for sym in ffi["symbols"]):
-                    ffi_errors.append(f"{info['path']}: xb_ossl ffi.symbols must be non-empty and start with 'xb_'")
-                if not ffi["c_sources"] or not all(s.replace("\\", "/").startswith("c_shim/") for s in ffi["c_sources"]):
-                    ffi_errors.append(f"{info['path']}: xb_ossl ffi.c_sources must be non-empty and under c_shim/")
-                if not ffi["libs"]:
-                    ffi_errors.append(f"{info['path']}: xb_ossl must link system OpenSSL libs ['ssl', 'crypto']")
                 else:
-                    for plat, plat_libs in sorted(ffi["platform_libs"].items()):
-                        allowed_libs = (
-                            {"libssl", "libcrypto", "crypt32", "ws2_32"}
-                            if plat == "windows"
-                            else {"ssl", "crypto"}
+                    full_src = os.path.join(pkg_dir, norm_src)
+                    if os.path.islink(full_src):
+                        ffi_errors.append(f"{info['path']}: unsafe ffi c_source symlink '{src}'")
+                    elif not os.path.isfile(full_src):
+                        ffi_errors.append(f"{info['path']}: missing ffi c_source '{src}'")
+                    else:
+                        real_src = os.path.realpath(full_src)
+                        if os.path.commonpath([real_pkg, real_src]) != real_pkg:
+                            ffi_errors.append(f"{info['path']}: unsafe ffi c_source path escaping package '{src}'")
+
+            spec_name = AWSLC_MANIFEST_TO_PKG.get(info["path"])
+            if spec_name is None and pkg_name in AWSLC_PACKAGE_SPECS:
+                spec_name = pkg_name
+
+            if spec_name is not None:
+                spec = AWSLC_PACKAGE_SPECS[spec_name]
+                if info["path"] != spec["manifest"]:
+                    ffi_errors.append(f"{info['path']}: AWS-LC package '{spec_name}' must live at {spec['manifest']}")
+                if pkg_name != spec_name:
+                    ffi_errors.append(f"{info['path']}: must declare name '{spec_name}' (got '{pkg_name}')")
+                if not ffi["symbols"] or not all(sym.startswith("xb_") for sym in ffi["symbols"]):
+                    ffi_errors.append(f"{info['path']}: {spec_name} ffi.symbols must be non-empty and start with 'xb_'")
+                ffi_errors.extend(
+                    validate_awslc_archives(
+                        f"{info['path']}: {spec_name}",
+                        ffi["has_archives"],
+                        ffi["archives"],
+                    )
+                )
+                expected_targets = set(spec["libs"])
+                missing_targets = sorted(expected_targets - set(ffi["platform_links"]))
+                if missing_targets:
+                    ffi_errors.append(
+                        f"{info['path']}: {spec_name} missing required Link target(s): {missing_targets}"
+                    )
+                shim_prefix = spec["shim_prefix"]
+                for plat, link_info in sorted(ffi["platform_links"].items()):
+                    field = f"{info['path']}: {spec_name} ffi.{plat}"
+                    expected = spec["libs"].get(plat)
+                    if expected is None:
+                        ffi_errors.append(
+                            f"{field}: unsupported Link target (allowed: {sorted(expected_targets)})"
                         )
-                        extra_libs = sorted(set(plat_libs) - allowed_libs)
-                        if extra_libs:
-                            ffi_errors.append(
-                                f"{info['path']}: xb_ossl {plat} links unapproved libs: {', '.join(extra_libs)}"
-                            )
-        elif pkg_name == "xb_ossl":
-            ffi_errors.append(f"{info['path']}: xb_ossl must declare its OpenSSL Ffi block")
-    elif pkg_name == "xb_ossl":
-        ffi_errors.append(f"{info['path']}: xb_ossl must not live under plugins/")
+                        continue
+                    plat_libs = link_info.get("libs", [])
+                    ffi_errors.extend(
+                        validate_link_libs(field, plat_libs, expected, spec["ssl_before_crypto"])
+                    )
+                    plat_srcs = link_info.get("c_sources", [])
+                    if not plat_srcs:
+                        ffi_errors.append(f"{field}.c_sources must be non-empty")
+                    elif shim_prefix and not all(s.replace("\\", "/").startswith(shim_prefix) for s in plat_srcs):
+                        ffi_errors.append(f"{field}.c_sources must be non-empty and under {shim_prefix}")
+            else:
+                if ffi["has_archives"]:
+                    ffi_errors.append(f"{info['path']}: unapproved Ffi.archives declaration on '{pkg_name}'")
+                for plat, plat_libs in sorted(ffi["platform_libs"].items()):
+                    sys_hits = sorted({lib for lib in plat_libs if is_system_openssl_lib(lib)})
+                    if sys_hits:
+                        ffi_errors.append(
+                            f"{info['path']}: ffi.{plat}.libs must not link system OpenSSL libs: {sys_hits}"
+                        )
+        elif pkg_name in AWSLC_PACKAGE_SPECS or info["path"] in AWSLC_MANIFEST_TO_PKG:
+            spec_name = AWSLC_MANIFEST_TO_PKG.get(info["path"], pkg_name)
+            ffi_errors.append(f"{info['path']}: {spec_name} must declare its AWS-LC Ffi block")
+    elif pkg_name in AWSLC_PACKAGE_SPECS:
+        ffi_errors.append(f"{info['path']}: {pkg_name} must not live under plugins/")
 
     for dep in all_deps:
         if not dep["allow_ffi"]:

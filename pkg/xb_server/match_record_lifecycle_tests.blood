@@ -1,0 +1,399 @@
+/// Focused tests for match recorder lifecycle, world resolution, in-place marker
+/// updates, queue/error handling, deterministic archives, and batched worker pumping.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn mrl_idle_tick_and_pump_zero_alloc(mut srv: ServerState, key: u64) {
+    match_record_tick(mut srv)
+    match_record_pump_key(mut srv, key)
+}
+
+priv fn mrl_test_server(seed: i64, mode: GeneratorMode, profile: str, replay_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.generator_mode = mode
+    cfg.worldgen_profile = profile.clone()
+    cfg.world_seed = seed
+    cfg.replay_dir = xb_api.own_str(replay_dir)
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = xb_api.own_str(replay_dir)
+    srv
+}
+
+priv fn mrl_make_pending_finish(
+    owner: str,
+    id: str,
+    mode: str,
+    stage_flat: bool,
+    approx_bytes: u64,
+) -> MrPendingFinish {
+    let header = xb_replay.BcReplayHeader {
+        mc_data_version: MR_DATA_VERSION,
+        round_id: xb_api.own_str(id),
+        mode: xb_api.own_str(mode),
+        started_at_ms: 1765000000000u64,
+        duration_ticks: 10u32,
+        origin_x: 0,
+        origin_z: 0,
+        half_size: 32u16,
+        arena_sha256: [0u8; 32],
+        roster: [],
+        seeds: [111i64, 0i64, 0i64],
+    }
+    MrPendingFinish {
+        owner: xb_api.own_str(owner),
+        safe_owner: xb_api.own_str(owner),
+        result_id: xb_api.own_str(id),
+        safe_id: xb_api.own_str(id),
+        safe_mode: xb_api.own_str(mode),
+        oracle_mode: mr_is_oracle_mode(mode),
+        stage_flat,
+        seed_only: true,
+        arena_missing: false,
+        arena_incomplete: false,
+        arena_dropped_chunks: 0u64,
+        duration_ticks: 10u32,
+        meta_json: "{\"kind\":\"uhc\",\"players\":0}",
+        header: move header,
+        deltas: [],
+        poses: [],
+        events: [],
+        projectiles: [],
+        mobs: [],
+        markers: [],
+        item_meta: [],
+        inv_deltas: [],
+        hud_deltas: [],
+        arena_chunks: [],
+        approx_bytes,
+    }
+}
+
+priv fn mrl_make_pending_delete(
+    owner: str,
+    id: str,
+    stage_flat_mode: str,
+) -> MrPendingDelete {
+    MrPendingDelete {
+        owner: xb_api.own_str(owner),
+        safe_owner: xb_api.own_str(owner),
+        result_id: xb_api.own_str(id),
+        safe_id: xb_api.own_str(id),
+        stage_flat_mode: xb_api.own_str(stage_flat_mode),
+    }
+}
+
+test "idle tick and pump satisfy zero heap allocation budget with zero and nonzero keys" {
+    let srv = mrl_test_server(101i64, .Vanilla, "vanilla", "/mrl_idle/replays")
+    assert !srv.match_recorder.is_active()
+    mrl_idle_tick_and_pump_zero_alloc(mut srv, 0u64)
+    mrl_idle_tick_and_pump_zero_alloc(mut srv, 424242u64)
+    assert srv.match_recorder.active_count() == 0u64
+}
+
+test "begin resolves worlds deduplicates skips lobby detects conflicts and parses escaped roster json" {
+    let srv = mrl_test_server(202i64, .Vanilla, "vanilla", "/mrl_worlds/replays")
+    assert managed_create(mut srv, "arena_a", "overworld", "flat", 7i64)
+    assert managed_create(mut srv, "lobby", "overworld", "flat", 1i64)
+
+    // Lobby-only must fail with invalid_world.
+    match_record_action(
+        mut srv,
+        "owner_a",
+        .Begin { id: "lobby-only", worlds: ["lobby"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "{}" },
+    )
+    assert srv.match_recorder.failed_count == 1u64
+    assert srv.match_recorder.last_error == "invalid_world"
+
+    // Two distinct dimensions mapped to Overworld must fail with dimension_conflict.
+    match_record_action(
+        mut srv,
+        "owner_a",
+        .Begin { id: "dim-dup", worlds: ["world", "arena_a"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "{}" },
+    )
+    assert srv.match_recorder.failed_count == 2u64
+    assert srv.match_recorder.last_error == "dimension_conflict"
+
+    // Duplicate aliases for the same dim deduplicate cleanly; lobby is ignored; non-roster meta skips filter.
+    match_record_action(
+        mut srv,
+        "owner_a",
+        .Begin {
+            id: "dedup-1",
+            worlds: ["world", "minecraft:overworld", "lobby"],
+            mode: "arena",
+            origin_x: 0,
+            origin_z: 0,
+            half_size: 32u16,
+            meta_json: "{\"players\":20}",
+        },
+    )
+    assert srv.match_recorder.active_count() == 1u64
+    assert srv.match_recorder.active[0u64].worlds.len() == 1u64
+    assert srv.match_recorder.active[0u64].worlds[0u64].world_key == "minecraft:overworld"
+    assert !srv.match_recorder.active[0u64].participant_filter
+    match_record_action(mut srv, "owner_a", .Discard { id: "dedup-1" })
+
+    // Standard roster JSON activates filter.
+    match_record_action(
+        mut srv,
+        "owner_a",
+        .Begin {
+            id: "roster-1",
+            worlds: ["world"],
+            mode: "arena",
+            origin_x: 0,
+            origin_z: 0,
+            half_size: 32u16,
+            meta_json: "{\"roster\":[{\"name\":\"Alice\"}]}",
+        },
+    )
+    assert srv.match_recorder.active[0u64].participant_filter
+    assert srv.match_recorder.active[0u64].participants.contains("alice")
+    assert !srv.match_recorder.active[0u64].participants.contains("bob")
+    match_record_action(mut srv, "owner_a", .Discard { id: "roster-1" })
+
+    // Unicode-escaped roster key must still be parsed into participant_filter.
+    match_record_action(
+        mut srv,
+        "owner_a",
+        .Begin {
+            id: "roster-esc",
+            worlds: ["world"],
+            mode: "arena",
+            origin_x: 0,
+            origin_z: 0,
+            half_size: 32u16,
+            meta_json: "{\"\\u0072oster\":[{\"name\":\"Bob\"}]}",
+        },
+    )
+    assert srv.match_recorder.active[0u64].participant_filter
+    assert srv.match_recorder.active[0u64].participants.contains("bob")
+    assert !srv.match_recorder.active[0u64].participants.contains("alice")
+    match_record_action(mut srv, "owner_a", .Discard { id: "roster-esc" })
+
+    // Owner with surrounding whitespace retains raw owner and trimmed safe_owner.
+    match_record_action(
+        mut srv,
+        " owner_ws ",
+        .Begin { id: "ws-1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+    )
+    assert srv.match_recorder.active_count() == 1u64
+    assert srv.match_recorder.active[0u64].owner == " owner_ws "
+    assert srv.match_recorder.active[0u64].safe_owner == "owner_ws"
+    match_record_action(mut srv, " owner_ws ", .Discard { id: "ws-1" })
+    assert srv.match_recorder.active.is_empty()
+    assert srv.match_recorder.discarded_count == 4u64
+}
+
+test "in-place marker updates preserve multi-recording order and take_active_at handles middle and tail" {
+    let srv = mrl_test_server(303i64, .Vanilla, "vanilla", "/mrl_order/replays")
+    match_record_action(
+        mut srv,
+        "rec_a",
+        .Begin {
+            id: "ord-1",
+            worlds: ["world"],
+            mode: "arena",
+            origin_x: 0,
+            origin_z: 0,
+            half_size: 32u16,
+            meta_json: "{\"roster\":[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]}",
+        },
+    )
+    match_record_action(
+        mut srv,
+        "rec_b",
+        .Begin { id: "ord-2", worlds: ["the_nether"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+    )
+    match_record_action(
+        mut srv,
+        "rec_c",
+        .Begin { id: "ord-3", worlds: ["the_end"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "" },
+    )
+    assert srv.match_recorder.active_count() == 3u64
+
+    srv.tick += 5u64
+    match_record_action(mut srv, "rec_a", .Marker { id: "ord-1", kind: "phase", label: "pvp" })
+    match_record_action(mut srv, "rec_a", .Marker { id: "ord-1", kind: "participant.spectator", label: "Alice" })
+
+    assert srv.match_recorder.active[0u64].result_id == "ord-1"
+    assert srv.match_recorder.active[1u64].result_id == "ord-2"
+    assert srv.match_recorder.active[2u64].result_id == "ord-3"
+    assert srv.match_recorder.active[0u64].markers.len() == 1u64
+    assert srv.match_recorder.active[0u64].markers[0u64].tick == 5u32
+    assert srv.match_recorder.active[0u64].blocked_participants.contains("alice")
+    assert srv.match_recorder.active[1u64].markers.is_empty()
+
+    // Remove middle (index 1), then tail (index 1), then final (index 0).
+    match_record_action(mut srv, "rec_b", .Discard { id: "ord-2" })
+    assert srv.match_recorder.active.len() == 2u64
+    assert srv.match_recorder.active[0u64].result_id == "ord-1"
+    assert srv.match_recorder.active[1u64].result_id == "ord-3"
+    match_record_action(mut srv, "rec_c", .Discard { id: "ord-3" })
+    assert srv.match_recorder.active.len() == 1u64
+    assert srv.match_recorder.active[0u64].result_id == "ord-1"
+    match_record_action(mut srv, "rec_a", .Discard { id: "ord-1" })
+    assert srv.match_recorder.active.is_empty()
+    assert srv.match_recorder.discarded_count == 3u64
+}
+
+test "deterministic v8 archive bytes identical across unchanged meta_json and queue limits fail cleanly" {
+    provide { std.sys.MemFs } {
+        let srv1 = mrl_test_server(404i64, .Vanilla, "vanilla", "/mrl_det1/replays")
+        let srv2 = mrl_test_server(404i64, .Vanilla, "vanilla", "/mrl_det2/replays")
+        let rid = "uhc-1767225600000-00112233"
+        let meta = "{\"players\":0}"
+
+        match_record_action(
+            mut srv1,
+            "det",
+            .Begin { id: rid.clone(), worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: meta.clone() },
+        )
+        match_record_action(
+            mut srv2,
+            "det",
+            .Begin { id: rid.clone(), worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: meta.clone() },
+        )
+        for _ in 0u64..12u64 {
+            srv1.tick += 1u64
+            srv2.tick += 1u64
+            match_record_tick(mut srv1)
+            match_record_tick(mut srv2)
+        }
+        match_record_action(mut srv1, "det", .Finish { id: rid.clone(), meta_json: meta.clone() })
+        match_record_action(mut srv2, "det", .Finish { id: rid.clone(), meta_json: meta })
+        match_record_flush(mut srv1)
+        match_record_flush(mut srv2)
+
+        assert srv1.match_recorder.completed_count == 1u64
+        assert srv2.match_recorder.completed_count == 1u64
+        assert srv1.match_recorder.dropped_count == 0u64
+        let b1 = std.sys.Fs.read("/mrl_det1/replays/det/uhc/$rid.bcreplay") catch { std.sys.IoError { .. } => [] }
+        let b2 = std.sys.Fs.read("/mrl_det2/replays/det/uhc/$rid.bcreplay") catch { std.sys.IoError { .. } => [] }
+        assert !b1.is_empty()
+        assert b1.len() == b2.len()
+        for i in 0u64..b1.len() {
+            assert b1[i] == b2[i]
+        }
+
+        // Queue limits: 17th pending finish and 33rd pending delete fail with flush_queue_full.
+        let srv_lim = mrl_test_server(405i64, .Vanilla, "vanilla", "/mrl_lim/replays")
+        for i in 0u64..MR_MAX_PENDING_FINISH {
+            srv_lim.match_recorder.pending_finish.push(mrl_make_pending_finish("det", "uhc-1767225600000-0000000$i", "uhc", false, 100u64))
+        }
+        match_record_action(
+            mut srv_lim,
+            "det",
+            .Begin { id: "overflow-fin", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 32u16, meta_json: "{}" },
+        )
+        assert srv_lim.match_recorder.active_count() == 1u64
+        match_record_action(mut srv_lim, "det", .Finish { id: "overflow-fin", meta_json: "{}" })
+        assert srv_lim.match_recorder.last_error == "flush_queue_full"
+        assert srv_lim.match_recorder.dropped_count == 1u64
+
+        for i in 0u64..MR_MAX_PENDING_DELETE {
+            srv_lim.match_recorder.pending_delete.push(mrl_make_pending_delete("det", "del-$i", ""))
+        }
+        match_record_action(mut srv_lim, "det", .Delete { id: "del-overflow" })
+        assert srv_lim.match_recorder.last_error == "flush_queue_full"
+        assert srv_lim.match_recorder.dropped_count == 2u64
+
+        // Delete with empty vs populated staged_owners sets stage_flat_mode accurately.
+        let srv_del = mrl_test_server(406i64, .Vanilla, "vanilla", "/mrl_del/replays")
+        let sid = "uhc-1767225600000-aabbccdd"
+        match_record_action(mut srv_del, "det", .Delete { id: sid.clone() })
+        assert srv_del.match_recorder.pending_delete.len() == 1u64
+        assert srv_del.match_recorder.pending_delete[0u64].stage_flat_mode == ""
+        srv_del.match_recorder.staged_owners.insert("uhc/$sid", "det")
+        let sid2 = "uhc-1767225600000-11223344"
+        srv_del.match_recorder.staged_owners.insert("uhc/$sid2", "det")
+        match_record_action(mut srv_del, "det", .Delete { id: sid2.clone() })
+        assert srv_del.match_recorder.pending_delete.len() == 2u64
+        assert srv_del.match_recorder.pending_delete[1u64].stage_flat_mode == "uhc"
+    }
+}
+
+test "batched worker pump handles queue cap multi-result drain closed rollback and stale key" {
+    provide { std.sys.SystemFs } {
+        provide { std.sys.SystemEnv, std.tasks.PoolTasks, MatchReplayHttp.Disabled } {
+            let td = std.r#test.TempDir.with_prefix("mrl_pump_")?
+            let res = try {
+                let root = td.join("replays")?
+                let srv = mrl_test_server(505i64, .Vanilla, "vanilla", root)
+
+                // Batch-dispatch 2 finishes + 1 delete (missing file reports failed_count cleanly).
+                let id_a = "uhc-1767225600000-aaaa0001"
+                let id_b = "uhc-1767225600000-bbbb0002"
+                let id_del = "uhc-1767225600000-cccc0003"
+                srv.match_recorder.pending_finish.push(mrl_make_pending_finish("own", id_a, "uhc", false, 500u64))
+                srv.match_recorder.pending_finish.push(mrl_make_pending_finish("own", id_b, "uhc", false, 500u64))
+                srv.match_recorder.pending_bytes = 1000u64
+                srv.match_recorder.pending_delete.push(mrl_make_pending_delete("own", id_del, ""))
+
+                let pool = MatchRecordPool.new(MatchRecordWorkerConfig {
+                    root_dir: xb_api.own_str(root),
+                    upload_targets: [],
+                    max_inflight_bytes: 2000u64,
+                    v8_window_ticks: xb_replay.BC_V8_DEFAULT_WINDOW_TICKS,
+                })
+                let key = pool.attach()
+                assert key != 0u64
+
+                // Zero key is a no-op leaving queues untouched.
+                match_record_pump_key(mut srv, 0u64)
+                assert srv.match_recorder.pending_finish.len() == 2u64
+                assert srv.match_recorder.pending_delete.len() == 1u64
+
+                // Dispatch before starting worker so all 3 are verified in one batch.
+                match_record_pump_key(mut srv, key)
+                assert srv.match_recorder.inflight_jobs.len() == 3u64
+                assert srv.match_recorder.pending_finish.is_empty()
+                assert srv.match_recorder.pending_delete.is_empty()
+                assert srv.match_recorder.pending_bytes == 0u64
+
+                // Queue 15 more deletes (13 accepted to hit MR_WORKER_QUEUE_CAP=16, 2 stay pending).
+                for i in 0u64..15u64 {
+                    srv.match_recorder.pending_delete.push(mrl_make_pending_delete("own", "cap-$i", ""))
+                }
+                match_record_pump_key(mut srv, key)
+                assert srv.match_recorder.inflight_jobs.len() == MR_WORKER_QUEUE_CAP
+                assert srv.match_recorder.pending_delete.len() == 2u64
+
+                // Run worker to drain all 16 accepted jobs, then close and join.
+                scope {
+                    let wt = fork { pool.run() }
+                    pool.close()
+                    std.tasks.Task.join_ok(move wt)
+                }
+
+                // Single pump drains all 16 results in one batch and leaves the 2 pending deletes queued (closed).
+                match_record_pump_key(mut srv, key)
+                assert srv.match_recorder.inflight_jobs.is_empty()
+                assert srv.match_recorder.completed_count == 2u64
+                assert srv.match_recorder.failed_count == 14u64
+                assert srv.match_recorder.pending_delete.len() == 2u64
+
+                // Queueing another finish against the closed pool keeps both finish and deletes untouched.
+                srv.match_recorder.pending_finish.push(mrl_make_pending_finish("own", "uhc-1767225600000-dddd0004", "uhc", false, 300u64))
+                srv.match_recorder.pending_bytes = 300u64
+                match_record_pump_key(mut srv, key)
+                assert srv.match_recorder.pending_finish.len() == 1u64
+                assert srv.match_recorder.pending_delete.len() == 2u64
+                assert srv.match_recorder.pending_bytes == 300u64
+
+                MatchRecordPool.release(move pool, key)
+
+                // Pumping with a released key is a safe no-op.
+                match_record_pump_key(mut srv, key)
+                assert srv.match_recorder.pending_finish.len() == 1u64
+                assert srv.match_recorder.pending_delete.len() == 2u64
+                assert srv.match_recorder.pending_bytes == 300u64
+                true
+            }
+            std.r#test.TempDir.close(move td)?
+            assert res?
+        }
+    }
+}

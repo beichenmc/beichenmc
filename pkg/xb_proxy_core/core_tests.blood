@@ -521,3 +521,371 @@ test "extract_disconnect_reason preserves original JSON and NBT reasons" {
     let empty_vec: Vec<u8> = []
     assert extract_disconnect_reason(empty_vec.view_of(), 778) == "Disconnected by server."
 }
+
+priv fn auth_test_hex(s: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        std.Malformed { .. } => Vec.new(),
+    }
+}
+
+priv fn auth_test_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0u64 {
+        return "0"
+    }
+    let rev = std.bytes.Bytes.with_capacity(16u64)
+    let cur = v
+    while cur > 0u64 {
+        rev.push_byte(digits.byte(cur & 15u64))
+        cur = cur >> 4u32
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev.view_of()[i])
+    }
+    out
+}
+
+priv fn auth_test_tls_server_fd(raw_listener: i32, srv: u64, count: u64) needs { std.sys.Net, xb_ossl.Ossl } {
+    let listener = std.os.from_raw(raw_listener)
+    for _ in 0u64..count {
+        let client_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(client) = client_opt else { break }
+        let conn = xb_ossl.tls_conn_new(srv)
+        if conn == 0u64 {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let inbox = std.bytes.Bytes.with_capacity(4096u64)
+        let plain = std.bytes.Bytes.with_capacity(4096u64)
+        let responded = false
+        loop {
+            if responded {
+                break
+            }
+            let n = try {
+                std.sys.Net.recv_upto(client, mut inbox, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if n == 0u64 {
+                break
+            }
+            if !xb_ossl.tls_conn_feed(conn, inbox.view_of()) {
+                break
+            }
+            inbox.clear()
+            loop {
+                let .Some(out) = xb_ossl.tls_conn_pull(conn) else { break }
+                let sent = try {
+                    let _ = std.sys.Net.send(client, out.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !sent {
+                    break
+                }
+            }
+            loop {
+                let .Some(chunk) = xb_ossl.tls_conn_read(conn) else { break }
+                plain.push_bytes(chunk.view_of())
+            }
+            let req = std.text.from_utf8_lossy(plain.view_of())
+            if !responded && req.contains("\r\n\r\n") {
+                let resp = std.bytes.Bytes.with_capacity(512u64)
+                if req.starts_with("GET /users/profiles/minecraft/PlayerOne HTTP/1.1\r\n") && req.contains("Host: localhost\r\n") {
+                    let body = "{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"PlayerOne\"}"
+                    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
+                    resp.push_u64(body.len())
+                    resp.push_str("\r\nConnection: close\r\n\r\n")
+                    resp.push_str(body)
+                } else if req.starts_with("GET /session/minecraft/hasJoined?username=PlayerOne&serverId=-7c9d5b&ip=203.0.113.7 HTTP/1.1\r\n") && req.contains("Host: localhost\r\n") {
+                    let c1 = "{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"PlayerOne\","
+                    let c2 = "\"properties\":[{\"name\":\"textures\",\"value\":\"dGV4\",\"signature\":\"c2ln\"}]}"
+                    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    resp.push_str(auth_test_hex_u64(c1.len()))
+                    resp.push_str("\r\n")
+                    resp.push_str(c1)
+                    resp.push_str("\r\n")
+                    resp.push_str(auth_test_hex_u64(c2.len()))
+                    resp.push_str("\r\n")
+                    resp.push_str(c2)
+                    resp.push_str("\r\n0\r\n\r\n")
+                } else if req.starts_with("GET /missing404 HTTP/1.1\r\n") {
+                    resp.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if req.starts_with("GET /missing204 HTTP/1.1\r\n") {
+                    resp.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                } else if req.starts_with("GET /err500 HTTP/1.1\r\n") {
+                    resp.push_str("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr")
+                } else if req.starts_with("GET /big HTTP/1.1\r\n") {
+                    resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789")
+                } else {
+                    resp.push_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                }
+                let total = resp.len()
+                let sent: u64 = 0u64
+                loop {
+                    if sent >= total {
+                        break
+                    }
+                    let w = xb_ossl.tls_conn_write(conn, resp.view_range(sent, total))
+                    if w <= 0i64 {
+                        break
+                    }
+                    sent += w.to_u64()
+                }
+                loop {
+                    let .Some(out) = xb_ossl.tls_conn_pull(conn) else { break }
+                    let ok = try {
+                        let _ = std.sys.Net.send(client, out.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        break
+                    }
+                }
+                responded = true
+            }
+        }
+        xb_ossl.tls_conn_free(conn)
+        std.sys.Net.close_quiet(move client)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+test "auth url_encode, offline_uuid, server_hash, and hasJoined parsing roundtrip" {
+    provide { xb_ossl.Ossl } {
+        assert url_encode("Az09-_.~") == "Az09-_.~"
+        assert url_encode("a b&c=d/e+f%g:h") == "a%20b%26c%3Dd%2Fe%2Bf%25g%3Ah"
+        assert url_encode("-7c9d5b") == "-7c9d5b"
+
+        let .Some(u1) = offline_uuid("Notch") else { assert false; return }
+        let .Some(u2) = offline_uuid("Notch") else { assert false; return }
+        assert u1.len() == 16u64 && bytes_eq(u1.view_of(), u2.view_of())
+        assert (u1[6] & 0xf0u8) == 0x30u8
+        assert (u1[8] & 0xc0u8) == 0x80u8
+
+        assert (minecraft_server_hash("Notch", [], []) ?? "") == "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
+        assert (minecraft_server_hash("jeb_", [], []) ?? "") == "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
+        assert (minecraft_server_hash("simon", [], []) ?? "") == "88e16a1019277b15d58faf0541e11910eb756f6"
+        let secret = auth_test_hex("00112233445566778899aabbccddeeff")
+        let key_bytes = auth_test_hex("30819f")
+        let .Some(sh) = minecraft_server_hash("", secret.view_of(), key_bytes.view_of()) else { assert false; return }
+        assert sh.len() > 0u64 && sh.len() <= 41u64
+
+        let joined_json = "{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"PlayerOne\",\"extra\":{\"nested\":true},\"properties\":[{\"name\":\"textures\",\"value\":\"dGV4\",\"signature\":\"c2ln\",\"skip\":1},{\"name\":\"nosig\",\"value\":\"abc\"},{\"name\":\"\",\"value\":\"bad\"},{\"name\":\"emptyval\",\"value\":\"\"}]}"
+        let .Some(prof) = parse_has_joined(std.bytes.of_str(joined_json).view_of()) else { assert false; return }
+        assert prof.name == "PlayerOne"
+        assert hex_of(prof.uuid.view_of()) == "00112233445566778899aabbccddeeff"
+        assert prof.properties.len() == 2u64
+        assert prof.properties[0].name == "textures" && prof.properties[0].value == "dGV4" && prof.properties[0].signature == "c2ln"
+        assert prof.properties[1].name == "nosig" && prof.properties[1].value == "abc" && prof.properties[1].signature == ""
+        assert login_profile_matches("playerone", "00112233445566778899aabbccddeeff", prof)
+
+        let lookup_json = "{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"PlayerOne\"}"
+        let .Some(lp) = parse_has_joined(std.bytes.of_str(lookup_json).view_of()) else { assert false; return }
+        assert lp.name == "PlayerOne" && lp.properties.len() == 0u64
+
+        let many = std.bytes.Bytes.with_capacity(1024u64)
+        many.push_str("{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"CapUser\",\"properties\":[")
+        for i in 0u64..18u64 {
+            if i > 0u64 { many.push_str(",") }
+            many.push_str("{\"name\":\"p\",\"value\":\"v\"}")
+        }
+        many.push_str("]}")
+        let .Some(capped) = parse_has_joined(many.view_of()) else { assert false; return }
+        assert capped.properties.len() == 16u64
+
+        assert parse_has_joined([]) is .None
+        assert parse_has_joined(std.bytes.of_str("{bad").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"name\":\"PlayerOne\"}").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"id\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"PlayerOne\"}").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"id\":\"00112233445566778899aabbccddee\",\"name\":\"PlayerOne\"}").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"id\":\"zz112233445566778899aabbccddeeff\",\"name\":\"PlayerOne\"}").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"id\":\"00112233445566778899aabbccddeeff\"}").view_of()) is .None
+        assert parse_has_joined(std.bytes.of_str("{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"ABCDEFGHIJKLMNOPQ\"}").view_of()) is .None
+
+        // Input validation fails closed before any network call.
+        assert verify_has_joined("", "abc", "") is .None
+        assert verify_has_joined("ABCDEFGHIJKLMNOPQ", "abc", "") is .None
+        assert verify_has_joined("Alice", "", "") is .None
+        let long_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+        assert verify_has_joined("Alice", long_hash, "") is .None
+        assert login_profile("") is .None
+        assert login_profile("bad/name") is .None
+        assert login_profile("ABCDEFGHIJKLMNOPQ") is .None
+    }
+}
+
+test "auth classic RSA encryption request/response and 26.4 X25519 session derivation roundtrip" {
+    provide { xb_ossl.Ossl } {
+        let key = xb_ossl.rsa_new()
+        assert key != 0u64
+        let .Some(der) = xb_ossl.public_der(key) else { xb_ossl.key_free(key); assert false; return }
+        let token = auth_test_hex("01020304")
+        let .Some(req_auth) = encryption_request_body("", der.view_of(), token.view_of(), true) else { xb_ossl.key_free(key); assert false; return }
+        let .Some(req_no_auth) = encryption_request_body("", der.view_of(), token.view_of(), false) else { xb_ossl.key_free(key); assert false; return }
+        assert req_auth.len() == req_no_auth.len() + 1u64 && req_auth[req_auth.len() - 1u64] == 1u8
+        assert encryption_request_body("", [], token.view_of(), true) is .None
+        let big_tok = std.bytes.Bytes.zeroed(257u64)
+        assert encryption_request_body("", der.view_of(), big_tok.view_of(), true) is .None
+
+        let secret = auth_test_hex("00112233445566778899aabbccddeeff")
+        let .Some(enc_secret) = xb_ossl.rsa_encrypt(key, secret.view_of()) else { xb_ossl.key_free(key); assert false; return }
+        let .Some(enc_tok) = xb_ossl.rsa_encrypt(key, token.view_of()) else { xb_ossl.key_free(key); assert false; return }
+        let body = std.bytes.Bytes.with_capacity(enc_secret.len() + enc_tok.len() + 8u64)
+        write_varint(mut body, enc_secret.len().to_i32())
+        body.push_bytes(enc_secret.view_of())
+        write_varint(mut body, enc_tok.len().to_i32())
+        body.push_bytes(enc_tok.view_of())
+        let .Some((got_secret, got_tok)) = decrypt_encryption_response(key, body.view_of()) else { xb_ossl.key_free(key); assert false; return }
+        assert xb_ossl.equal(got_secret.view_of(), secret.view_of())
+        assert xb_ossl.equal(got_tok.view_of(), token.view_of())
+
+        // Wrong shared secret length (15 bytes) and truncated frame are rejected.
+        let short_secret = auth_test_hex("00112233445566778899aabbccddee")
+        let .Some(enc_short) = xb_ossl.rsa_encrypt(key, short_secret.view_of()) else { xb_ossl.key_free(key); assert false; return }
+        let bad_len_body = std.bytes.Bytes.with_capacity(enc_short.len() + enc_tok.len() + 8u64)
+        write_varint(mut bad_len_body, enc_short.len().to_i32())
+        bad_len_body.push_bytes(enc_short.view_of())
+        write_varint(mut bad_len_body, enc_tok.len().to_i32())
+        bad_len_body.push_bytes(enc_tok.view_of())
+        assert decrypt_encryption_response(key, bad_len_body.view_of()) is .None
+        assert decrypt_encryption_response(key, body.view_of()[0u64..10u64]) is .None
+
+        // Tampered PKCS#1 v1.5 ciphertext must never recover the original secret.
+        let tampered = copy_bytes(body.view_of())
+        tampered[2u64] = tampered[2u64] ^ 1u8
+        match decrypt_encryption_response(key, tampered.view_of()) {
+            .None => {},
+            .Some((bad_s, _)) => assert !xb_ossl.equal(bad_s.view_of(), secret.view_of()),
+        }
+        xb_ossl.key_free(key)
+
+        // 26.4+ X25519 / HKDF-SHA256 / HMAC-SHA256 / Base32-hex / JavaRandom IV roundtrip.
+        let alice = xb_ossl.x25519_from_secret(auth_test_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").view_of())
+        let bob = xb_ossl.x25519_from_secret(auth_test_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").view_of())
+        assert alice != 0u64 && bob != 0u64
+        let .Some(srv_spki) = xb_ossl.public_der(alice) else { xb_ossl.key_free(alice); xb_ossl.key_free(bob); assert false; return }
+        let .Some(cli_spki) = xb_ossl.public_der(bob) else { xb_ossl.key_free(alice); xb_ossl.key_free(bob); assert false; return }
+        let .Some(sh_srv) = xb_ossl.derive(alice, cli_spki.view_of()) else { xb_ossl.key_free(alice); xb_ossl.key_free(bob); assert false; return }
+        let .Some(sh_cli) = xb_ossl.derive(bob, srv_spki.view_of()) else { xb_ossl.key_free(alice); xb_ossl.key_free(bob); assert false; return }
+        xb_ossl.key_free(alice)
+        xb_ossl.key_free(bob)
+        assert xb_ossl.equal(sh_srv.view_of(), sh_cli.view_of())
+
+        let salt_be = auth_test_hex("0102030405060708")
+        let .Some(s1) = derive_session_264(sh_srv.view_of(), srv_spki.view_of(), cli_spki.view_of(), "PlayerOne", 778, salt_be.view_of(), true) else { assert false; return }
+        let .Some(s2) = derive_session_264(sh_cli.view_of(), srv_spki.view_of(), cli_spki.view_of(), "PlayerOne", 778, salt_be.view_of(), true) else { assert false; return }
+        assert s1.stream_a_to_b.len() == 16u64 && s1.stream_b_to_a.len() == 16u64
+        assert s1.auth_signature.len() == 32u64 && s1.integrity_signature.len() == 32u64
+        let .Some(i1) = session264_integrity_digest(s1) else { assert false; return }
+        let .Some(i2) = session264_integrity_digest(s2) else { assert false; return }
+        assert i1.len() == 32u64 && xb_ossl.equal(i1.view_of(), i2.view_of())
+        let .Some(a1) = session264_auth_digest(s1) else { assert false; return }
+        let .Some(a2) = session264_auth_digest(s2) else { assert false; return }
+        assert a1.len() == 40u64 && a1 == a2
+        for k in 0u64..a1.len() {
+            let ch = a1.byte(k)
+            assert (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'V')
+        }
+
+        let kr = std.bytes.Bytes.with_capacity(80u64)
+        write_varint(mut kr, cli_spki.len().to_i32())
+        kr.push_bytes(cli_spki.view_of())
+        kr.push_bytes(i1.view_of())
+        let .Some((dec_spki, dec_sig)) = decode_key_response_26_4(kr.view_of()) else { assert false; return }
+        assert xb_ossl.equal(dec_spki.view_of(), cli_spki.view_of())
+        assert xb_ossl.equal(dec_sig.view_of(), i1.view_of())
+        assert decode_key_response_26_4(kr.view_of()[0u64..20u64]) is .None
+        assert derive_session_264(sh_srv.view_of()[0u64..16u64], srv_spki.view_of(), cli_spki.view_of(), "PlayerOne", 778, salt_be.view_of(), true) is .None
+        assert derive_session_264(sh_srv.view_of(), srv_spki.view_of(), cli_spki.view_of(), "", 778, salt_be.view_of(), true) is .None
+
+        let .Some((iv_s2c, iv_c2s)) = java_random_iv_pair(i1.view_of()) else { assert false; return }
+        let .Some((iv_s2c_2, iv_c2s_2)) = java_random_iv_pair(i2.view_of()) else { assert false; return }
+        assert iv_s2c.len() == 16u64 && iv_c2s.len() == 16u64
+        assert xb_ossl.equal(iv_s2c.view_of(), iv_s2c_2.view_of())
+        assert xb_ossl.equal(iv_c2s.view_of(), iv_c2s_2.view_of())
+        assert java_random_iv_pair(i1.view_of()[0u64..31u64]) is .None
+    }
+}
+
+test "auth loopback TLS profile/hasJoined roundtrip, 404/204 status, chunked body, and verification failures" {
+    provide { xb_ossl.Ossl } {
+        let mat_ok = xb_ossl.tls_test_material_new()
+        let mat_other = xb_ossl.tls_test_material_new()
+        assert mat_ok != 0u64 && mat_other != 0u64
+        let cert = xb_ossl.tls_test_material_cert(mat_ok) ?? Vec.new()
+        let key = xb_ossl.tls_test_material_key(mat_ok) ?? Vec.new()
+        let ca_ok = xb_ossl.tls_test_material_ca(mat_ok) ?? Vec.new()
+        let ca_other = xb_ossl.tls_test_material_ca(mat_other) ?? Vec.new()
+        xb_ossl.tls_test_material_free(mat_other)
+        let srv = xb_ossl.tls_server_new(cert.view_of(), key.view_of())
+        assert srv != 0u64
+
+        provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live } {
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:0") ?? std.sys.SocketAddr.localhost(0u16)
+            let listener_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(listener) = listener_opt else {
+                xb_ossl.tls_server_free(srv)
+                xb_ossl.tls_test_material_free(mat_ok)
+                assert false
+                return
+            }
+            let port = std.sys.Net.local_port(listener) ?? 0u16
+            assert port > 0u16
+            let raw_listener = std.os.into_raw(move listener)
+            scope {
+                let task = fork { auth_test_tls_server_fd(raw_listener, srv, 9u64) }
+                let host_ok = std.bytes.of_str("localhost")
+                let host_ip = std.bytes.of_str("127.0.0.1")
+                let p_prof = std.bytes.of_str("/users/profiles/minecraft/PlayerOne")
+                let p_hj = std.bytes.of_str("/session/minecraft/hasJoined?username=PlayerOne&serverId=-7c9d5b&ip=203.0.113.7")
+                let p_404 = std.bytes.of_str("/missing404")
+                let p_204 = std.bytes.of_str("/missing204")
+                let p_500 = std.bytes.of_str("/err500")
+                let p_big = std.bytes.of_str("/big")
+                let bad_ca = std.bytes.of_str("not a pem certificate")
+                let buf = std.bytes.Bytes.zeroed(4096u64)
+
+                let n_prof = xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_prof.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64))
+                assert n_prof > 0i64 && n_prof <= 4096i64
+                let .Some(prof) = parse_has_joined(buf.view_of()[0u64..n_prof.to_u64()]) else { assert false; return }
+                assert login_profile_matches("playerone", "00112233445566778899aabbccddeeff", prof)
+
+                let n_hj = xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_hj.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64))
+                assert n_hj > 0i64 && n_hj <= 4096i64
+                let .Some(hj) = parse_has_joined(buf.view_of()[0u64..n_hj.to_u64()]) else { assert false; return }
+                assert hj.properties.len() == 1u64 && hj.properties[0].name == "textures" && hj.properties[0].signature == "c2ln"
+
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_404.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -404i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_204.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -404i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_500.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -1i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_big.view_of(), 4u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4u64)) == -1i64
+                assert xb_ossl.Ossl.https_get_ex(host_ip.view_of(), port.to_u64(), p_prof.view_of(), 4096u64, ca_ok.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -1i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_prof.view_of(), 4096u64, ca_other.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -1i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_prof.view_of(), 4096u64, [], mut buf.slice_mut(0u64, 4096u64)) == -1i64
+                assert xb_ossl.Ossl.https_get_ex(host_ok.view_of(), port.to_u64(), p_prof.view_of(), 4096u64, bad_ca.view_of(), mut buf.slice_mut(0u64, 4096u64)) == -1i64
+
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+        xb_ossl.tls_server_free(srv)
+        xb_ossl.tls_test_material_free(mat_ok)
+    }
+}

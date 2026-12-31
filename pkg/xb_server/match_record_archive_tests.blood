@@ -1,0 +1,511 @@
+/// Focused durability and content-verification tests for replay archive publication,
+/// directory ancestry syncing, fail-closed `sync_dir_os` errors, and `.bcarena` caching
+/// against real `std.sys.SystemFs` temporary directories.
+namespace xb_server
+
+priv struct DurSpyState {
+    events: Vec<str>,
+    fail_sync_dir: str,
+}
+
+priv fn DurSpyState.new() -> DurSpyState {
+    DurSpyState {
+        events: [],
+        fail_sync_dir: "",
+    }
+}
+
+priv fn dur_spy_clear(state: std.sync.Shared<std.sync.Mutex<DurSpyState>>) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.events.clear()
+        st.fail_sync_dir = ""
+    }
+}
+
+priv fn dur_spy_fail_dir(state: std.sync.Shared<std.sync.Mutex<DurSpyState>>, dir: str) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.fail_sync_dir = xb_api.own_str(dir)
+    }
+}
+
+priv fn dur_spy_record(state: std.sync.Shared<std.sync.Mutex<DurSpyState>>, entry: str) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.events.push(entry.clone())
+    }
+}
+
+priv fn dur_spy_find(
+    state: std.sync.Shared<std.sync.Mutex<DurSpyState>>,
+    needle: str,
+    from_idx: u64,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let found: Option<u64> = .None
+        for i in from_idx..st.events.len() {
+            if st.events[i] == needle {
+                found = .Some(i)
+                break
+            }
+        }
+        found
+    }
+}
+
+priv fn dur_spy_expect(
+    state: std.sync.Shared<std.sync.Mutex<DurSpyState>>,
+    needle: str,
+    from_idx: u64,
+) -> u64 {
+    match dur_spy_find(state, needle, from_idx) {
+        .Some(idx) => idx,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+priv fn dur_spy_count_prefix(
+    state: std.sync.Shared<std.sync.Mutex<DurSpyState>>,
+    prefix: str,
+) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let count: u64 = 0u64
+        for i in 0u64..st.events.len() {
+            if st.events[i].starts_with(prefix) {
+                count += 1u64
+            }
+        }
+        count
+    }
+}
+
+priv layer Fs.DurSpy(
+    state: std.sync.Shared<std.sync.Mutex<DurSpyState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        dur_spy_record(state, "mkdir:$path")
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        let shown = path.display_safe()
+        dur_spy_record(state, "mkdir:$shown")
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        dur_spy_record(state, "rename:$to")
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        dur_spy_record(state, "remove:$path")
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let shown = dir.display_safe()
+        dur_spy_record(state, "sync_dir:$shown")
+        let should_fail = std.sync.Shared.with_mutex(state) { mut st =>
+            !st.fail_sync_dir.is_empty() && st.fail_sync_dir == shown
+        }
+        if should_fail {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, shown)
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn dur_test_make_arena(base_state: u16, extra_sections: u64) -> xb_replay.BcArenaSnapshot {
+    let sections: Vec<xb_replay.BcArenaSection> = []
+    for si in 0u64..=extra_sections {
+        let vox: Vec<u16> = Vec.with_capacity(xb_replay.BC_SECTION_VOXELS)
+        for i in 0u64..xb_replay.BC_SECTION_VOXELS {
+            let v: u16 = if (i % 7u64) == 0u64 {
+                base_state + ((i + si) % 31u64).to_u16()
+            } else {
+                base_state
+            }
+            vox.push(v)
+        }
+        match xb_replay.BcArenaSection.from_voxels(si.to_i8(), vox.view_of()) {
+            .Some(sec) => sections.push(move sec),
+            .None => assert false,
+        }
+    }
+    xb_replay.BcArenaSnapshot {
+        mc_data_version: MR_DATA_VERSION,
+        origin_x: 0,
+        origin_z: 0,
+        min_cx: 0,
+        max_cx: 0,
+        min_cz: 0,
+        max_cz: 0,
+        chunks: [
+            xb_replay.BcArenaChunk {
+                dim: 0u8,
+                cx: 0,
+                cz: 0,
+                biomes_4x4: [0u16; 16],
+                sections: move sections,
+            },
+        ],
+    }
+}
+
+priv fn dur_test_make_v8_pending(
+    owner: str,
+    id: str,
+    mode: str,
+    stage_flat: bool,
+    seed_only: bool,
+    move chunks: Vec<MrCapturedArenaChunk>,
+) -> MrPendingFinish {
+    let header = xb_replay.BcReplayHeader {
+        mc_data_version: MR_DATA_VERSION,
+        round_id: xb_api.own_str(id),
+        mode: xb_api.own_str(mode),
+        started_at_ms: 1765000000000u64,
+        duration_ticks: 20u32,
+        origin_x: 0,
+        origin_z: 0,
+        half_size: 64u16,
+        arena_sha256: [0u8; 32],
+        roster: [
+            xb_replay.BcRosterEntry {
+                slot: 0u16,
+                uuid: [1u8; 16],
+                name: "Alice",
+                team_color_rgb: 0x38bdf8u32,
+            },
+        ],
+        seeds: if seed_only { [12345i64, 67890i64, 11111i64] } else { [0i64, 0i64, 0i64] },
+    }
+    MrPendingFinish {
+        owner: xb_api.own_str(owner),
+        safe_owner: xb_api.own_str(owner),
+        result_id: xb_api.own_str(id),
+        safe_id: xb_api.own_str(id),
+        safe_mode: xb_api.own_str(mode),
+        oracle_mode: mr_is_oracle_mode(mode),
+        stage_flat,
+        seed_only,
+        arena_missing: !seed_only && chunks.is_empty(),
+        arena_incomplete: false,
+        arena_dropped_chunks: 0u64,
+        duration_ticks: 20u32,
+        meta_json: "{\"kind\":\"$mode\",\"players\":1,\"elapsed_ms\":1000}",
+        header: move header,
+        deltas: [],
+        poses: [],
+        events: [],
+        projectiles: [],
+        mobs: [],
+        markers: [],
+        item_meta: [],
+        inv_deltas: [],
+        hud_deltas: [],
+        arena_chunks: move chunks,
+        approx_bytes: 8192u64,
+    }
+}
+
+test "archive writer syncs newly-created ancestry and target dir after rename and delete on SystemFs" {
+    assert mr_is_dir_sep('/', false, false)
+    assert !mr_is_dir_sep('\\', false, false)
+    assert mr_is_dir_sep('/', true, false)
+    assert mr_is_dir_sep('\\', true, false)
+    assert mr_is_dir_sep('\\', true, true)
+    assert !mr_is_dir_sep('/', true, true)
+
+    let spy = std.sync.Shared.new_mutex(DurSpyState.new())
+    let spy_lay = spy.share()
+    defer {
+        std.sync.Shared.release_mutex(move spy_lay)
+        std.sync.Shared.release_mutex(move spy)
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("mr_dur_ok_")?
+        let ok = try {
+            let base = td.path()
+            let root = std.path.join(base, "replays")
+            let owner_dir = std.path.join(root, "owner_a")
+            let mode_dir = std.path.join(owner_dir, "arena")
+            let final1 = std.path.join(mode_dir, "round1.bcreplay")
+            let final2 = std.path.join(mode_dir, "round2.bcreplay")
+            let payload1: Vec<u8> = [66u8, 67u8, 82u8, 80u8, 7u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+            let gz1 = std.compress.gzip.compress(payload1.view_of())
+            let payload2: Vec<u8> = [66u8, 67u8, 82u8, 80u8, 7u8, 0u8, 5u8, 6u8, 7u8, 8u8]
+            let gz2 = std.compress.gzip.compress(payload2.view_of())
+
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_write_gzip_atomic_verified(root, mode_dir, final1, gz1.view_of()).is_ok()
+                let m_root = dur_spy_expect(spy, "mkdir:$root", 0u64)
+                let s_base = dur_spy_expect(spy, "sync_dir:$base", m_root + 1u64)
+                let m_owner = dur_spy_expect(spy, "mkdir:$owner_dir", s_base + 1u64)
+                let s_root = dur_spy_expect(spy, "sync_dir:$root", m_owner + 1u64)
+                let m_mode = dur_spy_expect(spy, "mkdir:$mode_dir", s_root + 1u64)
+                let s_owner = dur_spy_expect(spy, "sync_dir:$owner_dir", m_mode + 1u64)
+                let r1 = dur_spy_expect(spy, "rename:$final1", s_owner + 1u64)
+                assert dur_spy_find(spy, "sync_dir:$mode_dir", r1 + 1u64) is .Some(_)
+
+                let got1 = std.sys.Fs.read(final1)?
+                assert mr_bytes_eq(got1.view_of(), gz1.view_of())
+
+                // Warm write skips ancestry mkdir/sync and syncs only target_dir after rename.
+                dur_spy_clear(spy)
+                assert mr_write_gzip_atomic_verified(root, mode_dir, final2, gz2.view_of()).is_ok()
+                assert dur_spy_count_prefix(spy, "mkdir:") == 0u64
+                assert dur_spy_count_prefix(spy, "sync_dir:") == 1u64
+                let r2 = dur_spy_expect(spy, "rename:$final2", 0u64)
+                assert dur_spy_find(spy, "sync_dir:$mode_dir", r2 + 1u64) is .Some(_)
+
+                // Delete syncs parent directory after removing the replay file.
+                dur_spy_clear(spy)
+                assert mr_delete_replay_verified(root, "owner_a", "round1") == .Ok("owner_a/arena/round1.bcreplay")
+                let rm1 = dur_spy_expect(spy, "remove:$final1", 0u64)
+                assert dur_spy_find(spy, "sync_dir:$mode_dir", rm1 + 1u64) is .Some(_)
+                assert !std.sys.Fs.exists(final1)?
+                assert std.sys.Fs.exists(final2)?
+
+                // Narrow caller pipeline stages .bcarena and .bcreplay with ordered directory syncs.
+                dur_spy_clear(spy)
+                let caller_root = std.path.join(base, "caller_replays")
+                let arenas_dir = std.path.join(caller_root, "arenas")
+                let uhc_dir = std.path.join(caller_root, "uhc")
+                let rid = "mini-DUR01-0011223344556677"
+                let chunk = MrCapturedArenaChunk {
+                    chunk: xb_replay.BcArenaChunk {
+                        dim: 0u8,
+                        cx: 0,
+                        cz: 0,
+                        biomes_4x4: [0u16; 16],
+                        sections: [xb_replay.BcArenaSection { sy: 4i8, palette: [2u16], indices: [] }],
+                    },
+                    captured_delta_seq: 0u64,
+                }
+                let cfg = ServerConfig.default()
+                cfg.generator_mode = .Flat
+                cfg.worldgen_profile = "flat"
+                cfg.replay_dir = xb_api.own_str(caller_root)
+                let srv = ServerState.minimal(move cfg)
+                srv.ops_state.replay_dir = xb_api.own_str(caller_root)
+                srv.match_recorder.pending_finish.push(
+                    dur_test_make_v8_pending("owner_a", rid, "uhc", true, false, [move chunk]),
+                )
+                let empty_targets: Vec<xb_http_tls.ReplayUploadTarget> = []
+                provide { MatchReplayHttp.Disabled } {
+                    match_record_flush_with_http(mut srv, empty_targets.view_of())
+                }
+                assert srv.match_recorder.completed_count == 1u64
+                assert srv.match_recorder.failed_count == 0u64
+                let s_arenas = dur_spy_expect(spy, "sync_dir:$arenas_dir", 0u64)
+                let r_uhc = dur_spy_expect(spy, "rename:${std.path.join(uhc_dir, "$rid.bcreplay")}", s_arenas + 1u64)
+                assert dur_spy_find(spy, "sync_dir:$uhc_dir", r_uhc + 1u64) is .Some(_)
+            }
+            true
+        }
+        std.r#test.TempDir.close(move td)?
+        assert ok?
+    }
+}
+
+test "archive writer and caller flush fail closed when sync_dir fails" {
+    let spy = std.sync.Shared.new_mutex(DurSpyState.new())
+    let spy_lay = spy.share()
+    defer {
+        std.sync.Shared.release_mutex(move spy_lay)
+        std.sync.Shared.release_mutex(move spy)
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("mr_dur_fail_")?
+        let ok = try {
+            let base = td.path()
+            let payload: Vec<u8> = [66u8, 67u8, 82u8, 80u8, 7u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+            let gz = std.compress.gzip.compress(payload.view_of())
+            let err_tag = "sync_dir_failed_os_${std.os.EIO}"
+
+            // 1) Ancestry sync failure stops before child dir creation or file write.
+            let anc = std.path.join(base, "anc")
+            std.sys.Fs.make_dir_all(anc)?
+            let anc_root = std.path.join(anc, "replays")
+            let anc_uhc = std.path.join(anc_root, "uhc")
+            let anc_file = std.path.join(anc_uhc, "r1.bcreplay")
+            dur_spy_clear(spy)
+            dur_spy_fail_dir(spy, anc)
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_write_gzip_atomic_verified(anc_root, anc_uhc, anc_file, gz.view_of()) == .Err(err_tag.clone())
+            }
+            assert std.sys.Fs.exists(anc_root)?
+            assert !std.sys.Fs.exists(anc_uhc)?
+            assert !std.sys.Fs.exists(anc_file)?
+
+            // 2) Post-rename target_dir sync failure fails closed and keeps renamed file in place.
+            let root2 = std.path.join(base, "replays2")
+            let mode2 = std.path.join(root2, "owner_a/arena")
+            let file2 = std.path.join(mode2, "r2.bcreplay")
+            std.sys.Fs.make_dir_all(mode2)?
+            dur_spy_clear(spy)
+            dur_spy_fail_dir(spy, mode2)
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_write_gzip_atomic_verified(root2, mode2, file2, gz.view_of()) == .Err(err_tag.clone())
+            }
+            assert std.sys.Fs.exists(file2)?
+            let entries2 = std.sys.Fs.list(mode2)?
+            assert entries2.len() == 1u64
+            assert entries2[0u64].name == "r2.bcreplay"
+
+            // 3) Post-remove sync failure in mr_delete_replay_verified fails closed.
+            dur_spy_clear(spy)
+            dur_spy_fail_dir(spy, mode2)
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_delete_replay_verified(root2, "owner_a", "r2") == .Err(err_tag.clone())
+            }
+            assert !std.sys.Fs.exists(file2)?
+
+            // 4) Narrow caller flush surfaces sync_dir error instead of reporting completion.
+            let root3 = std.path.join(base, "replays3")
+            let uhc3 = std.path.join(root3, "uhc")
+            std.sys.Fs.make_dir_all(uhc3)?
+            let cfg = ServerConfig.default()
+            cfg.generator_mode = .Flat
+            cfg.worldgen_profile = "flat"
+            cfg.replay_dir = xb_api.own_str(root3)
+            let srv = ServerState.minimal(move cfg)
+            srv.ops_state.replay_dir = xb_api.own_str(root3)
+            srv.match_recorder.pending_finish.push(
+                dur_test_make_v8_pending("owner_a", "mini-FAIL01-aabbccddeeff0011", "uhc", true, true, []),
+            )
+            dur_spy_clear(spy)
+            dur_spy_fail_dir(spy, uhc3)
+            let empty_targets: Vec<xb_http_tls.ReplayUploadTarget> = []
+            provide { Fs.DurSpy(spy_lay), MatchReplayHttp.Disabled } {
+                match_record_flush_with_http(mut srv, empty_targets.view_of())
+            }
+            assert srv.match_recorder.completed_count == 0u64
+            assert srv.match_recorder.failed_count == 1u64
+            assert srv.match_recorder.last_error == err_tag
+            true
+        }
+        std.r#test.TempDir.close(move td)?
+        assert ok?
+    }
+}
+
+test "stage_arena rejects corrupt cached bcarena with valid prefix and verifies valid cache hits" {
+    let spy = std.sync.Shared.new_mutex(DurSpyState.new())
+    let spy_lay = spy.share()
+    defer {
+        std.sync.Shared.release_mutex(move spy_lay)
+        std.sync.Shared.release_mutex(move spy)
+    }
+
+    let arena_a = dur_test_make_arena(1u16, 2u64)
+    let raw_a = xb_replay.bc_encode_arena_raw(arena_a)
+    let (gz_a, sha_a) = xb_replay.bc_encode_arena_gzip(arena_a)
+    let sha_a_hex = xb_replay.bc_hex_sha256(sha_a)
+
+    let arena_b = dur_test_make_arena(50u16, 2u64)
+    let (gz_b, _sha_b) = xb_replay.bc_encode_arena_gzip(arena_b)
+
+    let gz_a_alt = std.compress.gzip.compress_level(raw_a.view_of(), 0u8)
+    assert !mr_bytes_eq(gz_a_alt.view_of(), gz_a.view_of())
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("mr_arena_chk_")?
+        let ok = try {
+            let root = std.path.join(td.path(), "replays")
+            let arenas_dir = std.path.join(root, "arenas")
+            let arena_path = std.path.join(arenas_dir, "$sha_a_hex.bcarena")
+            let outside_target = std.path.join(td.path(), "outside.bin")
+            let rel_expected = "arenas/$sha_a_hex.bcarena"
+            std.sys.Fs.make_dir_all(arenas_dir)?
+
+            // 1) Same-length corrupt file with valid gzip magic prefix is replaced.
+            let bad_same_len = xb_api.own_bytes(gz_a.view_of())
+            bad_same_len[bad_same_len.len() - 1u64] ^= 0xffu8
+            std.sys.Fs.write(arena_path, bad_same_len)?
+            assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            let fixed1 = std.sys.Fs.read(arena_path)?
+            assert mr_bytes_eq(fixed1.view_of(), gz_a.view_of())
+
+            // 2) Truncated 18-byte file with valid gzip magic prefix is replaced.
+            std.sys.Fs.write(arena_path, xb_api.own_bytes(gz_a[0u64..18u64]))?
+            assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            let fixed2 = std.sys.Fs.read(arena_path)?
+            assert mr_bytes_eq(fixed2.view_of(), gz_a.view_of())
+
+            // 3) Valid gzip of different arena content is replaced.
+            std.sys.Fs.write(arena_path, xb_api.own_bytes(gz_b.view_of()))?
+            assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            let fixed3 = std.sys.Fs.read(arena_path)?
+            assert mr_bytes_eq(fixed3.view_of(), gz_a.view_of())
+
+            // 4) Valid gzip followed by trailing garbage bytes is replaced.
+            let with_garbage = xb_api.own_bytes(gz_a.view_of())
+            with_garbage.push(0xdeu8)
+            with_garbage.push(0xadu8)
+            std.sys.Fs.write(arena_path, with_garbage)?
+            assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            let fixed4 = std.sys.Fs.read(arena_path)?
+            assert mr_bytes_eq(fixed4.view_of(), gz_a.view_of())
+
+            // 5) Exact valid cache hit skips rewrite and preserves inode without rename/sync_dir.
+            let st_exact = std.sys.Fs.lstat(arena_path)?
+            dur_spy_clear(spy)
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            }
+            let st_exact_after = std.sys.Fs.lstat(arena_path)?
+            assert wimp_file_ids_match(st_exact, st_exact_after)
+            assert dur_spy_count_prefix(spy, "rename:") == 0u64
+            assert dur_spy_count_prefix(spy, "sync_dir:") == 0u64
+
+            // 6) Valid differently-compressed gzip with matching uncompressed SHA-256 is kept.
+            std.sys.Fs.write(arena_path, xb_api.own_bytes(gz_a_alt.view_of()))?
+            let st_alt = std.sys.Fs.lstat(arena_path)?
+            dur_spy_clear(spy)
+            provide { Fs.DurSpy(spy_lay) } {
+                assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Ok(rel_expected.clone())
+            }
+            let st_alt_after = std.sys.Fs.lstat(arena_path)?
+            assert wimp_file_ids_match(st_alt, st_alt_after)
+            assert dur_spy_count_prefix(spy, "rename:") == 0u64
+
+            // 7) Multi-chunk (>64 KiB compressed and >128 KiB expanded) arena: corrupt trailer replaced, valid alt kept.
+            let big_arena = dur_test_make_arena(10u16, 39u64)
+            let big_raw = xb_replay.bc_encode_arena_raw(big_arena)
+            assert big_raw.len() > 131_072u64
+            let (big_gz, big_sha) = xb_replay.bc_encode_arena_gzip(big_arena)
+            let big_hex = xb_replay.bc_hex_sha256(big_sha)
+            let big_path = std.path.join(arenas_dir, "$big_hex.bcarena")
+            let big_bad = xb_api.own_bytes(big_gz.view_of())
+            big_bad[big_bad.len() - 5u64] ^= 0x01u8
+            std.sys.Fs.write(big_path, big_bad)?
+            assert mr_stage_arena_atomic(root, big_hex, big_gz.view_of()) == .Ok("arenas/$big_hex.bcarena")
+            let big_fixed = std.sys.Fs.read(big_path)?
+            assert mr_bytes_eq(big_fixed.view_of(), big_gz.view_of())
+
+            let big_alt = std.compress.gzip.compress_level(big_raw.view_of(), 0u8)
+            assert big_alt.len() > 65_536u64
+            assert !mr_bytes_eq(big_alt.view_of(), big_gz.view_of())
+            std.sys.Fs.write(big_path, xb_api.own_bytes(big_alt.view_of()))?
+            let big_st = std.sys.Fs.lstat(big_path)?
+            assert mr_stage_arena_atomic(root, big_hex, big_gz.view_of()) == .Ok("arenas/$big_hex.bcarena")
+            let big_st_after = std.sys.Fs.lstat(big_path)?
+            assert wimp_file_ids_match(big_st, big_st_after)
+
+            // 8) Symlink at .bcarena path is still rejected without touching its target.
+            let sentinel: Vec<u8> = [9u8, 8u8, 7u8]
+            std.sys.Fs.write(outside_target, xb_api.own_bytes(sentinel.view_of()))?
+            std.sys.Fs.remove(arena_path)?
+            std.sys.Fs.symlink(outside_target, arena_path)?
+            assert mr_stage_arena_atomic(root, sha_a_hex, gz_a.view_of()) == .Err("unsafe_target")
+            let out_bytes = std.sys.Fs.read(outside_target)?
+            assert mr_bytes_eq(out_bytes.view_of(), sentinel.view_of())
+            true
+        }
+        std.r#test.TempDir.close(move td)?
+        assert ok?
+    }
+}

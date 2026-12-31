@@ -12,7 +12,7 @@
 
 **A Minecraft server, rewritten in Rust, now re-rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.9) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
+[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.10) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
 
 This Blood alpha targets **Minecraft: Java Edition 26.4.1** (protocol `779`). Use a disposable local world. It is not a production or migration build, and full Vanilla parity is not established. The standalone launcher generates a protocol `779` proxy configuration; a separately configured proxy may have a different backend default.
 
@@ -20,23 +20,23 @@ The Linux x86_64 and ARM64 playtest archives each contain `xbeichen`, `xbeichen_
 
 > **One archive, three launch modes:** `./beichenmc --standalone` (default unless `BEICHEN_EDGE_GATE=0`) supervises `xbeichen_proxy` and a loopback-only `xbeichen`. Use `./beichenmc --proxy` and `./beichenmc --backend` to `exec` either binary directly with its native CLI.
 
-BeichenMC (`xbeichen`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.26`) MIT workspace** — there is **no dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. `xbeichen` runs behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)** over IPv4 loopback or a private network, keeping TLS, Mojang authentication, and optional cross-version Java translation outside the simulation loop. **Bedrock crossplay is not native**: use the real Java GeyserMC add-on documented in [`docs/GEYSER.md`](docs/GEYSER.md).
+BeichenMC (`xbeichen`) and its companion edge proxy (`xbeichen_proxy`) live in the **same pure-Blood (`0.0.28`) MIT workspace** — there is **no dependency on the old Rust repository, a separate proxy repository, or `beichen-vanilla-extract`**. `xbeichen` runs behind `xbeichen_proxy` using **Velocity Modern Forwarding (v1–v4, HMAC-SHA256)** over IPv4 loopback or a private network, keeping TLS, Mojang authentication, and optional cross-version Java translation outside the simulation loop. **Bedrock crossplay is not native**: use the real Java GeyserMC add-on documented in [`docs/GEYSER.md`](docs/GEYSER.md).
 
 Archived Rust history remains on [rust-v0.5](https://github.com/beichenmc/beichenmc/tree/rust-v0.5) for reference only. The optional [Paper bridge](https://github.com/beichenmc/beichen-paper-bridge) is a separate GPLv3 project.
 
-> **Pre-Alpha Toolchain Note:** Blood `0.0.26` is a **pre-alpha** compiler and runtime. Prebuilt Linux release tarballs are published on GitHub Releases so operators can run BeichenMC without building from source. To build from source, install the pinned Blood `0.0.26` toolchain (see [Build from source](#build-from-source)).
+> **Pre-Alpha Toolchain Note:** Blood `0.0.28` is a **pre-alpha** compiler and runtime. Prebuilt Linux release tarballs are published on GitHub Releases so operators can run BeichenMC without building from source. To build from source, install the pinned Blood `0.0.28` toolchain (see [Build from source](#build-from-source)).
 
 ---
 
 ## Highlights
 
-- **Pure Blood `0.0.26` unified workspace:** Backend packages under `pkg/`, 30 plugin/mod packages under `plugins/` (27 built-in MIT plugins + 3 reference/demo packages), and apps under `apps/` (`xbeichen`, `xbeichen_proxy`, `xb_pregen`, `xb_probe`, `xb_seedmap`). *(Pre-merge backend baseline recorded `78` packages and `988/988` tests; the combined backend+proxy workspace has **not** been re-run here.)*
+- **Pure Blood `0.0.28` unified workspace:** 86 packages total — 48 engine/proxy packages under `pkg/`, 30 plugin/mod packages under `plugins/` (27 built-in MIT plugins + 3 reference/demo packages), and 8 apps under `apps/` (`xbeichen`, `xbeichen_proxy`, `xb_pregen`, `xb_probe`, `xb_seedmap`, `fuzz_codecs`, `xb_plugin_smoke`, `xb_replay_fixtures`). *(Pre-merge backend baseline recorded `78` packages and `988/988` tests; the combined backend+proxy workspace has **not** been re-run here.)*
 - **Vanilla 26.4.1 worldgen & differential checks:** Multi-dimension Overworld, Nether, and End noise world generation (`--worldgen vanilla` / `--generator vanilla`), flat generator support, and `apps/xb_probe` differential checks (`42/42` recorded on the pre-merge backend). Full Vanilla 26.4.1 gameplay/protocol parity is **not** claimed.
-- **Architecture gate (`tools/check-arch.sh`):** Strict acyclic Tier 0–5 package DAG (`270` edges, `0` cycles, `0` upward deps on the pre-merge backend `TIER_MAP`), mandatory `caps: []` across all 30 plugin/mod manifests, `<= 3,000` LOC hygiene gate (with ratcheted legacy allowlist), and zero-warning `blood lint` on `pkg/xb_server` and `pkg/xb_net`. *(Adding the proxy packages to `TIER_MAP` is still pending.)*
-- **Capability-isolated hot-reload plugins (full 27 vs priority 14 / 13 deferred):** Compiled against `pkg/xb_api` with `caps: []` so the Blood compiler statically forbids filesystem, network, process, environment, and unsafe access. Source checkouts contain all **27** built-in MIT plugins; Linux `tools/stage_release.sh` defaults to `--plugin-set full` (**27** `.so` plugins), while Windows `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred and not shipped). Priority bundles on either platform ship **14** and omit the **13** deferred plugins; packaged archives carry a generated header in `README.md` matching the staged plugin set. **None are enabled by default** — opt in with `--plugin-dir`, `server.toml` `plugins_dir`, or repeatable `--plugin <name=path.so>`. Live `/xreload` runs over `std.hot` boxed state with 64-bit `ABI_SCHEMA_HASH` probing (`0x93C4A7457C255BC0`), `sigsetjmp` signal containment, **3-fault / 60s quarantine**, and an **8-revision auto-rollback ring**.
+- **Architecture gate (`tools/check-arch.sh`):** Strict acyclic Tier 0–5 package DAG across all workspace packages (including `xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, and `xbeichen_proxy` in `TIER_MAP`; `270` edges, `0` cycles, `0` upward deps recorded on the pre-merge backend baseline), mandatory `caps: []` across all 30 plugin/mod manifests, `<= 3,000` LOC hygiene gate (with ratcheted legacy allowlist), zero-warning `blood lint` on `pkg/xb_server`, `pkg/xb_net`, `pkg/xb_ossl`, `pkg/xb_proxy_addons`, `pkg/xb_via`, `pkg/xb_proxy_core`, and `apps/xbeichen_proxy`, and FFI, leaf, and Java-only proxy contract checks.
+- **Capability-isolated hot-reload plugins (full 27 vs priority 14 / 13 deferred):** Compiled against `pkg/xb_api` with `caps: []` so the Blood compiler statically forbids filesystem, network, process, environment, and unsafe access. Source checkouts contain all **27** built-in MIT plugins; Linux `tools/stage_release.sh` defaults to `--plugin-set full` (**27** `.so` plugins), while Windows `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred and not shipped). Priority bundles on either platform ship **14** and omit the **13** deferred plugins; packaged archives carry a generated header in `README.md` matching the staged plugin set. **None are enabled by default** — opt in with `--plugin-dir`, `server.toml` `plugins_dir`, or repeatable `--plugin <name=path.so>`. Live `/xreload` runs over `std.hot` boxed state with 64-bit `ABI_SCHEMA_HASH` probing (`0xEC1469A00FE4AB28`), `sigsetjmp` signal containment, **3-fault / 60s quarantine**, and an **8-revision auto-rollback ring**.
 - **Pure-Blood Native Modding SDK (`.xbmod`):** Register custom items, blocks (Vanilla backing states), entities, recipes, and MC 26.4.1 data-driven synced registries with automatic merged SHA-1 server resource packs and typed `beichen:mod/<mod_id>` payload channels — zero JVM, zero Mixin, zero WebAssembly. See [docs/MODDING_GUIDE.md](docs/MODDING_GUIDE.md).
 - **Data-oriented hot paths & formal checks:** `@derive(std.SoA)` columnar entity tables (`pkg/xb_entity`), `std.simd.f64x4` vectorized sweeps, `@budget(max_heap_allocs: 0)` zero-alloc hot paths, `verify` model checking on chunk persistence (`pkg/xb_world_sim`) and anti-dupe item conservation (`pkg/xb_menu`), and deterministic simulation tests (`SimHost`) + pure-Blood VM fuzzing.
-- **Same-repo edge proxy (`apps/xbeichen_proxy`):** Pure-Blood Velocity-compatible edge proxy (`pkg/xb_proxy_core`, `pkg/xb_proxy_addons`, `pkg/xb_via`, `pkg/xb_ossl`) backed by system **OpenSSL 3** (`libssl`/`libcrypto`), Velocity Modern Forwarding (`v1–v4`, HMAC-SHA256), and optional `BVIA0002` Java `763–779` translation (16-version archives are identity-extended for `779`). **No native Bedrock/Geyser bridge** — use the real Java GeyserMC add-on ([`docs/GEYSER.md`](docs/GEYSER.md)). See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md).
+- **Same-repo edge proxy (`apps/xbeichen_proxy`):** Pure-Blood Velocity-compatible edge proxy (`pkg/xb_proxy_core`, `pkg/xb_proxy_addons`, `pkg/xb_via`, `pkg/xb_ossl`) backed by statically linked **AWS-LC**, Velocity Modern Forwarding (`v1–v4`, HMAC-SHA256), and optional `BVIA0002` Java `763–779` translation (16-version archives are identity-extended for `779`). **No native Bedrock/Geyser bridge** — use the real Java GeyserMC add-on ([`docs/GEYSER.md`](docs/GEYSER.md)). See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md).
 - **Optional Paper/Spigot/Bukkit JVM bridge (`beichen-paper-bridge`):** Separate **GPLv3-licensed** repository (`beichenmc/beichen-paper-bridge`) providing JDK 25 `java.lang.classfile` + FFM native plugin hosting. BeichenMC dispatches trusted native bridge calls unguarded (`HotLoader.invoke_unguarded`), allowing embedded HotSpot to run at **full C2 JIT speed** while untrusted Tier-B `.so` plugins remain inside the `sigsetjmp` fault guard.
 
 ---
@@ -71,7 +71,7 @@ python3 tools/perf_v2_bench.py --self-test
 
 ## Quickstart
 
-Download the matching archive and checksum from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.9) into a new private directory. Use an unprivileged account. The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction.
+Download the matching archive and checksum from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.10) into a new private directory. Use an unprivileged account. The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, a current system CA trust store and **JDK 25+** for one-time local extraction.
 
 > **Explicit Preexisting Agreement Required:** Before extracting Mojang data or starting BeichenMC, you must **already** have read and agreed to the [Minecraft EULA](https://aka.ms/MinecraftEULA). Nothing in this repository, the launchers, or the release archive auto-accepts it. On first run without `eula=true` in `<work-dir>/eula.txt` (or explicit `--accept-eula`), `./beichenmc --standalone` writes `eula=false` and exits `2` without generating `forwarding.secret`/`proxy.toml` or starting either process. `xbeichen` and `xbeichen_proxy` enforce their own `eula.txt` gates independently when run directly (or via `--backend` / `--proxy`).
 
@@ -85,7 +85,7 @@ case "$(uname -m)" in
   aarch64) arch=linux-arm64;  sums=SHA256SUMS-linux-arm64 ;;
   *) echo "Unsupported CPU" >&2; exit 1 ;;
 esac
-bundle="beichenmc-v1.0.0-alpha.9-$arch"
+bundle="beichenmc-v1.0.0-alpha.10-$arch"
 sha256sum --strict --check "$sums" &&
 tar -xzf "$bundle.tar.gz" &&
 cd "$bundle" || exit 1
@@ -133,7 +133,7 @@ Use split roles when running `xbeichen_proxy` and `xbeichen` independently (sepa
   # Only after agreeing to https://aka.ms/MinecraftEULA:
   printf 'eula=true\n' > ./backend/eula.txt
   printf 'eula=true\n' > ./proxy/eula.txt
-  openssl rand -hex 32 | tr -d '\n' > ./backend/forwarding.secret
+  od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > ./backend/forwarding.secret
   cp ./backend/forwarding.secret ./proxy/forwarding.secret
   chmod 600 ./backend/forwarding.secret ./proxy/forwarding.secret
 
@@ -177,22 +177,24 @@ Pass `--java /path/to/java` to choose a specific Java executable. For Bedrock ac
 
 ## Build from source
 
-### 1. Install Blood `0.0.26`
+### 1. Install Blood `0.0.28`
 
-Install the pinned Blood `0.0.26` toolchain (or download a prebuilt release tarball from GitHub Releases):
+Install the pinned Blood `0.0.28` toolchain (or download a prebuilt release tarball from GitHub Releases):
 
-Linux prerequisites (`linux-x86_64` and `linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`): glibc 2.27+, Clang 16+, OpenSSL 3 headers (`libssl-dev` for HTTPS/`xbeichen_proxy`), `pkg-config`, and a Haswell/Zen or newer CPU on x86-64 or Armv8.2+dot-product on arm64 (set `BLOOD_CPU=generic` for portable binaries).
+Linux prerequisites (`linux-x86_64` and `linux-arm64`; `linux-aarch64` is canonicalized to `linux-arm64`): glibc 2.27+, Clang 16+, `curl`, `tar`, `gzip`, a current CA bundle, and a Haswell/Zen or newer CPU on x86-64 or Armv8.2+dot-product on arm64 (set `BLOOD_CPU=generic` for portable binaries).
 
 ```bash
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh -o /tmp/blood-install.sh
-echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  /tmp/blood-install.sh" | sha256sum -c -
-sh /tmp/blood-install.sh --version 0.0.26
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.28/tools/install/install.sh -o /tmp/blood-install.sh
+echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.28
 rm -f /tmp/blood-install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
 ### 2. Verify the workspace
+
+`blood pkg fetch` verifies and caches the pinned AWS-LC 5.19.0-1 archive for the build machine. For offline cross-builds, first populate the package cache on the target architecture and copy the matching verified `native/<sha256>` directory into the build machine's `BLOOD_PKG_CACHE`. Keep both target directories. The runtime does not need system OpenSSL libraries.
 
 ```bash
 export BLOOD_DB=/tmp/blood-db-xbeichen
@@ -216,11 +218,19 @@ blood build --release xb_pregen.main -o ./dist/xb_pregen
 blood build --release xb_probe.main -o ./dist/xb_probe
 ```
 
-To build a Linux archive with both launchers, run `./tools/stage_release.sh` from the source checkout (defaults to `--plugin-set full` for all 27 plugins; pass `--plugin-set priority` for the 14 Tier-1 plugins with 13 deferred not shipped, and `--arch linux-x86_64` or `--arch linux-arm64`). On Windows, `tools/stage_release.ps1` defaults to `-PluginSet priority` (**14** Tier-1 `.dll` plugins, **13** deferred) and accepts `-PluginSet full` (**27**). Both scripts rewrite only the staged archive copy of `README.md` with an accurate bundle manifest header.
+For a portable Linux archive, use the release lab instead of packaging an ordinary developer build. It needs CMake, Ninja, Clang, Python 3 and the Blood developer tools. It rebuilds AWS-LC 5.19.0 from pinned source with the verified 5.19.0-1 symbol headers, generic CPU flags and no assembly. This avoids dispatched instructions and build paths in the upstream binaries without modifying the package cache. The packaged `LICENSE` includes AWS-LC's license and notice.
+
+```bash
+export BLOOD_PKG_CACHE="$HOME/.cache/beichenmc/pkgs"
+./tools/portable_lab/run_portable_lab.sh --mode build --version v1.0.0-alpha.10 \
+  --plugin-set priority --profile awslc --out "$PWD/dist/portable"
+```
+
+For offline staging, populate this cache first and set `AWSLC_SOURCE_ARCHIVE` to the original source tarball. The lab verifies its SHA-256. `priority` packages 14 plugins; `full` packages all 27. The `awslc` profile retains the raw strict results and accepts only the proxy's verified Mojang profile API path as a false positive. `--profile strict` also requires the upstream checker to exit successfully. On Windows, `tools/stage_release.ps1` defaults to `-PluginSet priority` and accepts `-PluginSet full`.
 
 ### Windows Native Build & Launchers (Unverified)
 
-Windows native builds are **unverified** in this repository — no native Windows build, plugin `.dll` load, OpenSSL 3 linkage, or runtime run has been verified here. Blood `0.x` on Windows 10/11 x86-64-v3 is experimental and requires **PowerShell 7**, **Clang 16+**, **`lld-link`**, **MSVC C++ Build Tools**, the **Windows SDK**, and **OpenSSL 3** development headers/libraries (`libssl`/`libcrypto` for `pkg/xb_ossl` and `xbeichen_proxy`). The Bash launchers (`beichenmc`, `beichenmc-geyser`) are Linux-only; `deploy/release/` includes PowerShell 7+ / `.cmd` Windows launcher pairs (`beichenmc.cmd`/`beichenmc.ps1` and `beichenmc-geyser.cmd`/`beichenmc-geyser.ps1`) supporting the same roles (`--standalone` default unless `BEICHEN_EDGE_GATE=0`, `--backend`, `--proxy`), adjacent `.exe` resolution, and Job Object shutdown (`Ctrl+C`/`SIGTERM` stop both; named events `Local\BeichenMC.Reload.<PID>` and `Local\BeichenMC.RestartBackend.<PID>`). You can also invoke the binaries directly:
+Windows native builds are **unverified** in this repository — no native Windows build, plugin `.dll` load, or runtime run has been verified here. Blood `0.x` on Windows 10/11 x86-64-v3 is experimental and requires **PowerShell 7**, **Clang 16+**, **`lld-link`**, **MSVC C++ Build Tools**, and the **Windows SDK**. The Bash launchers (`beichenmc`, `beichenmc-geyser`) are Linux-only; `deploy/release/` includes PowerShell 7+ / `.cmd` Windows launcher pairs (`beichenmc.cmd`/`beichenmc.ps1` and `beichenmc-geyser.cmd`/`beichenmc-geyser.ps1`) supporting the same roles (`--standalone` default unless `BEICHEN_EDGE_GATE=0`, `--backend`, `--proxy`), adjacent `.exe` resolution, and Job Object shutdown (`Ctrl+C`/`SIGTERM` stop both; named events `Local\BeichenMC.Reload.<PID>` and `Local\BeichenMC.RestartBackend.<PID>`). You can also invoke the binaries directly:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\dist | Out-Null
@@ -255,7 +265,7 @@ See [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md) for full details, includi
 `xbeichen` listens on **IPv4 only** and defaults to `127.0.0.1` with RCON disabled. Use Velocity Modern Forwarding with a shared `0600` secret (`>= 16` bytes, no trailing newline):
 
 ```bash
-openssl rand -hex 32 | tr -d '\n' > ./backend/forwarding.secret
+od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > ./backend/forwarding.secret
 chmod 600 ./backend/forwarding.secret
 
 ./dist/xbeichen --bind 127.0.0.1 --port 25566 --work-dir ./backend \
@@ -263,7 +273,7 @@ chmod 600 ./backend/forwarding.secret
   --forwarding modern --velocity-secret-file ./backend/forwarding.secret --view-distance 6
 ```
 
-See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `xbeichen_proxy` configuration, co-located / independent backend / independent proxy deployment examples, IPv4 & forwarding rules, OpenSSL 3 notes, and the complete CLI flag reference for both binaries.
+See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `xbeichen_proxy` configuration, co-located / independent backend / independent proxy deployment examples, IPv4 & forwarding rules, TLS trust-store notes, and the complete CLI flag reference for both binaries.
 
 ---
 
@@ -273,10 +283,10 @@ See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `xbeichen_proxy`
 |---|---|
 | Pre-merge `xbeichen` backend (`78` pkgs, `988/988` tests, `42/42` `xb_probe` checks, `check-arch.sh` 4/4, Xeon benchmarks) | Previously recorded on pre-merge backend; **not** re-run on combined workspace |
 | Release bundlers (`tools/stage_release.sh`, `tools/stage_release.ps1`) | Linux stages `xbeichen`, `xbeichen_proxy`, `xb_pregen`, Bash launchers, and docs (default `--plugin-set full`: **27** `.so`; `--plugin-set priority`: **14** shipped, **13** deferred). Windows stages `.exe` binaries, PowerShell 7+/`.cmd` launchers, and docs (default `-PluginSet priority`: **14** `.dll` shipped, **13** deferred; `-PluginSet full`: **27**). Both prepend an accurate manifest header to the archive's `README.md` |
-| Windows native build & OpenSSL 3 (`x86_64-pc-windows`) | **Unverified** — PowerShell 7 / Clang 16+ / `lld-link` / MSVC / Windows SDK + OpenSSL 3 commands documented above; no native Windows success claimed |
+| Windows native build (`x86_64-pc-windows`) | **Unverified** — the host export and DLL workflow is still blocked on [Blood #2788](https://github.com/anomalyco/blood/issues/2788). |
 | Bedrock crossplay | Optional external Java GeyserMC add-on ([`docs/GEYSER.md`](docs/GEYSER.md)); not bundled |
-| `tools/check-arch.sh` `TIER_MAP` for proxy packages | **Pending** — currently lists pre-merge backend packages only |
-| `xb_ossl/package.blood` DB/password libs for `[auth].mode = "hybrid"` / `"offline"` | **Pending** — currently links `ssl` and `crypto` only |
+| `tools/check-arch.sh` `TIER_MAP` for proxy packages | **Registered** — includes `xb_ossl`, `xb_via`, `xb_proxy_addons`, `xb_proxy_core`, and `xbeichen_proxy`, covers them in gate (d) `blood lint`, and checks gate (e) FFI, leaf, and Java-only proxy contracts |
+| `xb_ossl/package.blood` DB/password libs for `[auth].mode = "hybrid"` / `"offline"` | Links pinned AWS-LC `anomaly_awslc_ssl` and `anomaly_awslc_crypto` (not system `ssl`/`crypto`); `xb_login_db.inc` / `xb_login_password.inc` load `libmariadb.so.3`, `libcrypt.so.1`, and `libargon2.so.1` lazily via `dlopen` on Linux (runtime auth modes not yet verified) |
 | Combined workspace build, tests, E2E & MC 26.4.1 / `763–779` parity | **Pending** — alpha; full Vanilla parity is not claimed |
 
 ---
@@ -313,7 +323,7 @@ beichenmc/
 ├─ plugins/                # 30 packages: 27 built-in MIT plugins + 3 reference/demo packages
 ├─ docs/                   # Architecture, plugin, modding, proxy, Geyser, and EULA docs
 └─ tools/
-   ├─ check-arch.sh        # 4-gate architecture checker (DAG, caps, LOC, blood lint)
+   ├─ check-arch.sh        # 5-gate architecture checker (DAG, caps, LOC, blood lint, FFI/proxy contracts)
    ├─ check-eula.sh        # EULA, license, and clean-room hygiene gate
    ├─ pre_public_audit.py  # Automated open-source pre-publish auditor
    ├─ perf_v2_bench.py     # Unified benchmark harness (boot, stream20, idle20, mobs500)

@@ -9,19 +9,21 @@
 # and Geyser policy checks remain enforced.
 #
 # Profiles:
-#   shared-openssl3 (default) : real Linux shipping profile (exact libssl.so.3 +
-#                               libcrypto.so.3 ONLY on xbeichen/xbeichen_proxy,
-#                               strict raw-byte proof required for xbeichen_proxy
-#                               Mojang /users/profiles/minecraft false positive)
-#   strict                    : non-shipping standalone portability profile (raw
-#                               blood-dev rc=0 and zero dynamic OpenSSL 3)
-#   both                      : evaluate both profiles
+#   awslc (default) : canonical non-system AWS-LC shipping profile (zero dynamic
+#                     OpenSSL/AWS-LC on all artifacts, verified static AWS-LC
+#                     evidence on xbeichen/xbeichen_proxy, raw blood-dev rc=0 on
+#                     xbeichen/xb_pregen, and strict raw-byte proof required for
+#                     xbeichen_proxy Mojang /users/profiles/minecraft false
+#                     positive if blood-dev flags it)
+#   strict          : standalone raw checker profile (raw blood-dev rc=0 on all
+#                     3 executables and zero dynamic OpenSSL/AWS-LC)
+#   both            : evaluate both profiles
 #
 # Exit codes:
 #   0  = requested profile passed
 #   1  = verification failure or missing required tool (incl. blood-dev)
-#   2  = invalid CLI usage
-#   10 = strict/both only: shared-openssl3 passed, standalone strict is HOLD
+#   2  = invalid CLI usage (incl. retired shared-openssl3 / --openssl-prefix)
+#   10 = strict/both only: awslc passed, standalone strict is HOLD
 set -euo pipefail
 
 if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
@@ -39,12 +41,11 @@ usage: release_check_candidate.sh [OPTIONS] EXTRACTED_BUNDLE REPORT_DIR
 
 Options:
   --target TARGET          linux-arm64 or linux-x86_64-baseline (default: inferred from bundle name)
-  --profile PROFILE        shared-openssl3 (default), strict, or both
+  --profile PROFILE        awslc (default), strict, or both (shared-openssl3 is retired)
   --max-glibc X.Y          Maximum allowed GLIBC symbol version (default: ${MAX_GLIBC:-2.38})
   --aarch64-sysroot DIR    Sysroot passed to blood-dev on linux-arm64 (default: /; invalid on x86_64)
   --plugin-set SET         auto (default), full (27), or priority (14)
   --blood-dev PATH         blood-dev executable name or path (default: blood-dev)
-  --openssl-prefix DIR     Optional explicit real OpenSSL 3 prefix (never copied or faked)
   -h, --help               Show this help
 USAGE
 }
@@ -64,13 +65,12 @@ require_value() {
 }
 
 TARGET=""
-PROFILE="shared-openssl3"
+PROFILE="awslc"
 MAX_GLIBC_VAL="${MAX_GLIBC:-2.38}"
 AARCH64_SYSROOT=""
 HAS_AARCH64_SYSROOT=0
 PLUGIN_SET="auto"
 BLOOD_DEV="blood-dev"
-OPENSSL_PREFIX=""
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -81,7 +81,8 @@ while [ "$#" -gt 0 ]; do
         --aarch64-sysroot) require_value "$1" "$#" "${2:-}"; AARCH64_SYSROOT="$2"; HAS_AARCH64_SYSROOT=1; shift 2 ;;
         --plugin-set) require_value "$1" "$#" "${2:-}"; PLUGIN_SET="$2"; shift 2 ;;
         --blood-dev) require_value "$1" "$#" "${2:-}"; BLOOD_DEV="$2"; shift 2 ;;
-        --openssl-prefix) require_value "$1" "$#" "${2:-}"; OPENSSL_PREFIX="$2"; shift 2 ;;
+        --openssl-prefix) die_usage "--openssl-prefix is retired; AWS-LC builds require no system OpenSSL" ;;
+        --openssl-prefix=*) die_usage "--openssl-prefix is retired; AWS-LC builds require no system OpenSSL" ;;
         -h|--help) usage; exit 0 ;;
         --) shift; POSITIONAL+=("$@"); break ;;
         -*) die_usage "unknown option: $1" ;;
@@ -99,8 +100,9 @@ reports="${POSITIONAL[1]}"
 [ -n "$bundle" ] && [ -n "$reports" ] || die_usage "EXTRACTED_BUNDLE and REPORT_DIR must be non-empty"
 
 case "$PROFILE" in
-    shared-openssl3|strict|both) ;;
-    *) die_usage "invalid --profile '$PROFILE' (expected shared-openssl3, strict, or both)" ;;
+    awslc|strict|both) ;;
+    shared-openssl3) die_usage "--profile 'shared-openssl3' is retired; use awslc, strict, or both" ;;
+    *) die_usage "invalid --profile '$PROFILE' (expected awslc, strict, or both)" ;;
 esac
 
 case "$PLUGIN_SET" in
@@ -145,9 +147,6 @@ CMD=(
 )
 if [ "$ARCH" = "linux-arm64" ]; then
     CMD+=(--aarch64-sysroot "$AARCH64_SYSROOT")
-fi
-if [ -n "$OPENSSL_PREFIX" ]; then
-    CMD+=(--openssl-prefix "$OPENSSL_PREFIX")
 fi
 
 rc=0

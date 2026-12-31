@@ -3,23 +3,23 @@
 """Strict portable Linux profile probe, verifier, and classifier for BeichenMC.
 
 Subcommands:
-  probe-openssl [--arch ARCH] [--openssl-prefix DIR] [--require-dev] [--json-out PATH]
-      Discover a real system/prefix OpenSSL 3 installation (headers, .so.3
-      SONAMEs, and presence of static .a archives). Fails loudly if missing.
-      Never creates fake libraries or copies dependencies.
-
   verify --bundle DIR [options]
       Verify an extracted Linux release bundle under two explicit profiles:
-        - shared-openssl3: generic ISA baseline, max-glibc <= 2.38 on all apps
-          and plugins, real system OpenSSL 3 SONAME linkage (libssl.so.3,
-          libcrypto.so.3) on xbeichen/xbeichen_proxy only, zero unexpected
-          DT_NEEDED, zero copied .so deps, zero RPATH/private leaks, Geyser
-          policy intact, plugin_guard.sh pass, and unmodified blood-dev
-          release-check with strict fail-closed classification of any
-          /users/profiles/minecraft/ or shared-OpenSSL-3 finding.
+        - awslc: canonical non-system AWS-LC shipping profile. Requires generic
+          ISA baseline, max-glibc <= 2.38 on all apps and plugins, zero dynamic
+          OpenSSL/AWS-LC DT_NEEDED (libssl*, libcrypto*, libanomaly_awslc*),
+          zero OPENSSL_* symbol-version requirements, verified static AWS-LC
+          evidence (symbol-prefixed libanomaly_awslc_ssl + libanomaly_awslc_crypto)
+          on xbeichen/xbeichen_proxy, zero unexpected DT_NEEDED, zero copied
+          .so deps, zero RPATH/private leaks, Geyser policy intact,
+          plugin_guard.sh pass, and unmodified blood-dev release-check --strict
+          (raw rc=0 on xbeichen/xb_pregen; on xbeichen_proxy either raw rc=0 or
+          strictly only the proven literal Mojang /users/profiles/minecraft/
+          source-path false positive with raw logs/exit code preserved).
         - strict: additionally requires blood-dev release-check --strict to
-          exit 0 natively and zero dynamic OpenSSL 3 DT_NEEDED entries, so real
-          strict self-contained blockers are faithfully exposed as HOLD (exit 10).
+          exit 0 natively on all 3 executables (including xbeichen_proxy), so
+          any nonzero checker result is faithfully exposed as HOLD (exit 10)
+          or FAIL (exit 1).
 
   self-test
       Run stdlib unit tests covering parsers, glibc checks, DT_NEEDED policy,
@@ -29,9 +29,10 @@ Subcommands:
 Exit codes:
   0   Requested profile(s) passed natively with zero strict blockers.
   1   Real verification failure or missing prerequisite/tool.
-  2   Invalid CLI usage.
-  10  shared-openssl3 checks passed, but strict profile is HOLD due to
-      explicitly reported real strict blockers (no errors suppressed).
+  2   Invalid CLI usage (including retired shared-openssl3 / --openssl-prefix).
+  10  strict/both only: awslc checks passed, but strict profile is HOLD due to
+      the proven Mojang /users/profiles/minecraft/ false positive on
+      xbeichen_proxy (raw failure faithfully preserved, never hidden).
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import elf_policy  # type: ignore[import-not-found]  # noqa: E402
 from elf_policy import (  # type: ignore[import-not-found]  # noqa: E402
     detect_relr_issues,
+    is_dynamic_openssl_or_awslc_lib,
     match_026_header_line,
     match_026_ok_line,
     parse_dynamic_text,
@@ -75,8 +77,10 @@ except ImportError as exc:  # pragma: no cover - surfaced clearly at runtime
     sys.exit(1)
 
 REQUIRED_APPS = ("xbeichen", "xbeichen_proxy", "xb_pregen")
-OPENSSL_LINKED_APPS = frozenset({"xbeichen", "xbeichen_proxy"})
+AWSLC_LINKED_APPS = frozenset({"xbeichen", "xbeichen_proxy"})
 PURE_BLOOD_APPS = frozenset({"xb_pregen"})
+PROXY_APP_NAME = "xbeichen_proxy"
+VALID_PROFILES = ("awslc", "strict", "both")
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -104,8 +108,6 @@ ALLOWED_BASE_NEEDED_RE = re.compile(
     r"libgcc_s\.so\.1|libresolv\.so\.2|libutil\.so\.1|"
     r"ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1|ld-linux\.so\.\d+)$"
 )
-REQUIRED_OPENSSL3_SONAMES = ("libssl.so.3", "libcrypto.so.3")
-ALLOWED_OPENSSL3_NEEDED = frozenset(REQUIRED_OPENSSL3_SONAMES)
 
 # Exact runtime dlopen() SONAMEs present in pkg/xb_ossl/c_shim/ (informational only;
 # must NOT appear in DT_NEEDED for the default build).
@@ -173,7 +175,7 @@ BLOOD_DEV_FINDING_LINE_RE = re.compile(
 )
 BLOOD_DEV_NON_USERS_BLOCKER_RE = re.compile(
     r"(?:\b(?:glibc|symbol|needed|dt_needed|rpath|runpath|isa|avx|sse|bmi|fma|neon|"
-    r"dotprod|sve|openssl|libssl|libcrypto|libjvm|libpython|libmariadb|libcrypt|"
+    r"dotprod|sve|openssl|awslc|aws-lc|libssl|libcrypto|libanomaly_awslc|libjvm|libpython|libmariadb|libcrypt|"
     r"libargon2|libstdc\+\+|bedrock|geyser|eula|secret|token|email|private key|"
     r"license|copyleft|symlink|elf|machine|e_machine|checksum|sha256)\b|"
     r"/home/|/root/|/mnt/|c:\\users\\)",
@@ -271,12 +273,14 @@ BLOOD_DEV_026_STRUCTURED_FAIL_RE = re.compile(
 )
 BLOOD_DEV_026_STRINGS_REF_ART_RE = re.compile(r"\bin (?P<art2>\S+)'s strings:")
 BLOOD_DEV_026_OSSL_DEPS_FAIL_RE = re.compile(
-    r"^FAIL\s+(?P<art>\S+)\s+\[deps\]\s+DT_NEEDED names (?P<soname>(?:libssl|libcrypto)\.so\.3), "
-    r"which is not a system library a portable asset may need$"
+    r"^FAIL\s+(?P<art>\S+)\s+\[deps\]\s+DT_NEEDED names "
+    r"(?P<soname>(?:lib(?:ssl|crypto)(?:[-_][A-Za-z0-9.+_-]+)?|libanomaly_awslc(?:_[A-Za-z0-9.+_-]+)?)\.so(?:\.[A-Za-z0-9.+_-]+)*)"
+    r", which is not a system library a portable asset may need$",
+    re.IGNORECASE,
 )
 BLOOD_DEV_LEGACY_OSSL_FAIL_RE = re.compile(
     r"^FAIL:\s+(?:(?P<art>\S+):\s+)?dynamic library not portable:\s+"
-    r"(?P<soname>(?:libssl|libcrypto)\.so\.3)$",
+    r"(?P<soname>(?:lib(?:ssl|crypto)(?:[-_][A-Za-z0-9.+_-]+)?|libanomaly_awslc(?:_[A-Za-z0-9.+_-]+)?)\.so(?:\.[A-Za-z0-9.+_-]+)*)$",
     re.IGNORECASE,
 )
 BLOOD_DEV_LEGACY_PREFIX_ART_RE = re.compile(r"^FAIL:\s+(?P<art>\S+):\s+", re.IGNORECASE)
@@ -298,8 +302,11 @@ RAW_USERS_UTF16BE_CI_RE = re.compile(
     rb"\x00/\x00[uU]\x00[sS]\x00[eE]\x00[rR]\x00[sS]\x00/"
 )
 
-STATIC_OPENSSL3_BANNER_RE = re.compile(r"\bOpenSSL\s+3\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\b")
-STATIC_OPENSSL3_REQUIRED_SYMS = ("SSL_CTX_new", "EVP_DigestInit_ex")
+STATIC_AWSLC_BANNER_RE = re.compile(r"\bAWS-LC\s+5\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\b")
+STATIC_AWSLC_REQUIRED_SYMS = (
+    "anomaly_awslc_SSL_CTX_new",
+    "anomaly_awslc_EVP_DigestInit_ex",
+)
 
 
 def canonical_arch(raw: Optional[str] = None) -> str:
@@ -396,190 +403,6 @@ def read_elf_verneed(path: Path) -> dict[str, Any]:
     return parse_verneed_text(proc.stdout)
 
 
-def _parse_openssl_version_header(header: Path) -> tuple[bool, Optional[str]]:
-    if not header.is_file():
-        return False, None
-    text = header.read_text(encoding="utf-8", errors="replace")
-    m_major = re.search(r"^\s*#\s*define\s+OPENSSL_VERSION_MAJOR\s+(\d+)\b", text, re.M)
-    m_str = re.search(r'^\s*#\s*define\s+OPENSSL_VERSION_STR\s+"([^"]+)"', text, re.M)
-    ver_str = m_str.group(1) if m_str else None
-    if m_major and int(m_major.group(1)) == 3:
-        return True, ver_str or "3.x"
-    if ver_str and ver_str.startswith("3."):
-        return True, ver_str
-    return False, ver_str
-
-
-def _verify_shared_lib(path: Path, expected_soname: str, expected_machine: int) -> tuple[bool, str]:
-    if not path.exists():
-        return False, f"missing: {path}"
-    resolved = path.resolve(strict=False)
-    if not resolved.is_file() or resolved.stat().st_size <= 0:
-        return False, f"not a regular nonempty file: {path} -> {resolved}"
-    try:
-        _, _, e_machine = parse_elf_header_bytes(resolved)
-    except Exception as exc:
-        return False, str(exc)
-    if e_machine != expected_machine:
-        return False, f"ELF e_machine mismatch for {resolved}: expected {expected_machine}, got {e_machine}"
-    try:
-        dyn = read_elf_dynamic(resolved)
-    except Exception as exc:
-        return False, str(exc)
-    if expected_soname not in dyn["soname"]:
-        return False, f"DT_SONAME mismatch for {resolved}: expected {expected_soname}, got {dyn['soname']}"
-    return True, str(resolved)
-
-
-def probe_openssl3(
-    *,
-    arch: str,
-    prefix: Optional[str] = None,
-    require_dev: bool = False,
-) -> dict[str, Any]:
-    expected_machine = ELF_MACHINES[arch]
-    multiarch = MULTIARCH_DIRS[arch]
-    issues: list[str] = []
-    source = "none"
-    include_dir: Optional[Path] = None
-    lib_dirs: list[Path] = []
-    version_str: Optional[str] = None
-    pkg_config_ver: Optional[str] = None
-
-    effective_prefix = prefix or os.environ.get("OPENSSL_ROOT_DIR") or os.environ.get("OPENSSL_DIR")
-    if effective_prefix:
-        p = Path(effective_prefix).expanduser().resolve()
-        if not p.is_dir():
-            return {
-                "ok": False,
-                "arch": arch,
-                "source": "explicit-prefix",
-                "prefix": str(p),
-                "issues": [f"OpenSSL 3 prefix directory not found: {p}"],
-            }
-        source = "explicit-prefix"
-        inc = p / "include"
-        if inc.is_dir():
-            include_dir = inc
-        for sub in (p / "lib64", p / "lib", *(p / "lib" / ma for ma in multiarch)):
-            if sub.is_dir() and sub not in lib_dirs:
-                lib_dirs.append(sub)
-    else:
-        pkg_cfg = shutil.which("pkg-config")
-        if pkg_cfg:
-            p_ver = run_cmd([pkg_cfg, "--modversion", "openssl"])
-            if p_ver.returncode == 0 and p_ver.stdout.strip():
-                source = "pkg-config"
-                pkg_config_ver = p_ver.stdout.strip()
-                p_cflags = run_cmd([pkg_cfg, "--variable=includedir", "openssl"])
-                if p_cflags.returncode == 0 and p_cflags.stdout.strip():
-                    cand_inc = Path(p_cflags.stdout.strip())
-                    if cand_inc.is_dir():
-                        include_dir = cand_inc
-                p_libdir = run_cmd([pkg_cfg, "--variable=libdir", "openssl"])
-                if p_libdir.returncode == 0 and p_libdir.stdout.strip():
-                    cand_lib = Path(p_libdir.stdout.strip())
-                    if cand_lib.is_dir():
-                        lib_dirs.append(cand_lib)
-        if include_dir is None:
-            for cand_inc in (Path("/usr/include"), Path("/usr/local/include")):
-                if (cand_inc / "openssl" / "opensslv.h").is_file():
-                    include_dir = cand_inc
-                    if source == "none":
-                        source = "system-default"
-                    break
-        for base in (Path("/usr/lib"), Path("/lib"), Path("/usr/local/lib")):
-            for cand in (base, *(base / ma for ma in multiarch)):
-                if cand.is_dir() and cand not in lib_dirs:
-                    lib_dirs.append(cand)
-        if Path("/usr/lib64").is_dir() and Path("/usr/lib64") not in lib_dirs:
-            lib_dirs.append(Path("/usr/lib64"))
-
-    dev_headers_ok = False
-    headers_checked: dict[str, bool] = {}
-    if include_dir is not None:
-        ver_hdr = include_dir / "openssl" / "opensslv.h"
-        is_v3, version_str = _parse_openssl_version_header(ver_hdr)
-        headers_checked = {
-            "openssl/opensslv.h": ver_hdr.is_file(),
-            "openssl/ssl.h": (include_dir / "openssl" / "ssl.h").is_file(),
-            "openssl/evp.h": (include_dir / "openssl" / "evp.h").is_file(),
-        }
-        dev_headers_ok = is_v3 and all(headers_checked.values())
-        if not is_v3 and headers_checked["openssl/opensslv.h"]:
-            issues.append(f"OpenSSL header is not version 3.x (found {version_str!r} in {ver_hdr})")
-        elif require_dev and not dev_headers_ok:
-            missing_hdrs = [k for k, ok in headers_checked.items() if not ok]
-            issues.append(f"missing OpenSSL 3 development headers under {include_dir}: {missing_hdrs}")
-    elif require_dev:
-        issues.append("OpenSSL 3 development headers not found (install libssl-dev or pass --openssl-prefix)")
-
-    if pkg_config_ver is not None and not pkg_config_ver.startswith("3."):
-        issues.append(f"pkg-config openssl is not version 3.x (found {pkg_config_ver!r})")
-
-    shared_libs: dict[str, dict[str, Any]] = {}
-    for soname in REQUIRED_OPENSSL3_SONAMES:
-        found: Optional[dict[str, Any]] = None
-        last_err = "not found in searched library directories"
-        for ld in lib_dirs:
-            cand = ld / soname
-            if not cand.exists():
-                continue
-            ok, detail = _verify_shared_lib(cand, soname, expected_machine)
-            if ok:
-                found = {"ok": True, "path": str(cand), "resolved": detail}
-                break
-            last_err = detail
-        if found is None:
-            shared_libs[soname] = {"ok": False, "error": last_err}
-            issues.append(f"real OpenSSL 3 runtime library {soname} unavailable: {last_err}")
-        else:
-            shared_libs[soname] = found
-
-    dev_symlinks: dict[str, Optional[str]] = {}
-    static_libs: dict[str, Optional[dict[str, Any]]] = {}
-    for base_name in ("libssl", "libcrypto"):
-        link_path: Optional[str] = None
-        arch_info: Optional[dict[str, Any]] = None
-        for ld in lib_dirs:
-            so_link = ld / f"{base_name}.so"
-            if link_path is None and so_link.exists():
-                link_path = str(so_link)
-            a_file = ld / f"{base_name}.a"
-            if arch_info is None and a_file.is_file() and a_file.stat().st_size > 0:
-                arch_info = {"path": str(a_file), "size_bytes": a_file.stat().st_size}
-        dev_symlinks[f"{base_name}.so"] = link_path
-        static_libs[f"{base_name}.a"] = arch_info
-        if require_dev and link_path is None:
-            issues.append(f"missing OpenSSL 3 link library {base_name}.so (install libssl-dev or pass --openssl-prefix)")
-
-    pkg_config_dir: Optional[str] = None
-    for ld in lib_dirs:
-        pc = ld / "pkgconfig"
-        if (pc / "openssl.pc").is_file():
-            pkg_config_dir = str(pc)
-            break
-
-    ok = not issues
-    return {
-        "ok": ok,
-        "arch": arch,
-        "source": source,
-        "prefix": str(Path(effective_prefix).expanduser().resolve()) if effective_prefix else None,
-        "include_dir": str(include_dir) if include_dir else None,
-        "lib_dirs": [str(d) for d in lib_dirs],
-        "pkg_config_dir": pkg_config_dir,
-        "pkg_config_version": pkg_config_ver,
-        "header_version": version_str,
-        "headers": headers_checked,
-        "dev_headers_ok": dev_headers_ok,
-        "dev_symlinks": dev_symlinks,
-        "shared_libs": shared_libs,
-        "static_libs_present": static_libs,
-        "issues": issues,
-    }
-
-
 def classify_users_occurrences_in_line(line: str) -> dict[str, Any]:
     """Fail-closed check for every case-insensitive /users/ occurrence in a string/line.
 
@@ -621,25 +444,26 @@ def classify_users_occurrences_in_line(line: str) -> dict[str, Any]:
     }
 
 
-def detect_static_openssl3_evidence(strings_text: str, nm_defined_text: str) -> dict[str, Any]:
-    """Check real static OpenSSL 3 evidence inside an ELF binary (anti-stub guard).
+def detect_static_awslc_evidence(strings_text: str, nm_defined_text: str) -> dict[str, Any]:
+    """Check real static symbol-prefixed AWS-LC evidence inside an ELF binary.
 
-    Accepts either an OpenSSL 3.x.y version banner string in `.rodata` (survives
-    `strip --strip-unneeded`) or both `SSL_CTX_new` and `EVP_DigestInit_ex`
-    defined in the binary's symbol table.
+    Accepts either an AWS-LC 5.x.y version banner string in `.rodata` (survives
+    `strip --strip-unneeded`) or both `anomaly_awslc_SSL_CTX_new` and
+    `anomaly_awslc_EVP_DigestInit_ex` defined in the binary's symbol table.
+    Unprefixed OpenSSL symbols/banners do NOT satisfy this check.
     """
     banners: list[str] = []
     for line in strings_text.splitlines():
-        if STATIC_OPENSSL3_BANNER_RE.search(line):
+        if STATIC_AWSLC_BANNER_RE.search(line):
             banners.append(line.strip()[:160])
             if len(banners) >= 5:
                 break
     defined_syms: set[str] = set()
     for line in nm_defined_text.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[-1] in STATIC_OPENSSL3_REQUIRED_SYMS:
+        if len(parts) >= 2 and parts[-1] in STATIC_AWSLC_REQUIRED_SYMS:
             defined_syms.add(parts[-1])
-    has_required_syms = all(sym in defined_syms for sym in STATIC_OPENSSL3_REQUIRED_SYMS)
+    has_required_syms = all(sym in defined_syms for sym in STATIC_AWSLC_REQUIRED_SYMS)
     return {
         "detected": bool(banners) or has_required_syms,
         "version_strings": banners,
@@ -990,12 +814,13 @@ def _parse_footer_line(line: str, orig: str) -> Optional[dict[str, Any]]:
 def classify_blood_dev_output(
     *,
     artifact_name: str,
-    is_openssl_app: bool,
+    is_awslc_app: bool = False,
+    is_proxy_app: Optional[bool] = None,
     exit_code: int,
     combined_output: str,
     binary_mojang_users_hits: list[str],
     binary_unexpected_users_hits: list[str],
-    binary_ossl_needed: list[str],
+    binary_dynamic_openssl_needed: list[str],
     target_bin_paths: tuple[str, ...] = (),
     binary_private_path_hits: Optional[list[str]] = None,
     binary_users_proof: Optional[dict[str, Any]] = None,
@@ -1008,31 +833,39 @@ def classify_blood_dev_output(
     Only exact occurrences of the checked target binary path(s) are redacted to
     `<TARGET_BIN>` before matching blood-dev output lines (never in binary strings).
     Output is inspected on both exit_code == 0 and exit_code != 0:
-      - Explicitly validates observed 0.0.26 positive (`ok`) records (requiring
+      - Explicitly validates observed positive (`ok`) records (requiring
         decoded >= 1 for ISA checks) and rejects skips/partials/warnings/unknown
         finding-like `ok` lines.
-      - Strictly validates 0.0.26 and legacy footer counts (skipped == 0,
+      - Strictly validates summary footer counts (skipped == 0,
         failing == classified count on nonzero exit, no duplicate/conflicting
-        footers, required 0.0.26 footer when structured lines appear on nonzero
-        exit).
-      - Accepts shared_system_openssl3 only on xbeichen/xbeichen_proxy with
-        verified DT_NEEDED and exact 0.0.26 [deps] or legacy phrasing.
-      - Accepts full lowercase /users/profiles/minecraft/ only with corroborated
-        binary Mojang hits, zero unexpected /users/ hits, zero private path hits,
-        and valid binary_users_proof (if provided).
-      - Accepts exact 0.0.26 truncated `: /users/p` marker only with complete,
-        independently re-verified binary_users_proof plus corroborating hits.
-    Anything else is recorded as unclassified_failure and fails closed.
+        footers, required structured footer when structured lines appear on
+        nonzero exit).
+      - Rejects ALL dynamic OpenSSL / dynamic AWS-LC findings (recorded in
+        `rejected_dynamic_openssl` AND `unclassified_failures`).
+      - Accepts full lowercase /users/profiles/minecraft/ ONLY in actual proxy
+        context (`xbeichen_proxy`) with corroborated binary Mojang hits, zero
+        unexpected /users/ hits, zero private path hits, and valid
+        binary_users_proof (if provided).
+      - Accepts exact truncated `: /users/p` marker ONLY in actual proxy
+        context (`xbeichen_proxy`) with complete, independently re-verified
+        binary_users_proof plus corroborating hits.
+    Anything else (including ISA/VEX/BMI warnings, `/home/` leaks, skipped or
+    omitted checks, and malformed diagnostics) is recorded as
+    `unclassified_failure` and fails closed.
     """
     allowed_artifacts = _allowed_artifact_labels(artifact_name)
+    is_exact_proxy = (artifact_name == PROXY_APP_NAME) and (
+        is_proxy_app is None or bool(is_proxy_app)
+    )
     classified_ok: list[str] = []
-    classified_ossl: list[str] = []
+    rejected_dyn_ossl: list[str] = []
     classified_mojang: list[str] = []
     classified_footers: list[str] = []
     parsed_footers: list[dict[str, Any]] = []
     unclassified: list[str] = []
     saw_026_structured = False
     saw_026_ok_deps = False
+    _ = is_awslc_app  # retained for explicit caller readability
 
     priv_hits_present = bool(binary_private_path_hits)
     mojang_hits_ok = _all_valid_mojang_hits(binary_mojang_users_hits)
@@ -1046,11 +879,11 @@ def classify_blood_dev_output(
         if BLOOD_DEV_026_STRUCTURED_LINE_RE.match(line):
             saw_026_structured = True
 
-        # 0. Exact 0.0.26 single-asset header line (target/artifact checked strictly).
+        # 0. Exact single-asset header line (target/artifact checked strictly).
         if match_026_header_line(line, allowed_artifacts, expected_target=expected_target):
             continue
 
-        # 1. Explicit 0.0.26 positive (`ok`) record validation; reject all unknown/skipped `ok` lines.
+        # 1. Explicit positive (`ok`) record validation; reject all unknown/skipped `ok` lines.
         if BLOOD_DEV_OK_PREFIX_RE.match(line):
             if (
                 _match_026_ok_line(
@@ -1069,7 +902,7 @@ def classify_blood_dev_output(
                 m_deps
                 and m_deps.group("art") in allowed_artifacts
                 and exit_code == 0
-                and not binary_ossl_needed
+                and not binary_dynamic_openssl_needed
                 and not saw_026_ok_deps
                 and not BLOOD_DEV_OK_REJECT_RE.search(line)
             ):
@@ -1090,11 +923,12 @@ def classify_blood_dev_output(
             unclassified.append(orig[:240])
             continue
 
-        # 4. Exact 0.0.26 truncated `: /users/p` marker (requires definitive complete binary proof).
+        # 4. Exact truncated `: /users/p` marker (proxy only + definitive complete binary proof).
         m_up = BLOOD_DEV_026_USERS_P_LEAK_RE.match(line)
         if m_up:
             if (
-                m_up.group("art") in allowed_artifacts
+                is_exact_proxy
+                and m_up.group("art") in allowed_artifacts
                 and m_up.group("art2") in allowed_artifacts
                 and proof_valid
                 and mojang_hits_ok
@@ -1106,7 +940,7 @@ def classify_blood_dev_output(
                 unclassified.append(orig[:240])
             continue
 
-        # 5. Strict full lowercase /users/profiles/minecraft/ false-positive match.
+        # 5. Strict full lowercase /users/profiles/minecraft/ false-positive match (proxy only).
         u = classify_users_occurrences_in_line(line)
         if u["has_users"]:
             struct_ok = True
@@ -1127,7 +961,8 @@ def classify_blood_dev_output(
                 if m_lp:
                     struct_ok = m_lp.group("art") in allowed_artifacts
             if (
-                struct_ok
+                is_exact_proxy
+                and struct_ok
                 and u["all_mojang_api"]
                 and not BLOOD_DEV_NON_USERS_BLOCKER_RE.search(line)
                 and not BLOOD_DEV_OK_REJECT_RE.search(fail_body)
@@ -1144,36 +979,23 @@ def classify_blood_dev_output(
                 unclassified.append(orig[:240])
             continue
 
-        # 6. Strict shared system OpenSSL 3 linkage match (0.0.26 [deps] or legacy phrasing).
+        # 6. Dynamic OpenSSL / dynamic AWS-LC linkage is ALWAYS rejected under AWS-LC policy.
         m_ossl_026 = BLOOD_DEV_026_OSSL_DEPS_FAIL_RE.match(line)
         if m_ossl_026:
-            if (
-                is_openssl_app
-                and m_ossl_026.group("art") in allowed_artifacts
-                and m_ossl_026.group("soname") in binary_ossl_needed
-            ):
-                classified_ossl.append(orig[:240])
-            else:
-                unclassified.append(orig[:240])
+            rejected_dyn_ossl.append(orig[:240])
+            unclassified.append(orig[:240])
             continue
 
         m_ossl_leg = BLOOD_DEV_LEGACY_OSSL_FAIL_RE.match(line)
         if m_ossl_leg:
-            leg_art = m_ossl_leg.group("art")
-            if (
-                is_openssl_app
-                and (leg_art is None or leg_art in allowed_artifacts)
-                and m_ossl_leg.group("soname") in binary_ossl_needed
-            ):
-                classified_ossl.append(orig[:240])
-            else:
-                unclassified.append(orig[:240])
+            rejected_dyn_ossl.append(orig[:240])
+            unclassified.append(orig[:240])
             continue
 
-        # 7. Fail closed on every other finding/error/skip/warn line.
+        # 7. Fail closed on every other finding/error/skip/warn line (incl. ISA/VEX/BMI).
         unclassified.append(orig[:240])
 
-    classified_count = len(classified_ossl) + len(classified_mojang)
+    classified_count = len(classified_mojang)
     footer_validation: dict[str, Any] = {
         "present": bool(parsed_footers),
         "required": bool(exit_code != 0 and saw_026_structured),
@@ -1258,7 +1080,7 @@ def classify_blood_dev_output(
     if exit_code == 0:
         status = "pass" if (not unclassified and footer_validation["valid"]) else "unclassified_failure"
     else:
-        if not classified_ossl and not classified_mojang and not unclassified:
+        if not classified_mojang and not unclassified:
             unclassified.append(
                 f"{artifact_name}: blood-dev release-check exited {exit_code} with no classifiable finding lines"
             )
@@ -1272,7 +1094,7 @@ def classify_blood_dev_output(
         "raw_exit_code": exit_code,
         "status": status,
         "classified_ok_records": classified_ok,
-        "classified_shared_openssl3": classified_ossl,
+        "rejected_dynamic_openssl": rejected_dyn_ossl,
         "classified_mojang_users_fp": classified_mojang,
         "classified_summary_footers": classified_footers,
         "footer_validation": footer_validation,
@@ -1316,12 +1138,11 @@ def inspect_elf_artifact(
     path: Path,
     *,
     rel_name: str,
-    kind: str,  # "app_openssl", "app_pure", "plugin"
+    kind: str,  # "app_awslc", "app_pure", "plugin"
     expected_arch: str,
     max_glibc: tuple[int, int],
     bundle_dir: Path,
     forbidden_local_paths: tuple[str, ...],
-    openssl_prefix: Optional[str],
 ) -> dict[str, Any]:
     issues: list[str] = []
     warnings: list[str] = []
@@ -1354,28 +1175,32 @@ def inspect_elf_artifact(
     needed = dyn["needed"]
     unexpected_needed: list[str] = []
     forbidden_needed: list[str] = []
-    ossl_needed: list[str] = []
+    dyn_crypto_needed: list[str] = []
     for lib in needed:
         if "/" in lib:
             unexpected_needed.append(f"{lib} (non-SONAME path)")
+            if is_dynamic_openssl_or_awslc_lib(lib):
+                dyn_crypto_needed.append(lib)
+            continue
+        if is_dynamic_openssl_or_awslc_lib(lib):
+            dyn_crypto_needed.append(lib)
+            forbidden_needed.append(lib)
             continue
         if FORBIDDEN_NEEDED_RE.search(lib):
             forbidden_needed.append(lib)
             continue
-        if lib in ALLOWED_OPENSSL3_NEEDED:
-            ossl_needed.append(lib)
-            if kind != "app_openssl":
-                unexpected_needed.append(f"{lib} (unexpected OpenSSL linkage in {kind})")
-            continue
         if not ALLOWED_BASE_NEEDED_RE.match(lib):
             unexpected_needed.append(lib)
 
-    if forbidden_needed:
-        issues.append(f"{rel_name}: forbidden DT_NEEDED libraries: {forbidden_needed}")
+    if dyn_crypto_needed:
+        issues.append(
+            f"{rel_name}: dynamic OpenSSL/AWS-LC DT_NEEDED forbidden under static AWS-LC policy: {dyn_crypto_needed}"
+        )
+    non_crypto_forbidden = [lib for lib in forbidden_needed if lib not in dyn_crypto_needed]
+    if non_crypto_forbidden:
+        issues.append(f"{rel_name}: forbidden DT_NEEDED libraries: {non_crypto_forbidden}")
     if unexpected_needed:
         issues.append(f"{rel_name}: unexpected DT_NEEDED libraries: {unexpected_needed}")
-    # Profile-specific OpenSSL 3 linkage (dynamic vs static) is evaluated separately in
-    # evaluate_profiles() so --profile strict can pass on real static OpenSSL 3 builds.
 
     rpath_entries = dyn["rpath"] + dyn["runpath"]
     if rpath_entries:
@@ -1397,11 +1222,13 @@ def inspect_elf_artifact(
         issues.append(
             f"{rel_name}: requires GLIBC_{verneed['glibc_max']}, exceeding max-glibc {max_glibc[0]}.{max_glibc[1]}"
         )
-    omax = verneed["openssl_max_tuple"]
-    if omax is not None and (omax[0], omax[1]) > (3, 0):
-        warnings.append(
-            f"{rel_name}: requires OpenSSL symbol version OPENSSL_{verneed['openssl_max']} "
-            "(newer than OpenSSL 3.0.x baseline on Ubuntu 22.04/24.04)"
+    unparsed_ossl_vers = [
+        v for v in verneed.get("other_unparsed_versions", []) if v.startswith("OPENSSL_")
+    ]
+    if verneed.get("openssl_versions") or unparsed_ossl_vers:
+        issues.append(
+            f"{rel_name}: dynamic OPENSSL symbol-version requirement(s) forbidden under AWS-LC policy: "
+            f"{sorted(set(verneed.get('openssl_versions', [])) | set(unparsed_ossl_vers))}"
         )
 
     # Check ldd resolution (zero missing, zero unrecognized diagnostics, zero bundled/copied .so files).
@@ -1421,7 +1248,7 @@ def inspect_elf_artifact(
     if ldd_info["missing"]:
         issues.append(f"{rel_name}: unresolved dynamic libraries via ldd: {ldd_info['missing']}")
 
-    allowed_lib_roots = _resolve_allowed_lib_prefixes(openssl_prefix)
+    allowed_lib_roots = _resolve_allowed_lib_prefixes(None)
     bundle_real = bundle_dir.resolve()
     bundle_lex = Path(os.path.normpath(os.fspath(bundle_dir.absolute())))
     copied_or_non_system: list[str] = []
@@ -1458,7 +1285,7 @@ def inspect_elf_artifact(
         issues.append(f"{rel_name}: native Bedrock symbol(s) detected: {bedrock_syms}")
 
     # String scan (private paths, Bedrock strings, strict /users/ classification),
-    # complete raw-byte /users/ proof, and optional static OpenSSL 3 evidence.
+    # complete raw-byte /users/ proof, and static AWS-LC evidence.
     strings_bin = require_tool("strings")
     strings_proc = run_cmd([strings_bin, "--", str(path)])
     if strings_proc.returncode != 0:
@@ -1471,9 +1298,9 @@ def inspect_elf_artifact(
         forbidden_local_paths=forbidden_local_paths,
     )
     str_scan["users_proof"] = users_proof
-    static_ossl = (
-        detect_static_openssl3_evidence(strings_proc.stdout, nm_def.stdout)
-        if kind == "app_openssl"
+    static_awslc = (
+        detect_static_awslc_evidence(strings_proc.stdout, nm_def.stdout)
+        if kind == "app_awslc"
         else {"detected": False, "version_strings": [], "defined_symbols": []}
     )
     if str_scan["bedrock_hits"]:
@@ -1506,8 +1333,8 @@ def inspect_elf_artifact(
         "ok": not issues,
         "elf": {"class": ei_class, "data": ei_data, "e_machine": e_machine},
         "dt_needed": needed,
-        "openssl3_needed": ossl_needed,
-        "static_openssl3_evidence": static_ossl,
+        "dynamic_openssl_needed": dyn_crypto_needed,
+        "static_awslc_evidence": static_awslc,
         "rpath": dyn["rpath"],
         "runpath": dyn["runpath"],
         "relr": {
@@ -1637,49 +1464,35 @@ def detect_plugin_set(bundle_dir: Path, requested: str) -> tuple[str, frozenset[
 def collect_strict_blockers(
     *,
     repo_root: Path,
-    openssl_probe: dict[str, Any],
     app_reports: list[dict[str, Any]],
+    plugin_reports: list[dict[str, Any]],
     blood_dev_reports: list[dict[str, Any]],
     strict_ok: bool = False,
 ) -> list[dict[str, Any]]:
     blockers: list[dict[str, Any]] = []
-    for rep in app_reports:
-        if rep.get("openssl3_needed"):
+    for rep in (*app_reports, *plugin_reports):
+        if rep.get("dynamic_openssl_needed"):
             blockers.append({
-                "id": f"dynamic-openssl3:{rep['name']}",
-                "category": "shared_system_openssl3",
+                "id": f"dynamic-openssl-or-awslc:{rep['name']}",
+                "category": "dynamic_openssl_forbidden",
                 "artifact": rep["name"],
                 "detail": (
-                    f"links dynamically to {rep['openssl3_needed']}; "
-                    "pkg/xb_ossl/package.blood:8, pkg/xb_http_tls/package.blood:17, and "
-                    "pkg/xb_plugins/package.blood:28 request bare ['ssl','crypto'] / ['crypto'] "
-                    "(enforced by tools/check-arch.sh:2111-2120 and tools/pre_public_audit.py:163-167)"
+                    f"links dynamically to {rep['dynamic_openssl_needed']}; "
+                    "shipping policy requires symbol-prefixed static AWS-LC archives "
+                    "(libanomaly_awslc_ssl / libanomaly_awslc_crypto), never dynamic SSL/crypto"
                 ),
             })
-        elif rep.get("kind") == "app_openssl" and not rep.get("static_openssl3_evidence", {}).get("detected"):
+        elif rep.get("kind") == "app_awslc" and not rep.get("static_awslc_evidence", {}).get("detected"):
             blockers.append({
-                "id": f"missing-openssl3:{rep['name']}",
-                "category": "missing_or_stub_openssl3",
+                "id": f"missing-awslc:{rep['name']}",
+                "category": "missing_or_stub_awslc",
                 "artifact": rep["name"],
                 "detail": (
-                    "neither dynamic libssl.so.3/libcrypto.so.3 DT_NEEDED nor real static "
-                    "OpenSSL 3 evidence (OpenSSL 3.x.y banner or SSL_CTX_new+EVP_DigestInit_ex) found"
+                    "no real static symbol-prefixed AWS-LC evidence "
+                    "(AWS-LC 5.x.y banner or anomaly_awslc_SSL_CTX_new + "
+                    "anomaly_awslc_EVP_DigestInit_ex) found"
                 ),
             })
-
-    if not strict_ok:
-        static_a = openssl_probe.get("static_libs_present", {})
-        has_static_a = bool(static_a.get("libssl.a") and static_a.get("libcrypto.a"))
-        blockers.append({
-            "id": "static-openssl3-policy-and-toolchain",
-            "category": "static_openssl3_blocker",
-            "artifact": "build-policy",
-            "detail": (
-                f"host static archives present={has_static_a} ({static_a}); "
-                "even with .a files present, static OpenSSL 3 requires manifest/toolchain/audit changes "
-                "and trades off OS-managed OpenSSL CVE patching (SECURITY.md:35, docs/PROXY_SETUP.md:390)"
-            ),
-        })
 
     for bd in blood_dev_reports:
         if bd["raw_exit_code"] != 0:
@@ -1690,7 +1503,7 @@ def collect_strict_blockers(
                 "raw_exit_code": bd["raw_exit_code"],
                 "detail": (
                     f"blood-dev release-check --strict exited {bd['raw_exit_code']}: "
-                    f"shared_ossl={len(bd['classified_shared_openssl3'])}, "
+                    f"rejected_dynamic_openssl={len(bd.get('rejected_dynamic_openssl', []))}, "
                     f"mojang_users_fp={len(bd['classified_mojang_users_fp'])}, "
                     f"footers={len(bd.get('classified_summary_footers', []))}, "
                     f"unclassified={len(bd['unclassified_failures'])}"
@@ -1707,14 +1520,14 @@ def collect_strict_blockers(
                 "artifact": "pkg/xb_http_tls/c_shim/xb_http_tls.c",
                 "detail": (
                     "does not define OPENSSL_NO_FILENAMES 1 (unlike pkg/xb_ossl/c_shim/xb_ossl.c:14-15); "
-                    "OpenSSL macros expanding OPENSSL_FILE may embed build paths"
+                    "TLS library macros expanding OPENSSL_FILE may embed build paths"
                 ),
             })
 
     blockers.append({
         "id": "runtime-dlopen-auth-deps",
         "category": "informational_dlopen_surface",
-        "artifact": "xbeichen_proxy",
+        "artifact": PROXY_APP_NAME,
         "detail": (
             "optional [auth] hybrid/offline modes lazily dlopen() "
             + ", ".join(f"{name} ({loc})" for name, loc in OPTIONAL_AUTH_DLOPEN_SONAMES)
@@ -1728,22 +1541,35 @@ def evaluate_profiles(
     *,
     profile: str,
     common_issues: list[str],
-    openssl_probe_ok: bool,
-    openssl_probe_issues: list[str],
     app_reports: list[dict[str, Any]],
     plugin_reports: list[dict[str, Any]],
     blood_dev_reports: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute disjoint shared-openssl3 vs strict verdicts and exit code."""
-    all_bd_native_zero = all(bd["raw_exit_code"] == 0 for bd in blood_dev_reports)
-    any_dynamic_ossl = any(bool(rep.get("openssl3_needed")) for rep in (*app_reports, *plugin_reports))
+    """Compute disjoint awslc vs strict verdicts and exit code."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(
+            f"invalid --profile {profile!r} (expected awslc, strict, or both; shared-openssl3 is retired)"
+        )
+    all_bd_native_zero = bool(blood_dev_reports) and all(
+        bd["raw_exit_code"] == 0 for bd in blood_dev_reports
+    )
+    any_dynamic_ossl = any(
+        bool(rep.get("dynamic_openssl_needed")) for rep in (*app_reports, *plugin_reports)
+    )
 
     bd_extra_issues: list[str] = []
-    all_bd_clean_pass = True
+    all_bd_clean_pass = bool(blood_dev_reports)
+    if not blood_dev_reports:
+        bd_extra_issues.append("blood-dev release-check --strict produced no reports")
     for bd in blood_dev_reports:
         rc = bd["raw_exit_code"]
         art = bd.get("artifact", "<unknown>")
         uncls = list(bd.get("unclassified_failures") or [])
+        rej_dyn = list(bd.get("rejected_dynamic_openssl") or [])
+        mojang_fps = list(bd.get("classified_mojang_users_fp") or [])
+        if rej_dyn:
+            all_bd_clean_pass = False
+            bd_extra_issues.append(f"{art}: dynamic OpenSSL/AWS-LC finding rejected: {rej_dyn}")
         if rc == 0:
             status = bd.get("status", "pass")
             if status != "pass":
@@ -1755,83 +1581,87 @@ def evaluate_profiles(
                     bd_extra_issues.append(f"{art}: {line}")
         else:
             all_bd_clean_pass = False
-            if "status" in bd and bd["status"] != "classified_blockers_only":
-                bd_extra_issues.append(f"{art}: blood-dev exited {rc} with status={bd['status']!r}")
+            if art != PROXY_APP_NAME:
+                bd_extra_issues.append(
+                    f"{art}: blood-dev release-check --strict exited {rc} (nonzero exit forbidden outside proxy Mojang false positive)"
+                )
+            elif bd.get("status") != "classified_blockers_only":
+                bd_extra_issues.append(
+                    f"{art}: blood-dev exited {rc} with status={bd.get('status')!r}"
+                )
+            elif not mojang_fps:
+                bd_extra_issues.append(
+                    f"{art}: blood-dev exited {rc} with no classified Mojang false positive"
+                )
             for line in uncls:
                 bd_extra_issues.append(f"{art}: {line}")
 
-    shared_ossl_issues = list(common_issues)
+    awslc_issues = list(common_issues)
     for msg in bd_extra_issues:
-        if msg not in shared_ossl_issues:
-            shared_ossl_issues.append(msg)
-    if not openssl_probe_ok:
-        shared_ossl_issues.extend(openssl_probe_issues)
+        if msg not in awslc_issues:
+            awslc_issues.append(msg)
+    awslc_static_ok = True
     for rep in app_reports:
-        if rep.get("kind") != "app_openssl":
+        if rep.get("kind") != "app_awslc":
+            if rep.get("dynamic_openssl_needed"):
+                awslc_issues.append(
+                    f"{rep['name']}: dynamic OpenSSL/AWS-LC DT_NEEDED forbidden: {rep['dynamic_openssl_needed']}"
+                )
             continue
-        missing = [s for s in REQUIRED_OPENSSL3_SONAMES if s not in rep.get("openssl3_needed", [])]
-        if missing:
-            shared_ossl_issues.append(
-                f"{rep['name']}: missing required real OpenSSL 3 DT_NEEDED SONAMEs: {missing}"
+        if rep.get("dynamic_openssl_needed"):
+            awslc_static_ok = False
+            awslc_issues.append(
+                f"{rep['name']}: dynamic OpenSSL/AWS-LC DT_NEEDED forbidden: {rep['dynamic_openssl_needed']}"
             )
-    shared_ossl_ok = not shared_ossl_issues
-
-    static_ossl_issues = list(common_issues)
-    for msg in bd_extra_issues:
-        if msg not in static_ossl_issues:
-            static_ossl_issues.append(msg)
-    for rep in app_reports:
-        if rep.get("kind") != "app_openssl":
-            continue
-        if rep.get("openssl3_needed"):
-            static_ossl_issues.append(
-                f"{rep['name']}: dynamic OpenSSL 3 DT_NEEDED present: {rep['openssl3_needed']}"
-            )
-        elif not rep.get("static_openssl3_evidence", {}).get("detected"):
-            static_ossl_issues.append(
-                f"{rep['name']}: missing real static OpenSSL 3 evidence (refusing stub/absent TLS)"
+        elif not rep.get("static_awslc_evidence", {}).get("detected"):
+            awslc_static_ok = False
+            awslc_issues.append(
+                f"{rep['name']}: missing real static AWS-LC evidence (refusing stub/absent TLS)"
             )
     for rep in plugin_reports:
-        if rep.get("openssl3_needed"):
-            static_ossl_issues.append(
-                f"{rep['name']}: dynamic OpenSSL 3 DT_NEEDED present: {rep['openssl3_needed']}"
+        if rep.get("dynamic_openssl_needed"):
+            awslc_issues.append(
+                f"{rep['name']}: dynamic OpenSSL/AWS-LC DT_NEEDED forbidden: {rep['dynamic_openssl_needed']}"
             )
+    awslc_ok = (not awslc_issues) and awslc_static_ok and (not any_dynamic_ossl)
+
+    strict_issues = list(awslc_issues)
     if not all_bd_native_zero:
-        static_ossl_issues.append("blood-dev release-check --strict returned nonzero exit code")
+        strict_issues.append(
+            "blood-dev release-check --strict returned nonzero exit code (raw failure preserved)"
+        )
     strict_ok = (
-        (not static_ossl_issues)
+        (not strict_issues)
         and all_bd_native_zero
         and all_bd_clean_pass
+        and awslc_static_ok
         and (not any_dynamic_ossl)
     )
 
     if strict_ok:
+        awslc_verdict = "PASS"
         strict_verdict = "PASS"
-        if profile == "shared-openssl3":
-            shared_verdict = "FAIL"
-            exit_code = EXIT_FAIL
-        else:
-            shared_verdict = "N/A (static OpenSSL 3)"
-            exit_code = EXIT_OK
-    elif shared_ossl_ok:
-        shared_verdict = "PASS"
+        exit_code = EXIT_OK
+    elif awslc_ok:
+        awslc_verdict = "PASS"
         strict_verdict = "HOLD"
-        exit_code = EXIT_OK if profile == "shared-openssl3" else EXIT_STRICT_HOLD
+        exit_code = EXIT_OK if profile == "awslc" else EXIT_STRICT_HOLD
     else:
-        shared_verdict = "FAIL"
+        awslc_verdict = "FAIL"
         strict_verdict = "FAIL"
         exit_code = EXIT_FAIL
 
     return {
         "exit_code": exit_code,
-        "shared_ossl_ok": shared_ossl_ok,
+        "awslc_ok": awslc_ok,
         "strict_ok": strict_ok,
-        "shared_verdict": shared_verdict,
+        "awslc_verdict": awslc_verdict,
         "strict_verdict": strict_verdict,
-        "shared_ossl_issues": shared_ossl_issues,
-        "static_ossl_issues": static_ossl_issues,
+        "awslc_issues": awslc_issues,
+        "strict_issues": strict_issues,
         "all_bd_native_zero": all_bd_native_zero,
-        "any_dynamic_ossl": any_dynamic_ossl,
+        "any_dynamic_openssl": any_dynamic_ossl,
+        "awslc_static_evidence_all_ok": awslc_static_ok,
     }
 
 
@@ -1845,10 +1675,13 @@ def verify_bundle(
     max_glibc_str: str,
     profile: str,
     blood_dev: str,
-    openssl_prefix: Optional[str],
     check_plugins_blood_dev: bool,
     aarch64_sysroot: Optional[str] = None,
 ) -> tuple[int, dict[str, Any]]:
+    if profile not in VALID_PROFILES:
+        raise ValueError(
+            f"invalid --profile {profile!r} (expected awslc, strict, or both; shared-openssl3 is retired)"
+        )
     max_glibc = parse_max_glibc(max_glibc_str)
     effective_sysroot = validate_aarch64_sysroot(arch, aarch64_sysroot)
     bundle_dir = bundle_dir.resolve()
@@ -1870,10 +1703,7 @@ def verify_bundle(
             f"blood-dev CLI not found ({blood_dev!r}); refuse to skip release-check silently"
         )
 
-    # 1. Real OpenSSL 3 runtime check.
-    openssl_probe = probe_openssl3(arch=arch, prefix=openssl_prefix, require_dev=False)
-
-    # 2. Plugin set & layout verification.
+    # 1. Plugin set & layout verification.
     plugin_set_name, expected_plugins = detect_plugin_set(bundle_dir, plugin_set_req)
     actual_plugins = sorted(
         p.name for p in (bundle_dir / "plugins").iterdir()
@@ -1894,11 +1724,11 @@ def verify_bundle(
         })
     )
 
-    # 3. Inspect all three apps and every staged plugin ELF.
+    # 2. Inspect all three apps and every staged plugin ELF.
     app_reports: list[dict[str, Any]] = []
     app_by_name: dict[str, dict[str, Any]] = {}
     for app in REQUIRED_APPS:
-        kind = "app_openssl" if app in OPENSSL_LINKED_APPS else "app_pure"
+        kind = "app_awslc" if app in AWSLC_LINKED_APPS else "app_pure"
         rep = inspect_elf_artifact(
             bundle_dir / app,
             rel_name=app,
@@ -1907,7 +1737,6 @@ def verify_bundle(
             max_glibc=max_glibc,
             bundle_dir=bundle_dir,
             forbidden_local_paths=forbidden_local,
-            openssl_prefix=openssl_prefix,
         )
         app_reports.append(rep)
         app_by_name[app] = rep
@@ -1922,11 +1751,10 @@ def verify_bundle(
             max_glibc=max_glibc,
             bundle_dir=bundle_dir,
             forbidden_local_paths=forbidden_local,
-            openssl_prefix=openssl_prefix,
         )
         plugin_reports.append(rep)
 
-    # 4. Run tools/plugin_guard.sh (host runtime exports + all plugins).
+    # 3. Run tools/plugin_guard.sh (host runtime exports + all plugins).
     plugin_guard_script = repo_root / "tools" / "plugin_guard.sh"
     plugin_guard_result: dict[str, Any] = {"ok": False}
     if not plugin_guard_script.is_file():
@@ -1945,16 +1773,16 @@ def verify_bundle(
             "output": (pg_proc.stdout + pg_proc.stderr).strip(),
         }
 
-    # 5. Run real unmodified blood-dev release-check CLI (preserving raw output + exit code).
+    # 4. Run real unmodified blood-dev release-check --strict CLI (preserving raw output + exit code).
     blood_dev_targets: list[tuple[str, Path, bool]] = [
-        (app, bundle_dir / app, app in OPENSSL_LINKED_APPS) for app in REQUIRED_APPS
+        (app, bundle_dir / app, app in AWSLC_LINKED_APPS) for app in REQUIRED_APPS
     ]
     if check_plugins_blood_dev:
         for pname in actual_plugins:
             blood_dev_targets.append((f"plugins/{pname}", bundle_dir / "plugins" / pname, False))
 
     blood_dev_reports: list[dict[str, Any]] = []
-    for name, bin_path, is_ossl in blood_dev_targets:
+    for name, bin_path, is_awslc in blood_dev_targets:
         safe_name = name.replace("/", "__")
         argv = [
             blood_dev_path,
@@ -1984,12 +1812,13 @@ def verify_bundle(
         target_bin_paths = tuple(sorted({str(bin_path), str(bin_path.resolve())}, key=len, reverse=True))
         classified = classify_blood_dev_output(
             artifact_name=name,
-            is_openssl_app=is_ossl,
+            is_awslc_app=is_awslc,
+            is_proxy_app=(name == PROXY_APP_NAME),
             exit_code=proc.returncode,
             combined_output=combined,
             binary_mojang_users_hits=str_scan.get("mojang_users_hits", []),
             binary_unexpected_users_hits=str_scan.get("unexpected_users_hits", []),
-            binary_ossl_needed=elf_rep.get("openssl3_needed", []),
+            binary_dynamic_openssl_needed=elf_rep.get("dynamic_openssl_needed", []),
             target_bin_paths=target_bin_paths,
             binary_private_path_hits=str_scan.get("private_path_hits", []),
             binary_users_proof=str_scan.get("users_proof"),
@@ -2006,10 +1835,10 @@ def verify_bundle(
         })
         blood_dev_reports.append(classified)
 
-    # 6. Geyser policy check.
+    # 5. Geyser policy check.
     geyser = check_geyser_policy(bundle_dir, repo_root)
 
-    # 7. Compute disjoint verdicts honestly for both profiles.
+    # 6. Compute disjoint verdicts honestly for both profiles.
     common_issues: list[str] = list(layout_issues)
     for rep in (*app_reports, *plugin_reports):
         common_issues.extend(rep.get("issues", []))
@@ -2028,8 +1857,6 @@ def verify_bundle(
     verdicts = evaluate_profiles(
         profile=profile,
         common_issues=common_issues,
-        openssl_probe_ok=bool(openssl_probe["ok"]),
-        openssl_probe_issues=list(openssl_probe.get("issues", [])),
         app_reports=app_reports,
         plugin_reports=plugin_reports,
         blood_dev_reports=blood_dev_reports,
@@ -2037,15 +1864,15 @@ def verify_bundle(
     exit_code = verdicts["exit_code"]
     strict_blockers = collect_strict_blockers(
         repo_root=repo_root,
-        openssl_probe=openssl_probe,
         app_reports=app_reports,
+        plugin_reports=plugin_reports,
         blood_dev_reports=blood_dev_reports,
         strict_ok=verdicts["strict_ok"],
     )
     info_categories = {"informational_dlopen_surface", "informational_build_path_hygiene"}
 
     report: dict[str, Any] = {
-        "schema": "beichenmc.portable-lab.v1",
+        "schema": "beichenmc.portable-lab.v2",
         "bundle_dir": str(bundle_dir),
         "arch": arch,
         "blood_dev_target": target,
@@ -2056,16 +1883,19 @@ def verify_bundle(
         "requested_profile": profile,
         "exit_code": exit_code,
         "profiles": {
-            "shared-openssl3": {
-                "verdict": verdicts["shared_verdict"],
+            "awslc": {
+                "verdict": verdicts["awslc_verdict"],
                 "raw_blood_dev_all_zero": verdicts["all_bd_native_zero"],
-                "issues": verdicts["shared_ossl_issues"],
+                "dynamic_openssl_present": verdicts["any_dynamic_openssl"],
+                "awslc_static_evidence_all_ok": verdicts["awslc_static_evidence_all_ok"],
+                "issues": verdicts["awslc_issues"],
             },
             "strict": {
                 "verdict": verdicts["strict_verdict"],
                 "raw_blood_dev_all_zero": verdicts["all_bd_native_zero"],
-                "dynamic_openssl3_present": verdicts["any_dynamic_ossl"],
-                "issues": verdicts["static_ossl_issues"],
+                "dynamic_openssl_present": verdicts["any_dynamic_openssl"],
+                "awslc_static_evidence_all_ok": verdicts["awslc_static_evidence_all_ok"],
+                "issues": verdicts["strict_issues"],
                 "blocker_count": len([b for b in strict_blockers if b["category"] not in info_categories]),
                 "blockers": strict_blockers,
             },
@@ -2074,9 +1904,9 @@ def verify_bundle(
             "mojang_users_false_positive": {
                 "repo_sources": [MOJANG_PROFILE_URL_SOURCE, MOJANG_PROFILE_PATH_SOURCE],
                 "repo_scanners_case_sensitive": [
-                    "tools/stage_release.sh:623 (/Users/)",
-                    "tools/stage_release.ps1:599 (/Users/)",
-                    "tools/test_release_archive.py:490 (/Users/)",
+                    "tools/stage_release.sh (/Users/)",
+                    "tools/stage_release.ps1 (/Users/)",
+                    "tools/test_release_archive.py (/Users/)",
                 ],
                 "blood_dev_source_in_repo": False,
                 "recommended_upstream_fix": (
@@ -2085,13 +1915,25 @@ def verify_bundle(
                     "/users/profiles/minecraft/ only (never broad /users/ prefix)."
                 ),
             },
+            "awslc_archive_blockers_not_suppressed": {
+                "dispatched_vex_bmi": (
+                    "AWS-LC 5.19.0-1 linux-x64 static archive includes runtime-dispatched "
+                    "AVX2/VEX routines; ISA checks are not relaxed and any checker ISA "
+                    "warning/failure fails closed."
+                ),
+                "embedded_build_paths": (
+                    "AWS-LC 5.19.0-1 linux-x64 and linux-arm64 static archives embed "
+                    "upstream CI runner source paths in .rodata; private-path leak checks "
+                    "are not relaxed and fail closed."
+                ),
+            },
             "release_check_plugin_coverage_gap": (
                 "tools/release_check_candidate.sh delegates to portable_lab.py verify: "
-                "all 3 executables run ELF checks + blood-dev release-check, while plugins/*.so "
-                "are inspected separately as ELF DSOs (never passed to blood-dev) plus plugin_guard.sh."
+                "all 3 executables run ELF checks + blood-dev release-check --strict, "
+                "while plugins/*.so are inspected separately as ELF DSOs (never passed "
+                "to blood-dev) plus plugin_guard.sh."
             ),
         },
-        "openssl3_probe": openssl_probe,
         "plugin_guard": plugin_guard_result,
         "geyser_policy": geyser,
         "apps": app_reports,
@@ -2106,15 +1948,15 @@ def verify_bundle(
 
 
 def _print_human_summary(report: dict[str, Any], report_path: Path) -> None:
-    so = report["profiles"]["shared-openssl3"]
+    aw = report["profiles"]["awslc"]
     st = report["profiles"]["strict"]
     print(f"=== BeichenMC Portable Lab Report ({report['arch']}, max-glibc={report['max_glibc']}, plugins={report['plugin_set']}:{report['plugin_count']}) ===")
-    raw_note = "all raw rc=0" if so["raw_blood_dev_all_zero"] else "raw blood-dev release-check had nonzero rc (preserved in blood-dev/*.log)"
-    print(f"  Profile shared-openssl3 : {so['verdict']} ({raw_note})")
-    print(f"  Profile strict          : {st['verdict']} (blockers={st['blocker_count']}, dynamic_openssl3={st['dynamic_openssl3_present']})")
-    if so["verdict"] == "FAIL" and so["issues"]:
-        print("  --- shared-openssl3 issues ---")
-        for item in so["issues"]:
+    raw_note = "all raw rc=0" if aw["raw_blood_dev_all_zero"] else "raw blood-dev release-check had nonzero rc (preserved in blood-dev/*.log)"
+    print(f"  Profile awslc  : {aw['verdict']} ({raw_note}, dynamic_openssl={aw['dynamic_openssl_present']}, static_awslc={aw['awslc_static_evidence_all_ok']})")
+    print(f"  Profile strict : {st['verdict']} (blockers={st['blocker_count']}, dynamic_openssl={st['dynamic_openssl_present']})")
+    if aw["verdict"] == "FAIL" and aw["issues"]:
+        print("  --- awslc issues ---")
+        for item in aw["issues"]:
             print(f"    - {item}")
     if st["verdict"] != "PASS":
         print("  --- strict blockers (NOT suppressed) ---")
@@ -2124,7 +1966,7 @@ def _print_human_summary(report: dict[str, Any], report_path: Path) -> None:
     for bd in report["blood_dev_release_check"]:
         print(
             f"    - {bd['artifact']}: raw_rc={bd['raw_exit_code']} status={bd['status']} "
-            f"(shared_ossl={len(bd['classified_shared_openssl3'])}, "
+            f"(rejected_dyn_ossl={len(bd.get('rejected_dynamic_openssl', []))}, "
             f"mojang_users_fp={len(bd['classified_mojang_users_fp'])}, "
             f"footers={len(bd.get('classified_summary_footers', []))}, "
             f"unclassified={len(bd['unclassified_failures'])}) -> {bd['log_file']}"
@@ -2200,10 +2042,29 @@ Version symbols section '.gnu.version' contains 10 entries:
                 self.assertFalse(res["all_mojang_api"], (s, res))
 
     def test_blood_dev_classifier_fail_closed(self) -> None:
-        # Exact known Mojang API false positive + shared OpenSSL 3 on xbeichen_proxy.
+        # Exact known Mojang API false positive on xbeichen_proxy (no dynamic OpenSSL).
         ok_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
+            exit_code=1,
+            combined_output=(
+                "FAIL: private path pattern matched: /users/profiles/minecraft/\n"
+            ),
+            binary_mojang_users_hits=["/users/profiles/minecraft/"],
+            binary_unexpected_users_hits=[],
+            binary_dynamic_openssl_needed=[],
+        )
+        self.assertEqual(ok_res["status"], "classified_blockers_only")
+        self.assertEqual(ok_res["rejected_dynamic_openssl"], [])
+        self.assertEqual(len(ok_res["classified_mojang_users_fp"]), 1)
+        self.assertEqual(ok_res["unclassified_failures"], [])
+
+        # Dynamic OpenSSL findings MUST fail closed even on xbeichen/xbeichen_proxy.
+        dyn_res = classify_blood_dev_output(
+            artifact_name="xbeichen_proxy",
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
                 "FAIL: dynamic library not portable: libssl.so.3\n"
@@ -2212,93 +2073,110 @@ Version symbols section '.gnu.version' contains 10 entries:
             ),
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=["libssl.so.3", "libcrypto.so.3"],
         )
-        self.assertEqual(ok_res["status"], "classified_blockers_only")
-        self.assertEqual(len(ok_res["classified_shared_openssl3"]), 2)
-        self.assertEqual(len(ok_res["classified_mojang_users_fp"]), 1)
-        self.assertEqual(ok_res["unclassified_failures"], [])
+        self.assertEqual(dyn_res["status"], "unclassified_failure")
+        self.assertEqual(len(dyn_res["rejected_dynamic_openssl"]), 2)
+        self.assertEqual(len(dyn_res["unclassified_failures"]), 2)
 
         # OpenSSL 3 finding on pure-Blood xb_pregen must fail closed.
         pure_res = classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=1,
             combined_output="FAIL: dynamic library not portable: libssl.so.3\n",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(pure_res["status"], "unclassified_failure")
+
+        # Mojang FP outside proxy context (xbeichen) must fail closed.
+        non_proxy_res = classify_blood_dev_output(
+            artifact_name="xbeichen",
+            is_awslc_app=True,
+            is_proxy_app=False,
+            exit_code=1,
+            combined_output="FAIL: private path pattern matched: /users/profiles/minecraft/\n",
+            binary_mojang_users_hits=["/users/profiles/minecraft/"],
+            binary_unexpected_users_hits=[],
+            binary_dynamic_openssl_needed=[],
+        )
+        self.assertEqual(non_proxy_res["status"], "unclassified_failure")
 
         # Unknown /users/ path or glibc failure must fail closed.
         leak_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output="FAIL: private path pattern matched: /users/alice/\n",
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(leak_res["status"], "unclassified_failure")
 
         # Corroboration check: if binary has unexpected /users/ string, revoke Mojang FP allowance.
         uncorr_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output="FAIL: private path pattern matched: /users/profiles/minecraft/\n",
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=["/users/private/file"],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(uncorr_res["status"], "unclassified_failure")
 
         # OpenSSL 1.1 or libmariadb must fail closed.
         bad_lib_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output="FAIL: dynamic library libssl.so.3 and libmariadb.so.3\n",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(bad_lib_res["status"], "unclassified_failure")
 
         # Nonzero exit with empty output must fail closed.
         empty_res = classify_blood_dev_output(
             artifact_name="xbeichen",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=False,
             exit_code=1,
             combined_output="",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(empty_res["status"], "unclassified_failure")
 
     def test_blood_dev_classifier_redacts_only_exact_target_bin_path(self) -> None:
         target_path = "".join(["/ho", "me/runner/bundle/xbeichen_proxy"])
         leaked_path = "".join(["/ho", "me/builder/src/main.c"])
-        # Echoed target path on known Mojang API + OpenSSL 3 lines passes classification.
+        # Echoed target path on known Mojang API line passes classification (no dynamic OpenSSL).
         ok_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
-                f"FAIL: {target_path}: dynamic library not portable: libssl.so.3\n"
                 f"FAIL: {target_path}: private path pattern matched: /users/profiles/minecraft/\n"
-                "release-check: failed (2 errors)\n"
+                "release-check: failed (1 error)\n"
             ),
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=(target_path,),
         )
         self.assertEqual(ok_res["status"], "classified_blockers_only")
-        self.assertEqual(len(ok_res["classified_shared_openssl3"]), 1)
+        self.assertEqual(ok_res["rejected_dynamic_openssl"], [])
         self.assertEqual(len(ok_res["classified_mojang_users_fp"]), 1)
         self.assertEqual(len(ok_res["classified_summary_footers"]), 1)
         self.assertEqual(ok_res["unclassified_failures"], [])
@@ -2306,7 +2184,8 @@ Version symbols section '.gnu.version' contains 10 entries:
         # Real leaked build path must still fail closed even when target_bin_paths is set.
         leak_res = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
                 f"FAIL: {target_path}: private path pattern matched: {leaked_path}\n"
@@ -2314,7 +2193,7 @@ Version symbols section '.gnu.version' contains 10 entries:
             ),
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=(target_path,),
         )
         self.assertEqual(leak_res["status"], "unclassified_failure")
@@ -2323,12 +2202,13 @@ Version symbols section '.gnu.version' contains 10 entries:
         # Summary footer alone (no classified findings) must fail closed.
         footer_only = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output="release-check: failed (1 error)\n",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=(target_path,),
         )
         self.assertEqual(footer_only["status"], "unclassified_failure")
@@ -2337,152 +2217,164 @@ Version symbols section '.gnu.version' contains 10 entries:
         # Summary footer mentioning a real blocker keyword must fail closed.
         bad_footer = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
-                f"FAIL: {target_path}: dynamic library not portable: libssl.so.3\n"
+                f"FAIL: {target_path}: private path pattern matched: /users/profiles/minecraft/\n"
                 "release-check: failed (1 error, glibc exceeded)\n"
             ),
-            binary_mojang_users_hits=[],
+            binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=(target_path,),
         )
         self.assertEqual(bad_footer["status"], "unclassified_failure")
 
     def test_profile_verdict_matrix(self) -> None:
-        def make_apps(ossl_needed: list[str], static_detected: bool) -> list[dict[str, Any]]:
+        def make_apps(dyn_ossl_needed: list[str], awslc_detected: bool) -> list[dict[str, Any]]:
             return [
                 {
                     "name": "xbeichen",
-                    "kind": "app_openssl",
-                    "openssl3_needed": list(ossl_needed),
-                    "static_openssl3_evidence": {"detected": static_detected},
+                    "kind": "app_awslc",
+                    "dynamic_openssl_needed": list(dyn_ossl_needed),
+                    "static_awslc_evidence": {"detected": awslc_detected},
                 },
                 {
                     "name": "xbeichen_proxy",
-                    "kind": "app_openssl",
-                    "openssl3_needed": list(ossl_needed),
-                    "static_openssl3_evidence": {"detected": static_detected},
+                    "kind": "app_awslc",
+                    "dynamic_openssl_needed": list(dyn_ossl_needed),
+                    "static_awslc_evidence": {"detected": awslc_detected},
                 },
                 {
                     "name": "xb_pregen",
                     "kind": "app_pure",
-                    "openssl3_needed": [],
-                    "static_openssl3_evidence": {"detected": False},
+                    "dynamic_openssl_needed": [],
+                    "static_awslc_evidence": {"detected": False},
                 },
             ]
 
-        # 1. Shared OpenSSL 3: shared PASS (rc=0), strict/both HOLD (rc=10).
-        shared_apps = make_apps(["libssl.so.3", "libcrypto.so.3"], False)
-        bd_nonzero = [{"raw_exit_code": 1}]
-        r_shared_only = evaluate_profiles(
-            profile="shared-openssl3",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=shared_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_nonzero,
-        )
-        self.assertEqual(r_shared_only["exit_code"], EXIT_OK)
-        self.assertEqual(r_shared_only["shared_verdict"], "PASS")
-        self.assertEqual(r_shared_only["strict_verdict"], "HOLD")
-        r_shared_both = evaluate_profiles(
-            profile="both",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=shared_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_nonzero,
-        )
-        self.assertEqual(r_shared_both["exit_code"], EXIT_STRICT_HOLD)
-        r_shared_strict = evaluate_profiles(
-            profile="strict",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=shared_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_nonzero,
-        )
-        self.assertEqual(r_shared_strict["exit_code"], EXIT_STRICT_HOLD)
+        # 1. Retired profile rejected.
+        awslc_apps = make_apps([], True)
+        bd_zero = [
+            {"artifact": "xbeichen", "raw_exit_code": 0, "status": "pass", "unclassified_failures": []},
+            {"artifact": "xbeichen_proxy", "raw_exit_code": 0, "status": "pass", "unclassified_failures": []},
+            {"artifact": "xb_pregen", "raw_exit_code": 0, "status": "pass", "unclassified_failures": []},
+        ]
+        with self.assertRaises(ValueError):
+            evaluate_profiles(
+                profile="shared-openssl3",
+                common_issues=[],
+                app_reports=awslc_apps,
+                plugin_reports=[],
+                blood_dev_reports=bd_zero,
+            )
 
-        # 2. Real static OpenSSL 3: strict/both PASS (rc=0), shared-openssl3 FAIL (rc=1).
-        static_apps = make_apps([], True)
-        bd_zero = [{"raw_exit_code": 0}]
-        r_static_strict = evaluate_profiles(
-            profile="strict",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=static_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_zero,
-        )
-        self.assertEqual(r_static_strict["exit_code"], EXIT_OK)
-        self.assertEqual(r_static_strict["strict_verdict"], "PASS")
-        self.assertEqual(r_static_strict["shared_verdict"], "N/A (static OpenSSL 3)")
-        r_static_both = evaluate_profiles(
-            profile="both",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=static_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_zero,
-        )
-        self.assertEqual(r_static_both["exit_code"], EXIT_OK)
-        self.assertEqual(r_static_both["shared_verdict"], "N/A (static OpenSSL 3)")
-        r_static_shared = evaluate_profiles(
-            profile="shared-openssl3",
-            common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=static_apps,
-            plugin_reports=[],
-            blood_dev_reports=bd_zero,
-        )
-        self.assertEqual(r_static_shared["exit_code"], EXIT_FAIL)
-        self.assertEqual(r_static_shared["shared_verdict"], "FAIL")
+        # 2. Clean static AWS-LC with all raw rc=0: all valid profiles PASS (rc=0).
+        for prof in VALID_PROFILES:
+            with self.subTest(clean_awslc=prof):
+                res = evaluate_profiles(
+                    profile=prof,
+                    common_issues=[],
+                    app_reports=awslc_apps,
+                    plugin_reports=[],
+                    blood_dev_reports=bd_zero,
+                )
+                self.assertEqual(res["exit_code"], EXIT_OK)
+                self.assertEqual(res["awslc_verdict"], "PASS")
+                self.assertEqual(res["strict_verdict"], "PASS")
 
-        # 3. Missing / stub OpenSSL 3: always FAIL (rc=1).
+        # 3. Static AWS-LC with proxy Mojang FP only: awslc PASS (rc=0), strict/both HOLD (rc=10).
+        bd_proxy_fp = [
+            {"artifact": "xbeichen", "raw_exit_code": 0, "status": "pass", "unclassified_failures": []},
+            {
+                "artifact": "xbeichen_proxy",
+                "raw_exit_code": 1,
+                "status": "classified_blockers_only",
+                "classified_mojang_users_fp": ["FAIL  xbeichen_proxy [leak] ...: /users/p"],
+                "rejected_dynamic_openssl": [],
+                "unclassified_failures": [],
+            },
+            {"artifact": "xb_pregen", "raw_exit_code": 0, "status": "pass", "unclassified_failures": []},
+        ]
+        r_awslc = evaluate_profiles(
+            profile="awslc",
+            common_issues=[],
+            app_reports=awslc_apps,
+            plugin_reports=[],
+            blood_dev_reports=bd_proxy_fp,
+        )
+        self.assertEqual(r_awslc["exit_code"], EXIT_OK)
+        self.assertEqual(r_awslc["awslc_verdict"], "PASS")
+        self.assertEqual(r_awslc["strict_verdict"], "HOLD")
+        for prof in ("strict", "both"):
+            with self.subTest(hold_profile=prof):
+                r_hold = evaluate_profiles(
+                    profile=prof,
+                    common_issues=[],
+                    app_reports=awslc_apps,
+                    plugin_reports=[],
+                    blood_dev_reports=bd_proxy_fp,
+                )
+                self.assertEqual(r_hold["exit_code"], EXIT_STRICT_HOLD)
+                self.assertEqual(r_hold["awslc_verdict"], "PASS")
+                self.assertEqual(r_hold["strict_verdict"], "HOLD")
+
+        # 4. Dynamic OpenSSL: ALWAYS FAIL (rc=1) across all profiles.
+        dyn_apps = make_apps(["libssl.so.3", "libcrypto.so.3"], False)
+        for prof in VALID_PROFILES:
+            with self.subTest(dynamic_ossl=prof):
+                r_dyn = evaluate_profiles(
+                    profile=prof,
+                    common_issues=[],
+                    app_reports=dyn_apps,
+                    plugin_reports=[],
+                    blood_dev_reports=bd_zero,
+                )
+                self.assertEqual(r_dyn["exit_code"], EXIT_FAIL)
+                self.assertEqual(r_dyn["awslc_verdict"], "FAIL")
+                self.assertEqual(r_dyn["strict_verdict"], "FAIL")
+
+        # 5. Missing / stub AWS-LC: always FAIL (rc=1).
         stub_apps = make_apps([], False)
-        for prof in ("shared-openssl3", "strict", "both"):
-            with self.subTest(profile=prof):
+        for prof in VALID_PROFILES:
+            with self.subTest(stub_awslc=prof):
                 r_stub = evaluate_profiles(
                     profile=prof,
                     common_issues=[],
-                    openssl_probe_ok=True,
-                    openssl_probe_issues=[],
                     app_reports=stub_apps,
                     plugin_reports=[],
                     blood_dev_reports=bd_zero,
                 )
                 self.assertEqual(r_stub["exit_code"], EXIT_FAIL)
+                self.assertEqual(r_stub["awslc_verdict"], "FAIL")
                 self.assertEqual(r_stub["strict_verdict"], "FAIL")
-                self.assertEqual(r_stub["shared_verdict"], "FAIL")
 
-        # 4. Anti-stub evidence detector sanity.
-        self.assertTrue(detect_static_openssl3_evidence("OpenSSL 3.0.13 30 Jan 2024\n", "")["detected"])
+        # 6. Anti-stub AWS-LC evidence detector rejects unprefixed OpenSSL 3.
+        self.assertTrue(detect_static_awslc_evidence("AWS-LC 5.19.0\n", "")["detected"])
         self.assertTrue(
-            detect_static_openssl3_evidence("", "0000 T SSL_CTX_new\n0000 T EVP_DigestInit_ex\n")["detected"]
+            detect_static_awslc_evidence(
+                "", "0000 T anomaly_awslc_SSL_CTX_new\n0000 T anomaly_awslc_EVP_DigestInit_ex\n"
+            )["detected"]
         )
-        self.assertFalse(detect_static_openssl3_evidence("fake tls stub\n", "0000 T SSL_CTX_new\n")["detected"])
+        self.assertFalse(detect_static_awslc_evidence("OpenSSL 3.0.13 30 Jan 2024\n", "")["detected"])
+        self.assertFalse(
+            detect_static_awslc_evidence("", "0000 T SSL_CTX_new\n0000 T EVP_DigestInit_ex\n")["detected"]
+        )
+        self.assertFalse(
+            detect_static_awslc_evidence("fake tls stub\n", "0000 T anomaly_awslc_SSL_CTX_new\n")["detected"]
+        )
 
-        # 5. exit_code == 0 with non-pass status or unclassified failures fails both profiles.
+        # 7. exit_code == 0 with non-pass status or unclassified failures fails both profiles.
         bad_zero = evaluate_profiles(
             profile="both",
             common_issues=[],
-            openssl_probe_ok=True,
-            openssl_probe_issues=[],
-            app_reports=static_apps,
+            app_reports=awslc_apps,
             plugin_reports=[],
             blood_dev_reports=[{"artifact": "xb_pregen", "raw_exit_code": 0, "status": "unclassified_failure", "unclassified_failures": ["SKIP xb_pregen [isa] skipped"]}],
         )
         self.assertEqual(bad_zero["exit_code"], EXIT_FAIL)
-        self.assertEqual(bad_zero["shared_verdict"], "FAIL")
+        self.assertEqual(bad_zero["awslc_verdict"], "FAIL")
         self.assertEqual(bad_zero["strict_verdict"], "FAIL")
 
     def test_blood_dev_026_positive_footer_and_users_p_proof(self) -> None:
@@ -2498,28 +2390,28 @@ Version symbols section '.gnu.version' contains 10 entries:
 
         res_proxy = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
-                "FAIL  xbeichen_proxy [deps] DT_NEEDED names libssl.so.3, which is not a system library a portable asset may need\n"
                 "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
                 "ok    xbeichen_proxy [leak] no private reference in 0 text doc(s)\n"
                 "ok    xbeichen_proxy [leak] docs name no unreleased tooling\n"
                 "ok    xbeichen_proxy [isa] zero AVX/VEX/BMI instructions (694614 decoded)\n"
-                "blood-dev release-check: FAILED: 2 failing check(s), 0 skipped; do not upload\n"
+                "blood-dev release-check: FAILED: 1 failing check(s), 0 skipped; do not upload\n"
             ),
             binary_mojang_users_hits=[
                 "https://api.mojang.com/users/profiles/minecraft",
                 "/users/profiles/minecraft/",
             ],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
             binary_private_path_hits=[],
             binary_users_proof=proof_ok,
         )
         self.assertEqual(res_proxy["status"], "classified_blockers_only")
         self.assertEqual(len(res_proxy["classified_ok_records"]), 3)
-        self.assertEqual(len(res_proxy["classified_shared_openssl3"]), 1)
+        self.assertEqual(res_proxy["rejected_dynamic_openssl"], [])
         self.assertEqual(len(res_proxy["classified_mojang_users_fp"]), 1)
         self.assertEqual(len(res_proxy["classified_summary_footers"]), 1)
         self.assertTrue(res_proxy["footer_validation"]["valid"])
@@ -2528,7 +2420,8 @@ Version symbols section '.gnu.version' contains 10 entries:
         # Missing binary_users_proof or 0-decoded ISA check fails closed.
         res_no_proof = classify_blood_dev_output(
             artifact_name="xbeichen_proxy",
-            is_openssl_app=True,
+            is_awslc_app=True,
+            is_proxy_app=True,
             exit_code=1,
             combined_output=(
                 "FAIL  xbeichen_proxy [leak] a private reference in xbeichen_proxy's strings: /users/p\n"
@@ -2536,24 +2429,26 @@ Version symbols section '.gnu.version' contains 10 entries:
             ),
             binary_mojang_users_hits=["/users/profiles/minecraft/"],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=["libssl.so.3", "libcrypto.so.3"],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(res_no_proof["status"], "unclassified_failure")
 
         res_zero_isa = classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output="ok    xb_pregen [isa] zero AVX/VEX/BMI instructions (0 decoded)\n",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(res_zero_isa["status"], "unclassified_failure")
 
         res_pass_footer = classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output=(
                 "ok    xb_pregen [leak] no private reference in xb_pregen's strings\n"
@@ -2561,7 +2456,7 @@ Version symbols section '.gnu.version' contains 10 entries:
             ),
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
         )
         self.assertEqual(res_pass_footer["status"], "pass")
         self.assertTrue(res_pass_footer["footer_validation"]["valid"])
@@ -2581,12 +2476,13 @@ Version symbols section '.gnu.version' contains 10 entries:
         ok_footer = "blood-dev release-check: ok: 1 asset(s), 0 check(s) skipped"
         res_ok = classify_blood_dev_output(
             artifact_name="xb_pregen",
-            is_openssl_app=False,
+            is_awslc_app=False,
+            is_proxy_app=False,
             exit_code=0,
             combined_output=f"/synth/bin/xb_pregen  (xb_pregen, linux-x86_64-baseline, binary)\n{ok_deps}\n{ok_footer}\n",
             binary_mojang_users_hits=[],
             binary_unexpected_users_hits=[],
-            binary_ossl_needed=[],
+            binary_dynamic_openssl_needed=[],
             target_bin_paths=("/synth/bin/xb_pregen",),
         )
         self.assertEqual(res_ok["status"], "pass")
@@ -2610,12 +2506,13 @@ Version symbols section '.gnu.version' contains 10 entries:
             with self.subTest(deps_case=label):
                 res = classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=rc,
                     combined_output=f"{body}\n{ok_footer}\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=ossl,
+                    binary_dynamic_openssl_needed=ossl,
                 )
                 self.assertEqual(res["status"], "unclassified_failure")
                 self.assertFalse(res["footer_validation"]["valid"])
@@ -2637,12 +2534,13 @@ Version symbols section '.gnu.version' contains 10 entries:
             with self.subTest(footer_case=label):
                 res = classify_blood_dev_output(
                     artifact_name="xb_pregen",
-                    is_openssl_app=False,
+                    is_awslc_app=False,
+                    is_proxy_app=False,
                     exit_code=rc,
                     combined_output=out + "\n",
                     binary_mojang_users_hits=[],
                     binary_unexpected_users_hits=[],
-                    binary_ossl_needed=[],
+                    binary_dynamic_openssl_needed=[],
                 )
                 self.assertEqual(res["status"], "unclassified_failure")
                 self.assertFalse(res["footer_validation"]["valid"])
@@ -2654,22 +2552,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_probe = sub.add_parser("probe-openssl", help="Probe real OpenSSL 3 installation (fail loud if absent).")
-    p_probe.add_argument("--arch", default=None, help="linux-x86_64 or linux-arm64 (default: host arch)")
-    p_probe.add_argument("--openssl-prefix", default=None, help="Explicit OpenSSL 3 installation prefix")
-    p_probe.add_argument("--require-dev", action="store_true", help="Require headers and .so link symlinks")
-    p_probe.add_argument("--json-out", default=None, help="Write JSON probe result to path")
-
-    p_ver = sub.add_parser("verify", help="Verify an extracted Linux release bundle.")
+    p_ver = sub.add_parser("verify", help="Verify an extracted Linux release bundle (AWS-LC policy).")
     p_ver.add_argument("--bundle", required=True, help="Path to extracted beichenmc-<ver>-linux-<arch> directory")
     p_ver.add_argument("--report-dir", required=True, help="Output directory for JSON report and raw blood-dev logs")
     p_ver.add_argument("--repo-root", default=str(DEFAULT_REPO_ROOT), help="BeichenMC repo root")
     p_ver.add_argument("--arch", default=None, help="linux-x86_64 or linux-arm64 (default: inferred from bundle or host)")
     p_ver.add_argument("--plugin-set", default="auto", choices=("auto", "full", "priority"))
     p_ver.add_argument("--max-glibc", default="2.38", help="Maximum allowed GLIBC_X.Y symbol version (default: 2.38)")
-    p_ver.add_argument("--profile", default="both", choices=("shared-openssl3", "strict", "both"))
+    p_ver.add_argument("--profile", default="both", choices=VALID_PROFILES)
     p_ver.add_argument("--blood-dev", default="blood-dev", help="blood-dev CLI executable name or path")
-    p_ver.add_argument("--openssl-prefix", default=None, help="Explicit real OpenSSL 3 prefix")
     p_ver.add_argument(
         "--aarch64-sysroot",
         default=None,
@@ -2690,17 +2581,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
             return EXIT_OK if result.wasSuccessful() else EXIT_FAIL
 
-        if args.cmd == "probe-openssl":
-            arch = canonical_arch(args.arch)
-            res = probe_openssl3(arch=arch, prefix=args.openssl_prefix, require_dev=args.require_dev)
-            payload = json.dumps(res, indent=2, sort_keys=True) + "\n"
-            if args.json_out:
-                out_p = Path(args.json_out).resolve()
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                out_p.write_text(payload, encoding="utf-8")
-            print(payload, end="")
-            return EXIT_OK if res["ok"] else EXIT_FAIL
-
         if args.cmd == "verify":
             bundle = Path(args.bundle)
             inferred_arch = args.arch
@@ -2720,7 +2600,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                 max_glibc_str=args.max_glibc,
                 profile=args.profile,
                 blood_dev=args.blood_dev,
-                openssl_prefix=args.openssl_prefix,
                 check_plugins_blood_dev=args.check_plugins_with_blood_dev,
                 aarch64_sysroot=args.aarch64_sysroot,
             )
