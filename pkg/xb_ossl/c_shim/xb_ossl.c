@@ -31,6 +31,12 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <wincrypt.h>
+/* Clear WinCrypt macros that collide with AWS-LC type declarations. */
+#undef X509_NAME
+#undef X509_EXTENSIONS
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
 #endif
 
 #include <openssl/base.h>
