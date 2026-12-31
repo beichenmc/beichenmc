@@ -4,10 +4,10 @@
 /// Isolates server staging layers:
 /// 1. Pure contiguous-rect detection / metadata helpers on negative/mixed-sign coords.
 /// 2. `GenPool` pinned 1x2 rect forward vs reverse submission.
-/// 3. `GenPool` streaming (`requested_rect: .None`) sequential forward vs reverse,
-///    plus direct `s9_run_vanilla_worker(..., lc_opt: .None)` and 3-layer separation
-///    (pre-Jigsaw `live_generate_chunk_vanilla_cached` vs post-Jigsaw
-///    `live_generate_vanilla_chunk_fs` vs `s9_prepare_generated_item_ex` + light seed).
+/// 3. Partitioned streaming-order checks for `GenPool` streaming (`requested_rect: .None`):
+///    pre-Jigsaw `live_generate_chunk_vanilla_cached`, post-Jigsaw
+///    `live_generate_vanilla_chunk_fs`, `GenPool` streaming (`requested_rect: .None`),
+///    and direct `s9_run_vanilla_worker(..., lc_opt: .None)`.
 /// 4. `live_vanilla_generate_batch` (`max_workers = 1`) sparse forward vs reverse vs rect.
 namespace xb_server
 
@@ -22,6 +22,13 @@ priv fn ssot_make_cfg(seed: i64, dim: xb_worldgen.DimensionKind) -> ServerConfig
     cfg
 }
 
+priv fn ssot_setup_vgen(seed: i64, dim: xb_worldgen.DimensionKind) -> Option<xb_worldgen.VanillaWorldGenerator> needs { std.sys.Fs } {
+    match s9_read_vanilla_generator("vanilla-data", seed, dim) {
+        .Ok(vgen) => .Some(move vgen),
+        .Err(_) => .None,
+    }
+}
+
 priv fn ssot_setup_server(seed: i64, dim: xb_worldgen.DimensionKind) -> Option<ServerState> needs { std.sys.Fs } {
     let reg_res: Result<xb_data.BlockRegistry, str> = try {
         .Ok(xb_data.BlockRegistry.load("vanilla-data")?)
@@ -31,13 +38,13 @@ priv fn ssot_setup_server(seed: i64, dim: xb_worldgen.DimensionKind) -> Option<S
     let .Ok(reg) = move reg_res else {
         return .None
     }
+    let .Some(vgen) = ssot_setup_vgen(seed, dim) else {
+        return .None
+    }
     let srv = ServerState.minimal(ssot_make_cfg(seed, dim))
     srv.block_registry = .Some(move reg)
     srv.light = s9_seed_light_engine(srv)
-    s9_load_vanilla_generator(mut srv)
-    if srv.stage9.vanilla_gen.is_none() {
-        return .None
-    }
+    srv.stage9.vanilla_gen = .Some(move vgen)
     .Some(move srv)
 }
 
@@ -163,12 +170,13 @@ priv fn ssot_gc_diff_summary(
             }
         }
     }
+    let pos_diff = a.chunk.pos != pos || b.chunk.pos != pos
     let fp_diff = a.fingerprint != b.fingerprint || xb_worldgen.fingerprint_chunk(a.chunk) != xb_worldgen.fingerprint_chunk(b.chunk)
-    let any = shape_diff || blk_diffs > 0u64 || bio_diffs > 0u64 || hm_diffs > 0u64
+    let any = pos_diff || shape_diff || blk_diffs > 0u64 || bio_diffs > 0u64 || hm_diffs > 0u64
         || sy_diffs > 0u64 || st_diff || ch_diff || tick_diff || ent_diff || pp_diff
         || fp_diff || a.primary_biome != b.primary_biome
     if any {
-        let _ = dbg("[diag] $label chunk=(${pos.x},${pos.z}) shape=$shape_diff fp=${a.fingerprint}!=${b.fingerprint} prim=${a.primary_biome}!=${b.primary_biome} blk=$blk_diffs@($first_lx,$first_wy,$first_lz):$first_a!=$first_b bio=$bio_diffs hm=$hm_diffs sy=$sy_diffs st=$st_diff(${a.structures.len()}vs${b.structures.len()}) chest=$ch_diff(${a.chest_markers.len()}vs${b.chest_markers.len()}) tick=$tick_diff ent=$ent_diff pp=$pp_diff")
+        let _ = dbg("[diag] $label chunk=(${pos.x},${pos.z}) pos_diff=$pos_diff shape=$shape_diff fp=${a.fingerprint}!=${b.fingerprint} prim=${a.primary_biome}!=${b.primary_biome} blk=$blk_diffs@($first_lx,$first_wy,$first_lz):$first_a!=$first_b bio=$bio_diffs hm=$hm_diffs sy=$sy_diffs st=$st_diff(${a.structures.len()}vs${b.structures.len()}) chest=$ch_diff(${a.chest_markers.len()}vs${b.chest_markers.len()}) tick=$tick_diff ent=$ent_diff pp=$pp_diff")
     }
     any
 }
@@ -416,7 +424,60 @@ test "stream order server genpool pinned rect forward vs reverse at seed 424242 
 }
 
 @tag("vanilla")
-test "stream order server genpool streaming none forward vs reverse and layer probe at (-32, 36)" {
+test "stream order server pre-jigsaw cached forward vs reverse at (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = ssot_setup_vgen(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+
+        let c_pre_f = xb_worldgen.LiveTerrainCache.default()
+        let s_pre_f = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+        let pre_f35 = xb_worldgen.live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, vgen.dim, vgen.config, mut s_pre_f, mut c_pre_f, -32, 35)
+        let pre_f36 = xb_worldgen.live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, vgen.dim, vgen.config, mut s_pre_f, mut c_pre_f, -32, 36)
+
+        let c_pre_r = xb_worldgen.LiveTerrainCache.default()
+        let s_pre_r = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+        let pre_r36 = xb_worldgen.live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, vgen.dim, vgen.config, mut s_pre_r, mut c_pre_r, -32, 36)
+        let pre_r35 = xb_worldgen.live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, vgen.dim, vgen.config, mut s_pre_r, mut c_pre_r, -32, 35)
+
+        let pre_diff_35 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_a, pre_f35, pre_r35)
+        let pre_diff_36 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_b, pre_f36, pre_r36)
+        assert !pre_diff_35 && !pre_diff_36
+    }
+}
+
+@tag("vanilla")
+test "stream order server post-jigsaw fs forward vs reverse at (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vg_fs_f) = ssot_setup_vgen(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let vg_fs_r = vg_fs_f.clone()
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+
+        let c_fs_f = xb_worldgen.LiveTerrainCache.default()
+        let s_fs_f = xb_worldgen.VanillaChunkScratch.new(vg_fs_f.data)
+        let fs_f35 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_a)
+        let fs_f36 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_b)
+
+        let c_fs_r = xb_worldgen.LiveTerrainCache.default()
+        let s_fs_r = xb_worldgen.VanillaChunkScratch.new(vg_fs_r.data)
+        let fs_r36 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_b)
+        let fs_r35 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_a)
+
+        let fs_diff_35 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_a, fs_f35, fs_r35)
+        let fs_diff_36 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_b, fs_f36, fs_r36)
+        assert !fs_diff_35 && !fs_diff_36
+    }
+}
+
+@tag("vanilla")
+test "stream order server genpool streaming none forward vs reverse at (-32, 36)" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
             assert false
@@ -427,39 +488,6 @@ test "stream order server genpool streaming none forward vs reverse and layer pr
         let fwd: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
         let rev: [xb_math.ChunkPos; 2] = [pos_b, pos_a]
 
-        // Layer 1 (pre-Jigsaw worldgen cached) & Layer 2 (post-Jigsaw fs overlay) diagnostic split.
-        let .Some(vg_pre_f) = ssot_clone_vgen(srv) else { assert false; return }
-        let c_pre_f = xb_worldgen.LiveTerrainCache.default()
-        let s_pre_f = xb_worldgen.VanillaChunkScratch.new(vg_pre_f.data)
-        let pre_f35 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_f.data, vg_pre_f.seed, vg_pre_f.dim, vg_pre_f.config, mut s_pre_f, mut c_pre_f, -32, 35)
-        let pre_f36 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_f.data, vg_pre_f.seed, vg_pre_f.dim, vg_pre_f.config, mut s_pre_f, mut c_pre_f, -32, 36)
-
-        let .Some(vg_pre_r) = ssot_clone_vgen(srv) else { assert false; return }
-        let c_pre_r = xb_worldgen.LiveTerrainCache.default()
-        let s_pre_r = xb_worldgen.VanillaChunkScratch.new(vg_pre_r.data)
-        let pre_r36 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_r.data, vg_pre_r.seed, vg_pre_r.dim, vg_pre_r.config, mut s_pre_r, mut c_pre_r, -32, 36)
-        let pre_r35 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_r.data, vg_pre_r.seed, vg_pre_r.dim, vg_pre_r.config, mut s_pre_r, mut c_pre_r, -32, 35)
-        let pre_diff_35 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_a, pre_f35, pre_r35)
-        let pre_diff_36 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_b, pre_f36, pre_r36)
-
-        let .Some(vg_fs_f) = ssot_clone_vgen(srv) else { assert false; return }
-        let c_fs_f = xb_worldgen.LiveTerrainCache.default()
-        let s_fs_f = xb_worldgen.VanillaChunkScratch.new(vg_fs_f.data)
-        let fs_f35 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_a)
-        let fs_f36 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_b)
-
-        let .Some(vg_fs_r) = ssot_clone_vgen(srv) else { assert false; return }
-        let c_fs_r = xb_worldgen.LiveTerrainCache.default()
-        let s_fs_r = xb_worldgen.VanillaChunkScratch.new(vg_fs_r.data)
-        let fs_r36 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_b)
-        let fs_r35 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_a)
-        let fs_diff_35 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_a, fs_f35, fs_r35)
-        let fs_diff_36 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_b, fs_f36, fs_r36)
-        if pre_diff_35 || pre_diff_36 || fs_diff_35 || fs_diff_36 {
-            let _ = dbg("[diag] layer_split (-32,35): pre=$pre_diff_35 post=$fs_diff_35; (-32,36): pre=$pre_diff_36 post=$fs_diff_36")
-        }
-
-        // Layer 3: Full GenPool streaming (`requested_rect: .None`) + direct `lc_opt: .None` worker.
         let out_fwd = ssot_run_genpool_seq(srv, fwd[0..2], .None)
         let out_rev = ssot_run_genpool_seq(srv, rev[0..2], .None)
         for i in 0u64..2u64 {
@@ -468,6 +496,20 @@ test "stream order server genpool streaming none forward vs reverse and layer pr
             let .Some(pr) = out_rev.remove(pos.pack_long()) else { assert false; return }
             ssot_assert_prep_eq_with_light(srv, "layer3_genpool_none_fwd_vs_rev", move pf, move pr)
         }
+    }
+}
+
+@tag("vanilla")
+test "stream order server worker lc_opt none forward vs reverse at (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+        let fwd: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
+        let rev: [xb_math.ChunkPos; 2] = [pos_b, pos_a]
 
         let none_fwd = ssot_run_worker_none_seq(srv, fwd[0..2])
         let none_rev = ssot_run_worker_none_seq(srv, rev[0..2])
