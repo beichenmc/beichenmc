@@ -489,9 +489,7 @@ priv fn et_uuid_words(hi: u64, lo: u64) -> Vec<i32> {
 }
 
 priv fn et_cloud_duration_scale(srv: ServerState, eid: i32) -> f32 {
-    let nb = et_stored_nbt(srv, eid)
-    let sc = s7_nbt_num(nb, "xb_potion_scale", 1.0).to_f32()
-    if sc > 0.0f32 { sc } else { 1.0f32 }
+    cloud_duration_scale(et_stored_nbt(srv, eid))
 }
 
 pub fn et_parse_kind(
@@ -534,13 +532,21 @@ pub fn et_parse_kind(
         meta.cloud_waiting = false
         meta.cloud_dragon_particle = false
         if nbt_opt is .Some(comp) {
-            meta.cloud_radius = s7_nbt_num(comp, "Radius", 3.0).to_f32()
+            meta.cloud_radius = xb_math.clamp_f32(s7_nbt_num(comp, "Radius", 3.0).to_f32(), 0.0f32, 32.0f32)
             meta.cloud_duration = s7_nbt_num(comp, "Duration", -1.0).to_i32()
             meta.cloud_wait_time = s7_nbt_num(comp, "WaitTime", 20.0).to_i32()
             meta.cloud_reapp = s7_nbt_num(comp, "ReapplicationDelay", 20.0).to_i32()
             meta.cloud_radius_on_use = s7_nbt_num(comp, "RadiusOnUse", 0.0).to_f32()
             meta.cloud_radius_per_tick = s7_nbt_num(comp, "RadiusPerTick", 0.0).to_f32()
             meta.cloud_duration_on_use = s7_nbt_num(comp, "DurationOnUse", 0.0).to_i32()
+            meta.cloud_dragon_particle = cloud_is_dragon_particle(comp)
+            if comp.get_int_array("Owner") is .Some(ua) {
+                if ua.len() >= 4u64 {
+                    meta.owner_hi = (ua[0].cast_unsigned().to_u64() << 32) | ua[1].cast_unsigned().to_u64()
+                    meta.owner_lo = (ua[2].cast_unsigned().to_u64() << 32) | ua[3].cast_unsigned().to_u64()
+                    meta.owner_eid = cloud_find_owner_eid(srv, meta.owner_hi, meta.owner_lo)
+                }
+            }
             let ag = s7_nbt_num(comp, "Age", 0.0).to_i32()
             if ag > 0 { age = ag.to_u32() }
             let (has, color) = et_cloud_contents(comp)
@@ -623,17 +629,7 @@ pub fn et_append_save_nbt(srv: ServerState, e: S8ExtraEntity, mut comp: xb_nbt.N
     let stored = et_stored_nbt(srv, e.entity_id)
     let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
     if e.kind == S8_EXTRA_AREA_EFFECT_CLOUD {
-        comp.put_int("Age", e.age.cast_signed())
-        comp.put_int("ReapplicationDelay", m.cloud_reapp)
-        comp.put_float("Radius", m.cloud_radius)
-        comp.put_int("DurationOnUse", m.cloud_duration_on_use)
-        comp.put_int("Duration", m.cloud_duration)
-        comp.put_float("RadiusPerTick", m.cloud_radius_per_tick)
-        comp.put_float("RadiusOnUse", m.cloud_radius_on_use)
-        comp.put_int("WaitTime", m.cloud_wait_time)
-        if stored.get_compound("potion_contents") is .Some(pc) {
-            comp.insert("potion_contents", .Compound(et_canon_potion(pc)))
-        }
+        cloud_append_save_nbt(srv, e, m, stored, mut comp)
     } else if e.kind == S8_EXTRA_BLOCK_DISPLAY || e.kind == S8_EXTRA_ITEM_DISPLAY || e.kind == S8_EXTRA_TEXT_DISPLAY {
         let (d, item_opt, text_tag) = et_display_state(srv, e.kind, stored)
         let t = xb_nbt.NbtCompound.new()
@@ -1243,6 +1239,8 @@ priv fn et_send_cloud_wait(mut srv: ServerState, e: S8ExtraEntity, waiting: bool
 priv fn et_tick_cloud(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
+    let owner_eid = cloud_resolve_owner_eid(mut srv, e.entity_id, mut m)
+    m.owner_eid = owner_eid
     e.age += 1u32
     let tick_count = e.age.cast_signed()
     if m.cloud_duration != -1 && tick_count - m.cloud_wait_time >= m.cloud_duration {
@@ -1381,7 +1379,7 @@ priv fn et_tick_cloud(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
     }
     let scale = et_cloud_duration_scale(srv, e.entity_id)
     let stored = et_stored_nbt(srv, e.entity_id)
-    et_cloud_apply_hits(mut srv, e.dim, e.entity_id, m.owner_eid, stored, scale, hits)
+    et_cloud_apply_hits(mut srv, e.dim, e.entity_id, owner_eid, stored, scale, hits)
     if ended { e.alive = false }
     e
 }
@@ -1408,26 +1406,7 @@ priv fn et_cloud_apply_hits(
     scale: f32,
     hits: Vec<(i32, f64, f64)>,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    let fx: Vec<(xb_player.EffectKind, u8, i32, bool, bool)> = []
-    if stored.get_compound("potion_contents") is .Some(pc) {
-        if pc.get_str("potion") is .Some(pn) {
-            let named = named_potion_effects(pn)
-            for ni in 0..named.len() {
-                let (k, amp, dur) = named[ni]
-                fx.push((k, amp, dur, true, true))
-            }
-        }
-        if pc.get_list("custom_effects") is .Some(list) {
-            for i in 0..list.len() {
-                if list.get_compound(i) is .Some(ic) {
-                    if parse_effect_instance(ic) is .Some(parsed) {
-                        let (k, amp, dur, _amb, sp, si) = parsed
-                        fx.push((k, amp, dur, sp, si))
-                    }
-                }
-            }
-        }
-    }
+    let fx = cloud_collect_effects(stored)
     if fx.is_empty() { return }
     for hi in 0..hits.len() {
         let victim = hits[hi].0
@@ -1454,8 +1433,7 @@ priv fn et_cloud_apply_hits(
                                 )
                             }
                         } else {
-                            let scaled = xb_math.floor_f32(dur.to_f32() * scale)
-                            let d = if dur > 0 && scaled < 1 { 1 } else { scaled }
+                            let d = cloud_scale_duration(dur, scale)
                             apply_effect_to_session_from(mut srv, mut ps, k, amp, d, sp, si, cloud_eid)
                         }
                     }
@@ -1491,9 +1469,7 @@ priv fn et_cloud_apply_hits(
                             }
                         }
                     } else {
-                        let d = dur
-                        let scaled = xb_math.floor_f32(dur.to_f32() * scale)
-                        d = if dur > 0 && scaled < 1 { 1 } else { scaled }
+                        let d = cloud_scale_duration(dur, scale)
                         smp_apply_effect_to_entity_from(mut srv, victim, k, amp, d, cloud_eid)
                     }
                 }
@@ -1511,12 +1487,25 @@ pub fn et_spawn_lingering(
     potion_id: u8,
     owner_eid: i32,
 ) -> i32 needs { xb_net.NetTransport } {
+    et_spawn_lingering_scaled(mut srv, dim, x, y, z, potion_id, 0.25f32, owner_eid)
+}
+
+pub fn et_spawn_lingering_scaled(
+    mut srv: ServerState,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    potion_id: u8,
+    scale: f32,
+    owner_eid: i32,
+) -> i32 needs { xb_net.NetTransport } {
     let pc = xb_nbt.NbtCompound.new()
     let pname = xb_menu.potion_name_of(potion_id)
     if !pname.is_empty() {
         pc.put_str("potion", pname)
     }
-    et_spawn_cloud(mut srv, dim, x, y, z, pc, 3.0f32, 600, 10, 20, -0.5f32, -0.005f32, 0.25f32, owner_eid)
+    et_spawn_cloud(mut srv, dim, x, y, z, pc, 3.0f32, 600, 10, 20, -0.5f32, -0.005f32, scale, owner_eid)
 }
 
 pub fn et_spawn_creeper_cloud(
@@ -1549,7 +1538,7 @@ pub fn et_spawn_creeper_cloud(
         return -1i32
     }
     pc.put_list("custom_effects", move list)
-    et_spawn_cloud(mut srv, dim, x, y, z, pc, 2.5f32, 300, 10, 20, -0.5f32, -0.008333334f32, 1.0f32, owner_eid)
+    et_spawn_cloud(mut srv, dim, x, y, z, pc, 2.5f32, 300, 10, 20, -0.5f32, -0.008333334f32, 0.25f32, owner_eid)
 }
 
 priv fn et_tick_fangs(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
@@ -1652,6 +1641,10 @@ priv fn et_grow_steer(v: f64) -> f64 {
 }
 
 priv fn et_tick_shulker_bullet(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.difficulty == 0u8 || srv.stage8.difficulty == 0u8 {
+        e.alive = false
+        return e
+    }
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
     let m = m0
     let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
@@ -2079,7 +2072,8 @@ priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         return e
     }
     let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-    let (hp_hit, hp_cid, hp_name, hp_eid) = s8_extra_hit_players_target(mut srv, e.x, e.y + 0.15, e.z, dx, dy, dz, 1.0f32, .Generic, owner)
+    let dmg = if pe_owner_is_living(srv, owner) { 1.0f32 } else { 0.0f32 }
+    let (hp_hit, hp_cid, hp_name, hp_eid) = s8_extra_hit_players_target(mut srv, e.x, e.y + 0.15, e.z, dx, dy, dz, dmg, .Generic, owner)
     if hp_hit {
         queue_plugin_extra_projectile_hit(
             mut srv, e.dim, e.entity_id, "minecraft:llama_spit", owner,
@@ -2089,7 +2083,7 @@ priv fn et_tick_llama_spit(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         e.alive = false
         return e
     }
-    let (hm_hit, hm_eid, hm_kind) = s8_extra_hit_mobs_target(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, 1.0f32, .Generic, owner, 0.0, 0u8)
+    let (hm_hit, hm_eid, hm_kind) = s8_extra_hit_mobs_target(mut srv, e.dim, e.x, e.y, e.z, dx, dy, dz, dmg, .Generic, owner, 0.0, 0u8)
     if hm_hit {
         queue_plugin_extra_projectile_hit(
             mut srv, e.dim, e.entity_id, "minecraft:llama_spit", owner,
@@ -2227,7 +2221,17 @@ priv fn et_tick_dragon_fireball(mut srv: ServerState, mut e: S8ExtraEntity) -> S
 }
 
 pub fn et_spawn_breath_cloud(mut srv: ServerState, e: S8ExtraEntity) needs { xb_net.NetTransport } {
-    let nbt = xb_nbt.NbtCompound.new()
+    let fb_m = s8_extra_meta_of(srv, e.entity_id, e.kind)
+    let owner_eid = if fb_m.owner_hi != 0u64 || fb_m.owner_lo != 0u64 {
+        cloud_find_owner_eid(srv, fb_m.owner_hi, fb_m.owner_lo)
+    } else {
+        fb_m.owner_eid
+    }
+    let (ohi, olo) = if fb_m.owner_hi != 0u64 || fb_m.owner_lo != 0u64 {
+        (fb_m.owner_hi, fb_m.owner_lo)
+    } else {
+        cloud_owner_uuid(srv, owner_eid)
+    }
     let pc = xb_nbt.NbtCompound.new()
     let fx = xb_nbt.NbtList.new()
     let inst = xb_nbt.NbtCompound.new()
@@ -2237,24 +2241,14 @@ pub fn et_spawn_breath_cloud(mut srv: ServerState, e: S8ExtraEntity) needs { xb_
     inst.put_bool("show_icon", true)
     fx.push(.Compound(move inst))
     pc.put_list("custom_effects", move fx)
-    nbt.put_compound("potion_contents", move pc)
-    nbt.put_float("Radius", 3.0f32)
-    nbt.put_int("Duration", 600)
-    nbt.put_int("WaitTime", 20)
-    nbt.put_int("ReapplicationDelay", 20)
-    nbt.put_float("RadiusOnUse", 0.0f32)
-    nbt.put_float("RadiusPerTick", 0.006666667f32)
-    nbt.put_int("DurationOnUse", 0)
-    nbt.put_int("Age", 0)
-    let prev_dim = srv.stage8.pending_dim
-    srv.stage8.pending_dim = e.dim
-    let res = s8_load_extra_nbt(mut srv, "minecraft:area_effect_cloud", e.x, e.y, e.z, .Some(move nbt))
-    srv.stage8.pending_dim = prev_dim
-    if res is .Ok(ceid) {
+    let ceid = et_spawn_cloud(mut srv, e.dim, e.x, e.y, e.z, move pc, 3.0f32, 600, 20, 20, 0.0f32, 0.006666667f32, 0.25f32, owner_eid)
+    if ceid >= 0i32 {
         let m = s8_extra_meta_of(srv, ceid, S8_EXTRA_AREA_EFFECT_CLOUD)
         m.cloud_dragon_particle = true
         m.cloud_has_effects = true
-        m.owner_eid = e.entity_id
+        m.owner_eid = owner_eid
+        m.owner_hi = ohi
+        m.owner_lo = olo
         s8_extra_meta_put(mut srv, ceid, m)
     }
 }
@@ -2286,7 +2280,11 @@ pub fn et_spawn_cloud(
     nbt.put_int("DurationOnUse", 0)
     nbt.put_int("Age", 0)
     if scale != 1.0f32 {
-        nbt.put_double("xb_potion_scale", scale.to_f64())
+        nbt.put_float("potion_duration_scale", scale)
+    }
+    let (owner_hi, owner_lo) = cloud_owner_uuid(srv, owner_eid)
+    if owner_hi != 0u64 || owner_lo != 0u64 {
+        nbt.put_int_array("Owner", et_uuid_words(owner_hi, owner_lo))
     }
     let prev_dim = srv.stage8.pending_dim
     srv.stage8.pending_dim = dim
@@ -2296,6 +2294,8 @@ pub fn et_spawn_cloud(
         .Ok(ceid) => {
             let m = s8_extra_meta_of(srv, ceid, S8_EXTRA_AREA_EFFECT_CLOUD)
             m.owner_eid = owner_eid
+            m.owner_hi = owner_hi
+            m.owner_lo = owner_lo
             s8_extra_meta_put(mut srv, ceid, m)
             ceid
         },
@@ -2472,8 +2472,12 @@ pub fn et_fire_mob_arrow(
     if m.damage <= 0.0 {
         m.damage = 2.0
     }
+    let fire_ticks = pt_apply_mob_arrow_launch_meta(srv, kind, attacker_id, mut m)
     s8_extra_meta_put(mut srv, eid, m)
     et_announce_extra(mut srv, eid)
+    if fire_ticks > 0i32 {
+        pe_send_on_fire_flag(mut srv, eid, true)
+    }
     let prev_dim = srv.stage8.pending_dim
     srv.stage8.pending_dim = dim
     let cue = if kind == .Pillager { "minecraft:item.crossbow.shoot" } else { "minecraft:entity.skeleton.shoot" }
@@ -2940,6 +2944,9 @@ pub fn et_apply_merged_nbt(mut srv: ServerState, eid: i32, comp: xb_nbt.NbtCompo
     let e = srv.stage8.extras[idx]
     let meta0 = s8_extra_meta_of(srv, eid, kind)
     let parsed = et_parse_kind(mut srv, kind, e.x, e.y, e.z, e.yaw, e.pitch, mut meta0, .Some(comp.clone()))
+    if kind == S8_EXTRA_AREA_EFFECT_CLOUD {
+        parsed.meta = cloud_apply_owner_nbt(srv, comp, mut parsed.meta)
+    }
     // Common motion/rotation fields.
     if comp.get_list("Motion") is .Some(list) {
         if list.len() >= 3u64 {

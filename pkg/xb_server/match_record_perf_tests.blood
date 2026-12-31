@@ -1,0 +1,209 @@
+/// Recording integrity across unrelated world edits, palette changes,
+/// chunk replacement, and spectator reactivation.
+namespace xb_server
+
+priv fn mrp_test_server(seed: i64, mode: GeneratorMode, profile: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 2u8
+    cfg.generator_mode = mode
+    cfg.worldgen_profile = profile.clone()
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mrp_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mrp_test/replays"
+    srv
+}
+
+test "20-player idle recording under unrelated epoch churn keeps exact 4Hz poses and zero phantom deltas" {
+    let srv = mrp_test_server(424242i64, .Vanilla, "vanilla")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.Clock.Live, std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let conns: Vec<xb_net.ConnId> = Vec.with_capacity(20u64)
+        for i in 0u64..20u64 {
+            let cid = join_offline_player(mut srv, hub, "Player$i")
+            let _ = test_drain_packets(hub, cid)
+            if srv.sessions.remove(cid.raw) is .Some(s) {
+                let col_i = (i % 5u64).to_i32()
+                let row_i = (i / 5u64).to_i32()
+                s.x = (col_i * 3 - 6).to_f64()
+                s.y = -60.0
+                s.z = (row_i * 3 - 6).to_f64()
+                srv.sessions.insert(cid.raw, move s)
+            }
+            conns.push(cid)
+        }
+        assert srv.play_conns.len() == 20u64
+
+        match_record_action(
+            mut srv,
+            "rec_p",
+            .Begin { id: "uhc-1767225600000-00000001", worlds: ["world"], mode: "uhc", origin_x: 0, origin_z: 0, half_size: 1250u16, meta_json: "{}" },
+        )
+
+        for t in 1u64..=180u64 {
+            if (t % 7u64) == 0u64 {
+                srv.block_mutation_epoch += 1u64
+            }
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+
+        // 20 players at 4 Hz over ticks 0..=180 => exactly 37 samples per player = 740 poses.
+        assert srv.match_recorder.active[0u64].roster.len() == 20u64
+        assert srv.match_recorder.active[0u64].poses.len() == 740u64
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+        assert srv.match_recorder.active[0u64].events.len() == 1u64
+        assert srv.match_recorder.dropped_count == 0u64
+
+        match_record_action(mut srv, "rec_p", .Finish { id: "uhc-1767225600000-00000001", meta_json: "{\"players\":20}" })
+        match_record_flush(mut srv)
+        assert srv.match_recorder.completed_count == 1u64
+        assert srv.match_recorder.dropped_count == 0u64
+
+        for i in 0u64..conns.len() {
+            xb_net.client_close(hub, conns[i])
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "palette prefix append promotion air clear and chunk replacement preserve exact deltas" {
+    let srv = mrp_test_server(909i64, .Flat, "flat")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let cpos = xb_math.ChunkPos.new(4, 4)
+        let col = xb_world_core.ChunkColumn.empty(cpos, -64, 24u64, 0u32)
+        srv.world.insert_chunk(move col)
+        let base_x = 4 * 16
+        let base_z = 4 * 16
+
+        // Seed section sy=-4 (y=-64..-49) as 4-bit Indirect with 2 states.
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x, -64, base_z), 1u32)
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + 1, -64, base_z), 2u32)
+        srv.block_mutation_epoch += 1u64
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = (base_x + 2).to_f64()
+            s.y = -60.0
+            s.z = (base_z + 2).to_f64()
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "rec_p",
+            .Begin { id: "pal-diff", worlds: ["world"], mode: "arena", origin_x: base_x, origin_z: base_z, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+
+        // 1) Prefix append on 4-bit Indirect (add state 3u32 at (2, -64, 0)).
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + 2, -64, base_z), 3u32)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 1u64
+        let d1 = srv.match_recorder.active[0u64].deltas[0u64]
+        assert d1.x == base_x + 2 && d1.y == -64i16 && d1.z == base_z && d1.old_state == 0u16 && d1.new_state == 3u16
+
+        // 2) Promote 4-bit Indirect -> 5-bit Indirect by adding 15 more distinct states.
+        for k in 0i32..15i32 {
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + k, -63, base_z), (10 + k).to_u32())
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 16u64
+
+        // 3) Clear non-empty section back to empty air.
+        let before_clear = srv.match_recorder.active[0u64].deltas.len()
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x, -64, base_z), 0u32)
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + 1, -64, base_z), 0u32)
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + 2, -64, base_z), 0u32)
+        for k in 0i32..15i32 {
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(base_x + k, -63, base_z), 0u32)
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == before_clear + 18u64
+
+        // 4) Replace entire chunk column at same (cx, cz) via WorldMap.insert_chunk (fresh instance_id).
+        let before_replace = srv.match_recorder.active[0u64].deltas.len()
+        let rep = xb_world_core.ChunkColumn.empty(cpos, -64, 24u64, 0u32)
+        let _ = rep.set_block(5u64, -60, 5u64, 42u32)
+        srv.world.insert_chunk(move rep)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == before_replace + 1u64
+        let dr = srv.match_recorder.active[0u64].deltas[before_replace]
+        assert dr.x == base_x + 5 && dr.y == -60i16 && dr.z == base_z + 5 && dr.old_state == 0u16 && dr.new_state == 42u16
+
+        match_record_action(mut srv, "rec_p", .Discard { id: "pal-diff" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "spectator pause and reactivation resume proximity and final pose cleanly" {
+    let srv = mrp_test_server(717i64, .Flat, "flat")
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.y = -60.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+        match_record_action(
+            mut srv,
+            "rec_p",
+            .Begin { id: "spec-react", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 128u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        // Pause Alice as Spectator.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].scratch_last_near_centers.is_empty()
+
+        // Reactivate Alice as Survival and ensure proximity center immediately recovers on that tick.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].scratch_last_near_centers.len() == 1u64
+        assert srv.match_recorder.active[0u64].roster.len() == 1u64
+
+        match_record_action(mut srv, "rec_p", .Finish { id: "spec-react", meta_json: "{}" })
+        assert srv.match_recorder.pending_count() == 1u64
+        // Deleting while Finish is still pending must be rejected cleanly.
+        match_record_action(mut srv, "rec_p", .Delete { id: "spec-react" })
+        assert srv.match_recorder.failed_count == 1u64
+        assert srv.match_recorder.last_error == "replay_pending"
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

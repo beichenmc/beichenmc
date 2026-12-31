@@ -1,0 +1,696 @@
+/// Asset-free contract tests for `WorldEditOp.QueryStructurePieces`,
+/// `WorldEditOp.ReplaceGeneratedStructureBlock`, worldgen structure-piece
+/// provenance, post-generation cell tainting, and Anvil `"xb_structure_prov"` persistence.
+namespace xb_server
+
+priv const SP_RECEIPT_PREFIX: str = "host.structure."
+
+priv struct SpMockState {
+    next_lib: u64,
+    next_fn: u64,
+    kv_by_plugin: Map<str, Map<str, str>>,
+}
+
+priv fn SpMockState.new() -> SpMockState {
+    SpMockState {
+        next_lib: 950u64,
+        next_fn: 1950u64,
+        kv_by_plugin: Map.new(),
+    }
+}
+
+priv layer HotLoader.SpMock(
+    st: std.sync.Shared<std.sync.Mutex<SpMockState>>,
+): xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (pname, ekind, snap) = std.hot.with_box<xb_api.HotPluginContext, (str, u32, Map<str, str>)>(ctx_handle) { ctx =>
+            let copy: Map<str, str> = Map.new()
+            let keys = ctx.kv.keys_view()
+            for i in 0u64..keys.len() {
+                if ctx.kv.lookup(keys[i]) is .Some(v) {
+                    copy.insert(xb_api.own_str(keys[i]), xb_api.own_str(v))
+                }
+            }
+            (xb_api.own_str(ctx.plugin_name), ctx.event_kind, move copy)
+        }
+        if ekind == xb_api.HOT_EVENT_TICK {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.kv_by_plugin.insert(move pname, move snap)
+            }
+        }
+        xb_api.HOT_RET_ALLOW
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "sp mock error" }
+}
+
+priv fn sp_key(request: u64) -> str {
+    "${SP_RECEIPT_PREFIX}${request}"
+}
+
+priv fn sp_kv_get(
+    mut srv: ServerState,
+    st: std.sync.Shared<std.sync.Mutex<SpMockState>>,
+    owner: str,
+    request: u64,
+) -> Option<str> needs { xb_plugins.HotLoader } {
+    let acts: Vec<xb_api.PluginAction> = []
+    srv.hot_plugins.dispatch_tick(srv.tick, 0u64, mut acts)
+    let key = sp_key(request)
+    std.sync.Shared.with_mutex(st) { mut s =>
+        match s.kv_by_plugin.get_view(owner) {
+            .Some(m) => m.lookup(key),
+            .None => .None,
+        }
+    }
+}
+
+priv fn sp_push_block(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    mut state_shape: Vec<u32>,
+    move name: str,
+    destroy_speed: f32,
+    is_air: bool,
+    is_solid: bool,
+    liquid: bool,
+    has_be: bool,
+    light_emission: u8,
+) -> u32 {
+    let bid = blocks.len().to_u32()
+    let sid = states.len().to_u32()
+    let shape_idx = if is_air || liquid { xb_data.NO_SHAPE_DATA } else { 0u32 }
+    states.push(xb_data.BlockStateRecord {
+        block_id: bid,
+        destroy_speed,
+        explosion_resistance: if is_air || liquid { 0.0f32 } else { 6.0f32 },
+        light_emission,
+        light_damp: if is_solid { 15u8 } else { 0u8 },
+        sky_down: !is_solid,
+        is_air,
+        is_solid,
+        blocks_motion: is_solid,
+        occludes: is_solid,
+        redstone_conductor: is_solid,
+        replaceable: is_air || liquid,
+        liquid,
+        random_tick: false,
+        collision_shape: shape_idx,
+        has_offset: false,
+        special_shape: xb_data.SHAPE_SPECIAL_NONE,
+        instrument: 0u8,
+    })
+    state_shape.push(shape_idx)
+    by_name.insert(name.clone(), bid)
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name,
+        item: .None,
+        default_state_id: sid,
+        min_state_id: sid,
+        max_state_id: sid,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: if is_air || liquid { 0.0f32 } else { 6.0f32 },
+        bounce_restitution: 0.0f32,
+        has_block_entity: has_be,
+        property_keys: [],
+        property_values: [],
+    })
+    sid
+}
+
+priv fn sp_make_registry() -> xb_data.BlockRegistry {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    let flat_boxes: Vec<xb_data.BlockBox> = [
+        xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 },
+    ]
+    let ranges: Vec<(u32, u32)> = [(0u32, 1u32)]
+    let state_shape: Vec<u32> = []
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:air", 0.0f32, true, false, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:cave_air", 0.0f32, true, false, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:void_air", 0.0f32, true, false, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:stone", 1.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:bedrock", -1.0f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:water", 100.0f32, false, false, true, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:lava", 100.0f32, false, false, true, false, 15u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:chest", 2.5f32, false, true, false, true, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:ice", 0.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:packed_ice", 0.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:blue_ice", 2.8f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:prismarine", 1.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:prismarine_bricks", 1.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:dark_prismarine", 1.5f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:sea_lantern", 0.3f32, false, true, false, false, 15u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:sponge", 0.6f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:wet_sponge", 0.6f32, false, true, false, false, 0u8)
+    let _ = sp_push_block(mut blocks, mut states, mut by_name, mut state_shape, "minecraft:gold_block", 3.0f32, false, true, false, false, 0u8)
+    let shapes = xb_data.CollisionShapes {
+        flat_boxes,
+        ranges,
+        state_shape,
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+    xb_data.BlockRegistry { blocks, states, by_name, shapes }
+}
+
+priv fn sp_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let reg = sp_make_registry()
+    srv.block_registry = .Some(move reg)
+    srv
+}
+
+priv fn sp_state_of(srv: ServerState, name: str) -> u32 {
+    let .Some(reg) = srv.block_registry else { return 0u32 }
+    reg.default_state_id(name) ?? 0u32
+}
+
+priv fn sp_build_monument_chunk_with_prov(
+    reg: xb_data.BlockRegistry,
+    seed: i64,
+    anchor_cx: i32,
+    anchor_cz: i32,
+    cx: i32,
+    cz: i32,
+) -> (xb_world_core.ChunkColumn, xb_world_core.GeneratedStructurePiece, Vec<xb_math.BlockPos>) {
+    let resolver = xb_worldgen.BlockStateResolver.from_registry(reg.clone())
+    let start = xb_worldgen.om_build_start(seed, anchor_cx, anchor_cz, "minecraft:ocean_monuments")
+    let piece = start.pieces[0]
+    let pos = xb_math.ChunkPos.new(cx, cz)
+    let col = xb_world_core.ChunkColumn.empty(
+        pos,
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    )
+    let water = resolver.resolve("minecraft:water")
+    let stone = resolver.resolve("minecraft:stone")
+    let wet_sponge = resolver.resolve("minecraft:wet_sponge")
+    for wy in -64i32..36i32 {
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = col.set_block(lx, wy, lz, stone)
+            }
+        }
+    }
+    for wy in 36i32..63i32 {
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let _ = col.set_block(lx, wy, lz, water)
+            }
+        }
+    }
+    let blocks = xb_worldgen.WorldgenBlocks.from_registry(reg)
+    let canvas = xb_worldgen.ChunkCanvas.new(col, blocks, move resolver)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_decoration_seed(seed, cx << 4, cz << 4)
+    xb_worldgen.om_place_piece_in_chunk(mut col, canvas, piece, mut rng)
+    let gen_piece = xb_world_core.GeneratedStructurePiece {
+        structure_id: "minecraft:monument",
+        piece_kind: "ocean_monument",
+        min_x: piece.bbox.min_x,
+        min_y: piece.bbox.min_y,
+        min_z: piece.bbox.min_z,
+        max_x: piece.bbox.max_x,
+        max_y: piece.bbox.max_y,
+        max_z: piece.bbox.max_z,
+        source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+    }
+    col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece.clone_piece(gen_piece))
+    let sponges: Vec<xb_math.BlockPos> = []
+    let bx0 = cx << 4
+    let bz0 = cz << 4
+    for wy in 39i32..=61i32 {
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                if col.get_block(lx, wy, lz) == wet_sponge {
+                    sponges.push(xb_math.BlockPos.new(bx0 + lx.to_i32(), wy, bz0 + lz.to_i32()))
+                }
+            }
+        }
+    }
+    (move col, move gen_piece, move sponges)
+}
+
+priv fn sp_find_monument_sponge_chunk(
+    reg: xb_data.BlockRegistry,
+    anchor_cx: i32,
+    anchor_cz: i32,
+) -> (i64, i32, i32) {
+    let min_cx = ((anchor_cx << 4) - 29) >> 4
+    let max_cx = ((anchor_cx << 4) + 28) >> 4
+    let min_cz = ((anchor_cz << 4) - 29) >> 4
+    let max_cz = ((anchor_cz << 4) + 28) >> 4
+    for s in 1i64..40i64 {
+        let seed = 20261230i64 + s * 7919i64
+        for cz in min_cz..=max_cz {
+            for cx in min_cx..=max_cx {
+                let (_, _, sponges) = sp_build_monument_chunk_with_prov(reg, seed, anchor_cx, anchor_cz, cx, cz)
+                if sponges.len() >= 3u64 {
+                    return (seed, cx, cz)
+                }
+            }
+        }
+    }
+    assert false
+    (0i64, 0, 0)
+}
+
+priv fn sp_parse_ok_counts(reply: str) -> (u64, u64, u64) {
+    assert reply.starts_with("ok:")
+    let body = reply[3u64..reply.len()].clone()
+    let parts = body.split(",")
+    assert parts.len() == 3u64
+    let a = std.num.parse_u64(parts[0]) catch {
+        Malformed => { assert false; 0u64 },
+        std.Overflow => { assert false; 0u64 },
+    }
+    let s = std.num.parse_u64(parts[1]) catch {
+        Malformed => { assert false; 0u64 },
+        std.Overflow => { assert false; 0u64 },
+    }
+    let p = std.num.parse_u64(parts[2]) catch {
+        Malformed => { assert false; 0u64 },
+        std.Overflow => { assert false; 0u64 },
+    }
+    (a, s, p)
+}
+
+test "query and replace convert untouched generated monument wet sponge at negative coords and protect player edits" {
+    let st = std.sync.Shared.new_mutex(SpMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.SpMock(st_lay) } {
+        let srv = sp_setup_server()
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        assert srv.hot_plugins.load_plugin("beta", "/mock/beta.so", 2u64, 0u64).is_ok()
+        let reg_opt = srv.block_registry
+        if reg_opt is .Some(reg) {
+            let wet_sponge = sp_state_of(srv, "minecraft:wet_sponge")
+            let dry_sponge = sp_state_of(srv, "minecraft:sponge")
+            let gold_block = sp_state_of(srv, "minecraft:gold_block")
+            let air = sp_state_of(srv, "minecraft:air")
+
+            // Negative anchor well outside default spawn chunks, spanning negative chunk boundaries.
+            let (seed, cx, cz) = sp_find_monument_sponge_chunk(reg, -8, -9)
+            assert cx < 0 && cz < 0
+            let (col, gp, sponges) = sp_build_monument_chunk_with_prov(reg, seed, -8, -9, cx, cz)
+        assert sponges.len() >= 3u64
+        let cpos = xb_math.ChunkPos.new(cx, cz)
+        assert !srv.world.contains_chunk(xb_math.ChunkPos.new(cx + 1, cz))
+        // Install via s9_install_generated so provenance_armed flips true only post-gen.
+        s9_install_generated(mut srv, move col)
+
+        // Confirm an unrelated wet_sponge outside the monument bbox (if within chunk) and
+        // player-placed dry/wet sponges inside the monument are protected.
+        let player_replaced = sponges[0]
+        let player_placed = xb_math.BlockPos.new(sponges[1].x, sponges[1].y, sponges[1].z)
+        // Break natural sponge then place wet_sponge back at the same coordinate.
+        assert srv.world.set_block_checked(player_replaced, air)
+        assert srv.world.set_block_checked(player_replaced, wet_sponge)
+        // Replace a natural wet_sponge with dry sponge (must never convert).
+        assert srv.world.set_block_checked(player_placed, dry_sponge)
+
+        // Place an unrelated wet_sponge 1 block above the monument piece (y = 62 > 61).
+        let outside_pos = xb_math.BlockPos.new(sponges[2].x, gp.max_y + 1, sponges[2].z)
+        let _ = srv.world.set_block(outside_pos, wet_sponge)
+
+        // Query via world_edit_queue using "minecraft:overworld" alias.
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces {
+            world: "minecraft:overworld",
+            request: 1u64,
+            cx,
+            cz,
+            structure_id: "minecraft:monument",
+        })
+        world_edit_flush(mut srv)
+        let q_str = sp_kv_get(mut srv, st, "alpha", 1u64).unwrap_or("")
+        let qlines = q_str.split("\n")
+        assert qlines.len() == 2u64
+        assert qlines[0] == "ok:1;provenance=worldgen"
+        assert qlines[1].starts_with("minecraft:monument|ocean_monument|${gp.min_x},${gp.min_y},${gp.min_z},${gp.max_x},${gp.max_y},${gp.max_z}|")
+        // Verify owner isolation: beta never receives alpha's receipt.
+        assert sp_kv_get(mut srv, st, "beta", 1u64).is_none()
+
+        // Verify Anvil save/reload preserves both pieces and player-edit taint.
+        let saved_col_opt = srv.world.get_chunk_view(cpos)
+        if saved_col_opt is .Some(saved_col) {
+            let dom_root = xb_anvil.encode_chunk_nbt(saved_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+            let dom_bytes = std.bytes.Bytes.with_capacity(8192u64)
+            let enc_ok = try {
+                xb_nbt.encode_named("", dom_root, mut dom_bytes)?
+                true
+            } catch {
+                err => { dbg(err); false },
+            }
+            assert enc_ok
+            let sb_res = try {
+                xb_anvil.encode_save_chunk_bytes(xb_anvil.SaveChunkInput {
+                    chunk: clone_chunk_column(saved_col),
+                    light: .None,
+                    inhabited_time: 0i64,
+                    last_update: 0i64,
+                    status: xb_anvil.DEFAULT_CHUNK_STATUS,
+                    block_entities: [],
+                    extra_root: xb_nbt.NbtCompound.new(),
+                    codec: 0u8,
+                    timestamp: 1u32,
+                }, .None, [])?
+            } catch {
+                err => { dbg(err); [] },
+            }
+            let db = std.bytes.Bytes.into_vec(move dom_bytes)
+            assert sb_res.len() == db.len() && db.len() > 0u64
+            for bi in 0u64..db.len() {
+                assert db[bi] == sb_res[bi]
+            }
+            let dec_ok = false
+            let dec_res = try {
+                let loaded_rec = xb_anvil.decode_chunk_nbt(dom_root, .None, [])?
+                assert loaded_rec.chunk.provenance_armed
+                assert !loaded_rec.chunk.provenance_tainted_all
+                assert loaded_rec.chunk.generated_structure_pieces.len() == 1u64
+                assert loaded_rec.extra_root.get_view(xb_anvil.STRUCTURE_PROV_NBT_KEY).is_none()
+                srv.world.insert_chunk(move loaded_rec.chunk)
+                true
+            } catch {
+                err => { dbg(err); false },
+            }
+            dec_ok = dec_res
+            assert dec_ok
+        } else {
+            assert false
+        }
+
+        // Ensure an adjacent unloaded monument chunk stays unloaded!
+        let adj_pos = xb_math.ChunkPos.new(cx + 1, cz)
+        assert !srv.world.contains_chunk(adj_pos)
+
+        // Replace untouched worldgen wet_sponge -> gold_block.
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock {
+            world: "world",
+            request: 2u64,
+            cx,
+            cz,
+            structure_id: "minecraft:monument",
+            from_block: "minecraft:wet_sponge",
+            to_block: "minecraft:gold_block",
+        })
+        world_edit_flush(mut srv)
+        let r_str = sp_kv_get(mut srv, st, "alpha", 2u64).unwrap_or("")
+        let (applied, skipped, pieces_matched) = sp_parse_ok_counts(r_str)
+        assert pieces_matched == 1u64
+        assert applied == sponges.len() - 2u64
+        assert skipped == 1u64
+
+        // Check actual world blocks.
+        assert srv.world.get_block(player_replaced) == wet_sponge
+        assert srv.world.get_block(player_placed) == dry_sponge
+        assert srv.world.get_block(outside_pos) == wet_sponge
+        assert srv.world.get_block(sponges[2]) == gold_block
+        assert !srv.world.contains_chunk(adj_pos)
+
+        // Repeat call is idempotent: converted cells are now tainted so applied == 0.
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock {
+            world: "overworld",
+            request: 3u64,
+            cx,
+            cz,
+            structure_id: "minecraft:monument",
+            from_block: "minecraft:wet_sponge",
+            to_block: "minecraft:gold_block",
+        })
+        world_edit_flush(mut srv)
+        let r2_str = sp_kv_get(mut srv, st, "alpha", 3u64).unwrap_or("")
+        let (applied2, skipped2, pieces2) = sp_parse_ok_counts(r2_str)
+        assert applied2 == 0u64 && skipped2 == 1u64 && pieces2 == 1u64
+
+        // Breaking converted gold and placing wet_sponge back stays skipped.
+        assert srv.world.set_block_checked(sponges[2], air)
+        assert srv.world.set_block_checked(sponges[2], wet_sponge)
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock {
+            world: "world",
+            request: 4u64,
+            cx,
+            cz,
+            structure_id: "minecraft:monument",
+            from_block: "minecraft:wet_sponge",
+            to_block: "minecraft:gold_block",
+        })
+        world_edit_flush(mut srv)
+        let r3_str = sp_kv_get(mut srv, st, "alpha", 4u64).unwrap_or("")
+        let (applied3, skipped3, _) = sp_parse_ok_counts(r3_str)
+        assert applied3 == 0u64 && skipped3 == 2u64
+        assert srv.world.get_block(sponges[2]) == wet_sponge
+
+        // Adjacent non-matching structure_id returns ok:0,0,0 with no edits.
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock {
+            world: "world",
+            request: 5u64,
+            cx,
+            cz,
+            structure_id: "minecraft:desert_pyramid",
+            from_block: "minecraft:wet_sponge",
+            to_block: "minecraft:gold_block",
+        })
+        world_edit_flush(mut srv)
+        assert sp_kv_get(mut srv, st, "alpha", 5u64) == .Some("ok:0,0,0")
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+test "structure provenance fails closed for missing, corrupt, tainted, unloaded, non-overworld, and disallowed inputs" {
+    let st = std.sync.Shared.new_mutex(SpMockState.new())
+    let st_lay = st.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.SpMock(st_lay) } {
+        let srv = sp_setup_server()
+        assert srv.hot_plugins.load_plugin("alpha", "/mock/alpha.so", 1u64, 0u64).is_ok()
+        let wet_sponge = sp_state_of(srv, "minecraft:wet_sponge")
+        let gold_block = sp_state_of(srv, "minecraft:gold_block")
+
+        // 1. Structure-free chunk: zero provenance NBT emitted, query=none, replace=error:no_provenance.
+        let plain_pos = xb_math.ChunkPos.new(0, 0)
+        let plain_col = xb_world_core.ChunkColumn.empty(plain_pos, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+        let _ = plain_col.set_block(4u64, 50, 4u64, wet_sponge)
+        let plain_root = xb_anvil.encode_chunk_nbt(plain_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+        assert plain_root.get_view(xb_anvil.STRUCTURE_PROV_NBT_KEY).is_none()
+        s9_install_generated(mut srv, move plain_col)
+
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "world", request: 10u64, cx: 0, cz: 0, structure_id: "" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 11u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        // 2. Unloaded chunk & world checks.
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "world", request: 12u64, cx: 99, cz: -99, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "the_nether", request: 13u64, cx: 0, cz: 0, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "the_end", request: 14u64, cx: 0, cz: 0, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "missing_dim", request: 15u64, cx: 0, cz: 0, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "world", request: 16u64, cx: MAX_S9_CHUNK_COORD + 1, cz: 0, structure_id: "minecraft:monument" })
+        // 3. Disallowed & invalid blocks.
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 17u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:air", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 18u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:water", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 19u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:chest" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 20u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:bedrock", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 21u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:wet_sponge" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 22u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "#minecraft:wool", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 23u64, cx: 0, cz: 0, structure_id: "", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 24u64, cx: 0, cz: 0, structure_id: "not_namespaced", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        for _ in 0u64..4u64 {
+            if !srv.world_edits.is_empty() {
+                world_edit_flush(mut srv)
+            }
+        }
+        assert srv.world_edits.is_empty()
+
+        assert sp_kv_get(mut srv, st, "alpha", 10u64) == .Some("ok:0;provenance=none")
+        assert sp_kv_get(mut srv, st, "alpha", 11u64) == .Some("error:no_provenance")
+        assert sp_kv_get(mut srv, st, "alpha", 12u64) == .Some("error:chunk_unloaded")
+        assert !srv.world.contains_chunk(xb_math.ChunkPos.new(99, -99))
+        assert sp_kv_get(mut srv, st, "alpha", 13u64) == .Some("error:unsupported_world")
+        assert sp_kv_get(mut srv, st, "alpha", 14u64) == .Some("error:unsupported_world")
+        assert sp_kv_get(mut srv, st, "alpha", 15u64) == .Some("error:dim_unloaded")
+        assert sp_kv_get(mut srv, st, "alpha", 16u64) == .Some("error:invalid_chunk")
+        assert sp_kv_get(mut srv, st, "alpha", 17u64) == .Some("error:disallowed_block")
+        assert sp_kv_get(mut srv, st, "alpha", 18u64) == .Some("error:disallowed_block")
+        assert sp_kv_get(mut srv, st, "alpha", 19u64) == .Some("error:disallowed_block")
+        assert sp_kv_get(mut srv, st, "alpha", 20u64) == .Some("error:disallowed_block")
+        assert sp_kv_get(mut srv, st, "alpha", 21u64) == .Some("error:disallowed_block")
+        assert sp_kv_get(mut srv, st, "alpha", 22u64) == .Some("error:invalid_block")
+        assert sp_kv_get(mut srv, st, "alpha", 23u64) == .Some("error:invalid_structure_id")
+        assert sp_kv_get(mut srv, st, "alpha", 24u64) == .Some("error:invalid_structure_id")
+        assert srv.world.get_block(xb_math.BlockPos.new(4, 50, 4)) == wet_sponge
+
+        // 4. Corrupt provenance NBT (wrong version) fails closed to unarmed/none.
+        let bad_col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(2, 0), xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+        let bad_root = xb_anvil.encode_chunk_nbt(bad_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+        let bad_prov = xb_nbt.NbtCompound.new()
+        bad_prov.put_int("v", 99)
+        bad_prov.put_bool("armed", true)
+        bad_root.put_compound(xb_anvil.STRUCTURE_PROV_NBT_KEY.clone(), move bad_prov)
+        let bad_ok = try {
+            let bad_rec = xb_anvil.decode_chunk_nbt(bad_root, .None, [])?
+            !bad_rec.chunk.provenance_armed && bad_rec.chunk.generated_structure_pieces.is_empty()
+        } catch {
+            err => { dbg(err); false },
+        }
+        assert bad_ok
+
+        // 5. Tainted-all overflow state persists through Anvil and fails closed on query & replace.
+        let t_pos = xb_math.ChunkPos.new(3, 0)
+        let t_col = xb_world_core.ChunkColumn.empty(t_pos, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+        let _ = t_col.set_block(1u64, 50, 1u64, wet_sponge)
+        t_col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+            structure_id: "minecraft:monument",
+            piece_kind: "ocean_monument",
+            min_x: 48, min_y: 39, min_z: 0, max_x: 63, max_y: 61, max_z: 15,
+            source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+        })
+        t_col.provenance_armed = true
+        t_col.provenance_tainted_all = true
+        let t_root = xb_anvil.encode_chunk_nbt(t_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+        let t_ok = try {
+            let t_rec = xb_anvil.decode_chunk_nbt(t_root, .None, [])?
+            assert t_rec.chunk.provenance_armed && t_rec.chunk.provenance_tainted_all
+            let t_clone = clone_chunk_column(t_rec.chunk)
+            assert t_clone.provenance_armed && t_clone.provenance_tainted_all
+            srv.world.insert_chunk(move t_clone)
+            true
+        } catch {
+            err => { dbg(err); false },
+        }
+        assert t_ok
+
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "world", request: 30u64, cx: 3, cz: 0, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 31u64, cx: 3, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        world_edit_flush(mut srv)
+        let tq = sp_kv_get(mut srv, st, "alpha", 30u64).unwrap_or("")
+        assert tq.starts_with("ok:1;provenance=tainted\n")
+        assert sp_kv_get(mut srv, st, "alpha", 31u64) == .Some("error:provenance_tainted")
+        assert srv.world.get_block(xb_math.BlockPos.new(49, 50, 1)) == wet_sponge
+
+        // 6. >64 recorded pieces returns error:result_too_large (no silent truncation).
+        let m_pos = xb_math.ChunkPos.new(4, 0)
+        let m_col = xb_world_core.ChunkColumn.empty(m_pos, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+        for i in 0i32..65i32 {
+            m_col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+                structure_id: "minecraft:monument",
+                piece_kind: "ocean_monument",
+                min_x: 64, min_y: -60 + i, min_z: 0, max_x: 79, max_y: 61, max_z: 15,
+                source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+            })
+        }
+        assert m_col.generated_structure_pieces.len() == 65u64
+        s9_install_generated(mut srv, move m_col)
+        world_edit_queue(mut srv, "alpha", .QueryStructurePieces { world: "world", request: 32u64, cx: 4, cz: 0, structure_id: "minecraft:monument" })
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 33u64, cx: 4, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        world_edit_flush(mut srv)
+        assert sp_kv_get(mut srv, st, "alpha", 32u64) == .Some("error:result_too_large")
+        assert sp_kv_get(mut srv, st, "alpha", 33u64) == .Some("error:result_too_large")
+
+        // 7. Uniform-section Fill (air -> wet_sponge fast path) taints provenance so overwritten cells stay protected.
+        let f_pos = xb_math.ChunkPos.new(5, 0)
+        let f_col = xb_world_core.ChunkColumn.empty(f_pos, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+        f_col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+            structure_id: "minecraft:monument",
+            piece_kind: "ocean_monument",
+            min_x: 80, min_y: 48, min_z: 0, max_x: 95, max_y: 63, max_z: 15,
+            source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+        })
+        s9_install_generated(mut srv, move f_col)
+        let fill_res = we_apply_fill(mut srv, .Overworld, 80, 48, 0, 95, 63, 15, "minecraft:wet_sponge")
+        assert fill_res.is_ok()
+        world_edit_queue(mut srv, "alpha", .ReplaceGeneratedStructureBlock { world: "world", request: 34u64, cx: 5, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        world_edit_flush(mut srv)
+        let fr = sp_kv_get(mut srv, st, "alpha", 34u64).unwrap_or("")
+        let (fa, fs, fp) = sp_parse_ok_counts(fr)
+        assert fa == 0u64 && fs == 4096u64 && fp == 1u64
+        assert srv.world.get_block(xb_math.BlockPos.new(82, 50, 2)) == wet_sponge
+        assert srv.world.get_block(xb_math.BlockPos.new(82, 50, 2)) != gold_block
+
+        // 8. Unsafe / unloaded owner rejected.
+        let prev_failed = srv.world_edits.failed_ops
+        world_edit_queue(mut srv, "", .QueryStructurePieces { world: "world", request: 40u64, cx: 0, cz: 0, structure_id: "" })
+        world_edit_queue(mut srv, "../bad", .ReplaceGeneratedStructureBlock { world: "world", request: 41u64, cx: 0, cz: 0, structure_id: "minecraft:monument", from_block: "minecraft:wet_sponge", to_block: "minecraft:gold_block" })
+        world_edit_queue(mut srv, "ghost", .QueryStructurePieces { world: "world", request: 42u64, cx: 0, cz: 0, structure_id: "" })
+        assert srv.world_edits.failed_ops == prev_failed + 3u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move st_lay)
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "arm_structure_provenance arms only piece-bearing or tainted chunks and persists armed=1" {
+    let empty_col = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(7, -4),
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    )
+    empty_col.arm_structure_provenance()
+    assert !empty_col.provenance_armed
+    let empty_root = xb_anvil.encode_chunk_nbt(empty_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+    assert empty_root.get_view(xb_anvil.STRUCTURE_PROV_NBT_KEY).is_none()
+
+    let piece_col = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(-6, 5),
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    )
+    let _ = piece_col.set_block(2u64, 50, 3u64, 10u32)
+    piece_col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+        structure_id: "minecraft:monument",
+        piece_kind: "ocean_monument",
+        min_x: -96, min_y: 39, min_z: 80, max_x: -81, max_y: 61, max_z: 95,
+        source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+    })
+    assert !piece_col.provenance_armed
+    // Writes before arming must not taint.
+    let _ = piece_col.set_block(2u64, 50, 3u64, 11u32)
+    assert !piece_col.is_structure_cell_modified(2u64, (50 - xb_world_core.OVERWORLD_MIN_Y).to_u64(), 3u64)
+    piece_col.arm_structure_provenance()
+    assert piece_col.provenance_armed
+    // Writes after arming must taint and survive Anvil encode/decode.
+    let _ = piece_col.set_block(2u64, 50, 3u64, 12u32)
+    let rel_y = (50 - xb_world_core.OVERWORLD_MIN_Y).to_u64()
+    assert piece_col.is_structure_cell_modified(2u64, rel_y, 3u64)
+    let root = xb_anvil.encode_chunk_nbt(piece_col, .None, 0i64, 0i64, xb_anvil.DEFAULT_CHUNK_STATUS, [], .None, [])
+    let rec = xb_anvil.decode_chunk_nbt(root, .None, [])?
+    assert rec.chunk.provenance_armed
+    assert rec.chunk.generated_structure_pieces.len() == 1u64
+    assert rec.chunk.is_structure_cell_modified(2u64, rel_y, 3u64)
+    assert !rec.chunk.is_structure_cell_modified(3u64, rel_y, 3u64)
+}

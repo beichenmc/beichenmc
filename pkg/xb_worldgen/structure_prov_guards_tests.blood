@@ -1,0 +1,171 @@
+/// Asset-free guards for structure-piece provenance recording, section tainting,
+/// and coordinate bounds in `xb_worldgen` and `xb_world_core`.
+namespace xb_worldgen
+
+priv fn spg_test_resolver() -> BlockStateResolver {
+    BlockStateResolver.from_fallback(WorldgenBlocks.default_fallback())
+}
+
+priv fn spg_empty_pack() -> StructureDataPack {
+    StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+}
+
+priv fn spg_empty_region(cx: i32, cz: i32) -> Region3x3 {
+    Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, spg_test_resolver())
+}
+
+test "st_place_decor_step_structures skips provenance when canvases are absent or template missing" {
+    let pack = spg_empty_pack()
+    let bb = BoundingBox.new(0, 40, 0, 15, 55, 15)
+    let pool_piece = StructurePiece.new_template(
+        "minecraft:missing_template_for_guard",
+        "",
+        bb,
+        0,
+        40,
+        0,
+        Rotation.None,
+        Mirror.None,
+        Projection.Rigid,
+        0,
+    )
+    let cave_piece = StructurePiece.new_procedural(StructurePieceKind.MineshaftCorridor, bb, Rotation.None, 0)
+    let proc_piece = StructurePiece.new_procedural(StructurePieceKind.OceanMonument, bb, Rotation.None, 0)
+    let starts: Vec<StructureStart264> = [
+        StructureStart264 {
+            structure_id: "minecraft:village_plains",
+            set_id: "minecraft:villages",
+            structure_type: StructureType.Jigsaw,
+            origin_cx: 0,
+            origin_cz: 0,
+            bbox: bb,
+            pieces: [pool_piece],
+            terrain_adaptation: TerrainAdaptation.None,
+            liquid_settings: LiquidSettings.ApplyWaterlogging,
+        },
+        StructureStart264 {
+            structure_id: "minecraft:mineshaft",
+            set_id: "minecraft:mineshafts",
+            structure_type: StructureType.Mineshaft,
+            origin_cx: 0,
+            origin_cz: 0,
+            bbox: bb,
+            pieces: [cave_piece],
+            terrain_adaptation: TerrainAdaptation.None,
+            liquid_settings: LiquidSettings.ApplyWaterlogging,
+        },
+        StructureStart264 {
+            structure_id: "minecraft:monument",
+            set_id: "minecraft:ocean_monuments",
+            structure_type: StructureType.OceanMonument,
+            origin_cx: 0,
+            origin_cz: 0,
+            bbox: bb,
+            pieces: [proc_piece],
+            terrain_adaptation: TerrainAdaptation.None,
+            liquid_settings: LiquidSettings.ApplyWaterlogging,
+        },
+    ]
+    let step_starts: Vec<Vec<u64>> = [[0u64, 1u64, 2u64]]
+    let r = spg_empty_region(0, 0)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(1i64))
+    let rolls = StructureRolls { seed: 1i64, streams: Map.new() }
+    let out = StructureDecorationOutput.new()
+
+    st_place_decor_step_structures(
+        mut r,
+        0u64,
+        1i64,
+        mut rng,
+        step_starts.view_of(),
+        starts.view_of(),
+        pack,
+        .None,
+        .None,
+        mut rolls,
+        mut out,
+    )
+    assert r.chunks[4].generated_structure_pieces.is_empty()
+
+    // Positive control: supplying a valid canvas records the procedural piece.
+    let res2 = spg_test_resolver()
+    let blocks2 = res2.blocks.duplicate()
+    let canvas = ChunkCanvas.new(r.chunks[4], blocks2, move res2)
+    let step_only_monument: Vec<Vec<u64>> = [[2u64]]
+    let out2 = StructureDecorationOutput.new()
+    st_place_decor_step_structures(
+        mut r,
+        0u64,
+        1i64,
+        mut rng,
+        step_only_monument.view_of(),
+        starts.view_of(),
+        pack,
+        .Some(canvas),
+        .None,
+        mut rolls,
+        mut out2,
+    )
+    assert r.chunks[4].generated_structure_pieces.len() == 1u64
+    assert r.chunks[4].generated_structure_pieces[0].structure_id == "minecraft:monument"
+}
+
+test "taint_structure_section respects piece XZ bounds and rejects extreme chunk coordinates" {
+    let col = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(0, 0),
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    )
+    col.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+        structure_id: "minecraft:monument",
+        piece_kind: "ocean_monument",
+        min_x: 0,
+        min_y: 48,
+        min_z: 0,
+        max_x: 3,
+        max_y: 63,
+        max_z: 3,
+        source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+    })
+    col.arm_structure_provenance()
+    col.taint_structure_section(48)
+    let rel_y = (50 - xb_world_core.OVERWORLD_MIN_Y).to_u64()
+    assert col.is_structure_cell_modified(0u64, rel_y, 0u64)
+    assert col.is_structure_cell_modified(3u64, rel_y, 3u64)
+    assert !col.is_structure_cell_modified(4u64, rel_y, 0u64)
+    assert !col.is_structure_cell_modified(8u64, rel_y, 8u64)
+    assert col.modified_structure_cells.len() == 256u64
+
+    // Out-of-bounds chunk coordinate fails closed without shift overflow.
+    let bad = xb_world_core.ChunkColumn.empty(
+        xb_math.ChunkPos.new(134217728, 0),
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    )
+    bad.record_generated_structure_piece(xb_world_core.GeneratedStructurePiece {
+        structure_id: "minecraft:monument",
+        piece_kind: "ocean_monument",
+        min_x: 0,
+        min_y: 48,
+        min_z: 0,
+        max_x: 15,
+        max_y: 63,
+        max_z: 15,
+        source: xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN,
+    })
+    assert bad.generated_structure_pieces.is_empty()
+    assert !bad.provenance_armed
+}

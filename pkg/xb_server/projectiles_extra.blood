@@ -565,6 +565,10 @@ priv fn s8_load_extra_nbt_ex(
     let pitch: f32 = 0.0f32
     let tags: Option<Vec<str>> = .None
     let meta = s8_extra_meta_default(kind)
+    if kind == S8_EXTRA_ARROW && norm == "minecraft:spectral_arrow" {
+        meta.is_spectral = true
+        meta.spectral_duration = ae_read_spectral_duration(nbt_opt)
+    }
     let in_ground_nbt = false
     if nbt_opt is .Some(comp) {
         let pk = s7_nbt_num(comp, "pickup", 0.0).to_i32()
@@ -641,15 +645,10 @@ priv fn s8_load_extra_nbt_ex(
             if ua.len() >= 4u64 {
                 meta.owner_hi = (ua[0].cast_unsigned().to_u64() << 32) | ua[1].cast_unsigned().to_u64()
                 meta.owner_lo = (ua[2].cast_unsigned().to_u64() << 32) | ua[3].cast_unsigned().to_u64()
-                let cids = s8_take_conn_ids(mut srv)
-                for ci in 0..cids.len() {
-                    if srv.sessions.get_view(cids[ci]) is .Some(ps) {
-                        if ps.uuid.hi == meta.owner_hi && ps.uuid.lo == meta.owner_lo {
-                            meta.owner_eid = ps.entity_id
-                        }
-                    }
+                let resolved = pt_resolve_owner_eid(srv, meta)
+                if resolved > 0i32 {
+                    meta.owner_eid = resolved
                 }
-                srv.stage8.conn_ids_buf = move cids
             }
         }
         if comp.get_list("Motion") is .Some(list) {
@@ -756,7 +755,7 @@ priv fn s8_load_extra_nbt_ex(
         if nbt_opt is .Some(comp) {
             srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), comp.clone())
         }
-    } else if decor_is_kind(kind) || kind == S8_EXTRA_END_CRYSTAL {
+    } else if decor_is_kind(kind) || kind == S8_EXTRA_END_CRYSTAL || kind == S8_EXTRA_ARROW {
         if nbt_opt is .Some(comp) {
             srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), comp.clone())
         }
@@ -869,6 +868,8 @@ priv fn s8_extra_meta_default(kind: u8) -> S8ExtraMeta {
         act_interact_time: 0,
         has_attack: false,
         has_interaction: false,
+        is_spectral: false,
+        spectral_duration: SPECTRAL_ARROW_DEFAULT_DURATION,
     }
 }
 
@@ -898,20 +899,7 @@ priv fn s8_extra_meta_owner_eid(srv: ServerState, eid: i32) -> i32 {
         return -1i32
     }
     let .Some(m) = srv.stage8.extra_meta.lookup(eid) else { return -1i32 }
-    if m.owner_eid > 0i32 && find_conn_by_entity_id(srv, m.owner_eid) is .Some(_) {
-        return m.owner_eid
-    }
-    if m.owner_hi != 0u64 || m.owner_lo != 0u64 {
-        let ids = srv.play_conns.items_view()
-        for i in 0..ids.len() {
-            if srv.sessions.get_view(ids[i]) is .Some(ps) {
-                if ps.uuid.hi == m.owner_hi && ps.uuid.lo == m.owner_lo {
-                    return ps.entity_id
-                }
-            }
-        }
-    }
-    if m.owner_eid > 0i32 { m.owner_eid } else { -1i32 }
+    pt_resolve_owner_eid(srv, m)
 }
 
 /// Resolves an attacker entity ID to its owning entity ID when `attacker_eid` (or
@@ -1185,6 +1173,8 @@ priv fn s8_arrow_try_pickup(mut srv: ServerState, mut e: S8ExtraEntity, m: S8Ext
                 item_name_by_id(srv, m.item_id)
             } else if e.kind == S8_EXTRA_TRIDENT {
                 "minecraft:trident"
+            } else if m.is_spectral {
+                "minecraft:spectral_arrow"
             } else {
                 "minecraft:arrow"
             }
@@ -1844,7 +1834,8 @@ priv fn s8_tick_throwable_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8
             s8_xp_bottle_break(mut srv, hx, hy, hz)
         } else if e.kind == S8_EXTRA_LINGERING_POTION {
             et_bottle_shatters(mut srv, hx, hy, hz, m.potion_id)
-            let _ = et_spawn_lingering(mut srv, e.dim, hx, hy, hz, m.potion_id, owner_eid)
+            let lscale = cloud_thrown_duration_scale(et_stored_nbt(srv, e.entity_id))
+            let _ = et_spawn_lingering_scaled(mut srv, e.dim, hx, hy, hz, m.potion_id, lscale, owner_eid)
         } else if e.kind == S8_EXTRA_SPLASH_POTION {
             s10_apply_splash_at(mut srv, e.dim, hx, hy, hz, m.potion_id)
         } else if e.kind == S8_EXTRA_EGG && target != 0u8 {
@@ -2718,6 +2709,9 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
             let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
             let _ = srv.stage8.cube_goal.remove(e.entity_id)
             let _ = srv.stage8.extra_meta.remove(e.entity_id)
+            if e0.kind == S8_EXTRA_ARROW {
+                let _ = srv.stage7.extra_summon_nbt.remove(e.entity_id.cast_unsigned())
+            }
             s8_broadcast_extra_remove_kind(mut srv, e.entity_id, e0.kind, e.dim, e.x, e.z)
             continue
         }

@@ -1,0 +1,408 @@
+/// Consumer tests for inline loot location dimension checks, execute store
+/// result/success semantics across `/loot` actions, and unknown enchantment ID
+/// handling for plain books in inline loot commands.
+namespace xb_server
+
+priv fn lcs_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:chest","id":2,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn lcs_item_reg_json() -> str {
+    """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:diamond","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":2,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},
+      {"id":3,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":4,"name":"minecraft:enchanted_book","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":5,"name":"minecraft:chest","class":"BlockItem","max_stack_size":64,"components":"{}"},
+      {"id":6,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},
+      {"id":7,"name":"minecraft:stick","class":"Item","max_stack_size":64,"components":"{}"}
+    ]}
+    """
+}
+
+priv fn lcs_enchant_reg() -> xb_menu.EnchantmentRegistry {
+    let r = xb_menu.EnchantmentRegistry.new()
+    let sharp = xb_menu.EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+    sharp.supported_ids.push(2u32)
+    sharp.supported_names.push("minecraft:diamond_sword")
+    r.defs.push(move sharp)
+    r.by_name.insert("minecraft:sharpness", 0)
+    move r
+}
+
+priv fn lcs_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(lcs_block_reg_json()).view_of(), "mem:lcs_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert breg_opt.is_some()
+    srv.block_registry = move breg_opt
+
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(lcs_item_reg_json()).view_of(), "mem:lcs_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert ireg_opt.is_some()
+    if ireg_opt is .Some(ireg) {
+        srv.item_components = load_item_components(ireg)
+        srv.item_registry = .Some(move ireg)
+    }
+    srv.stage7.loot_reg.enchantments = lcs_enchant_reg()
+    srv
+}
+
+priv fn lcs_exec(mut srv: ServerState, line: str) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, ok, val) = exec_handle_raw_execute_result(mut srv, line, ctx, mut budget)
+    (reply, ok, val)
+}
+
+priv fn lcs_count_item(srv: ServerState, conn_raw: u64, item_id: u32) -> u64 {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return 0u64 }
+    let total = 0u64
+    for i in 0..s.inventory.slots.len() {
+        if s.inventory.slots[i].item_id == item_id {
+            total += s.inventory.slots[i].count.to_u64()
+        }
+    }
+    total
+}
+
+priv fn lcs_clear_inv(mut srv: ServerState, conn_raw: u64) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        for i in 0..s.inventory.slots.len() {
+            s.inventory.slots[i] = xb_menu.ItemStack.empty()
+        }
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn lcs_assert_score(srv: ServerState, label: str, obj: str, holder: str, want: i32) {
+    let got = srv.stage7.scoreboard.get_score(obj, holder)
+    if got != .Some(want) {
+        let gs = match got {
+            .Some(v) => "$v",
+            .None => "none",
+        }
+        dbg("$label: score($obj,$holder) got=$gs want=$want")
+        assert false
+    }
+}
+
+priv fn lcs_assert_count(srv: ServerState, label: str, conn_raw: u64, item_id: u32, want: u64) {
+    let got = lcs_count_item(srv, conn_raw, item_id)
+    if got != want {
+        dbg("$label: count($item_id) got=$got want=$want")
+        assert false
+    }
+}
+
+test "inline loot location_check matches actual execution dimension" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = lcs_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let tbl_ow = "{pools:[{rolls:1,conditions:[{condition:'minecraft:location_check',predicate:{dimension:'minecraft:overworld'}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+        let tbl_ne = "{pools:[{rolls:1,conditions:[{condition:'minecraft:location_check',predicate:{dimension:'minecraft:the_nether'}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+        let tbl_en = "{pools:[{rolls:1,conditions:[{condition:'minecraft:location_check',predicate:{dimension:'minecraft:the_end'}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+        let tbl_inv_ow = "{pools:[{rolls:1,conditions:[{condition:'minecraft:inverted',term:{condition:'minecraft:location_check',predicate:{dimension:'minecraft:overworld'}}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+        let tbl_inv_ne = "{pools:[{rolls:1,conditions:[{condition:'minecraft:inverted',term:{condition:'minecraft:location_check',predicate:{dimension:'minecraft:the_nether'}}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+        let tbl_unsupported_field = "{pools:[{rolls:1,conditions:[{condition:'minecraft:location_check',predicate:{dimension:'minecraft:overworld',smokey:true}}],entries:[{type:'minecraft:item',name:'minecraft:diamond'}]}]}"
+
+        // Overworld matches overworld and rejects nether.
+        let _ = lcs_exec(mut srv, "execute in minecraft:overworld run loot give Alice loot $tbl_ow")
+        lcs_assert_count(srv, "ow matches ow", alice.raw, 1u32, 1u64)
+        lcs_clear_inv(mut srv, alice.raw)
+
+        let _ = lcs_exec(mut srv, "execute in minecraft:overworld run loot give Alice loot $tbl_ne")
+        lcs_assert_count(srv, "ow rejects nether", alice.raw, 1u32, 0u64)
+
+        // Nether matches nether and rejects overworld.
+        let _ = lcs_exec(mut srv, "execute in minecraft:the_nether run loot give Alice loot $tbl_ne")
+        lcs_assert_count(srv, "nether matches nether", alice.raw, 1u32, 1u64)
+        lcs_clear_inv(mut srv, alice.raw)
+
+        let _ = lcs_exec(mut srv, "execute in minecraft:the_nether run loot give Alice loot $tbl_ow")
+        lcs_assert_count(srv, "nether rejects ow", alice.raw, 1u32, 0u64)
+
+        // The End matches the_end and rejects overworld.
+        let _ = lcs_exec(mut srv, "execute in minecraft:the_end run loot give Alice loot $tbl_en")
+        lcs_assert_count(srv, "end matches end", alice.raw, 1u32, 1u64)
+        lcs_clear_inv(mut srv, alice.raw)
+
+        let _ = lcs_exec(mut srv, "execute in minecraft:the_end run loot give Alice loot $tbl_ow")
+        lcs_assert_count(srv, "end rejects ow", alice.raw, 1u32, 0u64)
+
+        // Inverted location_check must reject matching dimension and pass wrong dimension.
+        let _ = lcs_exec(mut srv, "execute in minecraft:overworld run loot give Alice loot $tbl_inv_ow")
+        lcs_assert_count(srv, "inverted ow in ow", alice.raw, 1u32, 0u64)
+
+        let _ = lcs_exec(mut srv, "execute in minecraft:overworld run loot give Alice loot $tbl_inv_ne")
+        lcs_assert_count(srv, "inverted nether in ow", alice.raw, 1u32, 1u64)
+        lcs_clear_inv(mut srv, alice.raw)
+
+        // Additional unimplemented location fields must fail closed rather than falsely matching.
+        let _ = lcs_exec(mut srv, "execute in minecraft:overworld run loot give Alice loot $tbl_unsupported_field")
+        lcs_assert_count(srv, "ow with unsupported smokey fails closed", alice.raw, 1u32, 0u64)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "execute store result and success capture loot command write counts" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = lcs_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let _ = srv.stage7.scoreboard.add_objective("res", "dummy", "res")
+        let _ = srv.stage7.scoreboard.add_objective("suc", "dummy", "suc")
+
+        let tbl_empty = "{pools:[]}"
+        let tbl_one_x5 = "{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:diamond',functions:[{type:'minecraft:set_count',count:5,add:false}]}]}]}"
+        let tbl_three_swords = "{pools:[{rolls:3,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword'}]}]}"
+        let tbl_two_swords = "{pools:[{rolls:2,entries:[{type:'minecraft:item',name:'minecraft:diamond_sword'}]}]}"
+
+        // Zero drops: command succeeds with result 0 and success 1.
+        let _ = lcs_exec(mut srv, "execute store result score r0 res store success score s0 suc run loot give Alice loot $tbl_empty")
+        lcs_assert_score(srv, "empty give result", "res", "r0", 0i32)
+        lcs_assert_score(srv, "empty give success", "suc", "s0", 1i32)
+
+        // Single stack of 5 items: result counts tracked stacks (1), not item count (5).
+        let _ = lcs_exec(mut srv, "execute store result score r1 res store success score s1 suc run loot give Alice loot $tbl_one_x5")
+        lcs_assert_score(srv, "single stack x5 result", "res", "r1", 1i32)
+        lcs_assert_score(srv, "single stack x5 success", "suc", "s1", 1i32)
+
+        // Three unstackable drops to one player: result is 3.
+        let _ = lcs_exec(mut srv, "execute store result score r3 res store success score s3 suc run loot give Alice loot $tbl_three_swords")
+        lcs_assert_score(srv, "three swords give result", "res", "r3", 3i32)
+        lcs_assert_score(srv, "three swords give success", "suc", "s3", 1i32)
+
+        // Two drops to two players: result counts each (drop, player) acceptance (4).
+        let (give2_reply, _, _) = lcs_exec(mut srv, "execute store result score rg2 res store success score sg2 suc run loot give @a loot $tbl_two_swords")
+        lcs_assert_score(srv, "two players x two swords result", "res", "rg2", 4i32)
+        lcs_assert_score(srv, "two players x two swords success", "suc", "sg2", 1i32)
+        if !give2_reply.contains("Dropped 4") {
+            dbg("give2_reply='$give2_reply'")
+            assert false
+        }
+
+        // Spawn 3 stacks in world: result is 3.
+        let _ = lcs_exec(mut srv, "execute store result score rsp res store success score ssp suc run loot spawn 0 64 0 loot $tbl_three_swords")
+        lcs_assert_score(srv, "spawn three swords result", "res", "rsp", 3i32)
+        lcs_assert_score(srv, "spawn three swords success", "suc", "ssp", 1i32)
+
+        // Replace 4 entity slots with empty drops: result counts accepted slot writes (4).
+        let _ = lcs_exec(mut srv, "execute store result score rrep res store success score srep suc run loot replace entity Alice hotbar.0 4 loot $tbl_empty")
+        lcs_assert_score(srv, "replace 4 empty entity slots result", "res", "rrep", 4i32)
+        lcs_assert_score(srv, "replace 4 empty entity slots success", "suc", "srep", 1i32)
+        lcs_clear_inv(mut srv, alice.raw)
+
+        // Insert 3 unstackable swords into a chest with exactly 2 free slots: result is 2.
+        let cpos = xb_math.BlockPos.new(2, 64, 2)
+        dim_ensure_chunk(mut srv, 0u8, cpos.chunk_pos())
+        let _ = handle_stage7_command(mut srv, "setblock 2 64 2 minecraft:chest", .None)
+        let chest = xb_block_entities.ContainerBe.new()
+        for i in 0..25u64 {
+            chest.slots[i] = xb_menu.ItemStack.new(6u32, 1u8, 64u8)
+        }
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+        let _ = lcs_exec(mut srv, "execute store result score rins res store success score sins suc run loot insert 2 64 2 loot $tbl_three_swords")
+        lcs_assert_score(srv, "insert 2 free slots result", "res", "rins", 2i32)
+        lcs_assert_score(srv, "insert 2 free slots success", "suc", "sins", 1i32)
+
+        // Full chest: 0 accepted stacks, success 1, result 0.
+        let _ = lcs_exec(mut srv, "execute store result score rfull res store success score sfull suc run loot insert 2 64 2 loot $tbl_three_swords")
+        lcs_assert_score(srv, "insert full chest result", "res", "rfull", 0i32)
+        lcs_assert_score(srv, "insert full chest success", "suc", "sfull", 1i32)
+
+        // Failure cases must store result 0 and success 0.
+        let _ = lcs_exec(mut srv, "execute store result score em res store success score es suc run loot give Alice loot minecraft:does_not_exist")
+        lcs_assert_score(srv, "missing table result", "res", "em", 0i32)
+        lcs_assert_score(srv, "missing table success", "suc", "es", 0i32)
+
+        let _ = handle_stage7_command(mut srv, "setblock 4 64 2 minecraft:stone", .None)
+        let _ = lcs_exec(mut srv, "execute store result score enc res store success score esc suc run loot insert 4 64 2 loot $tbl_one_x5")
+        lcs_assert_score(srv, "non container result", "res", "enc", 0i32)
+        lcs_assert_score(srv, "non container success", "suc", "esc", 0i32)
+
+        let _ = lcs_exec(mut srv, "execute store result score esl res store success score ess suc run loot replace block 2 64 2 container.53 1 loot $tbl_empty")
+        lcs_assert_score(srv, "out of range slot result", "res", "esl", 0i32)
+        lcs_assert_score(srv, "out of range slot success", "suc", "ess", 0i32)
+
+        let _ = lcs_exec(mut srv, "execute store result score ebl res store success score ebs suc run loot give Alice mine 6 64 2")
+        lcs_assert_score(srv, "block without loot table result", "res", "ebl", 0i32)
+        lcs_assert_score(srv, "block without loot table success", "suc", "ebs", 0i32)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "inline loot enchant_randomly with unknown ids never creates empty enchanted book" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = lcs_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let tbl_unk = "{pools:[{rolls:1,entries:[{type:'minecraft:item',name:'minecraft:book',functions:[{type:'minecraft:enchant_randomly',options:['minecraft:does_not_exist'],only_compatible:false}]}]}]}"
+        let _ = lcs_exec(mut srv, "execute run loot give Alice loot $tbl_unk")
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            // Plain book must stay plain book (item_id 3), never enchanted_book (item_id 4).
+            assert s.inventory.slots[36].item_id == 3u32
+            assert s.inventory.slots[36].enchants.is_empty()
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "JSON location_check handles predicate before condition and fails closed on extra fields" {
+    let reg = xb_loot.LootTableRegistry.new()
+    let rev_nether = """
+    {"pools":[{"rolls":1,"conditions":[{"predicate":{"dimension":"minecraft:the_nether"},"condition":"minecraft:location_check"}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+    """
+    let rev_extra = """
+    {"pools":[{"rolls":1,"conditions":[{"predicate":{"dimension":"minecraft:overworld","smokey":true},"condition":"minecraft:location_check"}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+    """
+    let rev_empty = """
+    {"pools":[{"rolls":1,"conditions":[{"predicate":{},"condition":"minecraft:location_check"}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+    """
+    let fwd_end = """
+    {"pools":[{"rolls":1,"conditions":[{"condition":"minecraft:location_check","predicate":{"dimension":"minecraft:the_end"}}],"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}
+    """
+    let .Some(t1) = xb_loot.parse_loot_table_json("test:rev_nether", std.bytes.of_str(rev_nether).view_of()) else { assert false; return }
+    let .Some(t2) = xb_loot.parse_loot_table_json("test:rev_extra", std.bytes.of_str(rev_extra).view_of()) else { assert false; return }
+    let .Some(t3) = xb_loot.parse_loot_table_json("test:rev_empty", std.bytes.of_str(rev_empty).view_of()) else { assert false; return }
+    let .Some(t4) = xb_loot.parse_loot_table_json("test:fwd_end", std.bytes.of_str(fwd_end).view_of()) else { assert false; return }
+    reg.insert(move t1)
+    reg.insert(move t2)
+    reg.insert(move t3)
+    reg.insert(move t4)
+
+    let ctx_ow = xb_loot.LootContext.default()
+    ctx_ow.dimension = .Some("minecraft:overworld")
+    let ctx_ne = xb_loot.LootContext.default()
+    ctx_ne.dimension = .Some("minecraft:the_nether")
+    let ctx_en = xb_loot.LootContext.default()
+    ctx_en.dimension = .Some("minecraft:the_end")
+    let ctx_none = xb_loot.LootContext.default()
+
+    let out: Vec<xb_menu.ItemStack> = []
+    let rng = xb_rng.LegacyRandom.new(1i64)
+    xb_loot.roll_loot_table(reg, "test:rev_nether", ctx_ne, .None, mut rng, mut out)
+    assert out.len() == 1u64
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:rev_nether", ctx_ow, .None, mut rng, mut out)
+    assert out.is_empty()
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:rev_nether", ctx_none, .None, mut rng, mut out)
+    assert out.is_empty()
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:rev_extra", ctx_ow, .None, mut rng, mut out)
+    assert out.is_empty()
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:rev_empty", ctx_ow, .None, mut rng, mut out)
+    assert out.len() == 1u64
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:rev_empty", ctx_none, .None, mut rng, mut out)
+    assert out.is_empty()
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:fwd_end", ctx_en, .None, mut rng, mut out)
+    assert out.len() == 1u64
+    out.clear()
+    xb_loot.roll_loot_table(reg, "test:fwd_end", ctx_ow, .None, mut rng, mut out)
+    assert out.is_empty()
+}
+
+priv fn lcs_ground_item_count(srv: ServerState, item_id: u32) -> u64 {
+    let total = 0u64
+    let keys = srv.ground_stacks.keys_view()
+    for i in 0..keys.len() {
+        if srv.ground_stacks.get_view(keys[i]) is .Some(st) {
+            if st.item_id == item_id {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+test "inline loot modern singular condition checks dimension with stored result scores" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = lcs_setup_server()
+        let _ = srv.stage7.scoreboard.add_objective("proof", "dummy", "proof")
+        let _ = srv.stage7.scoreboard.add_objective("suc", "dummy", "suc")
+
+        let tbl_ow = "{pools:[{rolls:2,entries:[{type:\"minecraft:item\",name:\"minecraft:stick\"}],condition:{type:\"minecraft:location_check\",predicate:{dimension:\"minecraft:overworld\"}}}]}"
+        let tbl_ne = "{pools:[{rolls:2,entries:[{type:\"minecraft:item\",name:\"minecraft:stick\"}],condition:{type:\"minecraft:location_check\",predicate:{dimension:\"minecraft:the_nether\"}}}]}"
+        let tbl_en = "{pools:[{rolls:2,entries:[{type:\"minecraft:item\",name:\"minecraft:stick\"}],condition:{type:\"minecraft:location_check\",predicate:{dimension:\"minecraft:the_end\"}}}]}"
+        let tbl_extra = "{pools:[{rolls:2,entries:[{type:\"minecraft:item\",name:\"minecraft:stick\"}],condition:{type:\"minecraft:location_check\",predicate:{dimension:\"minecraft:overworld\",smokey:true}}}]}"
+
+        let before = lcs_ground_item_count(srv, 7u32)
+        let (r1, _, _) = lcs_exec(mut srv, "execute in minecraft:overworld positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_ow")
+        assert r1.contains("Dropped 2 items")
+        lcs_assert_score(srv, "ow modern ow result", "proof", "#res", 2i32)
+        lcs_assert_score(srv, "ow modern ow success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before + 2u64
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r2, _, _) = lcs_exec(mut srv, "execute in minecraft:overworld positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_ne")
+        assert r2.contains("Dropped 0 items")
+        lcs_assert_score(srv, "ow modern nether result", "proof", "#res", 0i32)
+        lcs_assert_score(srv, "ow modern nether success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r3, _, _) = lcs_exec(mut srv, "execute in minecraft:the_nether positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_ow")
+        assert r3.contains("Dropped 0 items")
+        lcs_assert_score(srv, "nether modern ow result", "proof", "#res", 0i32)
+        lcs_assert_score(srv, "nether modern ow success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r4, _, _) = lcs_exec(mut srv, "execute in minecraft:the_nether positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_ne")
+        assert r4.contains("Dropped 2 items")
+        lcs_assert_score(srv, "nether modern nether result", "proof", "#res", 2i32)
+        lcs_assert_score(srv, "nether modern nether success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before + 2u64
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r5, _, _) = lcs_exec(mut srv, "execute in minecraft:the_end positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_en")
+        assert r5.contains("Dropped 2 items")
+        lcs_assert_score(srv, "end modern end result", "proof", "#res", 2i32)
+        lcs_assert_score(srv, "end modern end success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before + 2u64
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r6, _, _) = lcs_exec(mut srv, "execute in minecraft:the_end positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_ow")
+        assert r6.contains("Dropped 0 items")
+        lcs_assert_score(srv, "end modern ow result", "proof", "#res", 0i32)
+        lcs_assert_score(srv, "end modern ow success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before
+
+        before = lcs_ground_item_count(srv, 7u32)
+        let (r7, _, _) = lcs_exec(mut srv, "execute in minecraft:overworld positioned 2 65 2 store result score #res proof store success score #suc suc run loot spawn 2 65 2 loot $tbl_extra")
+        assert r7.contains("Dropped 0 items")
+        lcs_assert_score(srv, "ow modern unsupported field result", "proof", "#res", 0i32)
+        lcs_assert_score(srv, "ow modern unsupported field success", "suc", "#suc", 1i32)
+        assert lcs_ground_item_count(srv, 7u32) == before
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

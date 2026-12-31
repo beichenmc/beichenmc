@@ -1,0 +1,569 @@
+/// Consumer-visible capacity, recovery, and boundary tests for `plugin_events.blood`
+/// and `SavePluginData` KV. Uses deterministic RFC 4122 v4-formatted 36-byte UUID player
+/// records with zero external assets.
+namespace xb_server
+
+priv fn pevtcap_server(work_dir: str) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = xb_api.own_str(work_dir)
+    ServerState.minimal(move cfg)
+}
+
+priv fn pevtcap_repeat_byte(b: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+priv fn pevtcap_repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0u64..count {
+        out.push_str(s)
+    }
+    out.into_str_lossy()
+}
+
+priv fn pevtcap_push_hex_nibble(mut out: std.bytes.Bytes, v: u8) {
+    let n = v & 0x0fu8
+    out.push_byte(if n < 10u8 { 48u8 + n } else { 87u8 + n })
+}
+
+priv fn pevtcap_push_hex_u16(mut out: std.bytes.Bytes, v: u64) {
+    pevtcap_push_hex_nibble(mut out, ((v >> 12u64) & 0x0fu64).to_u8())
+    pevtcap_push_hex_nibble(mut out, ((v >> 8u64) & 0x0fu64).to_u8())
+    pevtcap_push_hex_nibble(mut out, ((v >> 4u64) & 0x0fu64).to_u8())
+    pevtcap_push_hex_nibble(mut out, (v & 0x0fu64).to_u8())
+}
+
+priv fn pevtcap_push_hex_u32(mut out: std.bytes.Bytes, v: u64) {
+    pevtcap_push_hex_u16(mut out, (v >> 16u64) & 0xffffu64)
+    pevtcap_push_hex_u16(mut out, v & 0xffffu64)
+}
+
+priv fn pevtcap_uuid_for(idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    let mixed = ((idx + 1u64) * 2654435761u64) & 0xffffffffu64
+    pevtcap_push_hex_u32(mut out, mixed)
+    out.push_byte(45u8)
+    pevtcap_push_hex_u16(mut out, (idx * 40503u64) & 0xffffu64)
+    out.push_byte(45u8)
+    pevtcap_push_hex_u16(mut out, 0x4000u64 | (idx & 0x0fffu64))
+    out.push_byte(45u8)
+    pevtcap_push_hex_u16(mut out, 0x8000u64 | ((idx * 17u64) & 0x3fffu64))
+    out.push_byte(45u8)
+    pevtcap_push_hex_u16(mut out, ((mixed >> 16u64) ^ idx) & 0xffffu64)
+    pevtcap_push_hex_u32(mut out, (idx * 2246822519u64) & 0xffffffffu64)
+    out.into_str_lossy()
+}
+
+priv fn pevtcap_push_padded_label(mut out: std.bytes.Bytes, prefix: str, idx: u64, target_len: u64) {
+    let start = out.len()
+    out.push_str(prefix)
+    out.push_u64(idx)
+    while out.len() - start < target_len {
+        out.push_byte(97u8 + ((idx + (out.len() - start)) % 26u64).to_u8())
+    }
+}
+
+priv fn pevtcap_padded_label(prefix: str, idx: u64, target_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    pevtcap_push_padded_label(mut out, prefix, idx, target_len)
+    out.into_str_lossy()
+}
+
+priv fn pevtcap_build_deep_json(depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(depth * 6u64 + 2u64)
+    for _ in 0u64..depth {
+        out.push_str("{\"a\":")
+    }
+    out.push_byte(49u8)
+    for _ in 0u64..depth {
+        out.push_byte(125u8)
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a compact JSON object representing `player_count` real-UUID player stats records.
+/// When `dense_all_winners` is true, uses 16-byte names, 8-byte teams, and marks every player
+/// a winner (including listing every winning UUID in `winners`).
+priv fn pevtcap_build_match_payload(
+    player_count: u64,
+    dense_all_winners: bool,
+) -> str {
+    let name_len = if dense_all_winners { 16u64 } else { 8u64 }
+    let team_len = if dense_all_winners { 8u64 } else { 4u64 }
+    let est = player_count * (if dense_all_winners { 260u64 } else { 170u64 }) + 256u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_str("{\"match_id\":\"sample_match_0001\",\"count\":")
+    out.push_u64(player_count)
+    out.push_str(",\"winners\":[")
+    let winner_count = if dense_all_winners { player_count } else if player_count > 0u64 { 1u64 } else { 0u64 }
+    for i in 0u64..winner_count {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(34u8)
+        out.push_str(pevtcap_uuid_for(i))
+        out.push_byte(34u8)
+    }
+    out.push_str("],\"players\":[")
+    for i in 0u64..player_count {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let uuid = pevtcap_uuid_for(i)
+        out.push_str("{\"uuid\":\"")
+        out.push_str(uuid)
+        out.push_str("\",\"name\":\"")
+        pevtcap_push_padded_label(mut out, "p", i, name_len)
+        out.push_str("\",\"team\":\"")
+        pevtcap_push_padded_label(mut out, "t", i % 64u64, team_len)
+        out.push_str("\",\"kills\":")
+        out.push_u64(i % 12u64)
+        out.push_str(",\"deaths\":")
+        out.push_u64(if i < winner_count { 0u64 } else { 1u64 })
+        out.push_str(",\"assists\":")
+        out.push_u64((i * 3u64) % 7u64)
+        out.push_str(",\"damage\":")
+        out.push_u64((i * 37u64) % 400u64)
+        out.push_str(",\"placement\":")
+        out.push_u64(i + 1u64)
+        out.push_str(",\"winner\":")
+        out.push_str(if i < winner_count { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn pevtcap_logs_contain(srv: ServerState, needle: str) -> bool {
+    for i in 0u64..srv.logs.len() {
+        if srv.logs.get(i) is .Some(line) {
+            if line.contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pevtcap_count_summary_event(mut srv: ServerState, payload_json: str) -> (u64, u64, u64) {
+    let before_pending = srv.plugin_events.pending_len()
+    let before_rejected = srv.plugin_events.rejected_events
+    let before_dropped = srv.plugin_events.dropped_events
+    plugin_queue_event(mut srv, "sample_stats", "match.summary", payload_json)
+    (
+        srv.plugin_events.pending_len() - before_pending,
+        srv.plugin_events.rejected_events - before_rejected,
+        srv.plugin_events.dropped_events - before_dropped,
+    )
+}
+
+priv fn pevtcap_verify_player_obj(
+    v: view std.json.Value,
+    expected_idx: u64,
+    expected_winner: bool,
+    dense_all_winners: bool,
+) {
+    let name_len = if dense_all_winners { 16u64 } else { 8u64 }
+    let team_len = if dense_all_winners { 8u64 } else { 4u64 }
+    let expected_uuid = pevtcap_uuid_for(expected_idx)
+    let expected_name = pevtcap_padded_label("p", expected_idx, name_len)
+    let expected_team = pevtcap_padded_label("t", expected_idx % 64u64, team_len)
+    let expected_kills = expected_idx % 12u64
+    let expected_deaths = if expected_winner { 0u64 } else { 1u64 }
+    let expected_assists = (expected_idx * 3u64) % 7u64
+    let expected_damage = (expected_idx * 37u64) % 400u64
+    let expected_placement = expected_idx + 1u64
+
+    let seen_uuid = false
+    let seen_name = false
+    let seen_team = false
+    let seen_kills = false
+    let seen_deaths = false
+    let seen_assists = false
+    let seen_damage = false
+    let seen_placement = false
+    let seen_winner = false
+    match v {
+        .Object { keys, values } => {
+            assert keys.len() == 9u64 && values.len() == 9u64
+            for i in 0u64..keys.len() {
+                if keys[i] == "uuid" {
+                    assert values[i] is .Str { value } && value == expected_uuid
+                    seen_uuid = true
+                } else if keys[i] == "name" {
+                    assert values[i] is .Str { value } && value == expected_name
+                    seen_name = true
+                } else if keys[i] == "team" {
+                    assert values[i] is .Str { value } && value == expected_team
+                    seen_team = true
+                } else if keys[i] == "kills" {
+                    assert values[i] is .Number { value } && value.text == "$expected_kills"
+                    seen_kills = true
+                } else if keys[i] == "deaths" {
+                    assert values[i] is .Number { value } && value.text == "$expected_deaths"
+                    seen_deaths = true
+                } else if keys[i] == "assists" {
+                    assert values[i] is .Number { value } && value.text == "$expected_assists"
+                    seen_assists = true
+                } else if keys[i] == "damage" {
+                    assert values[i] is .Number { value } && value.text == "$expected_damage"
+                    seen_damage = true
+                } else if keys[i] == "placement" {
+                    assert values[i] is .Number { value } && value.text == "$expected_placement"
+                    seen_placement = true
+                } else if keys[i] == "winner" {
+                    assert values[i] is .Bool { value } && value == expected_winner
+                    seen_winner = true
+                } else {
+                    assert false
+                }
+            }
+        },
+        _ => assert false,
+    }
+    assert seen_uuid
+        && seen_name
+        && seen_team
+        && seen_kills
+        && seen_deaths
+        && seen_assists
+        && seen_damage
+        && seen_placement
+        && seen_winner
+}
+
+priv fn pevtcap_verify_payload_obj(
+    v: view std.json.Value,
+    expected_count: u64,
+    expected_winners: u64,
+    dense_all_winners: bool,
+) -> (bool, bool, bool, bool) {
+    let found_match_id = false
+    let found_count = false
+    let found_winners = false
+    let found_players = false
+    match v {
+        .Object { keys: pkeys, values: pvals } => {
+            assert pkeys.len() == 4u64 && pvals.len() == 4u64
+            for j in 0u64..pkeys.len() {
+                if pkeys[j] == "match_id" {
+                    assert pvals[j] is .Str { value } && value == "sample_match_0001"
+                    found_match_id = true
+                } else if pkeys[j] == "count" {
+                    assert pvals[j] is .Number { value } && value.text == "$expected_count"
+                    found_count = true
+                } else if pkeys[j] == "winners" {
+                    if pvals[j] is .List { items } {
+                        assert items.len() == expected_winners
+                        for w in 0u64..expected_winners {
+                            assert items[w] is .Str { value } && value == pevtcap_uuid_for(w)
+                        }
+                        found_winners = true
+                    } else {
+                        assert false
+                    }
+                } else if pkeys[j] == "players" {
+                    if pvals[j] is .List { items } {
+                        assert items.len() == expected_count
+                        for p in 0u64..expected_count {
+                            pevtcap_verify_player_obj(items[p], p, p < expected_winners, dense_all_winners)
+                        }
+                        found_players = true
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+        },
+        _ => assert false,
+    }
+    (found_match_id, found_count, found_winners, found_players)
+}
+
+priv fn pevtcap_verify_doc(
+    doc: view std.json.Value,
+    expected_ts: i64,
+    expected_count: u64,
+    expected_winners: u64,
+    dense_all_winners: bool,
+) {
+    let found_ts = false
+    let found_type = false
+    let found_match_id = false
+    let found_count = false
+    let found_winners = false
+    let found_players = false
+    match doc {
+        .Object { keys, values } => {
+            assert keys.len() == 3u64 && values.len() == 3u64
+            for i in 0u64..keys.len() {
+                if keys[i] == "ts_epoch" {
+                    assert values[i] is .Number { value } && value.text == "$expected_ts"
+                    found_ts = true
+                } else if keys[i] == "type" {
+                    assert values[i] is .Str { value } && value == "match.summary"
+                    found_type = true
+                } else if keys[i] == "payload" {
+                    let (fm, fc, fw, fp) = pevtcap_verify_payload_obj(
+                        values[i],
+                        expected_count,
+                        expected_winners,
+                        dense_all_winners,
+                    )
+                    found_match_id = fm
+                    found_count = fc
+                    found_winners = fw
+                    found_players = fp
+                } else {
+                    assert false
+                }
+            }
+        },
+        _ => assert false,
+    }
+    assert found_ts && found_type && found_match_id && found_count && found_winners && found_players
+}
+
+priv fn pevtcap_verify_event_line(
+    line: str,
+    expected_ts: i64,
+    expected_count: u64,
+    expected_winners: u64,
+    dense_all_winners: bool,
+) {
+    let doc = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    pevtcap_verify_doc(doc, expected_ts, expected_count, expected_winners, dense_all_winners)
+}
+
+test "plugin_events recovers complete real-UUID payloads for 100, 128, 200, 256, and 512 players and rejects 4096" {
+    provide { std.sys.MemFs } {
+        let srv = pevtcap_server("/pevt_cap_players")
+        srv.unix_millis = 1766620800_000i64
+
+        let p100_typ = pevtcap_build_match_payload(100u64, false)
+        let p100_den = pevtcap_build_match_payload(100u64, true)
+        let p128_typ = pevtcap_build_match_payload(128u64, false)
+        let p128_den = pevtcap_build_match_payload(128u64, true)
+        let p200_typ = pevtcap_build_match_payload(200u64, false)
+        let p200_den = pevtcap_build_match_payload(200u64, true)
+        let p256_typ = pevtcap_build_match_payload(256u64, false)
+        let p256_den = pevtcap_build_match_payload(256u64, true)
+        let p512_typ = pevtcap_build_match_payload(512u64, false)
+        let p512_den = pevtcap_build_match_payload(512u64, true)
+        let p4096_den = pevtcap_build_match_payload(4096u64, true)
+
+        assert p512_den.len() < 262144u64
+        assert p4096_den.len() > 262144u64
+
+        // 4096-player single-line payload exceeds 262144B: reject first so count==1 logs numeric diagnostic.
+        let (q4096, r4096, d4096) = pevtcap_count_summary_event(mut srv, p4096_den)
+        assert q4096 == 0u64 && r4096 == 1u64 && d4096 == 0u64
+        assert pevtcap_logs_contain(srv, "payload size ${p4096_den.len()} exceeds limit 262144")
+        assert !pevtcap_logs_contain(srv, pevtcap_uuid_for(0u64))
+
+        let (q0, r0, _) = pevtcap_count_summary_event(mut srv, p100_typ)
+        let (q1, r1, _) = pevtcap_count_summary_event(mut srv, p100_den)
+        let (q2, r2, _) = pevtcap_count_summary_event(mut srv, p128_typ)
+        let (q3, r3, _) = pevtcap_count_summary_event(mut srv, p128_den)
+        let (q4, r4, _) = pevtcap_count_summary_event(mut srv, p200_typ)
+        let (q5, r5, _) = pevtcap_count_summary_event(mut srv, p200_den)
+        let (q6, r6, _) = pevtcap_count_summary_event(mut srv, p256_typ)
+        let (q7, r7, _) = pevtcap_count_summary_event(mut srv, p256_den)
+        let (q8, r8, _) = pevtcap_count_summary_event(mut srv, p512_typ)
+        let (q9, r9, _) = pevtcap_count_summary_event(mut srv, p512_den)
+        assert q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + q8 + q9 == 10u64
+        assert r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 == 0u64
+
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == 10u64
+        assert srv.plugin_events.rejected_events == 1u64
+        assert srv.plugin_events.dropped_events == 0u64
+        assert srv.plugin_events.failed_writes == 0u64
+
+        let raw = std.sys.Fs.read_text("/pevt_cap_players/plugins/sample_stats/events.jsonl")?
+        let lines = raw.lines()
+        assert lines.len() == 10u64
+        assert lines[9].len() + 1u64 == p512_den.len() + 58u64
+
+        pevtcap_verify_event_line(lines[0], 1766620800i64, 100u64, 1u64, false)
+        pevtcap_verify_event_line(lines[1], 1766620800i64, 100u64, 100u64, true)
+        pevtcap_verify_event_line(lines[2], 1766620800i64, 128u64, 1u64, false)
+        pevtcap_verify_event_line(lines[3], 1766620800i64, 128u64, 128u64, true)
+        pevtcap_verify_event_line(lines[4], 1766620800i64, 200u64, 1u64, false)
+        pevtcap_verify_event_line(lines[5], 1766620800i64, 200u64, 200u64, true)
+        pevtcap_verify_event_line(lines[6], 1766620800i64, 256u64, 1u64, false)
+        pevtcap_verify_event_line(lines[7], 1766620800i64, 256u64, 256u64, true)
+        pevtcap_verify_event_line(lines[8], 1766620800i64, 512u64, 1u64, false)
+        pevtcap_verify_event_line(lines[9], 1766620800i64, 512u64, 512u64, true)
+    }
+}
+
+test "plugin_events enforces exact 262144 payload, 393216 escaped line, and malformed boundaries" {
+    provide { std.sys.MemFs } {
+        let srv = pevtcap_server("/pevt_cap_bounds")
+        srv.unix_millis = 1766620800_000i64
+
+        // First rejection logs numeric size and limit without echoing payload text.
+        let secret_over = "{\"secret\":\"never-log-me\",\"s\":\"${pevtcap_repeat_byte(120u8, 262144u64 - 31u64)}\"}"
+        assert secret_over.len() == 262145u64
+        let (qov, rov, _) = pevtcap_count_summary_event(mut srv, secret_over)
+        assert qov == 0u64 && rov == 1u64
+        assert pevtcap_logs_contain(srv, "payload size 262145 exceeds limit 262144")
+        assert !pevtcap_logs_contain(srv, "never-log-me")
+
+        // Exact 262144 raw payload accepted.
+        let exact_ok = "{\"s\":\"${pevtcap_repeat_byte(120u8, 262144u64 - 8u64)}\"}"
+        assert exact_ok.len() == 262144u64
+        let (qok, rok, _) = pevtcap_count_summary_event(mut srv, exact_ok)
+        assert qok == 1u64 && rok == 0u64
+
+        // Exact encoded line boundary with valid RFC 8259 U+2028 (3B raw UTF-8 -> 6B \u2028; wrapper = 66B).
+        let sep_fit = "{\"s\":\"${pevtcap_repeat_str("\u{2028}", 65525u64)}\"}"
+        let sep_over = "{\"s\":\"${pevtcap_repeat_str("\u{2028}", 65526u64)}\"}"
+        let sep_para_over = "{\"s\":\"${pevtcap_repeat_str("\u{2029}", 65526u64)}\"}"
+        assert sep_fit.len() == 196583u64
+        assert sep_over.len() == 196586u64
+        assert sep_over.len() < 262144u64
+        assert sep_para_over.len() == 196586u64
+        let (qtf, rtf, _) = pevtcap_count_summary_event(mut srv, sep_fit)
+        let (qto, rto, _) = pevtcap_count_summary_event(mut srv, sep_over)
+        let (qpo, rpo, _) = pevtcap_count_summary_event(mut srv, sep_para_over)
+        assert qtf == 1u64 && rtf == 0u64
+        assert qto == 0u64 && rto == 1u64
+        assert qpo == 0u64 && rpo == 1u64
+
+        // Malformed / non-object / raw control (incl. unescaped tab and DEL) inputs remain rejected cleanly.
+        let pad_100k = pevtcap_repeat_byte(120u8, 100000u64)
+        let (qm1, rm1, _) = pevtcap_count_summary_event(mut srv, "{\"broken\":\"$pad_100k\"")
+        let (qm2, rm2, _) = pevtcap_count_summary_event(mut srv, "[\"$pad_100k\"]")
+        let (qm3, rm3, _) = pevtcap_count_summary_event(mut srv, "{\"s\":\"a\nb$pad_100k\"}")
+        let (qm4, rm4, _) = pevtcap_count_summary_event(mut srv, "{\"s\":\"a\u{0000}b$pad_100k\"}")
+        let (qm5, rm5, _) = pevtcap_count_summary_event(mut srv, "{\"s\":\"a\tb$pad_100k\"}")
+        let (qm6, rm6, _) = pevtcap_count_summary_event(mut srv, "{\"s\":\"a\u{007f}b$pad_100k\"}")
+        assert qm1 + qm2 + qm3 + qm4 + qm5 + qm6 == 0u64
+        assert rm1 + rm2 + rm3 + rm4 + rm5 + rm6 == 6u64
+
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == 2u64
+        assert srv.plugin_events.rejected_events == 9u64
+        assert srv.plugin_events.failed_writes == 0u64
+        let raw = std.sys.Fs.read_text("/pevt_cap_bounds/plugins/sample_stats/events.jsonl")?
+        let lines = raw.lines()
+        assert lines.len() == 2u64
+        assert lines[0].len() + 1u64 == 262202u64
+        assert lines[1].len() + 1u64 == 393216u64
+        assert !lines[1].contains("\u{2028}") && !lines[1].contains("\u{2029}")
+        assert lines[1].contains("\\u2028")
+        let _ = std.json.Value.parse(lines[0])?
+        let parsed_sep = std.json.Value.parse(lines[1])?
+        assert parsed_sep is .Object { keys, values } && keys.len() == 3u64 && values.len() == 3u64
+
+        // Fresh server verifies escaped-line overflow diagnostic without echoing payload bytes.
+        let srv_sep = pevtcap_server("/pevt_cap_sep_diag")
+        srv_sep.unix_millis = 1766620800_000i64
+        let (qs, rs, _) = pevtcap_count_summary_event(mut srv_sep, sep_over)
+        assert qs == 0u64 && rs == 1u64
+        assert pevtcap_logs_contain(srv_sep, "event line exceeds size limit")
+        assert !pevtcap_logs_contain(srv_sep, "\u{2028}")
+        plugin_events_flush(mut srv_sep)
+        assert !(std.sys.Fs.exists("/pevt_cap_sep_diag/plugins/sample_stats/events.jsonl")?)
+    }
+}
+
+test "plugin_events keeps queue byte, kind length, and JSON depth caps unchanged" {
+    provide { std.sys.MemFs } {
+        let srv = pevtcap_server("/pevt_cap_queue")
+        srv.unix_millis = 1766620800_000i64
+        let max_payload = "{\"s\":\"${pevtcap_repeat_byte(120u8, 262144u64 - 8u64)}\"}"
+        assert max_payload.len() == 262144u64
+        for _ in 0u64..33u64 {
+            plugin_queue_event(mut srv, "sample_stats", "match.summary", max_payload)
+        }
+        // Each encoded line is 262202B; 31 * 262202 = 8128262 <= 8388608 < 32 * 262202.
+        assert srv.plugin_events.pending_len() == 31u64
+        assert srv.plugin_events.dropped_events == 2u64
+        assert srv.plugin_events.rejected_events == 0u64
+        assert pevtcap_logs_contain(srv, "dropped event owner=sample_stats")
+
+        plugin_events_flush(mut srv)
+        assert srv.plugin_events.written_events == 31u64
+        assert srv.plugin_events.failed_writes == 0u64
+        assert srv.plugin_events.is_empty()
+
+        // Kind length cap: 64B accepted, 65B rejected with diagnostic.
+        let srv_kind = pevtcap_server("/pevt_cap_kind")
+        srv_kind.unix_millis = 1766620800_000i64
+        let kind_64 = pevtcap_repeat_byte(107u8, 64u64)
+        let kind_65 = pevtcap_repeat_byte(107u8, 65u64)
+        plugin_queue_event(mut srv_kind, "sample_stats", kind_65, "{\"ok\":1}")
+        plugin_queue_event(mut srv_kind, "sample_stats", kind_64, "{\"ok\":2}")
+        assert srv_kind.plugin_events.rejected_events == 1u64
+        assert srv_kind.plugin_events.pending_len() == 1u64
+        assert pevtcap_logs_contain(srv_kind, "invalid event kind")
+        plugin_events_flush(mut srv_kind)
+        let kind_lines = std.sys.Fs.read_text("/pevt_cap_kind/plugins/sample_stats/events.jsonl")?.lines()
+        assert kind_lines.len() == 1u64
+
+        // JSON nesting depth cap: 32 nested objects with scalar leaf accepted, 33 rejected.
+        let srv_depth = pevtcap_server("/pevt_cap_depth")
+        srv_depth.unix_millis = 1766620800_000i64
+        let depth_32 = pevtcap_build_deep_json(32u64)
+        let depth_33 = pevtcap_build_deep_json(33u64)
+        let (qd33, rd33, _) = pevtcap_count_summary_event(mut srv_depth, depth_33)
+        let (qd32, rd32, _) = pevtcap_count_summary_event(mut srv_depth, depth_32)
+        assert qd33 == 0u64 && rd33 == 1u64
+        assert qd32 == 1u64 && rd32 == 0u64
+        assert pevtcap_logs_contain(srv_depth, "payload JSON exceeds max nesting depth")
+        plugin_events_flush(mut srv_depth)
+        let depth_lines = std.sys.Fs.read_text("/pevt_cap_depth/plugins/sample_stats/events.jsonl")?.lines()
+        assert depth_lines.len() == 1u64
+
+        // Lone UTF-16 surrogates and large JSON number tokens: verify valid UTF-8 JSONL round-trip.
+        let srv_edge = pevtcap_server("/pevt_cap_json_edge")
+        srv_edge.unix_millis = 1766620800_000i64
+        let (qsur, rsur, _) = pevtcap_count_summary_event(mut srv_edge, "{\"s\":\"\\uD800\"}")
+        let (qexp, rexp, _) = pevtcap_count_summary_event(mut srv_edge, "{\"n\":1e999999}")
+        assert qsur == 1u64 && rsur == 0u64
+        assert qexp == 1u64 && rexp == 0u64
+        plugin_events_flush(mut srv_edge)
+        let edge_lines = std.sys.Fs.read_text("/pevt_cap_json_edge/plugins/sample_stats/events.jsonl")?.lines()
+        assert edge_lines.len() == 2u64
+        assert edge_lines[1].contains("\"payload\":{\"n\":1e999999}")
+        let _ = std.json.Value.parse(edge_lines[0])?
+        let _ = std.json.Value.parse(edge_lines[1])?
+    }
+}
+
+test "save_plugin_data round-trips a 262144-byte escaped JSON value without truncation" {
+    provide { std.sys.MemFs } {
+        let srv = pevtcap_server("/pevt_kv_cap")
+        let inner_len = 262144u64 - 21u64
+        let big = "{\"k\":\"a=b\\\\c\",\"s\":\"${pevtcap_repeat_byte(120u8, inner_len)}\"}"
+        assert big.len() == 262144u64
+
+        srv.hot_plugins.record_persisted_kv("sample_kv", "match.1", big)
+        flush_dirty_plugin_data(mut srv)
+        assert !srv.hot_plugins.dirty_persisted_plugins.contains("sample_kv")
+
+        let srv2 = pevtcap_server("/pevt_kv_cap")
+        preload_plugin_data_from_disk(mut srv2, "sample_kv")
+        let got_opt: Option<str> = match srv2.hot_plugins.persisted_store.get_view("sample_kv") {
+            .Some(m) => m.lookup("match.1"),
+            .None => .None,
+        }
+        assert got_opt is .Some(got) && got == big
+    }
+}

@@ -1,0 +1,480 @@
+/// Consumer-visible tests for effect give reapplication semantics on players,
+/// mobs, multi-target mixes, execute store success/result, and advancement triggers.
+namespace xb_server
+
+priv fn egra_approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01f32
+}
+
+priv fn egra_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    let _ = srv.stage7.scoreboard.add_objective("proof", "dummy", "proof")
+    srv
+}
+
+priv fn egra_player_abs(srv: ServerState, cid: u64) -> f32 {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => s.vitals.absorption,
+        .None => -1.0f32,
+    }
+}
+
+priv fn egra_player_effect(srv: ServerState, cid: u64) -> Option<xb_player.EffectInstance> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => xb_player.get_effect(s.vitals.effects, .Absorption),
+        .None => .None,
+    }
+}
+
+priv fn egra_mob_effect(srv: ServerState, ueid: u32) -> Option<xb_player.EffectInstance> {
+    match srv.stage8.mob_effects.get_view(ueid) {
+        .Some(es) => xb_player.get_effect(es, .Absorption),
+        .None => .None,
+    }
+}
+
+priv fn egra_set_player_abs(mut srv: ServerState, cid: u64, amount: f32) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.vitals.absorption = amount
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn egra_clear_player_hurt_cd(mut srv: ServerState, cid: u64) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn egra_run_stored(
+    mut srv: ServerState,
+    cmd: str,
+) -> (str, i32, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = srv.stage7.scoreboard.set_score("proof", "success", 42)
+    let _ = srv.stage7.scoreboard.set_score("proof", "result", 42)
+    let wrapped = "execute store success score success proof store result score result proof run $cmd"
+    let (reply, _) = handle_rcon_command(mut srv, wrapped)
+    let succ = srv.stage7.scoreboard.get_score("proof", "success") ?? -1
+    let res = srv.stage7.scoreboard.get_score("proof", "result") ?? -1
+    (reply, succ, res)
+}
+
+priv fn egra_last_wire_absorption(frames: [(i32, Vec<u8>)], entity_id: i32) -> Option<f32> {
+    let found: Option<f32> = .None
+    for i in 0u64..frames.len() {
+        let (pid, payload) = frames[i]
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            continue
+        }
+        let parsed: Option<f32> = try {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let pkt = xb_proto.SetEntityData.decode(mut r)?
+            let val: Option<f32> = .None
+            if pkt.entity_id == entity_id {
+                let mr = xb_proto.PacketReader.new(pkt.raw_entries.view_of())
+                while mr.remaining() > 0u64 {
+                    let idx = mr.read_u8()?
+                    let ser = mr.read_varint()?
+                    if ser == xb_proto.META_SER_BYTE || ser == xb_proto.META_SER_BOOLEAN {
+                        let _ = mr.read_u8()?
+                    } else if ser == xb_proto.META_SER_INT || ser == xb_proto.META_SER_POSE || ser == xb_proto.META_SER_BLOCK_STATE {
+                        let _ = mr.read_varint()?
+                    } else if ser == xb_proto.META_SER_FLOAT {
+                        let fv = mr.read_f32_be()?
+                        if idx == xb_proto.META_PLAYER_ABSORPTION {
+                            val = .Some(fv)
+                        }
+                    } else if ser == xb_proto.META_SER_PARTICLES {
+                        let cnt = mr.read_varint()?
+                        for _ in 0..cnt {
+                            let pt = mr.read_varint()?
+                            if pt == xb_proto.PARTICLE_ENTITY_EFFECT {
+                                let _ = mr.read_i32_be()?
+                            } else {
+                                break
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            val
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some(fv) {
+            found = .Some(fv)
+        }
+    }
+    found
+}
+
+priv fn egra_register_effects_changed_adv(mut srv: ServerState, adv_id: str) {
+    let adv_json = "{\"criteria\":{\"changed\":{\"trigger\":\"minecraft:effects_changed\",\"conditions\":{}}},\"requirements\":[[\"changed\"]],\"rewards\":{\"experience\":25}}"
+    srv.stage7.advancements.register(xb_rules.AdvancementDef {
+        id: adv_id.clone(),
+        parent: .None,
+        criteria: ["changed"],
+        title: "effects_changed_witness",
+        requirements: [["changed"]],
+    })
+    let .Some(meta) = s7_parse_adv_meta(adv_id, adv_json) else { assert false; return }
+    srv.stage7.adv_meta.insert(adv_id.clone(), move meta)
+    adv_parse_catalog_text(adv_id, adv_json, mut srv.stage7.adv_catalog)
+}
+
+priv fn egra_adv_completed(srv: ServerState, player_name: str, adv_id: str) -> bool {
+    let key = xb_proto.Uuid.offline_player(player_name).to_dashed_str()
+    if srv.stage7.adv_progress.get_view(key) is .Some(p) {
+        p.is_completed(adv_id)
+    } else {
+        false
+    }
+}
+
+priv fn egra_xp_total(srv: ServerState, cid: u64) -> i32 {
+    if srv.sessions.get_view(cid) is .Some(s) {
+        s.xp_total
+    } else {
+        -1i32
+    }
+}
+
+test "player effect give absorption reapply refills while reporting unchanged failure and preserving advancements" {
+    let srv = egra_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "ShieldPlayer")
+        let eid = match srv.sessions.get_view(p.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let _ = test_drain_packets(hub, p)
+
+        // Fresh apply succeeds with 1 and grants 8.0 absorption.
+        let (r_fresh, s_fresh, v_fresh) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 60 1")
+        assert r_fresh == "Applied 1 effect(s) to ShieldPlayer"
+        assert s_fresh == 1 && v_fresh == 1
+        assert egra_approx(egra_player_abs(srv, p.raw), 8.0f32)
+        assert test_count_pkt(test_drain_packets(hub, p).view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) == 1u64
+
+        // Register listener after fresh apply so only subsequent triggers count.
+        let adv_id = "minecraft:test/reapply_effects_changed"
+        egra_register_effects_changed_adv(mut srv, adv_id)
+        s7_on_player_joined(mut srv, p.raw)
+        let _ = test_drain_packets(hub, p)
+
+        // Deplete from 8.0 to 0.0 via damage command while the effect stays active.
+        let _ = handle_rcon_command(mut srv, "damage ShieldPlayer 8 minecraft:generic")
+        assert egra_approx(egra_player_abs(srv, p.raw), 0.0f32)
+        assert egra_player_effect(srv, p.raw).is_some()
+        let _ = test_drain_packets(hub, p)
+
+        // Unchanged reapplication refills absorption to 8.0, updates wire metadata,
+        // skips UpdateMobEffect and effects_changed, and reports success=0/result=0.
+        let (r_same, s_same, v_same) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 60 1")
+        assert r_same == "Unable to apply 1 effect(s) (ShieldPlayer is either immune to effects, or has something stronger)"
+        assert s_same == 0 && v_same == 0
+        assert egra_approx(egra_player_abs(srv, p.raw), 8.0f32)
+        let pkts_same = test_drain_packets(hub, p)
+        assert test_count_pkt(pkts_same.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) == 0u64
+        let wire_same = egra_last_wire_absorption(pkts_same.view_of(), eid)
+        assert wire_same is .Some(wa) && egra_approx(wa, 8.0f32)
+        assert !egra_adv_completed(srv, "ShieldPlayer", adv_id)
+        assert egra_xp_total(srv, p.raw) == 0i32
+
+        // Shorter duration at same amp refills to 8.0, keeps 1200t, reports 0.
+        egra_set_player_abs(mut srv, p.raw, 0.0f32)
+        let (r_short, s_short, v_short) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 10 1")
+        assert r_short == "Unable to apply 1 effect(s) (ShieldPlayer is either immune to effects, or has something stronger)"
+        assert s_short == 0 && v_short == 0
+        assert egra_approx(egra_player_abs(srv, p.raw), 8.0f32)
+        assert egra_player_effect(srv, p.raw) is .Some(es) && es.duration_ticks == 1200
+
+        // Weaker amp (shorter duration) refills only to incoming amp (4.0), reports 0.
+        egra_set_player_abs(mut srv, p.raw, 0.0f32)
+        let (r_weak_s, s_weak_s, v_weak_s) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 10 0")
+        assert r_weak_s == "Unable to apply 1 effect(s) (ShieldPlayer is either immune to effects, or has something stronger)"
+        assert s_weak_s == 0 && v_weak_s == 0
+        assert egra_approx(egra_player_abs(srv, p.raw), 4.0f32)
+
+        // Weaker amp (longer duration) queues hidden backup, refills only to 4.0, reports 0.
+        egra_set_player_abs(mut srv, p.raw, 0.0f32)
+        let (r_weak_l, s_weak_l, v_weak_l) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 120 0")
+        assert r_weak_l == "Unable to apply 1 effect(s) (ShieldPlayer is either immune to effects, or has something stronger)"
+        assert s_weak_l == 0 && v_weak_l == 0
+        assert egra_approx(egra_player_abs(srv, p.raw), 4.0f32)
+        assert egra_player_effect(srv, p.raw) is .Some(ew) && ew.amplifier == 1u8 && ew.duration_ticks == 1200
+
+        // Negative control: absorption already above incoming grant is preserved, reports 0.
+        egra_set_player_abs(mut srv, p.raw, 6.0f32)
+        let (r_hi, s_hi, v_hi) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 10 0")
+        assert r_hi == "Unable to apply 1 effect(s) (ShieldPlayer is either immune to effects, or has something stronger)"
+        assert s_hi == 0 && v_hi == 0
+        assert egra_approx(egra_player_abs(srv, p.raw), 6.0f32)
+
+        // Positive control: upgrading duration succeeds with 1, updates wire, and fires effects_changed + XP.
+        egra_clear_player_hurt_cd(mut srv, p.raw)
+        egra_set_player_abs(mut srv, p.raw, 0.0f32)
+        let _ = test_drain_packets(hub, p)
+        let (r_upg, s_upg, v_upg) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 180 1")
+        assert r_upg == "Applied 1 effect(s) to ShieldPlayer"
+        assert s_upg == 1 && v_upg == 1
+        assert egra_approx(egra_player_abs(srv, p.raw), 8.0f32)
+        assert egra_player_effect(srv, p.raw) is .Some(eu) && eu.duration_ticks == 3600
+        assert test_count_pkt(test_drain_packets(hub, p).view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) == 1u64
+        assert egra_adv_completed(srv, "ShieldPlayer", adv_id)
+        assert egra_xp_total(srv, p.raw) == 25i32
+
+        // Positive control: upgrading amplifier with shorter duration succeeds with 1 and grants 12.0.
+        egra_set_player_abs(mut srv, p.raw, 0.0f32)
+        let (r_amp, s_amp, v_amp) = egra_run_stored(mut srv, "effect give ShieldPlayer minecraft:absorption 10 2")
+        assert r_amp == "Applied 1 effect(s) to ShieldPlayer"
+        assert s_amp == 1 && v_amp == 1
+        assert egra_approx(egra_player_abs(srv, p.raw), 12.0f32)
+        assert egra_player_effect(srv, p.raw) is .Some(ea) && ea.amplifier == 2u8 && ea.duration_ticks == 200
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob effect give absorption reapply refills while reporting unchanged failure" {
+    let srv = egra_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "CowObs")
+        let cow = srv.stage8.mobs.spawn_mob_persistent(.Cow, 2.5, 201.0, 2.5)
+
+        // Fresh apply succeeds with 1 and grants 8.0 absorption.
+        let (r_fresh, s_fresh, v_fresh) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 60 1")
+        assert r_fresh == "Applied 1 effect(s) to Cow"
+        assert s_fresh == 1 && v_fresh == 1
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+
+        // Deplete from 8.0 to 0.0 via damage command while the effect remains active.
+        let _ = handle_rcon_command(mut srv, "damage @e[type=cow,limit=1] 8 minecraft:generic")
+        assert srv.stage8.mobs.absorption.lookup(cow).is_none()
+        assert egra_mob_effect(srv, cow).is_some()
+
+        // Unchanged reapplication matches exact vanilla feedback, stores 0/0, and refills to 8.0.
+        let (r_same, s_same, v_same) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 60 1")
+        assert r_same == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_same == 0 && v_same == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+
+        // Shorter duration same amp keeps 1200t, refills to 8.0, reports 0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        assert srv.stage8.mobs.absorption.lookup(cow).is_none()
+        let (r_short, s_short, v_short) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 10 1")
+        assert r_short == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_short == 0 && v_short == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+        assert egra_mob_effect(srv, cow) is .Some(es) && es.duration_ticks == 1200
+
+        // Weaker amp shorter duration refills only to 4.0, reports 0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let (r_weak_s, s_weak_s, v_weak_s) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 10 0")
+        assert r_weak_s == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_weak_s == 0 && v_weak_s == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 4.0f32)
+
+        // Weaker amp longer duration queues hidden backup, refills only to 4.0, reports 0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 4.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let (r_weak_l, s_weak_l, v_weak_l) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 120 0")
+        assert r_weak_l == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_weak_l == 0 && v_weak_l == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 4.0f32)
+        assert egra_mob_effect(srv, cow) is .Some(ew) && ew.amplifier == 1u8 && ew.duration_ticks == 1200
+
+        // Negative control: absorption already above incoming grant is preserved, reports 0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let (r_refill_hi, _, _) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 60 1")
+        assert r_refill_hi == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 2.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 6.0f32)
+        let (r_hi, s_hi, v_hi) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 10 0")
+        assert r_hi == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_hi == 0 && v_hi == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 6.0f32)
+
+        // Positive control: upgrading duration succeeds with 1 and preserves 8.0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 6.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let (r_upg, s_upg, v_upg) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 180 1")
+        assert r_upg == "Applied 1 effect(s) to Cow"
+        assert s_upg == 1 && v_upg == 1
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+        assert egra_mob_effect(srv, cow) is .Some(eu) && eu.duration_ticks == 3600
+
+        // Positive control: upgrading amplifier succeeds with 1 and grants 12.0.
+        let _ = srv.stage8.mobs.hurt_window.remove(cow)
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let (r_amp, s_amp, v_amp) = egra_run_stored(mut srv, "effect give @e[type=cow,limit=1] minecraft:absorption 10 2")
+        assert r_amp == "Applied 1 effect(s) to Cow"
+        assert s_amp == 1 && v_amp == 1
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 12.0f32)
+        assert egra_mob_effect(srv, cow) is .Some(ea) && ea.amplifier == 2u8 && ea.duration_ticks == 200
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "multi target effect give counts only changed targets and names single changed target" {
+    let srv = egra_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let cow = srv.stage8.mobs.spawn_mob_persistent(.Cow, 2.5, 201.0, 2.5)
+        let zombie = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 6.5, 201.0, 2.5)
+
+        // Two players: both fresh -> Applied to 2 targets, result=2.
+        let (r_p2, s_p2, v_p2) = egra_run_stored(mut srv, "effect give @a minecraft:absorption 60 1")
+        assert r_p2 == "Applied 1 effect(s) to 2 targets"
+        assert s_p2 == 1 && v_p2 == 2
+
+        // Two players: both unchanged after depletion -> both refill, failed multiple, result=0.
+        egra_set_player_abs(mut srv, alice.raw, 0.0f32)
+        egra_set_player_abs(mut srv, bob.raw, 0.0f32)
+        let (r_p0, s_p0, v_p0) = egra_run_stored(mut srv, "effect give @a minecraft:absorption 60 1")
+        assert r_p0 == "Unable to apply 1 effect(s) (2 targets are either immune to effects, or have something stronger)"
+        assert s_p0 == 0 && v_p0 == 0
+        assert egra_approx(egra_player_abs(srv, alice.raw), 8.0f32)
+        assert egra_approx(egra_player_abs(srv, bob.raw), 8.0f32)
+
+        // Mix order 1: Alice changed (cleared), Bob unchanged (depleted) -> names Alice, result=1, Bob refills.
+        let _ = handle_rcon_command(mut srv, "effect clear Alice minecraft:absorption")
+        egra_set_player_abs(mut srv, bob.raw, 0.0f32)
+        let (r_pm1, s_pm1, v_pm1) = egra_run_stored(mut srv, "effect give @a minecraft:absorption 60 1")
+        assert r_pm1 == "Applied 1 effect(s) to Alice"
+        assert s_pm1 == 1 && v_pm1 == 1
+        assert egra_approx(egra_player_abs(srv, alice.raw), 8.0f32)
+        assert egra_approx(egra_player_abs(srv, bob.raw), 8.0f32)
+
+        // Mix order 2: Alice unchanged (depleted), Bob changed (cleared) -> names Bob, result=1, Alice refills.
+        egra_set_player_abs(mut srv, alice.raw, 0.0f32)
+        let _ = handle_rcon_command(mut srv, "effect clear Bob minecraft:absorption")
+        let (r_pm2, s_pm2, v_pm2) = egra_run_stored(mut srv, "effect give @a minecraft:absorption 60 1")
+        assert r_pm2 == "Applied 1 effect(s) to Bob"
+        assert s_pm2 == 1 && v_pm2 == 1
+        assert egra_approx(egra_player_abs(srv, alice.raw), 8.0f32)
+        assert egra_approx(egra_player_abs(srv, bob.raw), 8.0f32)
+
+        // Two mobs: both fresh -> Applied to 2 targets, result=2.
+        let (r_m2, s_m2, v_m2) = egra_run_stored(mut srv, "effect give @e[type=!player] minecraft:absorption 60 1")
+        assert r_m2 == "Applied 1 effect(s) to 2 targets"
+        assert s_m2 == 1 && v_m2 == 2
+
+        // Two mobs: both unchanged after depletion -> both refill, failed multiple, result=0.
+        let _ = hurt_mob(mut srv, cow, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, zombie, MobHit { amount: 8.0f32, kind: .Generic, from_x: 6.5, from_z: 2.5 })
+        let (r_m0, s_m0, v_m0) = egra_run_stored(mut srv, "effect give @e[type=!player] minecraft:absorption 60 1")
+        assert r_m0 == "Unable to apply 1 effect(s) (2 targets are either immune to effects, or have something stronger)"
+        assert s_m0 == 0 && v_m0 == 0
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(zombie) ?? 0.0f32, 8.0f32)
+
+        // Mob mix: Cow changed (cleared), Zombie unchanged (depleted) -> names Cow, result=1, Zombie refills.
+        let _ = handle_rcon_command(mut srv, "effect clear @e[type=cow,limit=1] minecraft:absorption")
+        let _ = srv.stage8.mobs.hurt_window.remove(zombie)
+        let _ = hurt_mob(mut srv, zombie, MobHit { amount: 8.0f32, kind: .Generic, from_x: 6.5, from_z: 2.5 })
+        let (r_mm, s_mm, v_mm) = egra_run_stored(mut srv, "effect give @e[type=!player] minecraft:absorption 60 1")
+        assert r_mm == "Applied 1 effect(s) to Cow"
+        assert s_mm == 1 && v_mm == 1
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(cow) ?? 0.0f32, 8.0f32)
+        assert egra_approx(srv.stage8.mobs.absorption.lookup(zombie) ?? 0.0f32, 8.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player depleted absorption stays active until next tick then expires cleanly" {
+    let srv = egra_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "TickAbsPlayer")
+        let (r_fresh, s_fresh, v_fresh) = egra_run_stored(mut srv, "effect give TickAbsPlayer minecraft:absorption 60 1")
+        assert r_fresh == "Applied 1 effect(s) to TickAbsPlayer"
+        assert s_fresh == 1 && v_fresh == 1
+
+        // Partial depletion stays active across a tick.
+        let _ = handle_rcon_command(mut srv, "damage TickAbsPlayer 4 minecraft:generic")
+        assert egra_approx(egra_player_abs(srv, p.raw), 4.0f32)
+        let _ = test_drain_packets(hub, p)
+        step_tick(mut srv, .None)
+        assert egra_player_effect(srv, p.raw).is_some()
+        assert egra_approx(egra_player_abs(srv, p.raw), 4.0f32)
+        assert test_count_pkt(test_drain_packets(hub, p).view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT) == 0u64
+
+        // Full depletion stays active until next tick, then expires with RemoveMobEffect.
+        egra_clear_player_hurt_cd(mut srv, p.raw)
+        let _ = handle_rcon_command(mut srv, "damage TickAbsPlayer 4 minecraft:generic")
+        assert egra_approx(egra_player_abs(srv, p.raw), 0.0f32)
+        assert egra_player_effect(srv, p.raw).is_some()
+        let _ = test_drain_packets(hub, p)
+        step_tick(mut srv, .None)
+        assert egra_player_effect(srv, p.raw).is_none()
+        assert egra_approx(egra_player_abs(srv, p.raw), 0.0f32)
+        assert test_count_pkt(test_drain_packets(hub, p).view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT) == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "data get entity reports live AbsorptionAmount for mobs and players across summon damage and reapply" {
+    let srv = egra_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "ShieldDataPlayer")
+
+        // Player control: data get entity AbsorptionAmount stays live across apply, damage, and reapply.
+        let (rp1, _) = handle_rcon_command(mut srv, "effect give ShieldDataPlayer minecraft:absorption 60 1")
+        assert rp1 == "Applied 1 effect(s) to ShieldDataPlayer"
+        let (dp1, _) = handle_rcon_command(mut srv, "data get entity ShieldDataPlayer AbsorptionAmount")
+        assert dp1 == "ShieldDataPlayer has the following entity data: 8.0f"
+        let (dmgp, _) = handle_rcon_command(mut srv, "damage ShieldDataPlayer 8 minecraft:generic")
+        assert dmgp == "Applied 8.0 damage to ShieldDataPlayer"
+        let (dp2, _) = handle_rcon_command(mut srv, "data get entity ShieldDataPlayer AbsorptionAmount")
+        assert dp2 == "ShieldDataPlayer has the following entity data: 0.0f"
+        let (rp2, sp2, vp2) = egra_run_stored(mut srv, "effect give ShieldDataPlayer minecraft:absorption 60 1")
+        assert rp2 == "Unable to apply 1 effect(s) (ShieldDataPlayer is either immune to effects, or has something stronger)"
+        assert sp2 == 0 && vp2 == 0
+        let (dp3, _) = handle_rcon_command(mut srv, "data get entity ShieldDataPlayer AbsorptionAmount")
+        assert dp3 == "ShieldDataPlayer has the following entity data: 8.0f"
+        let _ = p
+
+        // Mob command sequence: summon -> effect give -> data get -> damage -> data get -> stored reapply -> data get.
+        let (sm, _) = handle_rcon_command(mut srv, "summon minecraft:cow 2.5 120 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"shield\"]}")
+        assert sm == "Summoned new Cow"
+        let (rm1, _) = handle_rcon_command(mut srv, "effect give @e[tag=shield,limit=1] minecraft:absorption 60 1")
+        assert rm1 == "Applied 1 effect(s) to Cow"
+        let (dm1, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] AbsorptionAmount")
+        assert dm1 == "Cow has the following entity data: 8.0f"
+        let (dmgm, _) = handle_rcon_command(mut srv, "damage @e[tag=shield,limit=1] 8 minecraft:generic")
+        assert dmgm == "Applied 8.0 damage to Cow"
+        let (dm2, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] AbsorptionAmount")
+        assert dm2 == "Cow has the following entity data: 0.0f"
+        let (rm2, sm2, vm2) = egra_run_stored(mut srv, "effect give @e[tag=shield,limit=1] minecraft:absorption 60 1")
+        assert rm2 == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert sm2 == 0 && vm2 == 0
+        let (dm3, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] AbsorptionAmount")
+        assert dm3 == "Cow has the following entity data: 8.0f"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

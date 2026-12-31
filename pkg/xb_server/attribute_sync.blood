@@ -583,27 +583,289 @@ priv fn attr_effective_for_entity(
     ir_clamp_finite(s7_attr_value(srv, eid, a), sp.min_val, sp.max_val, sp.default_base)
 }
 
+priv const MAX_HEALTH_MIN: f64 = 1.0
+priv const MAX_HEALTH_MAX: f64 = 1024.0
+
+/// Matches `RangedAttribute(20.0, 1.0, 1024.0).sanitizeValue`.
+priv fn sanitize_max_health(v: f64) -> f64 {
+    if std.f64.is_nan(v) {
+        MAX_HEALTH_MIN
+    } else if v < MAX_HEALTH_MIN {
+        MAX_HEALTH_MIN
+    } else if v > MAX_HEALTH_MAX {
+        MAX_HEALTH_MAX
+    } else {
+        v
+    }
+}
+
+priv fn clamp_mob_health_to_max(h: f64, max_hp: f32) -> f32 {
+    let hf = h.to_f32()
+    if std.f32.is_finite(max_hp) && max_hp > 0.0f32 {
+        xb_math.clamp_finite_f32(hf, 0.0f32, max_hp)
+    } else if std.f32.is_nan(hf) || hf < 0.0f32 {
+        0.0f32
+    } else {
+        hf
+    }
+}
+
+priv fn s8_attr_mod_op_name(op: i32) -> str {
+    if op == 0i32 {
+        "add_value"
+    } else if op == 1i32 {
+        "add_multiplied_base"
+    } else {
+        "add_multiplied_total"
+    }
+}
+
+priv fn s8_parse_attr_entry_mods(ac: xb_nbt.NbtCompound) -> Vec<S8AttrMod> {
+    let mods: Vec<S8AttrMod> = []
+    let .Some(ml) = ac.get_list("modifiers") else { return mods }
+    for mi in 0..ml.len() {
+        if ml.get_cloned(mi) is .Some(xb_nbt.NbtTag.Compound(mc)) {
+            let .Some(raw_mid) = mc.get_str("id") else { continue }
+            if raw_mid.is_empty() {
+                continue
+            }
+            let mid = s7_norm_id(raw_mid)
+            let .Some(amt) = s8_mob_extra_f64_num(mc, "amount") else { continue }
+            if amt != amt {
+                continue
+            }
+            let .Some(op) = s8_parse_attr_mod_op(mc) else { continue }
+            let replaced = false
+            for ei in 0..mods.len() {
+                if mods[ei].id == mid {
+                    mods[ei] = S8AttrMod { id: mid.clone(), amount: amt, op }
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                mods.push(S8AttrMod { id: mid, amount: amt, op })
+            }
+        }
+    }
+    mods
+}
+
+/// Parses the `minecraft:max_health` entry from an entity NBT `attributes` list
+/// (defaulting omitted `base` to `0.0` per `AttributeInstance.Packed`).
+priv fn s8_parse_nbt_max_health(comp: xb_nbt.NbtCompound) -> Option<(f64, Vec<S8AttrMod>)> {
+    let .Some(list) = comp.get_list("attributes") else { return .None }
+    let found = false
+    let base: f64 = 0.0
+    let mods: Vec<S8AttrMod> = []
+    for i in 0..list.len() {
+        if list.get_cloned(i) is .Some(xb_nbt.NbtTag.Compound(ac)) {
+            let .Some(id_str) = ac.get_str("id") else { continue }
+            if s7_normalize_attr(id_str) != "max_health" {
+                continue
+            }
+            found = true
+            base = s8_mob_extra_f64_num(ac, "base") ?? 0.0
+            mods = s8_parse_attr_entry_mods(ac)
+        }
+    }
+    if !found {
+        return .None
+    }
+    .Some((base, move mods))
+}
+
+/// Evaluates the effective `minecraft:max_health` declared in an entity NBT
+/// `attributes` list (defaulting omitted `base` to `0.0` per `AttributeInstance.Packed`).
+priv fn s8_eval_nbt_max_health(comp: xb_nbt.NbtCompound) -> Option<f32> {
+    let .Some((raw_base, mods)) = s8_parse_nbt_max_health(comp) else { return .None }
+    let prop = S8AttrProp { attr_id: S8_ATTR_MAX_HEALTH, base: raw_base, modifiers: move mods }
+    .Some(sanitize_max_health(s8_eval_attr_prop(prop)).to_f32())
+}
+
+priv fn s8_clear_stage7_max_health(mut srv: ServerState, eid: i32) {
+    let base_key = s7_attr_key(eid, "max_health")
+    if !srv.stage7.player_attributes.is_empty() {
+        let _ = srv.stage7.player_attributes.remove(base_key)
+    }
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "$base_key|"
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        let drop: Vec<str> = []
+        for i in 0..keys.len() {
+            if keys[i].starts_with(prefix) {
+                drop.push(keys[i].clone())
+            }
+        }
+        for i in 0..drop.len() {
+            let _ = srv.stage7.attr_modifiers.remove(drop[i])
+        }
+    }
+}
+
+priv fn s8_seed_stage7_max_health_from_nbt(
+    mut srv: ServerState,
+    eid: i32,
+    raw_base: f64,
+    mods: [S8AttrMod],
+) {
+    s8_clear_stage7_max_health(mut srv, eid)
+    let base_key = s7_attr_key(eid, "max_health")
+    srv.stage7.player_attributes.insert(base_key, attr_norm_f64(raw_base))
+    for i in 0..mods.len() {
+        let mkey = s7_attr_modifier_key(eid, "max_health", mods[i].id)
+        srv.stage7.attr_modifiers.insert(mkey, (s8_attr_mod_op_name(mods[i].op), attr_norm_f64(mods[i].amount)))
+    }
+}
+
+/// Replaces only the `minecraft:max_health` entry inside a mob's stored NBT
+/// `attributes` list from `stage7` state, leaving all unrelated attributes intact.
+priv fn s8_sync_mob_nbt_max_health_from_stage7(mut srv: ServerState, ueid: u32) {
+    let eid = ueid.cast_signed()
+    if eid < 0i32 || find_conn_by_entity_id(srv, eid).is_some() {
+        return
+    }
+    if srv.stage8.mobs.row_of(ueid).is_none() {
+        return
+    }
+    let base_key = s7_attr_key(eid, "max_health")
+    let raw_base = srv.stage7.player_attributes.lookup(base_key) ?? s7_attr_default(srv, eid, "max_health")
+    let mh_comp = xb_nbt.NbtCompound.new()
+    mh_comp.put_str("id", "minecraft:max_health")
+    mh_comp.put_double("base", attr_norm_f64(raw_base))
+    let mod_list = xb_nbt.NbtList.new()
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "$base_key|"
+        let plen = prefix.len()
+        let keys = srv.stage7.attr_modifiers.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                    let mc = xb_nbt.NbtCompound.new()
+                    mc.put_str("id", k[plen..k.len()].clone())
+                    mc.put_double("amount", attr_norm_f64(pair.1))
+                    mc.put_str("operation", pair.0.clone())
+                    mod_list.push(.Compound(move mc))
+                }
+            }
+        }
+    }
+    if !mod_list.is_empty() {
+        mh_comp.put_list("modifiers", move mod_list)
+    }
+    let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(c) => move c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let new_attrs = xb_nbt.NbtList.new()
+    let replaced = false
+    if extra.get_list("attributes") is .Some(old_attrs) {
+        for i in 0..old_attrs.len() {
+            match old_attrs.get_cloned(i) {
+                .Some(xb_nbt.NbtTag.Compound(ac)) => {
+                    if ac.get_str("id") is .Some(id) && s7_normalize_attr(id) == "max_health" {
+                        if !replaced {
+                            new_attrs.push(.Compound(xb_nbt.clone_compound(mh_comp)))
+                            replaced = true
+                        }
+                    } else {
+                        new_attrs.push(.Compound(move ac))
+                    }
+                },
+                .Some(tag) => new_attrs.push(move tag),
+                .None => {},
+            }
+        }
+    }
+    if !replaced {
+        new_attrs.push(.Compound(move mh_comp))
+    }
+    extra.put_list("attributes", move new_attrs)
+    srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+}
+
 priv fn attr_apply_max_health(mut srv: ServerState, eid: i32, v: f64) needs { xb_net.NetTransport } {
-    let nv = if v < 1.0 { 1.0f32 } else { v.to_f32() }
+    let nv = sanitize_max_health(v).to_f32()
     if find_conn_by_entity_id(srv, eid) is .Some(cid) {
         if srv.sessions.remove(cid) is .Some(s) {
             s.vitals.max_health = nv
             sync_player_attributes_if_changed(mut srv, mut s)
             if s.vitals.health > nv {
-                s.vitals.health = nv
-                let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+                let _ = srv.stage8.dirty_max_health_players.insert(cid)
             }
             sync_session_to_entity_table(mut srv, s)
             srv.sessions.insert(cid, move s)
         }
-    } else if srv.stage8.mobs.row_of(eid.cast_unsigned()) is .Some(row) {
-        if row < srv.stage8.mobs.hot.len() {
-            let hot = srv.stage8.mobs.hot.view_of_mut()
-            hot.max_hp[row] = nv
-            if hot.hp[row] > nv {
-                hot.hp[row] = nv
+    } else {
+        let ueid = eid.cast_unsigned()
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let max_changed = false
+                let needs_clamp = false
+                let mx = 0.0
+                let mz = 0.0
+                {
+                    let hot = srv.stage8.mobs.hot.view_of_mut()
+                    max_changed = hot.max_hp[row] != nv
+                    hot.max_hp[row] = nv
+                    if hot.hp[row] > nv {
+                        needs_clamp = true
+                    }
+                    mx = hot.x[row]
+                    mz = hot.z[row]
+                }
+                if needs_clamp {
+                    let _ = srv.stage8.dirty_max_health_mobs.insert(ueid)
+                }
+                if max_changed && srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+                    let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+                    s8_broadcast_mob_attributes(mut srv, ueid, kind, dim, mx, mz)
+                }
             }
         }
+    }
+}
+
+/// Applies deferred downward `Health` clamping for dirty mobs on tick (including `NoAI`).
+pub fn flush_dirty_max_health_mobs(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.dirty_max_health_mobs.len() == 0u64 {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.dirty_max_health_mobs, Set.new())
+    let items = ids.items_view()
+    for i in 0..items.len() {
+        let ueid = items[i]
+        let clamped = false
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if row < v.hp.len() && v.alive[row] && v.hp[row] > v.max_hp[row] {
+                v.hp[row] = v.max_hp[row]
+                clamped = true
+            }
+        }
+        if clamped {
+            s8_sync_mob_metadata(mut srv, ueid)
+        }
+    }
+}
+
+/// Applies deferred downward `Health` clamping for dirty players on tick (including frozen worlds).
+pub fn flush_dirty_max_health_players(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.dirty_max_health_players.len() == 0u64 {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.dirty_max_health_players, Set.new())
+    let items = ids.items_view()
+    for i in 0..items.len() {
+        let cid = items[i]
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        if !s.vitals.dead && s.vitals.health > s.vitals.max_health {
+            s.vitals.health = s.vitals.max_health
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            sync_session_to_entity_table(mut srv, s)
+        }
+        srv.sessions.insert(cid, move s)
     }
 }
 

@@ -1,0 +1,170 @@
+/// Parity regression tests for `minecraft:block_transformer` item-spec codec
+/// validation, vanilla defaults, `!` removal, overrides, and custom registry keys.
+namespace xb_server
+
+priv fn bt_test_items_json() -> str {
+    r#"{"items":[
+        {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+        {"id":1,"name":"minecraft:stick","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":2,"name":"minecraft:iron_hoe","class":"HoeItem","max_stack_size":1,"components":"{\"minecraft:block_transformer\":\"minecraft:hoe\"}"},
+        {"id":3,"name":"minecraft:iron_shovel","class":"ShovelItem","max_stack_size":1,"components":"{\"minecraft:block_transformer\":\"minecraft:shovel\"}"},
+        {"id":4,"name":"minecraft:honeycomb","class":"Item","max_stack_size":64,"components":"{}"}
+    ]}"#
+}
+
+priv fn bt_test_synced_json() -> str {
+    r#"{"registries":[
+        {"name":"minecraft:block_transformer","entries":[
+            {"name":"minecraft:axe","data":"[]"},
+            {"name":"minecraft:hoe","data":"[]"},
+            {"name":"minecraft:shovel","data":"[]"},
+            {"name":"example:custom_transformer","data":"[]"}
+        ]}
+    ]}"#
+}
+
+priv fn bt_test_setup_srv(mut srv: ServerState) {
+    let reg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(bt_test_items_json()).view_of(), "mem:bt_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(reg) = move reg_opt else { assert false; return }
+    let sr_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+        .Some(xb_synced_reg.SyncedRegistries.parse(bt_test_synced_json())?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(sr) = move sr_opt else { assert false; return }
+    srv.item_components = load_item_components(reg)
+    srv.item_registry = .Some(move reg)
+    srv.synced_registries = move sr
+}
+
+priv fn bt_test_run(mut srv: ServerState, line: str) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd = xb_commands.parse_command(line) catch { _ => { assert false; return ("", 0i32) } }
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, success, result) = exec_s7_parsed_result(mut srv, move cmd, ctx, mut budget)
+    assert success == (result > 0i32)
+    (reply, result)
+}
+
+test "block_transformer controls match vanilla defaults, removal, override, and honeycomb absence" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        bt_test_setup_srv(mut srv)
+        let target = "@e[tag=slot,limit=1]"
+
+        let (summon, s_res) = bt_test_run(mut srv, "summon armor_stand 2 65 2 {Tags:[\"slot\"],NoGravity:1b}")
+        assert s_res == 1i32 && summon == "Summoned new Armor Stand"
+
+        // iron_hoe has default minecraft:block_transformer="minecraft:hoe".
+        let (_, r_hoe) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:iron_hoe")
+        assert r_hoe == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:iron_hoe[block_transformer=\"minecraft:hoe\"]").1 == 1i32
+
+        // !minecraft:block_transformer removes the default and persists as {} in entity data.
+        let (_, r_rm) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:iron_hoe[!minecraft:block_transformer]")
+        assert r_rm == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:iron_hoe[!minecraft:block_transformer]").1 == 1i32
+        let (hoe_data, _) = bt_test_run(mut srv, "data get entity $target equipment.mainhand")
+        assert hoe_data.contains("id: \"minecraft:iron_hoe\"")
+        assert hoe_data.contains("\"!minecraft:block_transformer\": {}")
+
+        // Valid stick override and bare/custom registered keys succeed.
+        let (_, r_stick) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[minecraft:block_transformer=\"minecraft:axe\"]")
+        assert r_stick == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:stick[block_transformer=\"minecraft:axe\"]").1 == 1i32
+
+        let (_, r_mod) = bt_test_run(mut srv, "item modify entity $target weapon.mainhand {type:\"minecraft:set_components\",components:{\"!minecraft:block_transformer\":{}}}")
+        assert r_mod == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:stick[!minecraft:block_transformer]").1 == 1i32
+
+        // Honeycomb has NO default block_transformer; iron_shovel defaults to minecraft:shovel.
+        let (_, r_hc) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:honeycomb")
+        assert r_hc == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:honeycomb[block_transformer=\"minecraft:honeycomb\"]").1 == 0i32
+
+        let (_, r_shov) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:iron_shovel")
+        assert r_shov == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:iron_shovel[block_transformer=\"minecraft:shovel\"]").1 == 1i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "block_transformer item spec rejects unknown ids and non-strings and preserves slot" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        bt_test_setup_srv(mut srv)
+        let target = "@e[tag=slot,limit=1]"
+
+        let (_, s_res) = bt_test_run(mut srv, "summon armor_stand 2 65 2 {Tags:[\"slot\"],NoGravity:1b}")
+        assert s_res == 1i32
+
+        // Seed slot with valid stick[minecraft:block_transformer="minecraft:axe"].
+        let (_, r_seed) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[minecraft:block_transformer=\"minecraft:axe\"]")
+        assert r_seed == 1i32
+
+        // Unknown registry entry must fail with exact vanilla message and leave slot intact.
+        let (bad_id_msg, bad_id_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[minecraft:block_transformer=\"minecraft:no_such\"]")
+        assert bad_id_res == 0i32
+        assert bad_id_msg == "Malformed 'minecraft:block_transformer' component: 'Failed to get element minecraft:no_such from registry minecraft:block_transformer'"
+
+        // Non-string compound must fail with exact vanilla message and leave slot intact.
+        let (bad_obj_msg, bad_obj_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[minecraft:block_transformer={}]")
+        assert bad_obj_res == 0i32
+        assert bad_obj_msg == "Malformed 'minecraft:block_transformer' component: 'Not a string'"
+
+        // Additional non-string forms and bare/custom unknown ids.
+        let (bad_int_msg, bad_int_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=123]")
+        assert bad_int_res == 0i32
+        assert bad_int_msg == "Malformed 'minecraft:block_transformer' component: 'Not a string'"
+
+        let (bad_list_msg, bad_list_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=[]]")
+        assert bad_list_res == 0i32
+        assert bad_list_msg == "Malformed 'minecraft:block_transformer' component: 'Not a string'"
+
+        let (bad_bare_msg, bad_bare_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=\"no_such\"]")
+        assert bad_bare_res == 0i32
+        assert bad_bare_msg == "Malformed 'minecraft:block_transformer' component: 'Failed to get element minecraft:no_such from registry minecraft:block_transformer'"
+
+        let (bad_cust_msg, bad_cust_res) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=\"example:missing\"]")
+        assert bad_cust_res == 0i32
+        assert bad_cust_msg == "Malformed 'minecraft:block_transformer' component: 'Failed to get element example:missing from registry minecraft:block_transformer'"
+
+        // Previous stack must still be intact after all rejected /item replace calls.
+        let (kept, _) = bt_test_run(mut srv, "data get entity $target equipment.mainhand")
+        assert kept.contains("id: \"minecraft:stick\"")
+        assert kept.contains("\"minecraft:block_transformer\": \"minecraft:axe\"")
+
+        // Direct parser rejects invalid values (protecting plugin_grant_items and /give callers).
+        assert s7_parse_item_spec(srv, "minecraft:stick[minecraft:block_transformer=\"minecraft:no_such\"]", 1u32).is_none()
+        assert s7_parse_item_spec(srv, "minecraft:stick[minecraft:block_transformer={}]", 1u32).is_none()
+
+        // Valid bare name canonicalizes to minecraft:hoe; registered custom key is accepted.
+        let (_, r_bare) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=\"hoe\"]")
+        assert r_bare == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:stick[block_transformer=\"minecraft:hoe\"]").1 == 1i32
+
+        let (_, r_cust) = bt_test_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stick[block_transformer=\"example:custom_transformer\"]")
+        assert r_cust == 1i32
+        assert bt_test_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:stick[block_transformer=\"example:custom_transformer\"]").1 == 1i32
+
+        // /give rejects unknown id without inserting into inventory.
+        let player = join_offline_player(mut srv, hub, "Receiver")
+        let (give_msg, give_res) = bt_test_run(mut srv, "give Receiver minecraft:stick[minecraft:block_transformer=\"minecraft:no_such\"]")
+        assert give_res == 0i32
+        assert give_msg == "Malformed 'minecraft:block_transformer' component: 'Failed to get element minecraft:no_such from registry minecraft:block_transformer'"
+        if srv.sessions.get_view(player.raw) is .Some(s) {
+            assert xb_menu.is_empty(s.inventory.slots[36])
+        } else { assert false }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

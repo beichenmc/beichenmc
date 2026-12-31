@@ -1,0 +1,591 @@
+/// Behavior tests for pre-3813/pre-2514 legacy leash save migration,
+/// runtime command rejection, cross-chunk deferred UUID resolution, and
+/// fence knot restoration across chunk load orders.
+namespace xb_server
+
+priv fn lm_uuid_ints(u: xb_proto.Uuid) -> Vec<i32> {
+    let out: Vec<i32> = []
+    out.push(((u.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push(((u.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out
+}
+
+priv fn lm_uuid_snbt(u: xb_proto.Uuid) -> str {
+    let a = lm_uuid_ints(u)
+    "[I;${a[0]},${a[1]},${a[2]},${a[3]}]"
+}
+
+priv fn lm_setup_world(dir: str) -> ServerState needs { std.sys.Fs } {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.world_dir = .Some(dir.clone())
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.do_entity_drops = true
+    let opened = xb_anvil.AnvilWorldStore.open(dir) catch {
+        err => {
+            dbg(err)
+            assert false
+            return move srv
+        },
+    }
+    srv.anvil = .Some(move opened)
+    move srv
+}
+
+priv fn lm_clear_entities(mut srv: ServerState) {
+    srv.stage8.mobs = xb_mobs.MobWorld.new()
+    srv.stage8.mob_nbt_extra.clear()
+    srv.stage8.mob_effects.clear()
+    srv.stage8.extras.clear()
+    srv.stage8.extra_meta.clear()
+    srv.stage7.extra_summon_nbt.clear()
+    srv.stage8.entity_dims.clear()
+    srv.stage8.vehicle_kinds.clear()
+    srv.stage8.vehicle_state.clear()
+    srv.stage8.vehicle_passengers.clear()
+    srv.stage8.rider_vehicle.clear()
+    srv.stage8.dirty_entity_chunks.clear()
+    srv.stage6.entities_missing_regions.clear()
+    srv.ground_stacks.clear()
+}
+
+priv fn lm_entities_dir(world_dir: str, dim: u8) -> str needs { std.sys.Fs } {
+    let layout = xb_anvil.WorldLayout.resolve(world_dir) catch {
+        err => {
+            dbg(err)
+            assert false
+            return std.path.join(world_dir, "entities")
+        },
+    }
+    layout.dim_dirs(dim).entities_dir
+}
+
+priv fn lm_write_entities_chunk(
+    world_dir: str,
+    dim: u8,
+    pos: xb_math.ChunkPos,
+    data_version: i32,
+    entities: [xb_nbt.NbtCompound],
+) needs { std.sys.Fs } {
+    let dir = lm_entities_dir(world_dir, dim)
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("DataVersion", data_version)
+    let el = xb_nbt.NbtList.new()
+    for i in 0..entities.len() {
+        el.push(.Compound(xb_nbt.clone_compound(entities[i])))
+    }
+    root.put_list("Entities", move el)
+    let parr: Vec<i32> = [pos.x, pos.z]
+    root.put_int_array("Position", move parr)
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        },
+    }
+    xb_anvil.write_region_chunk_nbt(dir, pos, "", root, 1u32, xb_anvil.CODEC_ZLIB) catch {
+        err => {
+            dbg(err)
+            assert false
+        },
+    }
+}
+
+priv fn lm_read_entity_by_uuid(
+    world_dir: str,
+    dim: u8,
+    pos: xb_math.ChunkPos,
+    u: xb_proto.Uuid,
+) -> Option<(i32, xb_nbt.NbtCompound)> needs { std.sys.Fs } {
+    let dir = lm_entities_dir(world_dir, dim)
+    let named_opt = xb_anvil.read_region_chunk_nbt(dir, pos) catch {
+        err => {
+            dbg(err)
+            assert false
+            return .None
+        },
+    }
+    let .Some(named) = named_opt else { return .None }
+    let dv = named.root.get_int("DataVersion") ?? -1i32
+    let .Some(list) = named.root.get_list("Entities") else { return .None }
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(comp) {
+            if pb_comp_uuid(comp) == .Some(u) {
+                return .Some((dv, move comp))
+            }
+        }
+    }
+    .None
+}
+
+priv fn lm_make_entity(id: str, x: f64, y: f64, z: f64, u: xb_proto.Uuid) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    let p = xb_nbt.NbtList.new()
+    p.push(.Double(x))
+    p.push(.Double(y))
+    p.push(.Double(z))
+    c.put_list("Pos", move p)
+    c.put_int_array("UUID", lm_uuid_ints(u))
+    c.put_byte("NoAI", 1i8)
+    c
+}
+
+priv fn lm_count_knots(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dim
+            && xb_math.floor_f64(ex.x) == x
+            && xb_math.floor_f64(ex.y) == y
+            && xb_math.floor_f64(ex.z) == z
+        {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn lm_find_knot_eid(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> Option<i32> {
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dim
+            && xb_math.floor_f64(ex.x) == x
+            && xb_math.floor_f64(ex.y) == y
+            && xb_math.floor_f64(ex.z) == z
+        {
+            return .Some(ex.entity_id)
+        }
+    }
+    .None
+}
+
+priv fn lm_count_dropped_leads(srv: ServerState) -> u64 {
+    let n: u64 = 0u64
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        if srv.ground_stacks.get_view(gkeys[i]) is .Some(st) {
+            if item_name_by_id(srv, st.item_id) == "minecraft:lead" {
+                n += st.count.to_u64()
+            }
+        }
+    }
+    n
+}
+
+test "pre-3813 Leash XYZ migrates mobs boats passengers numeric types and nether dim" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_leash_mig_xyz"
+        let srv = lm_setup_world(dir)
+
+        let u_cow = xb_proto.Uuid { hi: 0x0100000100000001u64, lo: 0x0000000100000001u64 }
+        let u_boat = xb_proto.Uuid { hi: 0x0100000100000002u64, lo: 0x0000000100000002u64 }
+        let u_pass = xb_proto.Uuid { hi: 0x0100000100000003u64, lo: 0x0000000100000003u64 }
+        let u_both = xb_proto.Uuid { hi: 0x0100000100000004u64, lo: 0x0000000100000004u64 }
+        let u_nether = xb_proto.Uuid { hi: 0x0100000100000005u64, lo: 0x0000000100000005u64 }
+        let u_holder = xb_proto.Uuid { hi: 0x0100000100000006u64, lo: 0x0000000100000006u64 }
+
+        // Cow with integer X/Y/Z.
+        let cow = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_cow)
+        let lc = xb_nbt.NbtCompound.new()
+        lc.put_int("X", 4i32)
+        lc.put_int("Y", 64i32)
+        lc.put_int("Z", 4i32)
+        cow.put_compound("Leash", move lc)
+
+        // Legacy minecraft:boat with mixed numeric types (truncated to ints).
+        let boat = lm_make_entity("minecraft:boat", 6.0, 64.0, 6.0, u_boat)
+        let lb = xb_nbt.NbtCompound.new()
+        lb.put_double("X", 6.9)
+        lb.put_short("Y", 64i16)
+        lb.put_double("Z", -2.9)
+        boat.put_compound("Leash", move lb)
+
+        // Passenger cow carrying legacy Leash.
+        let pass = lm_make_entity("minecraft:cow", 6.0, 65.0, 6.0, u_pass)
+        let lp = xb_nbt.NbtCompound.new()
+        lp.put_int("X", 8i32)
+        lp.put_int("Y", 64i32)
+        lp.put_int("Z", 8i32)
+        pass.put_compound("Leash", move lp)
+        let plist = xb_nbt.NbtList.new()
+        plist.push(.Compound(move pass))
+        boat.put_list("Passengers", move plist)
+
+        // Legacy Leash containing both XYZ and UUID: XYZ wins in schema 3813.
+        let both = lm_make_entity("minecraft:cow", 9.0, 64.0, 9.0, u_both)
+        let lboth = xb_nbt.NbtCompound.new()
+        lboth.put_int("X", 4i32)
+        lboth.put_int("Y", 64i32)
+        lboth.put_int("Z", 4i32)
+        lboth.put_int_array("UUID", lm_uuid_ints(u_holder))
+        both.put_compound("Leash", move lboth)
+
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(0, 0), 3812i32, [move cow, move boat, move both])
+
+        // Nether cow with legacy Leash XYZ.
+        let ncow = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_nether)
+        let ln = xb_nbt.NbtCompound.new()
+        ln.put_int("X", 4i32)
+        ln.put_int("Y", 64i32)
+        ln.put_int("Z", 4i32)
+        ncow.put_compound("Leash", move ln)
+        lm_write_entities_chunk(dir, 1u8, xb_math.ChunkPos.new(0, 0), 3812i32, [move ncow])
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        persistence_on_chunk_loaded(mut srv, .Nether, xb_math.ChunkPos.new(0, 0))
+
+        assert lm_count_knots(srv, 0u8, 4, 64, 4) == 1u64
+        assert lm_count_knots(srv, 0u8, 6, 64, -2) == 1u64
+        assert lm_count_knots(srv, 0u8, 8, 64, 8) == 1u64
+        assert lm_count_knots(srv, 1u8, 4, 64, 4) == 1u64
+
+        let .Some(ow_k) = lm_find_knot_eid(srv, 0u8, 4, 64, 4) else { assert false; return }
+        let .Some(boat_k) = lm_find_knot_eid(srv, 0u8, 6, 64, -2) else { assert false; return }
+        let .Some(pass_k) = lm_find_knot_eid(srv, 0u8, 8, 64, 8) else { assert false; return }
+        let .Some(n_k) = lm_find_knot_eid(srv, 1u8, 4, 64, 4) else { assert false; return }
+
+        let .Some(ecow) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        let .Some(eboat) = pe_find_non_player_by_uuid(srv, u_boat) else { assert false; return }
+        let .Some(epass) = pe_find_non_player_by_uuid(srv, u_pass) else { assert false; return }
+        let .Some(eboth) = pe_find_non_player_by_uuid(srv, u_both) else { assert false; return }
+        let .Some(encow) = pe_find_non_player_by_uuid(srv, u_nether) else { assert false; return }
+
+        assert srv.stage8.mobs.leashed_to.lookup(ecow.cast_unsigned()) == .Some(ow_k.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(eboth.cast_unsigned()) == .Some(ow_k.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(eboat.cast_unsigned()) == .Some(boat_k.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(epass.cast_unsigned()) == .Some(pass_k.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(encow.cast_unsigned()) == .Some(n_k.cast_unsigned())
+
+        let knot_nbt = s7_data_entity_compound(srv, ow_k)
+        assert knot_nbt.get_int_array("block_pos") == .Some([4, 64, 4])
+
+        let dcow = s7_data_entity_compound(srv, ecow)
+        assert dcow.get_int_array("leash") == .Some([4, 64, 4])
+        assert !dcow.contains("Leash")
+
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        let .Some((dv, saved_cow)) = lm_read_entity_by_uuid(dir, 0u8, xb_math.ChunkPos.new(0, 0), u_cow) else {
+            assert false
+            return
+        }
+        assert dv == 5141i32
+        assert saved_cow.get_int_array("leash") == .Some([4, 64, 4])
+        assert !saved_cow.contains("Leash")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pre-3813 Leash UUID and pre-2514 UUIDMost UUIDLeast migrate properly" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_leash_mig_uuid"
+        let srv = lm_setup_world(dir)
+
+        let u_pig1 = xb_proto.Uuid { hi: 0x0200000100000001u64, lo: 0x0000000200000001u64 }
+        let u_cow1 = xb_proto.Uuid { hi: 0x0200000100000002u64, lo: 0x0000000200000002u64 }
+        let cow1 = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_cow1)
+        let l1 = xb_nbt.NbtCompound.new()
+        l1.put_int_array("UUID", lm_uuid_ints(u_pig1))
+        cow1.put_compound("Leash", move l1)
+        let pig1 = lm_make_entity("minecraft:pig", 5.0, 64.0, 4.0, u_pig1)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(0, 0), 3812i32, [move cow1, move pig1])
+
+        let u_pig2 = xb_proto.Uuid { hi: 1i64.cast_unsigned(), lo: 2i64.cast_unsigned() }
+        let u_cow2 = xb_proto.Uuid { hi: 0x0200000200000002u64, lo: 0x0000000200000003u64 }
+        let cow2 = lm_make_entity("minecraft:cow", 20.0, 64.0, 4.0, u_cow2)
+        let l2 = xb_nbt.NbtCompound.new()
+        l2.put_long("UUIDMost", 1i64)
+        l2.put_long("UUIDLeast", 2i64)
+        cow2.put_compound("Leash", move l2)
+        let pig2 = lm_make_entity("minecraft:pig", 21.0, 64.0, 4.0, u_pig2)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(1, 0), 2513i32, [move cow2, move pig2])
+
+        // Zero UUIDMost in pre-2514 is left unconverted per AbstractUUIDFix.createUUIDFromLongs.
+        let u_pig3 = xb_proto.Uuid { hi: 0u64, lo: 2u64 }
+        let u_cow3 = xb_proto.Uuid { hi: 0x0200000300000002u64, lo: 0x0000000200000004u64 }
+        let cow3 = lm_make_entity("minecraft:cow", 36.0, 64.0, 4.0, u_cow3)
+        let l3 = xb_nbt.NbtCompound.new()
+        l3.put_long("UUIDMost", 0i64)
+        l3.put_long("UUIDLeast", 2i64)
+        cow3.put_compound("Leash", move l3)
+        let pig3 = lm_make_entity("minecraft:pig", 37.0, 64.0, 4.0, u_pig3)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(2, 0), 2513i32, [move cow3, move pig3])
+
+        // UUIDMost/UUIDLeast in 3812 (after schema 2514) is NOT converted.
+        let u_pig4 = xb_proto.Uuid { hi: 3u64, lo: 4u64 }
+        let u_cow4 = xb_proto.Uuid { hi: 0x0200000400000002u64, lo: 0x0000000200000005u64 }
+        let cow4 = lm_make_entity("minecraft:cow", 52.0, 64.0, 4.0, u_cow4)
+        let l4 = xb_nbt.NbtCompound.new()
+        l4.put_long("UUIDMost", 3i64)
+        l4.put_long("UUIDLeast", 4i64)
+        cow4.put_compound("Leash", move l4)
+        let pig4 = lm_make_entity("minecraft:pig", 53.0, 64.0, 4.0, u_pig4)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(3, 0), 3812i32, [move cow4, move pig4])
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(2, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(3, 0))
+
+        let .Some(ec1) = pe_find_non_player_by_uuid(srv, u_cow1) else { assert false; return }
+        let .Some(ep1) = pe_find_non_player_by_uuid(srv, u_pig1) else { assert false; return }
+        let .Some(ec2) = pe_find_non_player_by_uuid(srv, u_cow2) else { assert false; return }
+        let .Some(ep2) = pe_find_non_player_by_uuid(srv, u_pig2) else { assert false; return }
+        let .Some(ec3) = pe_find_non_player_by_uuid(srv, u_cow3) else { assert false; return }
+        let .Some(ec4) = pe_find_non_player_by_uuid(srv, u_cow4) else { assert false; return }
+
+        assert srv.stage8.mobs.leashed_to.lookup(ec1.cast_unsigned()) == .Some(ep1.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(ec2.cast_unsigned()) == .Some(ep2.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(ec3.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(ec4.cast_unsigned())
+
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        let .Some((dv1, sc1)) = lm_read_entity_by_uuid(dir, 0u8, xb_math.ChunkPos.new(0, 0), u_cow1) else {
+            assert false
+            return
+        }
+        assert dv1 == 5141i32
+        assert !sc1.contains("Leash")
+        let .Some(sc1_l) = sc1.get_compound("leash") else { assert false; return }
+        assert sc1_l.get_int_array("UUID") == .Some(lm_uuid_ints(u_pig1))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "version boundaries and runtime commands reject legacy leash shapes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_leash_mig_bounds"
+        let srv = lm_setup_world(dir)
+
+        // DataVersion 3813 must NOT migrate legacy uppercase Leash.
+        let u_3813 = xb_proto.Uuid { hi: 0x0300000100000001u64, lo: 0x0000000300000001u64 }
+        let c3813 = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_3813)
+        let l3813 = xb_nbt.NbtCompound.new()
+        l3813.put_int("X", 4i32)
+        l3813.put_int("Y", 64i32)
+        l3813.put_int("Z", 4i32)
+        c3813.put_compound("Leash", move l3813)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(0, 0), 3813i32, [move c3813])
+
+        // DataVersion 3812 lowercase leash:{X,Y,Z}, missing Z, string UUID must NOT attach.
+        let u_lower = xb_proto.Uuid { hi: 0x0300000100000002u64, lo: 0x0000000300000002u64 }
+        let clower = lm_make_entity("minecraft:cow", 20.0, 64.0, 4.0, u_lower)
+        let llower = xb_nbt.NbtCompound.new()
+        llower.put_int("X", 20i32)
+        llower.put_int("Y", 64i32)
+        llower.put_int("Z", 4i32)
+        clower.put_compound("leash", move llower)
+
+        let u_missz = xb_proto.Uuid { hi: 0x0300000100000003u64, lo: 0x0000000300000003u64 }
+        let cmissz = lm_make_entity("minecraft:cow", 21.0, 64.0, 4.0, u_missz)
+        let lmissz = xb_nbt.NbtCompound.new()
+        lmissz.put_int("X", 20i32)
+        lmissz.put_int("Y", 64i32)
+        cmissz.put_compound("Leash", move lmissz)
+
+        let u_str = xb_proto.Uuid { hi: 0x0300000100000004u64, lo: 0x0000000300000004u64 }
+        let cstr = lm_make_entity("minecraft:cow", 22.0, 64.0, 4.0, u_str)
+        let lstr = xb_nbt.NbtCompound.new()
+        lstr.put_str("UUID", "00000001-0002-0003-0004-000000000005")
+        cstr.put_compound("Leash", move lstr)
+
+        // When both Leash and leash are present at 3812, Leash overwrites leash.
+        let u_both = xb_proto.Uuid { hi: 0x0300000100000005u64, lo: 0x0000000300000005u64 }
+        let cboth = lm_make_entity("minecraft:cow", 23.0, 64.0, 4.0, u_both)
+        let lb_old = xb_nbt.NbtCompound.new()
+        lb_old.put_int("X", 24i32)
+        lb_old.put_int("Y", 64i32)
+        lb_old.put_int("Z", 4i32)
+        let lb_new = xb_nbt.NbtCompound.new()
+        lb_new.put_int_array("UUID", lm_uuid_ints(u_3813))
+        cboth.put_compound("Leash", move lb_old)
+        cboth.put_compound("leash", move lb_new)
+
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(1, 0), 3812i32, [move clower, move cmissz, move cstr, move cboth])
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+
+        let .Some(e3813) = pe_find_non_player_by_uuid(srv, u_3813) else { assert false; return }
+        let .Some(elower) = pe_find_non_player_by_uuid(srv, u_lower) else { assert false; return }
+        let .Some(emissz) = pe_find_non_player_by_uuid(srv, u_missz) else { assert false; return }
+        let .Some(estr) = pe_find_non_player_by_uuid(srv, u_str) else { assert false; return }
+        let .Some(eboth) = pe_find_non_player_by_uuid(srv, u_both) else { assert false; return }
+        let .Some(kboth) = lm_find_knot_eid(srv, 0u8, 24, 64, 4) else { assert false; return }
+
+        assert !srv.stage8.mobs.leashed_to.contains(e3813.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(elower.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(emissz.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(estr.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(eboth.cast_unsigned()) == .Some(kboth.cast_unsigned())
+        assert lm_count_knots(srv, 0u8, 4, 64, 4) == 0u64
+        assert lm_count_knots(srv, 0u8, 20, 64, 4) == 0u64
+
+        // Runtime commands must keep rejecting legacy Leash and {X,Y,Z}.
+        let (msg, _) = handle_rcon_command(mut srv, "summon minecraft:cow 4 64 4 {Leash:{X:4,Y:64,Z:4},NoAI:1b}")
+        assert msg.starts_with("Summoned new ")
+        let scow = srv.stage8.last_summon_eid
+        assert !srv.stage8.mobs.leashed_to.contains(scow.cast_unsigned())
+        assert lm_count_knots(srv, 0u8, 4, 64, 4) == 0u64
+
+        let su = entity_uuid(srv, scow.cast_unsigned()).to_dashed_str()
+        let _ = handle_rcon_command(mut srv, "data merge entity $su {leash:{X:4,Y:64,Z:4}}")
+        assert !srv.stage8.mobs.leashed_to.contains(scow.cast_unsigned())
+        let _ = handle_rcon_command(mut srv, "data modify entity $su leash set value {X:4,Y:64,Z:4}")
+        assert !srv.stage8.mobs.leashed_to.contains(scow.cast_unsigned())
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cross-chunk deferred UUID resolves across chunk load orders and dimensions without drops" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_leash_xchunk_uuid"
+        let srv = lm_setup_world(dir)
+
+        let u_cow = xb_proto.Uuid { hi: 0x0400000100000001u64, lo: 0x0000000400000001u64 }
+        let u_pig = xb_proto.Uuid { hi: 0x0400000100000002u64, lo: 0x0000000400000002u64 }
+        let u_cow_r = xb_proto.Uuid { hi: 0x0400000100000003u64, lo: 0x0000000400000003u64 }
+        let u_rider = xb_proto.Uuid { hi: 0x0400000100000004u64, lo: 0x0000000400000004u64 }
+        let u_boat = xb_proto.Uuid { hi: 0x0400000100000005u64, lo: 0x0000000400000005u64 }
+        let u_ncow = xb_proto.Uuid { hi: 0x0400000100000006u64, lo: 0x0000000400000006u64 }
+
+        let cow = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_cow)
+        let lc = xb_nbt.NbtCompound.new()
+        lc.put_int_array("UUID", lm_uuid_ints(u_pig))
+        cow.put_compound("leash", move lc)
+
+        let cow_r = lm_make_entity("minecraft:cow", 5.0, 64.0, 4.0, u_cow_r)
+        let lcr = xb_nbt.NbtCompound.new()
+        lcr.put_int_array("UUID", lm_uuid_ints(u_rider))
+        cow_r.put_compound("leash", move lcr)
+
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(0, 0), 5141i32, [move cow, move cow_r])
+
+        let pig = lm_make_entity("minecraft:pig", 20.0, 64.0, 4.0, u_pig)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(1, 0), 5141i32, [move pig])
+
+        let boat = lm_make_entity("minecraft:oak_boat", 36.0, 64.0, 4.0, u_boat)
+        let rider = lm_make_entity("minecraft:pig", 36.0, 64.5, 4.0, u_rider)
+        let plist = xb_nbt.NbtList.new()
+        plist.push(.Compound(move rider))
+        boat.put_list("Passengers", move plist)
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(2, 0), 5141i32, [move boat])
+
+        // Nether cow referencing an Overworld pig UUID must NOT attach across dimensions.
+        let ncow = lm_make_entity("minecraft:cow", 4.0, 64.0, 4.0, u_ncow)
+        let ln = xb_nbt.NbtCompound.new()
+        ln.put_int_array("UUID", lm_uuid_ints(u_pig))
+        ncow.put_compound("leash", move ln)
+        lm_write_entities_chunk(dir, 1u8, xb_math.ChunkPos.new(0, 0), 5141i32, [move ncow])
+
+        // Load leashees first.
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        persistence_on_chunk_loaded(mut srv, .Nether, xb_math.ChunkPos.new(0, 0))
+        let .Some(ecow) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        let .Some(ecow_r) = pe_find_non_player_by_uuid(srv, u_cow_r) else { assert false; return }
+        let .Some(encow) = pe_find_non_player_by_uuid(srv, u_ncow) else { assert false; return }
+        assert !srv.stage8.mobs.leashed_to.contains(ecow.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(ecow_r.cast_unsigned())
+        assert lm_count_dropped_leads(srv) == 0u64
+
+        // Now load holder chunk (1, 0): Overworld cow resolves immediately; Nether cow does NOT.
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+        let .Some(epig) = pe_find_non_player_by_uuid(srv, u_pig) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(ecow.cast_unsigned()) == .Some(epig.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(encow.cast_unsigned())
+        assert lm_count_dropped_leads(srv) == 0u64
+
+        // Load chunk (2, 0) where holder is a passenger: cow_r resolves immediately.
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(2, 0))
+        let .Some(erider) = pe_find_non_player_by_uuid(srv, u_rider) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(ecow_r.cast_unsigned()) == .Some(erider.cast_unsigned())
+        assert lm_count_dropped_leads(srv) == 0u64
+
+        // Pending raw tag was cleared once resolved.
+        let pending_left = match srv.stage8.mob_nbt_extra.get_view(ecow.cast_unsigned()) {
+            .Some(ex) => ex.contains("leash"),
+            .None => false,
+        }
+        assert !pending_left
+
+        // Suspend and reload leashee chunk while holder stays loaded.
+        let c0_key = xb_math.ChunkPos.new(0, 0).pack_long()
+        persistence_suspend_chunk_entities(mut srv, 0u8, [c0_key])
+        assert pe_find_non_player_by_uuid(srv, u_cow) is .None
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let .Some(ecow2) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(ecow2.cast_unsigned()) == .Some(epig.cast_unsigned())
+        assert lm_count_dropped_leads(srv) == 0u64
+
+        // Reverse load order: holder chunk (1, 0) before leashee chunk (0, 0).
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        lm_clear_entities(mut srv)
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let .Some(epig_r) = pe_find_non_player_by_uuid(srv, u_pig) else { assert false; return }
+        let .Some(ecow_rev) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(ecow_rev.cast_unsigned()) == .Some(epig_r.cast_unsigned())
+        assert lm_count_dropped_leads(srv) == 0u64
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "cross-chunk leash knot restores without duplicates in either load order" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_leash_xchunk_knot"
+        let srv = lm_setup_world(dir)
+
+        let u_cow = xb_proto.Uuid { hi: 0x0500000100000001u64, lo: 0x0000000500000001u64 }
+        let u_knot = xb_proto.Uuid { hi: 0x0500000100000002u64, lo: 0x0000000500000002u64 }
+
+        let cow = lm_make_entity("minecraft:cow", 14.0, 64.0, 4.0, u_cow)
+        cow.put_int_array("leash", [20, 64, 4])
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(0, 0), 5141i32, [move cow])
+
+        let knot = lm_make_entity("minecraft:leash_knot", 20.5, 64.375, 4.5, u_knot)
+        knot.put_int_array("block_pos", [20, 64, 4])
+        lm_write_entities_chunk(dir, 0u8, xb_math.ChunkPos.new(1, 0), 5141i32, [move knot])
+
+        // Mob chunk first, knot chunk second.
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+        assert lm_count_knots(srv, 0u8, 20, 64, 4) == 1u64
+        let .Some(k1) = lm_find_knot_eid(srv, 0u8, 20, 64, 4) else { assert false; return }
+        let .Some(c1) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(c1.cast_unsigned()) == .Some(k1.cast_unsigned())
+        assert s7_data_entity_compound(srv, k1).get_int_array("block_pos") == .Some([20, 64, 4])
+
+        // Knot chunk first, mob chunk second.
+        lm_clear_entities(mut srv)
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(1, 0))
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        assert lm_count_knots(srv, 0u8, 20, 64, 4) == 1u64
+        let .Some(k2) = lm_find_knot_eid(srv, 0u8, 20, 64, 4) else { assert false; return }
+        let .Some(c2) = pe_find_non_player_by_uuid(srv, u_cow) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(c2.cast_unsigned()) == .Some(k2.cast_unsigned())
+        assert s7_data_entity_compound(srv, k2).get_int_array("block_pos") == .Some([20, 64, 4])
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

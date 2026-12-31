@@ -171,17 +171,44 @@ pub fn default_item_max_damage(name: str) -> u16 {
     }
 }
 
+priv fn attacker_matches_type_or_tag(
+    actual: str,
+    want: str,
+    reg: Option<view LootTableRegistry>,
+) -> bool {
+    if actual.is_empty() || want.is_empty() {
+        return false
+    }
+    let norm_actual = normalize_id(actual)
+    if want.starts_with("#") {
+        let .Some(r) = reg else { return false }
+        return r.entity_tag_contains(want, norm_actual)
+    }
+    norm_actual == normalize_id(want)
+}
+
 pub fn eval_condition(
     cond: view LootCondition,
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
-    eval_condition_with_weather(cond, ctx, false, false, mut rng)
+    eval_condition_in(cond, ctx, .None, false, false, mut rng)
 }
 
 pub fn eval_condition_with_weather(
     cond: view LootCondition,
     ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
+    eval_condition_in(cond, ctx, .None, raining, thundering, mut rng)
+}
+
+priv fn eval_condition_in(
+    cond: view LootCondition,
+    ctx: LootContext,
+    reg: Option<view LootTableRegistry>,
     raining: bool,
     thundering: bool,
     mut rng: xb_rng.RandomSource,
@@ -223,16 +250,16 @@ pub fn eval_condition_with_weather(
             true
         },
         .BlockStateProperty { block: _, prop, value } => prop.is_empty() || has_block_prop(ctx.block_props.view_of(), prop, value),
-        .Inverted(terms) => !eval_all_conditions_with_weather(terms.view_of(), ctx, raining, thundering, mut rng),
+        .Inverted(terms) => !eval_all_conditions_in(terms.view_of(), ctx, reg, raining, thundering, mut rng),
         .AnyOf(terms) => {
             for i in 0..terms.len() {
-                if eval_condition_with_weather(terms[i], ctx, raining, thundering, mut rng) {
+                if eval_condition_in(terms[i], ctx, reg, raining, thundering, mut rng) {
                     return true
                 }
             }
             false
         },
-        .AllOf(terms) => eval_all_conditions_with_weather(terms.view_of(), ctx, raining, thundering, mut rng),
+        .AllOf(terms) => eval_all_conditions_in(terms.view_of(), ctx, reg, raining, thundering, mut rng),
         .AlwaysTrue => true,
         .TableBonus { chances } => {
             if chances.is_empty() {
@@ -262,6 +289,16 @@ pub fn eval_condition_with_weather(
             }
             ok_rain && ok_thunder
         },
+        .LocationCheck { dimension: want_dim } => {
+            match ctx.dimension {
+                .None => false,
+                .Some(actual) => match want_dim {
+                    .None => true,
+                    .Some(want) => normalize_id(actual) == normalize_id(want),
+                },
+            }
+        },
+        .AttackerEntityType(want) => attacker_matches_type_or_tag(ctx.attacker_type, want, reg),
         .Unsupported => false,
     }
 }
@@ -271,7 +308,7 @@ pub fn eval_all_conditions(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
-    eval_all_conditions_with_weather(conds, ctx, false, false, mut rng)
+    eval_all_conditions_in(conds, ctx, .None, false, false, mut rng)
 }
 
 pub fn eval_all_conditions_with_weather(
@@ -281,8 +318,19 @@ pub fn eval_all_conditions_with_weather(
     thundering: bool,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
+    eval_all_conditions_in(conds, ctx, .None, raining, thundering, mut rng)
+}
+
+priv fn eval_all_conditions_in(
+    conds: [LootCondition],
+    ctx: LootContext,
+    reg: Option<view LootTableRegistry>,
+    raining: bool,
+    thundering: bool,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
     for i in 0..conds.len() {
-        if !eval_condition_with_weather(conds[i], ctx, raining, thundering, mut rng) {
+        if !eval_condition_in(conds[i], ctx, reg, raining, thundering, mut rng) {
             return false
         }
     }
@@ -836,7 +884,7 @@ priv fn apply_function(
             }
         },
         .Conditional { conditions, inner } => {
-            if eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 apply_functions_inner(inner.view_of(), mut drop, reg, ctx, raining, thundering, mut rng, true, depth + 1u32)
             }
         },
@@ -939,6 +987,7 @@ priv fn emit_draft(
 @derive(Copy)
 priv enum ExpandedLeaf {
     Item(view LootEntry)
+    TagItem { entry: view LootEntry, member_idx: u64 }
     Empty(i32, i32)
     TableRef(view LootEntry)
 }
@@ -954,6 +1003,10 @@ priv fn leaf_weight(leaf: ExpandedLeaf, luck: f32) -> i32 {
             .Item { weight, quality, .. } => effective_weight(weight, quality, luck),
             _ => 0,
         },
+        .TagItem { entry: e, .. } => match e {
+            .Tag { weight, quality, .. } => effective_weight(weight, quality, luck),
+            _ => 0,
+        },
         .Empty(weight, quality) => effective_weight(weight, quality, luck),
         .TableRef(e) => match e {
             .LootTableRef { weight, quality, .. } => effective_weight(weight, quality, luck),
@@ -964,6 +1017,7 @@ priv fn leaf_weight(leaf: ExpandedLeaf, luck: f32) -> i32 {
 
 priv fn expand_entry(
     entry: view LootEntry,
+    reg: LootTableRegistry,
     ctx: LootContext,
     raining: bool,
     thundering: bool,
@@ -972,61 +1026,104 @@ priv fn expand_entry(
 ) -> bool {
     match entry {
         .Item { conditions, .. } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             out.push(.Item(entry))
             true
         },
         .Empty { weight, quality, conditions } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             out.push(.Empty(weight, quality))
             true
         },
         .LootTableRef { conditions, .. } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             out.push(.TableRef(entry))
             true
         },
+        .Tag { tag, conditions, .. } => {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
+                return false
+            }
+            let .Some(members) = reg.item_tag_members(tag) else { return false }
+            if members.is_empty() {
+                return false
+            }
+            for mi in 0..members.len() {
+                out.push(.TagItem { entry, member_idx: mi })
+            }
+            true
+        },
         .Alternatives { children, conditions } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
+                if expand_entry(children[i], reg, ctx, raining, thundering, mut rng, mut out) {
                     return true
                 }
             }
             false
         },
         .Sequence { children, conditions } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             for i in 0..children.len() {
-                if !expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
+                if !expand_entry(children[i], reg, ctx, raining, thundering, mut rng, mut out) {
                     return false
                 }
             }
             true
         },
         .Group { children, conditions } => {
-            if !eval_all_conditions_with_weather(conditions.view_of(), ctx, raining, thundering, mut rng) {
+            if !eval_all_conditions_in(conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
                 return false
             }
             let any = false
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, raining, thundering, mut rng, mut out) {
+                if expand_entry(children[i], reg, ctx, raining, thundering, mut rng, mut out) {
                     any = true
                 }
             }
             any
         },
     }
+}
+
+priv fn roll_selected_item(
+    name: str,
+    item_funcs: [LootFunction],
+    pool_funcs: [LootFunction],
+    table_funcs: [LootFunction],
+    reg: LootTableRegistry,
+    ctx: LootContext,
+    raining: bool,
+    thundering: bool,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.RandomSource,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    let resolved = resolve_item(name, items)
+    let drop = DraftDrop {
+        name: name.clone(),
+        item_id: resolved.0,
+        count: 1,
+        damage_frac: 1.0f32,
+        has_damage: false,
+        enchants: [],
+        potion_id: 0u8,
+        components: xb_nbt.NbtCompound.new(),
+    }
+    apply_functions(item_funcs, mut drop, reg, ctx, raining, thundering, mut rng)
+    apply_functions(pool_funcs, mut drop, reg, ctx, raining, thundering, mut rng)
+    apply_functions(table_funcs, mut drop, reg, ctx, raining, thundering, mut rng)
+    emit_draft(move drop, items, mut out)
 }
 
 priv fn execute_pool_roll(
@@ -1045,7 +1142,7 @@ priv fn execute_pool_roll(
     let total_weight: i64 = 0
     for i in 0..pool.entries.len() {
         let before = expanded.len()
-        let _ = expand_entry(pool.entries[i], ctx, raining, thundering, mut rng, mut expanded)
+        let _ = expand_entry(pool.entries[i], reg, ctx, raining, thundering, mut rng, mut expanded)
         for j in before..expanded.len() {
             total_weight += leaf_weight(expanded[j], ctx.luck).to_i64()
         }
@@ -1072,21 +1169,42 @@ priv fn execute_pool_roll(
         .Item(e) => {
             match e {
                 .Item { name, functions, .. } => {
-                    let resolved = resolve_item(name, items)
-                    let drop = DraftDrop {
-                        name: name.clone(),
-                        item_id: resolved.0,
-                        count: 1,
-                        damage_frac: 1.0f32,
-                        has_damage: false,
-                        enchants: [],
-                        potion_id: 0u8,
-                        components: xb_nbt.NbtCompound.new(),
-                    }
-                    apply_functions(functions.view_of(), mut drop, reg, ctx, raining, thundering, mut rng)
-                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, raining, thundering, mut rng)
-                    apply_functions(table_funcs, mut drop, reg, ctx, raining, thundering, mut rng)
-                    emit_draft(move drop, items, mut out)
+                    roll_selected_item(
+                        name.clone(),
+                        functions.view_of(),
+                        pool.functions.view_of(),
+                        table_funcs,
+                        reg,
+                        ctx,
+                        raining,
+                        thundering,
+                        items,
+                        mut rng,
+                        mut out,
+                    )
+                },
+                _ => {},
+            }
+        },
+        .TagItem { entry: e, member_idx } => {
+            match e {
+                .Tag { tag, functions, .. } => {
+                    let .Some(members) = reg.item_tag_members(tag) else { return }
+                    if member_idx >= members.len() { return }
+                    let member_name = members[member_idx].clone()
+                    roll_selected_item(
+                        member_name,
+                        functions.view_of(),
+                        pool.functions.view_of(),
+                        table_funcs,
+                        reg,
+                        ctx,
+                        raining,
+                        thundering,
+                        items,
+                        mut rng,
+                        mut out,
+                    )
                 },
                 _ => {},
             }
@@ -1121,7 +1239,7 @@ priv fn roll_loot_table_depth(
     let .Some(table) = reg.get_view(table_id) else { return }
     for p in 0..table.pools.len() {
         let pool = table.pools[p]
-        if !eval_all_conditions_with_weather(pool.conditions.view_of(), ctx, raining, thundering, mut rng) {
+        if !eval_all_conditions_in(pool.conditions.view_of(), ctx, .Some(reg), raining, thundering, mut rng) {
             continue
         }
         let base_rolls = pool.rolls.get_int(mut rng)
@@ -1182,7 +1300,7 @@ pub fn roll_inline_loot_with_weather(
     }
     for p in 0..table.pools.len() {
         let pool = table.pools[p]
-        if !eval_all_conditions_with_weather(pool.conditions.view_of(), ctx, raining, thundering, mut source) {
+        if !eval_all_conditions_in(pool.conditions.view_of(), ctx, .Some(reg), raining, thundering, mut source) {
             continue
         }
         let base_rolls = pool.rolls.get_int(mut source)

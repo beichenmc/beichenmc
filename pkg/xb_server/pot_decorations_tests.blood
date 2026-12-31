@@ -1,0 +1,531 @@
+/// Tests for `minecraft:pot_decorations` compound format, defaults,
+/// predicates, commands, and version-gated legacy-list upgrades.
+namespace xb_server
+
+priv fn pd_test_items_json() -> str {
+    r#"{"items":[
+        {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+        {"id":1,"name":"minecraft:brick","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":2,"name":"minecraft:stick","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":3,"name":"minecraft:angler_pottery_sherd","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":4,"name":"minecraft:blade_pottery_sherd","class":"Item","max_stack_size":64,"components":"{}"},
+        {"id":5,"name":"minecraft:decorated_pot","class":"BlockItem","max_stack_size":64,"components":"{\"minecraft:max_stack_size\":64,\"minecraft:pot_decorations\":{back:{id:\"minecraft:brick\"},front:{id:\"minecraft:brick\"},left:{id:\"minecraft:brick\"},right:{id:\"minecraft:brick\"}}}"}
+    ]}"#
+}
+
+priv fn pd_test_setup_srv(mut srv: ServerState) {
+    let reg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(pd_test_items_json()).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(reg) = move reg_opt else { assert false; return }
+    srv.item_components = load_item_components(reg)
+    srv.item_registry = .Some(move reg)
+}
+
+priv fn pd_test_run(mut srv: ServerState, line: str) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd = xb_commands.parse_command(line) catch { _ => { assert false; return ("", 0i32) } }
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    let (reply, _, success, result) = exec_s7_parsed_result(mut srv, move cmd, ctx, mut budget)
+    assert success == (result > 0i32)
+    (reply, result)
+}
+
+priv fn pd_test_make_pot_stack(id: u32, move comp: Option<xb_nbt.NbtTag>, removed: bool) -> xb_menu.ItemStack {
+    let st = xb_menu.ItemStack.new(id, 1u8, 64u8)
+    if removed {
+        st.components.put_byte("!minecraft:pot_decorations", 1i8)
+    } else {
+        match move comp {
+            .Some(t) => st.components.insert("minecraft:pot_decorations", move t),
+            .None => {},
+        }
+    }
+    st
+}
+
+priv fn pd_test_is_side_id(pd: xb_nbt.NbtCompound, key: str, expected: str) -> bool {
+    if pd.get_compound(key) is .Some(sc) {
+        return (sc.get_str("id") ?? "") == expected && !sc.contains("count") && !sc.contains("components")
+    }
+    false
+}
+
+priv fn pd_test_is_brick_compound(pd: xb_nbt.NbtCompound) -> bool {
+    pd.len() == 4u64
+        && pd_test_is_side_id(pd, "back", "minecraft:brick")
+        && pd_test_is_side_id(pd, "left", "minecraft:brick")
+        && pd_test_is_side_id(pd, "right", "minecraft:brick")
+        && pd_test_is_side_id(pd, "front", "minecraft:brick")
+}
+
+priv fn pd_test_slot(srv: ServerState, cid: u64, slot_idx: u64) -> xb_menu.ItemStack {
+    if srv.sessions.get_view(cid) is .Some(s) {
+        return xb_menu.clone_stack(s.inventory.slots[slot_idx])
+    }
+    xb_menu.ItemStack.empty()
+}
+
+priv fn pd_test_set_slot(mut srv: ServerState, cid: u64, slot_idx: u64, move st: xb_menu.ItemStack) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.inventory.slots[slot_idx] = move st
+        srv.sessions.insert(cid, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn pd_test_legacy_list(items: [str]) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.new()
+    for i in 0..items.len() {
+        list.push(.String(items[i].clone()))
+    }
+    list
+}
+
+priv fn pd_test_must_json(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn pd_test_write_chunk(reg_dir: str, pos: xb_math.ChunkPos, data_version: i32, bes: [xb_nbt.NbtCompound]) needs { std.sys.Fs } {
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24u64, 0u32)
+    let root = xb_anvil.encode_chunk_nbt(col, .None, 0i64, 0i64, "minecraft:full", bes, .None, ["minecraft:plains"])
+    root.put_int("DataVersion", data_version)
+    std.sys.Fs.make_dir_all(reg_dir) catch { _ => { assert false; return } }
+    xb_anvil.write_region_chunk_nbt(reg_dir, pos, "", root, 0u32, xb_anvil.CODEC_ZLIB) catch { _ => { assert false } }
+}
+
+priv fn pd_test_write_entities_chunk(ent_dir: str, pos: xb_math.ChunkPos, data_version: i32, entities: [xb_nbt.NbtCompound]) needs { std.sys.Fs } {
+    let root = xb_nbt.NbtCompound.new()
+    root.put_int("DataVersion", data_version)
+    let el = xb_nbt.NbtList.new()
+    for i in 0..entities.len() {
+        el.push(.Compound(xb_nbt.clone_compound(entities[i])))
+    }
+    root.put_list("Entities", move el)
+    std.sys.Fs.make_dir_all(ent_dir) catch { _ => { assert false; return } }
+    xb_anvil.write_region_chunk_nbt(ent_dir, pos, "", root, 0u32, xb_anvil.CODEC_ZLIB) catch { _ => { assert false } }
+}
+
+test "pot_decorations_commands_accept_compound_and_removal_and_canonicalize" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        pd_test_setup_srv(mut srv)
+        let player = join_offline_player(mut srv, hub, "Tester")
+
+        let (_, r0) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot")
+        assert r0 == 1i32
+
+        let (_, r1) = pd_test_run(mut srv, "item replace entity Tester hotbar.0 with minecraft:decorated_pot[pot_decorations={front:\"minecraft:angler_pottery_sherd\"}]")
+        assert r1 == 1i32
+        let s0 = pd_test_slot(srv, player.raw, 36u64)
+        let .Some(pd0) = s0.components.get_compound("minecraft:pot_decorations") else { assert false; return }
+        assert pd0.len() == 1u64
+        assert pd_test_is_side_id(pd0, "front", "minecraft:angler_pottery_sherd")
+
+        let (_, r2) = pd_test_run(mut srv, "item replace entity Tester hotbar.1 with minecraft:decorated_pot[pot_decorations={back:{id:\"minecraft:brick\",count:1,components:{}},left:\"brick\",right:\"minecraft:brick\",front:\"minecraft:brick\",extra:1}]")
+        assert r2 == 1i32
+        let s1 = pd_test_slot(srv, player.raw, 37u64)
+        let .Some(pd1) = s1.components.get_compound("minecraft:pot_decorations") else { assert false; return }
+        assert pd_test_is_brick_compound(pd1)
+
+        let (_, r3) = pd_test_run(mut srv, "item replace entity Tester hotbar.2 with minecraft:decorated_pot[pot_decorations={}]")
+        assert r3 == 1i32
+        let s2 = pd_test_slot(srv, player.raw, 38u64)
+        let .Some(pd2) = s2.components.get_compound("minecraft:pot_decorations") else { assert false; return }
+        assert pd2.is_empty()
+
+        let (_, r4) = pd_test_run(mut srv, "item replace entity Tester hotbar.3 with minecraft:decorated_pot[!pot_decorations]")
+        assert r4 == 1i32
+        let s3 = pd_test_slot(srv, player.raw, 39u64)
+        assert s3.components.contains("!minecraft:pot_decorations")
+        assert !s3.components.contains("minecraft:pot_decorations")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pot_decorations_commands_reject_legacy_lists_and_invalid_entries" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        pd_test_setup_srv(mut srv)
+        let _ = join_offline_player(mut srv, hub, "Tester")
+
+        let (_, rl1) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations=[\"minecraft:brick\",\"minecraft:brick\",\"minecraft:brick\",\"minecraft:brick\"]]")
+        assert rl1 == 0i32
+        let (_, rl2) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations=[]]")
+        assert rl2 == 0i32
+        let (_, rl3) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations=123]")
+        assert rl3 == 0i32
+        let (_, rl4) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations=\"minecraft:brick\"]")
+        assert rl4 == 0i32
+        let (_, rl5) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:air\"}}]")
+        assert rl5 == 0i32
+        let (_, rl6) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:brick\",count:0}}]")
+        assert rl6 == 0i32
+        let (_, rl7) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:brick\",count:100}}]")
+        assert rl7 == 0i32
+        let (_, rl8) = pd_test_run(mut srv, "give Tester minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:not_an_item\"}}]")
+        assert rl8 == 0i32
+        let (_, rl9) = pd_test_run(mut srv, "item replace entity Tester hotbar.0 with minecraft:decorated_pot[pot_decorations=[\"minecraft:angler_pottery_sherd\"]]")
+        assert rl9 == 0i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pot_decorations_execute_if_items_handles_presence_defaults_exact_and_existence" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        pd_test_setup_srv(mut srv)
+        let player = join_offline_player(mut srv, hub, "Tester")
+
+        let front_c = xb_nbt.NbtCompound.new()
+        front_c.put_str("front", "minecraft:angler_pottery_sherd")
+        let named_c = xb_nbt.NbtCompound.new()
+        let named_side = xb_nbt.NbtCompound.new()
+        named_side.put_str("id", "minecraft:angler_pottery_sherd")
+        let named_comps = xb_nbt.NbtCompound.new()
+        named_comps.put_str("minecraft:custom_name", "x")
+        named_side.put_compound("components", move named_comps)
+        named_c.put_compound("front", move named_side)
+
+        // Slots: 0=default pot, 1=empty {}, 2=removed !, 3=front sherd, 4=stick, 5=named sherd
+        pd_test_set_slot(mut srv, player.raw, 36u64, pd_test_make_pot_stack(5u32, .None, false))
+        pd_test_set_slot(mut srv, player.raw, 37u64, pd_test_make_pot_stack(5u32, .Some(.Compound(xb_nbt.NbtCompound.new())), false))
+        pd_test_set_slot(mut srv, player.raw, 38u64, pd_test_make_pot_stack(5u32, .None, true))
+        pd_test_set_slot(mut srv, player.raw, 39u64, pd_test_make_pot_stack(5u32, .Some(.Compound(move front_c)), false))
+        pd_test_set_slot(mut srv, player.raw, 40u64, xb_menu.ItemStack.new(2u32, 1u8, 64u8))
+        pd_test_set_slot(mut srv, player.raw, 41u64, pd_test_make_pot_stack(5u32, .Some(.Compound(move named_c)), false))
+
+        // Presence and negated presence
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.1 minecraft:decorated_pot[pot_decorations]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.2 minecraft:decorated_pot[pot_decorations]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.4 minecraft:stick[pot_decorations]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[!pot_decorations]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.2 minecraft:decorated_pot[!pot_decorations]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.4 minecraft:stick[!pot_decorations]").1 == 1i32
+
+        // Exact equality with prototype default all-brick and canonicalization
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations={back:{id:\"minecraft:brick\"},left:{id:\"minecraft:brick\"},right:{id:\"minecraft:brick\"},front:{id:\"minecraft:brick\"}}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations={back:\"minecraft:brick\",left:\"brick\",right:\"minecraft:brick\",front:\"minecraft:brick\"}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.1 minecraft:decorated_pot[pot_decorations={back:\"minecraft:brick\",left:\"minecraft:brick\",right:\"minecraft:brick\",front:\"minecraft:brick\"}]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.2 minecraft:decorated_pot[pot_decorations={back:\"minecraft:brick\",left:\"minecraft:brick\",right:\"minecraft:brick\",front:\"minecraft:brick\"}]").1 == 0i32
+
+        // Exact empty {} and non-subset checks
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations={}]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.1 minecraft:decorated_pot[pot_decorations={}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.2 minecraft:decorated_pot[pot_decorations={}]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations={back:\"minecraft:brick\"}]").1 == 0i32
+
+        // Shorthand vs canonical template equality, rejecting extra nested components
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.3 minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:angler_pottery_sherd\",count:1}}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.3 minecraft:decorated_pot[pot_decorations={front:{id:\"minecraft:angler_pottery_sherd\",components:{}}}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.5 minecraft:decorated_pot[pot_decorations={front:\"minecraft:angler_pottery_sherd\"}]").1 == 0i32
+
+        // Tilde existence predicate accepts any map, rejects non-maps, checks presence only
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations~{}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations~{front:\"minecraft:angler_pottery_sherd\"}]").1 == 1i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.2 minecraft:decorated_pot[pot_decorations~{}]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.4 minecraft:stick[pot_decorations~{}]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations~1]").1 == 0i32
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations~[]]").1 == 0i32
+
+        // Legacy list is rejected
+        assert pd_test_run(mut srv, "execute if items entity Tester hotbar.0 minecraft:decorated_pot[pot_decorations=[\"minecraft:brick\"]]").1 == 0i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pot_decorations_exact_component_predicates_honor_default_all_brick" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    pd_test_setup_srv(mut srv)
+
+    let pot_default = pd_test_make_pot_stack(5u32, .None, false)
+    let pot_empty = pd_test_make_pot_stack(5u32, .Some(.Compound(xb_nbt.NbtCompound.new())), false)
+    let pot_removed = pd_test_make_pot_stack(5u32, .None, true)
+    let front_c = xb_nbt.NbtCompound.new()
+    front_c.put_str("front", "minecraft:angler_pottery_sherd")
+    let pot_front = pd_test_make_pot_stack(5u32, .Some(.Compound(move front_c)), false)
+
+    // Container lock exact component predicate
+    let pred_brick = xb_nbt.NbtCompound.new()
+    let comps_brick = xb_nbt.NbtCompound.new()
+    let short_brick = xb_nbt.NbtCompound.new()
+    short_brick.put_str("back", "minecraft:brick")
+    short_brick.put_str("left", "minecraft:brick")
+    short_brick.put_str("right", "minecraft:brick")
+    short_brick.put_str("front", "minecraft:brick")
+    comps_brick.put_compound("minecraft:pot_decorations", move short_brick)
+    pred_brick.put_compound("components", move comps_brick)
+    assert menu_item_predicate_matches(srv, pot_default, pred_brick)
+    assert !menu_item_predicate_matches(srv, pot_empty, pred_brick)
+    assert !menu_item_predicate_matches(srv, pot_removed, pred_brick)
+    assert !menu_item_predicate_matches(srv, pot_front, pred_brick)
+
+    let pred_empty = xb_nbt.NbtCompound.new()
+    let comps_empty = xb_nbt.NbtCompound.new()
+    comps_empty.put_compound("minecraft:pot_decorations", xb_nbt.NbtCompound.new())
+    pred_empty.put_compound("components", move comps_empty)
+    assert !menu_item_predicate_matches(srv, pot_default, pred_empty)
+    assert menu_item_predicate_matches(srv, pot_empty, pred_empty)
+    assert !menu_item_predicate_matches(srv, pot_removed, pred_empty)
+
+    // Advancement JSON ItemPredicate exact component matching
+    let j_brick = pd_test_must_json(r#"{"items":"minecraft:decorated_pot","components":{"minecraft:pot_decorations":{"back":{"id":"minecraft:brick"},"left":{"id":"minecraft:brick"},"right":{"id":"minecraft:brick"},"front":{"id":"minecraft:brick"}}}}"#)
+    let jp_brick = xb_advancements.parse_item_predicate(j_brick)
+    let j_front = pd_test_must_json(r#"{"items":"minecraft:decorated_pot","components":{"minecraft:pot_decorations":{"front":{"id":"minecraft:angler_pottery_sherd","count":1}}}}"#)
+    let jp_front = xb_advancements.parse_item_predicate(j_front)
+    let ireg_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    assert xb_advancements.item_predicate_matches(jp_brick, pot_default, "minecraft:decorated_pot", ireg_v, .None)
+    assert !xb_advancements.item_predicate_matches(jp_brick, pot_empty, "minecraft:decorated_pot", ireg_v, .None)
+    assert !xb_advancements.item_predicate_matches(jp_brick, pot_removed, "minecraft:decorated_pot", ireg_v, .None)
+    assert xb_advancements.item_predicate_matches(jp_front, pot_front, "minecraft:decorated_pot", ireg_v, .None)
+}
+
+test "pot_decorations_datafix_upgrades_pre_4996_chunk_be_and_items" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let dir = "/mem_pot_fix_old"
+        let store = xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert false; return } }
+        let reg_dir = store.region_dir.clone()
+        let ent_dir = store.entities_dir.clone()
+        let cpos = xb_math.ChunkPos.new(40, 0)
+        let pot_pos = xb_math.BlockPos.new(641, 64, 1)
+        let bad_pos = xb_math.BlockPos.new(642, 64, 1)
+        let miss_pos = xb_math.BlockPos.new(643, 64, 1)
+        let chest_pos = xb_math.BlockPos.new(644, 64, 1)
+
+        let be_pot = xb_nbt.NbtCompound.new()
+        be_pot.put_str("id", "minecraft:decorated_pot")
+        be_pot.put_int("x", pot_pos.x)
+        be_pot.put_int("y", pot_pos.y)
+        be_pot.put_int("z", pot_pos.z)
+        be_pot.put_list("sherds", pd_test_legacy_list(["minecraft:angler_pottery_sherd", "minecraft:blade_pottery_sherd"]))
+
+        let be_bad = xb_nbt.NbtCompound.new()
+        be_bad.put_str("id", "minecraft:decorated_pot")
+        be_bad.put_int("x", bad_pos.x)
+        be_bad.put_int("y", bad_pos.y)
+        be_bad.put_int("z", bad_pos.z)
+        be_bad.put_list("sherds", pd_test_legacy_list(["minecraft:brick", ""]))
+
+        let be_miss = xb_nbt.NbtCompound.new()
+        be_miss.put_str("id", "minecraft:decorated_pot")
+        be_miss.put_int("x", miss_pos.x)
+        be_miss.put_int("y", miss_pos.y)
+        be_miss.put_int("z", miss_pos.z)
+
+        let chest_item = xb_nbt.NbtCompound.new()
+        chest_item.put_byte("Slot", 0i8)
+        chest_item.put_str("id", "minecraft:decorated_pot")
+        chest_item.put_int("count", 1i32)
+        let chest_comps = xb_nbt.NbtCompound.new()
+        chest_comps.put_list("minecraft:pot_decorations", pd_test_legacy_list(["minecraft:angler_pottery_sherd"]))
+        chest_item.put_compound("components", move chest_comps)
+        let chest_items = xb_nbt.NbtList.new()
+        chest_items.push(.Compound(move chest_item))
+        let be_chest = xb_nbt.NbtCompound.new()
+        be_chest.put_str("id", "minecraft:chest")
+        be_chest.put_int("x", chest_pos.x)
+        be_chest.put_int("y", chest_pos.y)
+        be_chest.put_int("z", chest_pos.z)
+        be_chest.put_list("Items", move chest_items)
+
+        pd_test_write_chunk(reg_dir, cpos, 4671i32, [move be_pot, move be_bad, move be_miss, move be_chest])
+
+        let ent_item_comp = xb_nbt.NbtCompound.new()
+        ent_item_comp.put_str("id", "minecraft:decorated_pot")
+        ent_item_comp.put_int("count", 1i32)
+        let ent_comps = xb_nbt.NbtCompound.new()
+        ent_comps.put_list("minecraft:pot_decorations", pd_test_legacy_list(["minecraft:angler_pottery_sherd"]))
+        ent_item_comp.put_compound("components", move ent_comps)
+        let ent_pos = xb_nbt.NbtList.new()
+        ent_pos.push(.Double(645.5))
+        ent_pos.push(.Double(64.0))
+        ent_pos.push(.Double(5.5))
+        let ent_nbt = xb_nbt.NbtCompound.new()
+        ent_nbt.put_str("id", "minecraft:item")
+        ent_nbt.put_list("Pos", move ent_pos)
+        ent_nbt.put_compound("Item", move ent_item_comp)
+        pd_test_write_entities_chunk(ent_dir, cpos, 4671i32, [move ent_nbt])
+
+        let srv = ServerState.minimal(ServerConfig.default())
+        pd_test_setup_srv(mut srv)
+        srv.anvil = .Some(move store)
+        let _ = ensure_chunk_loaded(mut srv, cpos)
+
+        match srv.stage6.block_entities.get_view(pot_pos) {
+            .Some(.DecoratedPot(p)) => {
+                assert p.sherds[0] == "minecraft:angler_pottery_sherd"
+                assert p.sherds[1] == "minecraft:blade_pottery_sherd"
+                assert p.sherds[2] == "minecraft:brick"
+                assert p.sherds[3] == "minecraft:brick"
+            },
+            _ => assert false,
+        }
+        match srv.stage6.block_entities.get_view(bad_pos) {
+            .Some(.DecoratedPot(p)) => {
+                assert p.sherds[0] == "" && p.sherds[1] == "" && p.sherds[2] == "" && p.sherds[3] == ""
+            },
+            _ => assert false,
+        }
+        match srv.stage6.block_entities.get_view(miss_pos) {
+            .Some(.DecoratedPot(p)) => {
+                assert p.sherds[0] == "minecraft:brick" && p.sherds[1] == "minecraft:brick"
+                    && p.sherds[2] == "minecraft:brick" && p.sherds[3] == "minecraft:brick"
+            },
+            _ => assert false,
+        }
+        match srv.stage6.block_entities.get_view(chest_pos) {
+            .Some(.Chest(c)) => {
+                let .Some(pd) = c.slots[0].components.get_compound("minecraft:pot_decorations") else { assert false; return }
+                assert pd_test_is_side_id(pd, "back", "minecraft:angler_pottery_sherd")
+                assert pd_test_is_side_id(pd, "left", "minecraft:brick")
+                assert pd_test_is_side_id(pd, "right", "minecraft:brick")
+                assert pd_test_is_side_id(pd, "front", "minecraft:brick")
+            },
+            _ => assert false,
+        }
+
+        let found_ent_pd = false
+        let gvals = srv.ground_stacks.values_view()
+        for i in 0..gvals.len() {
+            if gvals[i].item_id == 5u32 {
+                if gvals[i].components.get_compound("minecraft:pot_decorations") is .Some(pd) {
+                    assert pd_test_is_side_id(pd, "back", "minecraft:angler_pottery_sherd")
+                    assert pd_test_is_side_id(pd, "front", "minecraft:brick")
+                    found_ent_pd = true
+                }
+            }
+        }
+        assert found_ent_pd
+
+        // Player Inventory + EnderItems upgrade when DataVersion < 4996
+        let player = join_offline_player(mut srv, hub, "Upgrader")
+        let .Some(s) = srv.sessions.remove(player.raw) else { assert false; return }
+        let inv_item = xb_nbt.NbtCompound.new()
+        inv_item.put_byte("Slot", 0i8)
+        inv_item.put_str("id", "minecraft:decorated_pot")
+        inv_item.put_int("count", 1i32)
+        let inv_comps = xb_nbt.NbtCompound.new()
+        inv_comps.put_list("minecraft:pot_decorations", pd_test_legacy_list(["minecraft:blade_pottery_sherd"]))
+        inv_item.put_compound("components", move inv_comps)
+        let inv_list = xb_nbt.NbtList.new()
+        inv_list.push(.Compound(xb_nbt.clone_compound(inv_item)))
+        let ender_list = xb_nbt.NbtList.new()
+        ender_list.push(.Compound(move inv_item))
+        let proot = xb_nbt.NbtCompound.new()
+        proot.put_int("DataVersion", 4671i32)
+        proot.put_list("Inventory", move inv_list)
+        proot.put_list("EnderItems", move ender_list)
+        pe_load_player_common(mut srv, mut s, proot)
+        let .Some(inv_pd) = s.inventory.slots[36].components.get_compound("minecraft:pot_decorations") else { assert false; return }
+        assert pd_test_is_side_id(inv_pd, "back", "minecraft:blade_pottery_sherd")
+        assert pd_test_is_side_id(inv_pd, "front", "minecraft:brick")
+        if srv.ender_chests.get_view(s.conn_id.raw) is .Some(ec) {
+            let .Some(ec_pd) = ec.slots[0].components.get_compound("minecraft:pot_decorations") else { assert false; return }
+            assert pd_test_is_side_id(ec_pd, "back", "minecraft:blade_pottery_sherd")
+        } else { assert false }
+        srv.sessions.insert(player.raw, move s)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "pot_decorations_datafix_leaves_post_4996_lists_unupgraded" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let dir = "/mem_pot_fix_new"
+        let store = xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert false; return } }
+        let reg_dir = store.region_dir.clone()
+        let cpos = xb_math.ChunkPos.new(40, 0)
+        let pot_pos = xb_math.BlockPos.new(641, 64, 1)
+        let chest_pos = xb_math.BlockPos.new(642, 64, 1)
+
+        let be_pot = xb_nbt.NbtCompound.new()
+        be_pot.put_str("id", "minecraft:decorated_pot")
+        be_pot.put_int("x", pot_pos.x)
+        be_pot.put_int("y", pot_pos.y)
+        be_pot.put_int("z", pot_pos.z)
+        be_pot.put_list("sherds", pd_test_legacy_list(["minecraft:angler_pottery_sherd", "minecraft:brick"]))
+
+        let chest_item = xb_nbt.NbtCompound.new()
+        chest_item.put_byte("Slot", 0i8)
+        chest_item.put_str("id", "minecraft:decorated_pot")
+        chest_item.put_int("count", 1i32)
+        let chest_comps = xb_nbt.NbtCompound.new()
+        chest_comps.put_list("minecraft:pot_decorations", pd_test_legacy_list(["minecraft:angler_pottery_sherd"]))
+        chest_item.put_compound("components", move chest_comps)
+        let chest_items = xb_nbt.NbtList.new()
+        chest_items.push(.Compound(move chest_item))
+        let be_chest = xb_nbt.NbtCompound.new()
+        be_chest.put_str("id", "minecraft:chest")
+        be_chest.put_int("x", chest_pos.x)
+        be_chest.put_int("y", chest_pos.y)
+        be_chest.put_int("z", chest_pos.z)
+        be_chest.put_list("Items", move chest_items)
+
+        pd_test_write_chunk(reg_dir, cpos, 5141i32, [move be_pot, move be_chest])
+
+        let srv = ServerState.minimal(ServerConfig.default())
+        pd_test_setup_srv(mut srv)
+        srv.anvil = .Some(move store)
+        let _ = ensure_chunk_loaded(mut srv, cpos)
+
+        match srv.stage6.block_entities.get_view(pot_pos) {
+            .Some(.DecoratedPot(p)) => {
+                assert p.sherds[0] == "" && p.sherds[1] == "" && p.sherds[2] == "" && p.sherds[3] == ""
+            },
+            _ => assert false,
+        }
+        match srv.stage6.block_entities.get_view(chest_pos) {
+            .Some(.Chest(c)) => {
+                assert c.slots[0].components.get_compound("minecraft:pot_decorations").is_none()
+            },
+            _ => assert false,
+        }
+
+        let player = join_offline_player(mut srv, hub, "Current")
+        let .Some(s) = srv.sessions.remove(player.raw) else { assert false; return }
+        let inv_item = xb_nbt.NbtCompound.new()
+        inv_item.put_byte("Slot", 0i8)
+        inv_item.put_str("id", "minecraft:decorated_pot")
+        inv_item.put_int("count", 1i32)
+        let inv_comps = xb_nbt.NbtCompound.new()
+        inv_comps.put_list("minecraft:pot_decorations", pd_test_legacy_list(["minecraft:blade_pottery_sherd"]))
+        inv_item.put_compound("components", move inv_comps)
+        let inv_list = xb_nbt.NbtList.new()
+        inv_list.push(.Compound(move inv_item))
+        let proot = xb_nbt.NbtCompound.new()
+        proot.put_int("DataVersion", 5141i32)
+        proot.put_list("Inventory", move inv_list)
+        pe_load_player_common(mut srv, mut s, proot)
+        assert s.inventory.slots[36].components.get_compound("minecraft:pot_decorations").is_none()
+        srv.sessions.insert(player.raw, move s)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,530 @@
+/// Behavioral tests for mob bow Flame ignition and arrow shooter UUID
+/// resolution for creeper music disc drops.
+namespace xb_server
+
+priv fn mae_uuid_array(u: xb_proto.Uuid) -> Vec<i32> {
+    let a: Vec<i32> = Vec.with_capacity(4)
+    a.push(((u.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    a.push((u.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+    a.push(((u.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    a.push((u.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+    a
+}
+
+priv fn mae_bow_stack(srv: ServerState, enchant_name: str, level: i32) -> xb_menu.ItemStack {
+    let st = new_item_stack_by_name(srv, "minecraft:bow", 1u8) ?? xb_menu.ItemStack.empty()
+    if !enchant_name.is_empty() && level > 0 {
+        let comps = xb_nbt.clone_compound(st.components)
+        let enchs = xb_nbt.NbtCompound.new()
+        enchs.put_int(enchant_name.clone(), level)
+        comps.put_compound("minecraft:enchantments", move enchs)
+        st.components = move comps
+        st.enchants.push(xb_menu.EnchantEntry { name: enchant_name.clone(), level: level.to_u8() })
+    }
+    st
+}
+
+priv fn mae_spawn_mob(mut srv: ServerState, kind: xb_mobs.MobKind, x: f64, y: f64, z: f64) -> u32 {
+    let eid_i = srv.next_entity_id
+    srv.next_entity_id += 1
+    srv.stage8.mobs.next_entity_id = eid_i.cast_unsigned()
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    eid
+}
+
+priv fn mae_spawn_mob_with_uuid(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    u: xb_proto.Uuid,
+) -> u32 {
+    let eid = mae_spawn_mob(mut srv, kind, x, y, z)
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_int_array("UUID", mae_uuid_array(u))
+    srv.stage8.mob_nbt_extra.insert(eid, move extra)
+    eid
+}
+
+priv fn mae_set_mob_hp(mut srv: ServerState, eid: u32, hp: f32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let n = srv.stage8.mobs.hot.len()
+        if row < n {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.hp[row] = hp
+        }
+    }
+}
+
+priv fn mae_place_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    gm: xb_player.GameMode,
+) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        s.vitals.health = 20.0f32
+        s.vitals.fire_ticks = 0
+        s.hurt_invuln_ticks = 0u8
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn mae_player_eid(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => -1i32,
+    }
+}
+
+priv fn mae_player_fire_ticks(srv: ServerState, conn_raw: u64) -> i32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.fire_ticks,
+        .None => -1i32,
+    }
+}
+
+priv fn mae_last_entity_flags(frames: [Vec<u8>], entity_id: i32) -> Option<u8> {
+    let found: Option<u8> = .None
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.SetEntityData> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                .Some(xb_proto.SetEntityData.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pkt) && pkt.entity_id == entity_id {
+            let raw = pkt.raw_entries.view_of()
+            if raw.len() >= 3u64 && raw[0] == xb_proto.META_ENTITY_FLAGS && raw[1] == 0u8 {
+                found = .Some(raw[2])
+            }
+        }
+    }
+    found
+}
+
+priv fn mae_is_creeper_music_disc_id(item_id: u32) -> bool {
+    let names: [str; 12] = [
+        "minecraft:music_disc_13",
+        "minecraft:music_disc_cat",
+        "minecraft:music_disc_blocks",
+        "minecraft:music_disc_chirp",
+        "minecraft:music_disc_far",
+        "minecraft:music_disc_mall",
+        "minecraft:music_disc_mellohi",
+        "minecraft:music_disc_stal",
+        "minecraft:music_disc_strad",
+        "minecraft:music_disc_ward",
+        "minecraft:music_disc_11",
+        "minecraft:music_disc_wait",
+    ]
+    for i in 0..12u64 {
+        if item_id == xb_loot.fallback_item_id(names[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mae_count_creeper_discs(srv: ServerState) -> u64 {
+    let count: u64 = 0u64
+    let keys = srv.ground_stacks.keys_view()
+    for i in 0..keys.len() {
+        if srv.ground_stacks.get_view(keys[i]) is .Some(st) {
+            if mae_is_creeper_music_disc_id(st.item_id) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn mae_summon_owned_arrow(
+    mut srv: ServerState,
+    owner: xb_proto.Uuid,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) -> i32 {
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_int_array("Owner", mae_uuid_array(owner))
+    let mot = xb_nbt.NbtList.new()
+    mot.push(.Double(vx))
+    mot.push(.Double(vy))
+    mot.push(.Double(vz))
+    nbt.put_list("Motion", move mot)
+    nbt.put_double("damage", 20.0)
+    match s8_load_extra_nbt(mut srv, "minecraft:arrow", x, y, z, .Some(move nbt)) {
+        .Ok(eid) => eid,
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn mae_step_extras(mut srv: ServerState, steps: u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    for _ in 0..steps {
+        if srv.stage8.extras.is_empty() {
+            break
+        }
+        s8_tick_extras(mut srv)
+    }
+}
+
+test "skeleton mainhand flame bow launches burning arrow and ignites target" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 3u8
+        let target = join_offline_player(mut srv, hub, "Target")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, target, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        mae_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        mae_place_player(mut srv, obs.raw, 3.5, 64.0, 4.5, .Survival)
+        let target_eid = mae_player_eid(srv, target.raw).cast_unsigned()
+        let skel = mae_spawn_mob(mut srv, .Skeleton, 0.5, 64.0, 0.5)
+        let bow = mae_bow_stack(srv, "minecraft:flame", 1)
+        assert s8_set_mob_equipment_stack(mut srv, skel, "mainhand", bow, -1.0f32)
+        let _ = drain_s2c(hub, obs)
+
+        let (launched, handled) = et_fire_mob_arrow(
+            mut srv, .Skeleton, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched && handled
+        assert srv.stage8.extras.len() == 1u64
+        let arrow_eid = srv.stage8.extras[0].entity_id
+        let fire_ticks = s8_extra_meta_of(srv, arrow_eid, S8_EXTRA_ARROW).fire_ticks
+        let frames = drain_s2c(hub, obs)
+        let flags_opt = mae_last_entity_flags(frames.view_of(), arrow_eid)
+        let wire_lit = match flags_opt {
+            .Some(f) => (f & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8,
+            .None => false,
+        }
+        assert fire_ticks == 2000i32
+        assert wire_lit
+
+        srv.stage8.extras[0].x = 4.5
+        srv.stage8.extras[0].y = 65.0
+        srv.stage8.extras[0].z = 0.5
+        srv.stage8.extras[0].vx = 3.0
+        srv.stage8.extras[0].vy = 0.0
+        srv.stage8.extras[0].vz = 0.0
+        mae_step_extras(mut srv, 4u64)
+        assert srv.stage8.extras.is_empty()
+        assert mae_player_fire_ticks(srv, target.raw) == 100i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "skeleton offhand flame bow launches burning arrow" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        let target = join_offline_player(mut srv, hub, "Target")
+        mae_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        let target_eid = mae_player_eid(srv, target.raw).cast_unsigned()
+        let skel = mae_spawn_mob(mut srv, .Skeleton, 0.5, 64.0, 0.5)
+        let bow = mae_bow_stack(srv, "minecraft:flame", 1)
+        assert s8_set_mob_equipment_stack(mut srv, skel, "offhand", bow, -1.0f32)
+
+        let (launched, handled) = et_fire_mob_arrow(
+            mut srv, .Skeleton, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched && handled
+        let arrow_eid = srv.stage8.extras[0].entity_id
+        assert s8_extra_meta_of(srv, arrow_eid, S8_EXTRA_ARROW).fire_ticks == 2000i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "wither skeleton arrow ignites on launch without flame enchantment" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        let target = join_offline_player(mut srv, hub, "Target")
+        mae_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        let target_eid = mae_player_eid(srv, target.raw).cast_unsigned()
+        let ws = mae_spawn_mob(mut srv, .WitherSkeleton, 0.5, 64.0, 0.5)
+        let bow = mae_bow_stack(srv, "", 0)
+        assert s8_set_mob_equipment_stack(mut srv, ws, "mainhand", bow, -1.0f32)
+
+        let (launched, handled) = et_fire_mob_arrow(
+            mut srv, .WitherSkeleton, ws, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched && handled
+        let arrow_eid = srv.stage8.extras[0].entity_id
+        assert s8_extra_meta_of(srv, arrow_eid, S8_EXTRA_ARROW).fire_ticks == 2000i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "skeleton unenchanted or power bow launches non-burning arrow" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.stage8.difficulty = 3u8
+        let target = join_offline_player(mut srv, hub, "Target")
+        let obs = join_offline_player(mut srv, hub, "Observer")
+        send_c2s_empty(hub, target, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, obs, xb_proto.PLAY_SB_PLAYER_LOADED)
+        step_tick(mut srv, .Some(0u64))
+
+        mae_place_player(mut srv, target.raw, 6.5, 64.0, 0.5, .Survival)
+        mae_place_player(mut srv, obs.raw, 3.5, 64.0, 4.5, .Survival)
+        let target_eid = mae_player_eid(srv, target.raw).cast_unsigned()
+        let skel = mae_spawn_mob(mut srv, .Skeleton, 0.5, 64.0, 0.5)
+        let plain_bow = mae_bow_stack(srv, "", 0)
+        assert s8_set_mob_equipment_stack(mut srv, skel, "mainhand", plain_bow, -1.0f32)
+        let _ = drain_s2c(hub, obs)
+
+        let (l1, h1) = et_fire_mob_arrow(
+            mut srv, .Skeleton, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert l1 && h1
+        let a1 = srv.stage8.extras[0].entity_id
+        assert s8_extra_meta_of(srv, a1, S8_EXTRA_ARROW).fire_ticks == 0i32
+        let f1 = mae_last_entity_flags(drain_s2c(hub, obs).view_of(), a1)
+        let lit1 = match f1 {
+            .Some(f) => (f & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8,
+            .None => false,
+        }
+        assert !lit1
+
+        let power_bow = mae_bow_stack(srv, "minecraft:power", 2)
+        assert s8_set_mob_equipment_stack(mut srv, skel, "mainhand", power_bow, -1.0f32)
+        let _ = drain_s2c(hub, obs)
+        let (l2, h2) = et_fire_mob_arrow(
+            mut srv, .Skeleton, skel, target_eid, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert l2 && h2
+        let a2 = srv.stage8.extras[1].entity_id
+        assert s8_extra_meta_of(srv, a2, S8_EXTRA_ARROW).fire_ticks == 0i32
+        let f2 = mae_last_entity_flags(drain_s2c(hub, obs).view_of(), a2)
+        let lit2 = match f2 {
+            .Some(f) => (f & xb_proto.ENTITY_FLAG_ON_FIRE) != 0u8,
+            .None => false,
+        }
+        assert !lit2
+
+        srv.stage8.extras[1].x = 4.5
+        srv.stage8.extras[1].y = 65.0
+        srv.stage8.extras[1].z = 0.5
+        srv.stage8.extras[1].vx = 3.0
+        srv.stage8.extras[1].vy = 0.0
+        srv.stage8.extras[1].vz = 0.0
+        srv.stage8.extras[0].alive = false
+        mae_step_extras(mut srv, 4u64)
+        assert mae_player_fire_ticks(srv, target.raw) == 0i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "summoned arrow with skeleton owner uuid resolves owner and drops creeper music disc" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        let skel_uuid = xb_proto.Uuid { hi: 0x0102030405060708u64, lo: 0x1112131415161718u64 }
+        let skel = mae_spawn_mob_with_uuid(mut srv, .Skeleton, 0.5, 64.0, 0.5, skel_uuid)
+        let creeper = mae_spawn_mob(mut srv, .Creeper, 5.5, 64.0, 0.5)
+        mae_set_mob_hp(mut srv, creeper, 1.0f32)
+
+        let arrow_eid = mae_summon_owned_arrow(mut srv, skel_uuid, 3.5, 65.0, 0.5, 3.0, 0.0, 0.0)
+        assert arrow_eid > 0i32
+        assert s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW) == skel.cast_signed()
+
+        mae_step_extras(mut srv, 4u64)
+        assert !srv.stage8.mobs.contains(creeper)
+        assert mae_count_creeper_discs(srv) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "restored arrow loaded before skeleton resolves shooter uuid and drops creeper music disc" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+        let stray_uuid = xb_proto.Uuid { hi: 0x2122232425262728u64, lo: 0x3132333435363738u64 }
+        let arrow_eid = mae_summon_owned_arrow(mut srv, stray_uuid, 3.5, 65.0, 0.5, 3.0, 0.0, 0.0)
+        assert arrow_eid > 0i32
+        assert s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW) == 0i32
+
+        let stray_nbt = xb_nbt.NbtCompound.new()
+        stray_nbt.put_str("id", "minecraft:stray")
+        stray_nbt.put_int_array("UUID", mae_uuid_array(stray_uuid))
+        let spos = xb_nbt.NbtList.new()
+        spos.push(.Double(0.5))
+        spos.push(.Double(64.0))
+        spos.push(.Double(0.5))
+        stray_nbt.put_list("Pos", move spos)
+        let .Some(stray_eid) = pe_load_entity_compound(mut srv, "minecraft:stray", stray_nbt, 0u8) else {
+            assert false
+            return
+        }
+        assert s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW) == stray_eid
+
+        let creeper = mae_spawn_mob(mut srv, .Creeper, 5.5, 64.0, 0.5)
+        mae_set_mob_hp(mut srv, creeper, 1.0f32)
+        mae_step_extras(mut srv, 4u64)
+        assert !srv.stage8.mobs.contains(creeper)
+        assert mae_count_creeper_discs(srv) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "fired skeleton arrow preserves owner uuid across save and reload for creeper disc" {
+    let cfg1 = ServerConfig.default()
+    let srv1 = ServerState.minimal(move cfg1)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let saved_skel = xb_nbt.NbtCompound.new()
+    let saved_arrow = xb_nbt.NbtCompound.new()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv1.stage7.gamerules.do_mob_spawning = false
+        let skel = mae_spawn_mob(mut srv1, .Skeleton, 0.5, 64.0, 0.5)
+        let creeper_dummy = mae_spawn_mob(mut srv1, .Creeper, 6.5, 64.0, 0.5)
+        let (launched, handled) = et_fire_mob_arrow(
+            mut srv1, .Skeleton, skel, creeper_dummy, (0.5, 65.5, 0.5), (6.5, 65.0, 0.5),
+        )
+        assert launched && handled
+        saved_skel = pe_mob_nbt(
+            srv1, skel, .Skeleton, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 20.0f32, false, true, 0i32,
+        )
+        let arr = srv1.stage8.extras[0]
+        arr.x = 3.5
+        arr.y = 65.0
+        arr.z = 0.5
+        arr.vx = 3.0
+        arr.vy = 0.0
+        arr.vz = 0.0
+        saved_arrow = pe_extra_nbt(srv1, arr)
+        assert saved_arrow.contains("Owner")
+    }
+
+    let cfg2 = ServerConfig.default()
+    let srv2 = ServerState.minimal(move cfg2)
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv2.stage7.gamerules.do_mob_spawning = false
+        let .Some(loaded_arrow_eid) = pe_load_entity_compound(mut srv2, "minecraft:arrow", saved_arrow, 0u8) else {
+            assert false
+            return
+        }
+        let .Some(loaded_skel_eid) = pe_load_entity_compound(mut srv2, "minecraft:skeleton", saved_skel, 0u8) else {
+            assert false
+            return
+        }
+        assert s8_extra_owner_eid(srv2, loaded_arrow_eid, S8_EXTRA_ARROW) == loaded_skel_eid
+        let creeper = mae_spawn_mob(mut srv2, .Creeper, 5.5, 64.0, 0.5)
+        mae_set_mob_hp(mut srv2, creeper, 1.0f32)
+        mae_step_extras(mut srv2, 4u64)
+        assert !srv2.stage8.mobs.contains(creeper)
+        assert mae_count_creeper_discs(srv2) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "arrow owned by non-skeleton mob player or unknown uuid drops no creeper music disc" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.stage7.gamerules.do_mob_spawning = false
+
+        // Non-skeleton mob owner resolves correctly but must not produce a music disc.
+        let zombie_uuid = xb_proto.Uuid { hi: 0x4142434445464748u64, lo: 0x5152535455565758u64 }
+        let zombie = mae_spawn_mob_with_uuid(mut srv, .Zombie, 0.5, 64.0, 0.5, zombie_uuid)
+        let c1 = mae_spawn_mob(mut srv, .Creeper, 5.5, 64.0, 0.5)
+        mae_set_mob_hp(mut srv, c1, 1.0f32)
+        let a1 = mae_summon_owned_arrow(mut srv, zombie_uuid, 3.5, 65.0, 0.5, 3.0, 0.0, 0.0)
+        assert s8_extra_owner_eid(srv, a1, S8_EXTRA_ARROW) == zombie.cast_signed()
+        mae_step_extras(mut srv, 4u64)
+        assert !srv.stage8.mobs.contains(c1)
+        assert mae_count_creeper_discs(srv) == 0u64
+
+        // Online player owner must not produce a music disc.
+        let p = join_offline_player(mut srv, hub, "Archer")
+        let puuid = match srv.sessions.get_view(p.raw) {
+            .Some(s) => s.uuid,
+            .None => xb_proto.Uuid { hi: 0u64, lo: 0u64 },
+        }
+        let c2 = mae_spawn_mob(mut srv, .Creeper, 5.5, 64.0, 8.5)
+        mae_set_mob_hp(mut srv, c2, 1.0f32)
+        let a2 = mae_summon_owned_arrow(mut srv, puuid, 3.5, 65.0, 8.5, 3.0, 0.0, 0.0)
+        assert s8_extra_owner_eid(srv, a2, S8_EXTRA_ARROW) == mae_player_eid(srv, p.raw)
+        mae_step_extras(mut srv, 4u64)
+        assert !srv.stage8.mobs.contains(c2)
+        assert mae_count_creeper_discs(srv) == 0u64
+
+        // Unknown UUID resolves to no owner and must not produce a music disc.
+        let ghost_uuid = xb_proto.Uuid { hi: 0x6162636465666768u64, lo: 0x7172737475767778u64 }
+        let c3 = mae_spawn_mob(mut srv, .Creeper, 5.5, 64.0, 16.5)
+        mae_set_mob_hp(mut srv, c3, 1.0f32)
+        let a3 = mae_summon_owned_arrow(mut srv, ghost_uuid, 3.5, 65.0, 16.5, 3.0, 0.0, 0.0)
+        assert s8_extra_owner_eid(srv, a3, S8_EXTRA_ARROW) == 0i32
+        mae_step_extras(mut srv, 4u64)
+        assert !srv.stage8.mobs.contains(c3)
+        assert mae_count_creeper_discs(srv) == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

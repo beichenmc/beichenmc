@@ -1188,6 +1188,7 @@ pub fn stage6_flush_block_updates(mut srv: ServerState) needs { xb_net.NetTransp
         return
     }
     srv.stage6.block_updates_pending = false
+    srv.block_mutation_epoch += 1u64
     let batches = srv.world.drain_dirty_batches()
     stage6_send_unchanged_blocks(mut srv, batches.view_of())
     for i in 0..batches.len() {
@@ -1264,23 +1265,45 @@ pub fn stage6_import_chunk_block_entities(
     cpos: xb_math.ChunkPos,
     list: [xb_nbt.NbtCompound],
 ) -> Vec<xb_nbt.NbtCompound> {
+    stage6_import_chunk_block_entities_versioned(mut srv, dim, cpos, list, PB_DATA_VERSION)
+}
+
+/// Version-aware block-entity chunk importer applying pre-4996.1/4996 upgrades.
+pub fn stage6_import_chunk_block_entities_versioned(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    cpos: xb_math.ChunkPos,
+    list: [xb_nbt.NbtCompound],
+    data_version: i32,
+) -> Vec<xb_nbt.NbtCompound> {
     if list.is_empty() {
         return []
     }
     let entered = dim_enter(mut srv, dim)
-    let unknown = s6_import_block_entities(mut srv, dim, cpos, list)
+    let unknown = s6_import_block_entities_versioned(mut srv, dim, cpos, list, data_version)
     if entered {
         dim_leave(mut srv)
     }
     unknown
 }
 
-/// Decodes `list` into the active dimension's block entities; returns what it could not decode.
+/// Decodes `list` into the active dimension's block entities using current data version.
 priv fn s6_import_block_entities(
     mut srv: ServerState,
     dim: xb_survival.SurvivalDim,
     cpos: xb_math.ChunkPos,
     list: [xb_nbt.NbtCompound],
+) -> Vec<xb_nbt.NbtCompound> {
+    s6_import_block_entities_versioned(mut srv, dim, cpos, list, PB_DATA_VERSION)
+}
+
+/// Decodes `list` into the active dimension's block entities; returns what it could not decode.
+priv fn s6_import_block_entities_versioned(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    cpos: xb_math.ChunkPos,
+    list: [xb_nbt.NbtCompound],
+    data_version: i32,
 ) -> Vec<xb_nbt.NbtCompound> {
     let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
         .Some(reg) => .Some(reg),
@@ -1338,7 +1361,14 @@ priv fn s6_import_block_entities(
             }
             continue
         }
-        if xb_block_entities.decode_block_entity_nbt(list[i], items_view) is .Some((pos, be)) {
+        let be_comp = if data_version < xb_menu.POT_DECORATIONS_BE_DATA_VERSION {
+            let upgraded = xb_nbt.clone_compound(list[i])
+            xb_menu.upgrade_pot_decorations_be_items(mut upgraded, data_version)
+            move upgraded
+        } else {
+            xb_nbt.clone_compound(list[i])
+        }
+        if xb_block_entities.decode_block_entity_nbt(be_comp, items_view) is .Some((pos, be)) {
             if pos.chunk_pos() == cpos {
                 // A freshly loaded hopper resumes with a full transfer cooldown so a cold
                 // restart does not move an item on its first tick before the world settles.

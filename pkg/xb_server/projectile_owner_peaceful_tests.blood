@@ -1,0 +1,346 @@
+/// Behavioral tests for llama spit owner-type damage gating, shulker bullet
+/// peaceful-mode despawn, and untargeted shulker bullet idle motion.
+namespace xb_server
+
+priv fn pop_test_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+priv fn pop_test_setup_srv(difficulty: u8) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.difficulty = difficulty
+    let srv = ServerState.minimal(move cfg)
+    srv.difficulty = difficulty
+    srv.stage8.difficulty = difficulty
+    srv
+}
+
+priv fn pop_test_attach_living_player(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    name: str,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    dead: bool,
+) {
+    ir_test_attach_player(mut srv, conn, name, eid, x, y, z, .Survival)
+    if srv.sessions.remove(conn.raw) is .Some(s) {
+        let st = s
+        st.vitals.health = if dead { 0.0f32 } else { 20.0f32 }
+        st.vitals.dead = dead
+        srv.sessions.insert(conn.raw, move st)
+    }
+}
+
+priv fn pop_test_player_hp(srv: ServerState, conn: xb_net.ConnId) -> f32 {
+    match srv.sessions.get_view(conn.raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn pop_test_spawn_spit(
+    mut srv: ServerState,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    owner_eid: i32,
+) -> u64 {
+    let sp = ir_test_extra(eid, S8_EXTRA_LLAMA_SPIT, 0u8, x, y, z, 0)
+    sp.vx = vx
+    sp.vy = vy
+    sp.vz = vz
+    sp.on_ground = false
+    let idx = ir_test_push_extra(mut srv, sp)
+    if owner_eid != 0 {
+        let m = s8_extra_meta_default(S8_EXTRA_LLAMA_SPIT)
+        m.owner_eid = owner_eid
+        s8_extra_meta_put(mut srv, eid, m)
+    }
+    idx
+}
+
+priv fn pop_test_spit_player_hp_after_hit(owner_mode: u8) -> f32 needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let srv = pop_test_setup_srv(2u8)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let hp = -1.0f32
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let victim = xb_net.client_connect(hub, "127.0.0.1:46001")
+        pop_test_attach_living_player(mut srv, victim, "Victim", 10, 0.5, 64.0, 0.5, false)
+
+        let owner_eid: i32 = 0
+        if owner_mode == 1u8 {
+            // Nonliving marker extra.
+            let _ = ir_test_push_extra(mut srv, ir_test_extra(500, S8_EXTRA_MARKER, 0u8, -5.0, 64.0, 0.5, 0))
+            owner_eid = 500
+        } else if owner_mode == 2u8 {
+            // Nonliving item display extra.
+            let _ = ir_test_push_extra(mut srv, ir_test_extra(501, S8_EXTRA_ITEM_DISPLAY, 0u8, -5.0, 64.0, 0.5, 0))
+            owner_eid = 501
+        } else if owner_mode == 3u8 {
+            // Nonliving primed TNT extra (long fuse so it stays live during the spit hit).
+            let tnt = ir_test_extra(502, S8_EXTRA_TNT, 0u8, -5.0, 64.0, 0.5, 0)
+            tnt.fuse = 80
+            let _ = ir_test_push_extra(mut srv, tnt)
+            owner_eid = 502
+        } else if owner_mode == 4u8 {
+            // Nonliving boat stored in mob table.
+            let bid = srv.stage8.mobs.spawn_mob(.Boat, -5.0, 64.0, 0.5)
+            srv.stage8.entity_dims.insert(bid.cast_signed(), 0u8)
+            owner_eid = bid.cast_signed()
+        } else if owner_mode == 5u8 {
+            // Nonliving minecart stored in mob table.
+            let mid = srv.stage8.mobs.spawn_mob(.Minecart, -5.0, 64.0, 0.5)
+            srv.stage8.entity_dims.insert(mid.cast_signed(), 0u8)
+            owner_eid = mid.cast_signed()
+        } else if owner_mode == 6u8 {
+            // Despawned llama.
+            let lid = srv.stage8.mobs.spawn_mob(.Llama, -5.0, 64.0, 0.5)
+            srv.stage8.entity_dims.insert(lid.cast_signed(), 0u8)
+            let _ = srv.stage8.mobs.despawn_mob(lid)
+            owner_eid = lid.cast_signed()
+        } else if owner_mode == 7u8 {
+            // Dead player still present in sessions.
+            let dead_p = xb_net.client_connect(hub, "127.0.0.1:46002")
+            pop_test_attach_living_player(mut srv, dead_p, "Fallen", 11, -5.0, 64.0, 0.5, true)
+            owner_eid = 11
+        } else if owner_mode == 8u8 {
+            // Removed armor stand.
+            let ex = ir_test_extra(503, S8_EXTRA_ARMOR_STAND, 0u8, -5.0, 64.0, 0.5, 0)
+            ex.alive = false
+            let _ = ir_test_push_extra(mut srv, ex)
+            owner_eid = 503
+        } else if owner_mode == 9u8 {
+            // Unloaded/missing entity id.
+            owner_eid = 99999
+        } else if owner_mode == 10u8 {
+            // Live llama.
+            let lid = srv.stage8.mobs.spawn_mob(.Llama, -5.0, 64.0, 0.5)
+            srv.stage8.entity_dims.insert(lid.cast_signed(), 0u8)
+            owner_eid = lid.cast_signed()
+        } else if owner_mode == 11u8 {
+            // Live player.
+            let live_p = xb_net.client_connect(hub, "127.0.0.1:46003")
+            pop_test_attach_living_player(mut srv, live_p, "Shooter", 12, -5.0, 64.0, 0.5, false)
+            owner_eid = 12
+        } else if owner_mode == 12u8 {
+            // Live armor stand (living entity).
+            let _ = ir_test_push_extra(mut srv, ir_test_extra(504, S8_EXTRA_ARMOR_STAND, 0u8, -5.0, 64.0, 0.5, 0))
+            owner_eid = 504
+        } else if owner_mode == 13u8 {
+            // Live mannequin (living entity).
+            let _ = ir_test_push_extra(mut srv, ir_test_extra(505, S8_EXTRA_MANNEQUIN, 0u8, -5.0, 64.0, 0.5, 0))
+            owner_eid = 505
+        } else if owner_mode == 14u8 {
+            // Live slime (living entity).
+            let _ = ir_test_push_extra(mut srv, ir_test_extra(506, S8_EXTRA_SLIME, 0u8, -5.0, 64.0, 0.5, 1))
+            owner_eid = 506
+        }
+
+        let _ = pop_test_spawn_spit(mut srv, 600, -1.0, 64.5, 0.5, 2.5, 0.0, 0.0, owner_eid)
+        s8_tick_extras(mut srv)
+        hp = pop_test_player_hp(srv, victim)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    hp
+}
+
+test "llama spit player damage requires a live living owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Missing, nonliving, and removed/dead owners deal zero damage.
+        for mode in 0u8..=9u8 {
+            let hp = pop_test_spit_player_hp_after_hit(mode)
+            assert hp == 20.0f32
+        }
+        // Live living owners (llama, player, armor stand, mannequin, slime) deal 1.0 damage.
+        for mode in 10u8..=14u8 {
+            let hp = pop_test_spit_player_hp_after_hit(mode)
+            assert hp == 19.0f32
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "llama spit mob damage requires a live living owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Missing owner leaves target mob undamaged.
+        let s_missing = pop_test_setup_srv(2u8)
+        let cow_m = s_missing.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        s_missing.stage8.entity_dims.insert(cow_m.cast_signed(), 0u8)
+        let cow_m_hp0 = s_missing.stage8.mobs.hp_of(cow_m) ?? -1.0f32
+        let _ = pop_test_spawn_spit(mut s_missing, 700, -1.0, 64.5, 0.5, 2.5, 0.0, 0.0, 0)
+        s8_tick_extras(mut s_missing)
+        assert (s_missing.stage8.mobs.hp_of(cow_m) ?? -1.0f32) == cow_m_hp0
+
+        // Nonliving boat owner leaves target mob undamaged.
+        let s_boat = pop_test_setup_srv(2u8)
+        let cow_b = s_boat.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        s_boat.stage8.entity_dims.insert(cow_b.cast_signed(), 0u8)
+        let bid = s_boat.stage8.mobs.spawn_mob(.Boat, -5.0, 64.0, 0.5)
+        s_boat.stage8.entity_dims.insert(bid.cast_signed(), 0u8)
+        let cow_b_hp0 = s_boat.stage8.mobs.hp_of(cow_b) ?? -1.0f32
+        let _ = pop_test_spawn_spit(mut s_boat, 701, -1.0, 64.5, 0.5, 2.5, 0.0, 0.0, bid.cast_signed())
+        s8_tick_extras(mut s_boat)
+        assert (s_boat.stage8.mobs.hp_of(cow_b) ?? -1.0f32) == cow_b_hp0
+
+        // Positive control: live llama owner damages target mob by 1.0.
+        let s_live = pop_test_setup_srv(2u8)
+        let cow_l = s_live.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        s_live.stage8.entity_dims.insert(cow_l.cast_signed(), 0u8)
+        let lid = s_live.stage8.mobs.spawn_mob(.Llama, -5.0, 64.0, 0.5)
+        s_live.stage8.entity_dims.insert(lid.cast_signed(), 0u8)
+        let cow_l_hp0 = s_live.stage8.mobs.hp_of(cow_l) ?? -1.0f32
+        let _ = pop_test_spawn_spit(mut s_live, 702, -1.0, 64.5, 0.5, 2.5, 0.0, 0.0, lid.cast_signed())
+        s8_tick_extras(mut s_live)
+        assert (s_live.stage8.mobs.hp_of(cow_l) ?? -1.0f32) == cow_l_hp0 - 1.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "shulker bullet despawns immediately on peaceful without hitting targets" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Peaceful with empty mob list and a bullet in open air must despawn immediately.
+        let s_air = pop_test_setup_srv(0u8)
+        let ba = ir_test_extra(799, S8_EXTRA_SHULKER_BULLET, 0u8, 0.0, 80.0, 0.0, 0)
+        ba.on_ground = false
+        let _ = ir_test_push_extra(mut s_air, ba)
+        step_stage8_tick(mut s_air)
+        assert et_find_extra(s_air, 799).is_none()
+
+        // Peaceful with empty mob list and a path directly into a player.
+        let s_peace = pop_test_setup_srv(0u8)
+        let victim = xb_net.client_connect(hub, "127.0.0.1:46010")
+        pop_test_attach_living_player(mut s_peace, victim, "PeaceVictim", 20, 0.5, 64.0, 0.5, false)
+        let b = ir_test_extra(800, S8_EXTRA_SHULKER_BULLET, 0u8, -1.0, 64.5, 0.5, 0)
+        b.vx = 2.5
+        b.on_ground = false
+        let _ = ir_test_push_extra(mut s_peace, b)
+        step_stage8_tick(mut s_peace)
+        assert et_find_extra(s_peace, 800).is_none()
+        assert pop_test_player_hp(s_peace, victim) == 20.0f32
+
+        // Peaceful with a live mob present (despawns bullet before hitting the cow).
+        let s_mob = pop_test_setup_srv(0u8)
+        let cow = s_mob.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        s_mob.stage8.entity_dims.insert(cow.cast_signed(), 0u8)
+        let cow_hp0 = s_mob.stage8.mobs.hp_of(cow) ?? -1.0f32
+        let bm = ir_test_extra(801, S8_EXTRA_SHULKER_BULLET, 0u8, -1.0, 64.5, 0.5, 0)
+        bm.vx = 2.5
+        bm.on_ground = false
+        let _ = ir_test_push_extra(mut s_mob, bm)
+        step_stage8_tick(mut s_mob)
+        assert et_find_extra(s_mob, 801).is_none()
+        assert (s_mob.stage8.mobs.hp_of(cow) ?? -1.0f32) == cow_hp0
+
+        // Negative controls: Easy, Normal, and Hard keep untargeted bullets alive in open air.
+        for diff in 1u8..=3u8 {
+            let s_nonpeace = pop_test_setup_srv(diff)
+            let eid_n = 810 + diff.to_i32()
+            let bn = ir_test_extra(eid_n, S8_EXTRA_SHULKER_BULLET, 0u8, 0.0, 80.0, 0.0, 0)
+            bn.on_ground = false
+            let _ = ir_test_push_extra(mut s_nonpeace, bn)
+            step_stage8_tick(mut s_nonpeace)
+            let .Some(idx_n) = et_find_extra(s_nonpeace, eid_n) else {
+                assert false
+                continue
+            }
+            assert pop_test_near(s_nonpeace.stage8.extras[idx_n].vy, -0.04)
+            assert pop_test_near(s_nonpeace.stage8.extras[idx_n].y, 79.96)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "untargeted shulker bullet falls by gravity, breaks on floor, and still hits without owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Untargeted bullet in open air stays alive and accelerates downward by 0.04 per tick.
+        let s_air = pop_test_setup_srv(2u8)
+        let b_air = ir_test_extra(820, S8_EXTRA_SHULKER_BULLET, 0u8, 0.5, 65.0, 0.5, 0)
+        b_air.on_ground = false
+        let _ = ir_test_push_extra(mut s_air, b_air)
+        let expected_y: f64 = 65.0
+        let expected_vy: f64 = 0.0
+        for _ in 0..8u64 {
+            s8_tick_extras(mut s_air)
+            expected_vy -= 0.04
+            expected_y += expected_vy
+            let .Some(idx_air) = et_find_extra(s_air, 820) else {
+                assert false
+                break
+            }
+            assert pop_test_near(s_air.stage8.extras[idx_air].x, 0.5)
+            assert pop_test_near(s_air.stage8.extras[idx_air].z, 0.5)
+            assert pop_test_near(s_air.stage8.extras[idx_air].vy, expected_vy)
+            assert pop_test_near(s_air.stage8.extras[idx_air].y, expected_y)
+        }
+
+        // Untargeted bullet above a solid floor hits the floor on tick 7 and discards.
+        let s_floor = pop_test_setup_srv(2u8)
+        let _ = s_floor.world.set_block(xb_math.BlockPos.new(0, 63, 0), DEFAULT_STONE_STATE_ID)
+        let b_fl = ir_test_extra(821, S8_EXTRA_SHULKER_BULLET, 0u8, 0.5, 65.0, 0.5, 0)
+        b_fl.on_ground = false
+        let _ = ir_test_push_extra(mut s_floor, b_fl)
+        let fl_ticks: u64 = 0u64
+        for _ in 0..10u64 {
+            if et_find_extra(s_floor, 821).is_none() { break }
+            s8_tick_extras(mut s_floor)
+            fl_ticks += 1u64
+        }
+        assert et_find_extra(s_floor, 821).is_none()
+        assert fl_ticks == 7u64
+
+        // Contrast with llama spit: ownerless shulker bullet still damages mobs on hit in Normal.
+        let s_hit = pop_test_setup_srv(2u8)
+        let cow = s_hit.stage8.mobs.spawn_mob(.Cow, 0.5, 64.0, 0.5)
+        s_hit.stage8.entity_dims.insert(cow.cast_signed(), 0u8)
+        let cow_hp0 = s_hit.stage8.mobs.hp_of(cow) ?? -1.0f32
+        let b_hit = ir_test_extra(822, S8_EXTRA_SHULKER_BULLET, 0u8, -1.0, 64.5, 0.5, 0)
+        b_hit.vx = 2.5
+        b_hit.on_ground = false
+        let _ = ir_test_push_extra(mut s_hit, b_hit)
+        s8_tick_extras(mut s_hit)
+        assert et_find_extra(s_hit, 822).is_none()
+        assert (s_hit.stage8.mobs.hp_of(cow) ?? -1.0f32) == cow_hp0 - 4.0f32
+
+        // Positive control: targeted bullet steers instead of pure gravity fall.
+        let s_tgt = pop_test_setup_srv(2u8)
+        let target_p = xb_net.client_connect(hub, "127.0.0.1:46011")
+        pop_test_attach_living_player(mut s_tgt, target_p, "BulletTarget", 21, 10.5, 65.0, 0.5, false)
+        let b_tgt = ir_test_extra(823, S8_EXTRA_SHULKER_BULLET, 0u8, 0.5, 65.0, 0.5, 0)
+        b_tgt.on_ground = false
+        let _ = ir_test_push_extra(mut s_tgt, b_tgt)
+        let tm = s8_extra_meta_default(S8_EXTRA_SHULKER_BULLET)
+        tm.target_eid = 21
+        tm.target_x = 0.15
+        tm.flight_steps = 10
+        s8_extra_meta_put(mut s_tgt, 823, tm)
+        s8_tick_extras(mut s_tgt)
+        let .Some(idx_tgt) = et_find_extra(s_tgt, 823) else {
+            assert false
+            return
+        }
+        assert s_tgt.stage8.extras[idx_tgt].vx > 0.0
+        assert pop_test_near(s_tgt.stage8.extras[idx_tgt].vy, 0.0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

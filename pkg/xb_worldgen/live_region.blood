@@ -435,6 +435,7 @@ pub fn build_procedural_starts_for_rect(
     if hit_coords.is_empty() {
         return out
     }
+    lr_sort_hit_coords_canon(mut hit_coords)
     let bsrc = bsrc_in.clone()
     let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
     let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
@@ -1643,11 +1644,11 @@ pub fn LiveTerrainCache.new(proto_capacity: u64, shell_capacity: u64) -> LiveTer
 
 /// Creates a bounded cache pinned to a finite requested rectangle `rect`.
 /// Ensures all lower-phase conflicting decoration predecessors within `rect.grow(1)`
-/// (Chebyshev radius `LIVE_DECO_CONFLICT_RADIUS`) and their real `±1` CARVERS chunks
-/// complete before targets, and protects `rect.grow(2)` protos, `rect.grow(3)` biome
-/// snapshots, and `rect.grow(10)` structure shells from eviction while `rect` is active.
-/// Entries outside those bounds still evict against `proto_capacity` / `shell_capacity`.
-/// An empty `rect` leaves the cache unbounded.
+/// (Chebyshev radius `LIVE_DECO_CONFLICT_RADIUS`) and their real `±2` outer-read
+/// base chunks complete before targets, and protects `rect.grow(3)` protos,
+/// `rect.grow(4)` biome snapshots, and `rect.grow(11)` structure shells from eviction
+/// while `rect` is active. Entries outside those bounds still evict against
+/// `proto_capacity` / `shell_capacity`. An empty `rect` leaves the cache unbounded.
 pub fn LiveTerrainCache.new_for_rect(
     proto_capacity: u64,
     shell_capacity: u64,
@@ -1671,9 +1672,14 @@ pub fn LiveTerrainCache.requested_rect(cache: LiveTerrainCache) -> Option<Pregen
 }
 
 /// Clears the finite requested-rectangle pin so subsequent operations use ordinary
-/// unbounded live eviction and `3x3` decoration scheduling.
+/// unbounded live eviction and isolated `3x3` decoration. When pinned decoration has
+/// mutated resident chunks, clears decorated chunk entries while keeping immutable
+/// biome snapshots and structure starts.
 pub fn LiveTerrainCache.clear_requested_rect(mut cache: LiveTerrainCache) {
     cache.requested_rect = .None
+    if !cache.deco_done.is_empty() {
+        lr_clear_decorated_state(mut cache)
+    }
 }
 
 pub fn LiveTerrainCache.default() -> LiveTerrainCache {
@@ -1820,7 +1826,7 @@ pub fn LiveTerrainCache.record_pool_template_counts(
 
 priv fn lr_evict_shells(mut cache: LiveTerrainCache, keep_cx: i32, keep_cz: i32, keep_radius: i32) {
     let pin_rect: Option<PregenRect> = match cache.requested_rect {
-        .Some(rect) => .Some(rect.grow(10)),
+        .Some(rect) => .Some(rect.grow(11)),
         .None => .None,
     }
     while cache.shell_order.len() > cache.shell_capacity {
@@ -1862,7 +1868,7 @@ priv fn lr_store_biome_snap_key(
 
 priv fn lr_evict_biome_snaps(mut cache: LiveTerrainCache, keep_cx: i32, keep_cz: i32, keep_radius: i32) {
     let pin_rect: Option<PregenRect> = match cache.requested_rect {
-        .Some(rect) => .Some(rect.grow(3)),
+        .Some(rect) => .Some(rect.grow(4)),
         .None => .None,
     }
     while cache.biome_snap_order.len() > cache.biome_snap_capacity {
@@ -1954,7 +1960,7 @@ priv struct LrDecoPlan {
 
 priv fn lr_evict_protos(mut cache: LiveTerrainCache, keep_cx: i32, keep_cz: i32, keep_radius: i32) {
     let pin_rect: Option<PregenRect> = match cache.requested_rect {
-        .Some(rect) => .Some(rect.grow(2)),
+        .Some(rect) => .Some(rect.grow(3)),
         .None => .None,
     }
     while cache.chunk_order.len() > cache.proto_capacity {
@@ -2006,12 +2012,33 @@ priv fn lr_merge_sorted_starts(
 ) -> Vec<StructureStart264> {
     let an = a.len()
     let bn = b.len()
+    // `new_starts` follows `collect_starts_in_bounds` (`set_idx`, `gz`, `gx`), not `(cz, cx)`.
+    // Sort `b` indices stably so cold/warm splits produce identical `Beardifier264` order.
+    let b_order: Vec<u64> = Vec.with_capacity(bn)
+    for i in 0u64..bn {
+        b_order.push(i)
+    }
+    if bn > 1u64 {
+        for i in 1u64..bn {
+            let cur = b_order[i]
+            let j = i
+            while j > 0u64 {
+                let prev = b_order[j - 1u64]
+                if lr_start_precedes_or_eq(b[prev], b[cur]) {
+                    break
+                }
+                b_order[j] = prev
+                j -= 1u64
+            }
+            b_order[j] = cur
+        }
+    }
     let out: Vec<StructureStart264> = Vec.with_capacity(an + bn)
     let ia: u64 = 0u64
     let ib: u64 = 0u64
     while ia < an && ib < bn {
         let sa = a[ia]
-        let sb = b[ib]
+        let sb = b[b_order[ib]]
         if lr_start_precedes_or_eq(sa, sb) {
             out.push(sa.clone())
             ia += 1u64
@@ -2027,7 +2054,7 @@ priv fn lr_merge_sorted_starts(
         ia += 1u64
     }
     while ib < bn {
-        let sb = b[ib]
+        let sb = b[b_order[ib]]
         if !lr_starts_contains(out.view_of(), sb) {
             out.push(sb.clone())
         }
@@ -2171,161 +2198,6 @@ priv fn lr_store_base_chunk_with_wg(
     let _ = cache.dirty_hm.insert(key)
 }
 
-priv fn lr_ordered_3x3_coords(cx: i32, cz: i32) -> [(i32, i32); 9] {
-    let coords: [(i32, i32); 9] = [(0, 0); 9]
-    let k: u64 = 0u64
-    loop (dz: i32 = -1) {
-        if dz > 1 { break }
-        loop (dx: i32 = -1) {
-            if dx > 1 { break }
-            coords[k] = (cx + dx, cz + dz)
-            k += 1u64
-            continue(dx + 1)
-        }
-        continue(dz + 1)
-    }
-    // Sort by canonical `vanilla_deco_phase_of` (9 items -> tiny insertion sort).
-    for i in 1u64..9u64 {
-        let cur = coords[i]
-        let j = i
-        while j > 0u64 && vanilla_deco_phase_precedes(cur.0, cur.1, coords[j - 1u64].0, coords[j - 1u64].1) {
-            coords[j] = coords[j - 1u64]
-            j -= 1u64
-        }
-        coords[j] = cur
-    }
-    coords
-}
-
-priv fn lr_collect_deco_passes(cache: LiveTerrainCache, cx: i32, cz: i32) -> Vec<(i32, i32)> {
-    let local = lr_ordered_3x3_coords(cx, cz)
-    let out: Vec<(i32, i32)> = Vec.new()
-    match cache.requested_rect {
-        .None => {
-            for oi in 0u64..9u64 {
-                let (dcx, dcz) = local[oi]
-                if !cache.deco_done.contains(lr_pack(dcx, dcz)) {
-                    out.push((dcx, dcz))
-                }
-            }
-            return out
-        },
-        .Some(rect) => {
-            let deco_bounds = rect.grow(1)
-            let seen: Set<i64> = Set.new()
-            for oi in 0u64..9u64 {
-                let (dcx, dcz) = local[oi]
-                let key = lr_pack(dcx, dcz)
-                if !cache.deco_done.contains(key) && seen.insert(key) {
-                    out.push((dcx, dcz))
-                }
-            }
-            let rad = LIVE_DECO_CONFLICT_RADIUS
-            let head: u64 = 0u64
-            while head < out.len() {
-                let (cur_x, cur_z) = out[head]
-                head += 1u64
-                let cur_phase = vanilla_deco_phase_of(cur_x, cur_z)
-                loop (dz: i32 = -rad) {
-                    if dz > rad { break }
-                    let oz = cur_z + dz
-                    if oz >= deco_bounds.z0 && oz <= deco_bounds.z1 {
-                        loop (dx: i32 = -rad) {
-                            if dx > rad { break }
-                            let ox = cur_x + dx
-                            if (dx != 0 || dz != 0) && ox >= deco_bounds.x0 && ox <= deco_bounds.x1 {
-                                if vanilla_deco_phase_of(ox, oz) < cur_phase {
-                                    let okey = lr_pack(ox, oz)
-                                    if !cache.deco_done.contains(okey) && seen.insert(okey) {
-                                        out.push((ox, oz))
-                                    }
-                                }
-                            }
-                            continue(dx + 1)
-                        }
-                    }
-                    continue(dz + 1)
-                }
-            }
-            let n = out.len()
-            if n > 1u64 {
-                for i in 1u64..n {
-                    let cur = out[i]
-                    let j = i
-                    while j > 0u64 && vanilla_deco_phase_precedes(cur.0, cur.1, out[j - 1u64].0, out[j - 1u64].1) {
-                        out[j] = out[j - 1u64]
-                        j -= 1u64
-                    }
-                    out[j] = cur
-                }
-            }
-            return out
-        },
-    }
-}
-
-priv fn lr_build_deco_plan(cache: LiveTerrainCache, cx: i32, cz: i32) -> LrDecoPlan {
-    let passes = lr_collect_deco_passes(cache, cx, cz)
-    let missing_chunks: Vec<(i32, i32)> = Vec.new()
-    let seen_c: Set<i64> = Set.new()
-    let min_bx = cx - 2
-    let max_bx = cx + 2
-    let min_bz = cz - 2
-    let max_bz = cz + 2
-    loop (dz: i32 = -2) {
-        if dz > 2 { break }
-        let nz = cz + dz
-        loop (dx: i32 = -2) {
-            if dx > 2 { break }
-            let nx = cx + dx
-            let nkey = lr_pack(nx, nz)
-            if !cache.chunks.contains(nkey) && seen_c.insert(nkey) {
-                missing_chunks.push((nx, nz))
-            }
-            continue(dx + 1)
-        }
-        continue(dz + 1)
-    }
-    for i in 0..passes.len() {
-        let (dcx, dcz) = passes[i]
-        if dcx - 1 < min_bx { min_bx = dcx - 1 }
-        if dcx + 1 > max_bx { max_bx = dcx + 1 }
-        if dcz - 1 < min_bz { min_bz = dcz - 1 }
-        if dcz + 1 > max_bz { max_bz = dcz + 1 }
-        loop (dz: i32 = -1) {
-            if dz > 1 { break }
-            let nz = dcz + dz
-            loop (dx: i32 = -1) {
-                if dx > 1 { break }
-                let nx = dcx + dx
-                let nkey = lr_pack(nx, nz)
-                if !cache.chunks.contains(nkey) && seen_c.insert(nkey) {
-                    missing_chunks.push((nx, nz))
-                }
-                continue(dx + 1)
-            }
-            continue(dz + 1)
-        }
-    }
-    let start_bounds = match cache.requested_rect {
-        .Some(rect) => {
-            let base_sb = rect.grow(10)
-            PregenRect.new(
-                if min_bx - 8 < base_sb.x0 { min_bx - 8 } else { base_sb.x0 },
-                if max_bx + 8 > base_sb.x1 { max_bx + 8 } else { base_sb.x1 },
-                if min_bz - 8 < base_sb.z0 { min_bz - 8 } else { base_sb.z0 },
-                if max_bz + 8 > base_sb.z1 { max_bz + 8 } else { base_sb.z1 },
-            )
-        },
-        .None => PregenRect.new(cx - 10, cx + 10, cz - 10, cz + 10),
-    }
-    LrDecoPlan {
-        passes: move passes,
-        missing_chunks: move missing_chunks,
-        start_bounds,
-    }
-}
-
 priv fn lr_run_deco_pass_list_in_cache(
     mut cache: LiveTerrainCache,
     data: VanillaPipelineData,
@@ -2403,17 +2275,7 @@ priv fn lr_run_deco_pass_list_in_cache(
                 }
             }
         }
-        let decorated_before: u16 = 0u16
-        for dz_u in 0u64..3u64 {
-            let nz = dcz + dz_u.to_i32() - 1
-            for dx_u in 0u64..3u64 {
-                if dx_u == 1u64 && dz_u == 1u64 { continue }
-                let nx = dcx + dx_u.to_i32() - 1
-                if cache.deco_done.contains(lr_pack(nx, nz)) {
-                    decorated_before = decorated_before | (1u16 << (dz_u * 3u64 + dx_u).to_u16())
-                }
-            }
-        }
+        let decorated_before = lr_compute_decorated_before(cache, dcx, dcz)
         let outer = OuterReadView.empty()
         let outer_keys: Vec<i64> = []
         for dz_o in 0u64..5u64 {
@@ -2555,9 +2417,9 @@ priv fn lr_finalize_chunk_from_cache(
         },
         .None => Vec.new(),
     }
-    lr_evict_shells(mut cache, cx, cz, 10)
-    lr_evict_protos(mut cache, cx, cz, 2)
-    lr_evict_biome_snaps(mut cache, cx, cz, 3)
+    lr_evict_shells(mut cache, cx, cz, 11)
+    lr_evict_protos(mut cache, cx, cz, 3)
+    lr_evict_biome_snaps(mut cache, cx, cz, 4)
     gt_finalize_chunk_ticks(mut out_chunk, data.resolver)
     if !data.rs.disable_mob_generation {
         let _ = apply_vanilla_initial_spawn_entities(mut out_chunk, eff_seed, dim, data.feature_pack, surface_primary, cx, cz)
@@ -2572,14 +2434,16 @@ priv fn lr_finalize_chunk_from_cache(
     }
 }
 
-/// Generates chunk `(cx, cz)` through the exact same `base_halo = 2`, `deco_halo = 1`,
-/// `vanilla_deco_phase_of` 0..15, aquifer-aware carvers, `BeardifierGrid264`, procedural
-/// structure, and single-final-heightmap pipeline as `pregen_rect_vanilla_parallel`, reusing
-/// caller-owned bounded `cache` and `scratch`.
+/// Generates chunk `(cx, cz)` through the exact same `base_halo = 3` (`±2` outer-read
+/// ring per pass), `deco_halo = 1`, `vanilla_deco_phase_of` 0..15, aquifer-aware carvers,
+/// `BeardifierGrid264`, procedural structure, and single-final-heightmap pipeline as
+/// `pregen_rect_vanilla_parallel`, reusing caller-owned bounded `cache` and `scratch`.
 /// When `cache` is pinned via `LiveTerrainCache.new_for_rect` / `default_for_rect`, all
-/// lower-phase conflicting decoration predecessors in `rect.grow(1)` and their real `±1`
-/// CARVERS base chunks are completed first, matching `pregen_rect_vanilla_core(rect)`
-/// regardless of request order.
+/// lower-phase conflicting decoration predecessors in `rect.grow(1)` and their real `±2`
+/// outer-read base chunks are completed first, matching `pregen_rect_vanilla_core(rect)`
+/// regardless of request order. When unpinned (`requested_rect: .None`), `cache.chunks`
+/// holds immutable post-carver base chunks and each request runs isolated phase-ordered
+/// `3x3` decoration over its `7x7` (`grow(3)`) window, matching singleton `pregen_rect`.
 pub fn live_generate_chunk_vanilla_cached(
     data: VanillaPipelineData,
     seed: i64,
@@ -2660,6 +2524,20 @@ pub fn live_generate_chunk_vanilla_cached(
                 }
             }
         }
+    }
+    if cache.requested_rect.is_none() {
+        let grid = lr_iso_build_grid_from_cache(mut cache, data, dim, cx, cz, false, move all_starts)
+        let (gc, outer_back) = lr_iso_run_deco_and_finalize(
+            mut grid,
+            data,
+            eff_seed,
+            dim,
+            mut scratch.deco_scratch,
+            mut scratch.fast_resolver,
+        )
+        lr_iso_restore_outer_ring(mut cache, cx, cz, mut outer_back)
+        lr_iso_evict_base_cache(mut cache, cx, cz)
+        return move gc
     }
     lr_run_deco_pass_list_in_cache(
         mut cache,
@@ -2803,13 +2681,13 @@ pub fn live_generate_chunk_vanilla_shared(
         computed_biome_snaps.push(move snap)
     }
 
+    let merged_starts: Vec<StructureStart264> = Vec.new()
+    let use_merged = !new_starts.is_empty()
+    if use_merged {
+        merged_starts = lr_merge_sorted_starts(cached_starts.view_of(), new_starts.view_of())
+    }
     let generated_bases: Vec<(i32, i32, xb_world_core.ChunkColumn, u32, [i32; 256], [i32; 256])> = Vec.new()
     if !missing_chunks.is_empty() {
-        let merged_starts: Vec<StructureStart264> = Vec.new()
-        let use_merged = !new_starts.is_empty()
-        if use_merged {
-            merged_starts = lr_merge_sorted_starts(cached_starts.view_of(), new_starts.view_of())
-        }
         let beard_slice = if use_merged { merged_starts.view_of() } else { cached_starts.view_of() }
         let mycelium = data.resolver.resolve("minecraft:mycelium")
         let carv_mask_max = data.rs.min_y + (match dim {
@@ -2851,7 +2729,7 @@ pub fn live_generate_chunk_vanilla_shared(
         }
     }
 
-    std.sync.Shared.with_mutex(cache_mtx) { mut cache =>
+    let iso_grid_opt: Option<LrIsolatedGrid> = std.sync.Shared.with_mutex(cache_mtx) { mut cache =>
         for (hcx, hcz, list) in move computed_starts {
             lr_insert_starts_into_cache(mut cache, hcx, hcz, move list)
         }
@@ -2867,6 +2745,28 @@ pub fn live_generate_chunk_vanilla_shared(
         for (nx, nz, ch, prim, wg_ws, wg_of) in move generated_bases {
             lr_store_base_chunk_with_wg(mut cache, nx, nz, move ch, prim, wg_ws, wg_of)
         }
+        if cache.requested_rect.is_none() {
+            let g = lr_iso_build_grid_from_cache(mut cache, data, dim, cx, cz, true, [])
+            lr_iso_evict_base_cache(mut cache, cx, cz)
+            .Some(move g)
+        } else {
+            .None
+        }
+    }
+    if iso_grid_opt is .Some(grid) {
+        grid.starts = if use_merged { move merged_starts } else { move cached_starts }
+        lr_iso_fill_missing_bases(mut grid, data, eff_seed, dim, mut scratch)
+        let (gc, _outer_drop) = lr_iso_run_deco_and_finalize(
+            mut grid,
+            data,
+            eff_seed,
+            dim,
+            mut scratch.deco_scratch,
+            mut scratch.fast_resolver,
+        )
+        return move gc
+    }
+    std.sync.Shared.with_mutex(cache_mtx) { mut cache =>
         lr_run_deco_pass_list_in_cache(
             mut cache,
             data,

@@ -354,6 +354,7 @@ priv fn s8_make_add_entity(
     }
     let uuid = entity_uuid(srv, eid)
     let y_byte = xb_proto.pack_angle_byte(yaw)
+    let h_byte = xb_proto.pack_angle_byte(srv.stage8.mob_head_yaw.lookup(eid) ?? yaw)
     xb_proto.AddEntity {
         id: eid.cast_signed(),
         uuid,
@@ -366,7 +367,7 @@ priv fn s8_make_add_entity(
         vz: 0.0,
         x_rot: xb_proto.pack_angle_byte(pitch),
         y_rot: y_byte,
-        y_head_rot: y_byte,
+        y_head_rot: h_byte,
         data: 0,
     }
 }
@@ -676,9 +677,9 @@ priv fn s8_collect_mob_attributes(srv: ServerState, eid: u32, kind: xb_mobs.MobK
         }
     }
     if s8_find_attr_prop(props.view_of(), S8_ATTR_MAX_HEALTH) is .Some(idx) {
-        if hot_max_hp > 0.0f32 && (hot_max_hp - spec.max_hp).abs() > 0.01f32 {
+        if hot_max_hp > 0.0f32 {
             let cur = std.mem.replace(mut props[idx], S8AttrProp { attr_id: 0i32, base: 0.0, modifiers: [] })
-            let ev = s8_eval_attr_prop(cur)
+            let ev = sanitize_max_health(s8_eval_attr_prop(cur))
             if (hot_max_hp.to_f64() - ev).abs() > 0.01 {
                 cur.base = hot_max_hp.to_f64()
                 cur.modifiers.clear()
@@ -947,6 +948,8 @@ priv fn s8_broadcast_mob_move_sync(
 pub fn stage8_shutdown(mut srv: ServerState) {
     srv.stage8.mobs = xb_mobs.MobWorld.new()
     srv.stage8.last_sent_pos.clear()
+    srv.stage8.mob_head_yaw.clear()
+    srv.stage8.last_sent_head_ang.clear()
     srv.stage8.last_sent_on_fire.clear()
     srv.stage8.pending_mob_first_tick.clear()
     srv.stage8.xp_orbs.clear()
@@ -973,10 +976,14 @@ pub fn stage8_shutdown(mut srv: ServerState) {
     srv.stage8.waypoint_icons.clear()
     srv.stage8.waypoint_last_pos.clear()
     srv.stage8.waypoint_dirty.clear()
+    srv.stage8.dirty_max_health_mobs.clear()
+    srv.stage8.dirty_max_health_players.clear()
     srv.stage8.conn_entity.clear()
     srv.stage8.mob_effects.clear()
     srv.stage8.entity_dims.clear()
     srv.stage8.mob_nbt_extra.clear()
+    srv.stage8.pending_leash_by_holder.clear()
+    srv.stage8.pending_leash_holder_of.clear()
     srv.stage8.enderman_state.clear()
     srv.stage8.shulker_state.clear()
     srv.stage8.enderman_frozen_buf.clear()
@@ -1027,6 +1034,16 @@ priv fn s8_tick_player_timers(mut srv: ServerState) {
 
 priv fn s8_entity_flags_for(burning: bool) -> u8 {
     if burning { xb_proto.ENTITY_FLAG_ON_FIRE } else { 0u8 }
+}
+
+priv fn s8_mob_alive_pose(srv: ServerState, entity_id: u32, alive: bool) -> i32 {
+    if !alive {
+        xb_proto.POSE_DYING
+    } else if s8_mob_sleeping_pos(srv, entity_id).is_some() {
+        xb_proto.POSE_SLEEPING
+    } else {
+        xb_proto.POSE_STANDING
+    }
 }
 
 priv fn s8_fox_flags(srv: ServerState, ueid: u32) -> u8 {
@@ -1205,6 +1222,7 @@ priv fn s8_make_mob_metadata_for_kind(
         return s8_normalize_mob_meta(srv, entity_id, kind, move raw_v, false)
     }
     b.push_float(xb_proto.META_LIVING_HEALTH, health)
+    push_sleeping_pos(mut b, s8_mob_sleeping_pos(srv, entity_id))
     let age_ticks: i32 = 0i32
     if srv.stage8.mobs.row_of(entity_id) is .Some(row) {
         if row < srv.stage8.mobs.hot.len() {
@@ -1376,7 +1394,7 @@ pub fn s8_sync_mob_metadata(mut srv: ServerState, entity_id: u32) needs { xb_net
     }
     let burning = alive && srv.stage8.mobs.fire_ticks_of(entity_id) > 0
     let flags = s8_entity_flags_for(burning)
-    let pose = if alive { xb_proto.POSE_STANDING } else { xb_proto.POSE_DYING }
+    let pose = s8_mob_alive_pose(srv, entity_id, alive)
     let health = if alive { hp } else { 0.0f32 }
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
     s8_send_mob_metadata_packet(mut srv, entity_id, mx, mz, flags, pose, health)
@@ -1408,7 +1426,7 @@ pub fn send_mob_metadata_and_equipment(
     }
     let burning = alive && srv.stage8.mobs.fire_ticks_of(entity_id) > 0
     let flags = s8_entity_flags_for(burning)
-    let pose = if alive { xb_proto.POSE_STANDING } else { xb_proto.POSE_DYING }
+    let pose = s8_mob_alive_pose(srv, entity_id, alive)
     let health = if alive { hp } else { 0.0f32 }
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
     s8_send_mob_metadata_packet(mut srv, entity_id, mx, mz, flags, pose, health)
@@ -1563,7 +1581,7 @@ priv fn s8_meta_skip_and_is_default(
         if present {
             let _ = r.read_position()?
         }
-        return (true, false, false)
+        return (true, idx == 14u8 && !present, false)
     }
     if ser == 12i32 || ser == 14i32 || ser == 19i32 || ser == 42i32 || ser == 43i32 {
         let _ = r.read_varint()?
@@ -1769,7 +1787,7 @@ priv fn s8_send_mob_metadata_to(
     }
     let burning = alive && srv.stage8.mobs.fire_ticks_of(entity_id) > 0
     let flags = s8_entity_flags_for(burning)
-    let pose = if alive { xb_proto.POSE_STANDING } else { xb_proto.POSE_DYING }
+    let pose = s8_mob_alive_pose(srv, entity_id, alive)
     let health = if alive { hp } else { 0.0f32 }
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
     let raw_meta = s8_make_mob_metadata(srv, entity_id, flags, pose, health)
@@ -1911,8 +1929,9 @@ priv fn s8_broadcast_mob_hurt(
     }
     let burning = srv.stage8.mobs.fire_ticks_of(entity_id) > 0
     let flags = s8_entity_flags_for(burning)
+    let pose = s8_mob_alive_pose(srv, entity_id, true)
     srv.stage8.last_sent_on_fire.insert(entity_id, burning)
-    s8_send_mob_metadata_packet(mut srv, entity_id, x, z, flags, xb_proto.POSE_STANDING, remaining_hp)
+    s8_send_mob_metadata_packet(mut srv, entity_id, x, z, flags, pose, remaining_hp)
 }
 
 priv fn s8_state_is_solid(srv: ServerState, state_id: u32) -> bool {
@@ -2628,7 +2647,8 @@ priv fn s8_flush_first_tick_mob_sync(mut srv: ServerState) needs { xb_net.NetTra
         }
         if send_meta {
             let flags = s8_entity_flags_for(burning)
-            let raw_meta = s8_make_mob_metadata(srv, eid, flags, xb_proto.POSE_STANDING, hp)
+            let pose = s8_mob_alive_pose(srv, eid, true)
+            let raw_meta = s8_make_mob_metadata(srv, eid, flags, pose, hp)
             let meta = s8_filter_non_default_mob_meta(srv, eid, kind, move raw_meta)
             srv.stage8.last_sent_on_fire.insert(eid, burning)
             if !meta.raw_entries.is_empty() {

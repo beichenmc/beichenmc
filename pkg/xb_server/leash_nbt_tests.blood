@@ -1,0 +1,325 @@
+/// Behavior tests for fence leash coordinates, UUID holders, data commands,
+/// and save/reload persistence on mobs and boats.
+namespace xb_server
+
+priv fn ln_uuid_ints(u: xb_proto.Uuid) -> Vec<i32> {
+    let out: Vec<i32> = []
+    out.push(((u.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push(((u.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out
+}
+
+priv fn ln_uuid_snbt(u: xb_proto.Uuid) -> str {
+    let a = ln_uuid_ints(u)
+    "[I;${a[0]},${a[1]},${a[2]},${a[3]}]"
+}
+
+priv fn ln_count_knots(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dim
+            && xb_math.floor_f64(ex.x) == x
+            && xb_math.floor_f64(ex.y) == y
+            && xb_math.floor_f64(ex.z) == z
+        {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ln_find_knot_eid(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> Option<i32> {
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dim
+            && xb_math.floor_f64(ex.x) == x
+            && xb_math.floor_f64(ex.y) == y
+            && xb_math.floor_f64(ex.z) == z
+        {
+            return .Some(ex.entity_id)
+        }
+    }
+    .None
+}
+
+priv fn ln_clear_live_entities(mut srv: ServerState) {
+    srv.stage8.mobs = xb_mobs.MobWorld.new()
+    srv.stage8.mob_nbt_extra.clear()
+    srv.stage8.mob_effects.clear()
+    srv.stage8.extras.clear()
+    srv.stage8.extra_meta.clear()
+    srv.stage7.extra_summon_nbt.clear()
+    srv.stage8.entity_dims.clear()
+    srv.stage8.vehicle_kinds.clear()
+    srv.stage8.vehicle_state.clear()
+    srv.stage8.vehicle_passengers.clear()
+    srv.stage8.dirty_entity_chunks.clear()
+    srv.stage6.entities_missing_regions.clear()
+}
+
+priv fn ln_setup_world(dir: str) -> (bool, ServerState) needs { std.sys.Fs } {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.world_dir = .Some(dir.clone())
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let opened: Option<xb_anvil.AnvilWorldStore> = try {
+        .Some(xb_anvil.AnvilWorldStore.open(dir)?)
+    } catch {
+        err => {
+            dbg(err)
+            .None
+        },
+    }
+    let .Some(store) = move opened else { return (false, move srv) }
+    srv.anvil = .Some(move store)
+    (true, move srv)
+}
+
+test "summon fence leash int array creates knot with block_pos and survives save reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_fence_rt")
+        assert ok
+        let (msg1, _) = handle_rcon_command(mut srv, "summon minecraft:cow 4 64 4 {leash:[I;4,64,4],NoAI:1b}")
+        assert msg1.starts_with("Summoned new ")
+        let cow1 = srv.stage8.last_summon_eid
+        assert cow1 > 0i32
+        let cow1_u = entity_uuid(srv, cow1.cast_unsigned())
+        let cow1_uuid = cow1_u.to_dashed_str()
+
+        let (msg2, _) = handle_rcon_command(mut srv, "summon minecraft:cow 5 64 4 {leash:[I;4,64,4],NoAI:1b}")
+        assert msg2.starts_with("Summoned new ")
+        let cow2 = srv.stage8.last_summon_eid
+        assert cow2 > 0i32
+
+        assert ln_count_knots(srv, 0u8, 4, 64, 4) == 1u64
+        let .Some(knot_eid) = ln_find_knot_eid(srv, 0u8, 4, 64, 4) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(cow1.cast_unsigned()) == .Some(knot_eid.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(cow2.cast_unsigned()) == .Some(knot_eid.cast_unsigned())
+
+        let knot_nbt = s7_data_entity_compound(srv, knot_eid)
+        assert knot_nbt.get_int_array("block_pos") == .Some([4, 64, 4])
+
+        let (got, _) = handle_rcon_command(mut srv, "data get entity $cow1_uuid leash")
+        assert got.ends_with("has the following entity data: [I; 4, 64, 4]")
+
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        ln_clear_live_entities(mut srv)
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        assert ln_count_knots(srv, 0u8, 4, 64, 4) == 1u64
+        let .Some(rknot) = ln_find_knot_eid(srv, 0u8, 4, 64, 4) else {
+            assert false
+            return
+        }
+        let .Some(rcow1) = pe_find_non_player_by_uuid(srv, cow1_u) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(rcow1.cast_unsigned()) == .Some(rknot.cast_unsigned())
+        let rdata = s7_data_entity_compound(srv, rcow1)
+        assert rdata.get_int_array("leash") == .Some([4, 64, 4])
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "summon fence leash in nether attaches knot in nether dimension" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_nether")
+        assert ok
+        let (msg, _) = handle_rcon_command(mut srv, "execute in minecraft:the_nether run summon minecraft:cow 4 64 4 {leash:[I;4,64,4],NoAI:1b}")
+        assert msg.starts_with("Summoned new ")
+        let cow = srv.stage8.last_summon_eid
+        assert cow > 0i32
+        assert ln_count_knots(srv, 1u8, 4, 64, 4) == 1u64
+        assert ln_count_knots(srv, 0u8, 4, 64, 4) == 0u64
+        let .Some(knot_eid) = ln_find_knot_eid(srv, 1u8, 4, 64, 4) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(cow.cast_unsigned()) == .Some(knot_eid.cast_unsigned())
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "invalid leash arrays legacy compounds and string uuids are rejected at runtime" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_invalid")
+        assert ok
+        let bad_specs = [
+            "{leash:[I;4,64],NoAI:1b}",
+            "{leash:[I;4,64,4,1],NoAI:1b}",
+            "{leash:{X:4,Y:64,Z:4},NoAI:1b}",
+            "{leash:{UUID:\"00000001-0002-0003-0004-000000000005\"},NoAI:1b}",
+        ]
+        for i in 0..bad_specs.len() {
+            let cmd = "summon minecraft:cow 4 64 4 ${bad_specs[i]}"
+            let (msg, _) = handle_rcon_command(mut srv, cmd)
+            assert msg.starts_with("Summoned new ")
+            let eid = srv.stage8.last_summon_eid
+            assert eid > 0i32
+            assert !srv.stage8.mobs.leashed_to.contains(eid.cast_unsigned())
+            let data = s7_data_entity_compound(srv, eid)
+            assert !data.contains("leash")
+        }
+        assert ln_count_knots(srv, 0u8, 4, 64, 4) == 0u64
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "data merge modify and remove update mob leash coordinates and clear detached state" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_data_cmd")
+        assert ok
+        let (msg, _) = handle_rcon_command(mut srv, "summon minecraft:cow 4 64 4 {NoAI:1b}")
+        assert msg.starts_with("Summoned new ")
+        let cow = srv.stage8.last_summon_eid
+        let cu = entity_uuid(srv, cow.cast_unsigned()).to_dashed_str()
+
+        let _ = handle_rcon_command(mut srv, "data merge entity $cu {leash:[I;4,64,4]}")
+        let .Some(k1) = ln_find_knot_eid(srv, 0u8, 4, 64, 4) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(cow.cast_unsigned()) == .Some(k1.cast_unsigned())
+
+        let _ = handle_rcon_command(mut srv, "data modify entity $cu leash set value [I;6,64,4]")
+        let .Some(k2) = ln_find_knot_eid(srv, 0u8, 6, 64, 4) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(cow.cast_unsigned()) == .Some(k2.cast_unsigned())
+        assert ln_count_knots(srv, 0u8, 4, 64, 4) == 0u64
+        let d2 = s7_data_entity_compound(srv, cow)
+        assert d2.get_int_array("leash") == .Some([6, 64, 4])
+
+        let _ = handle_rcon_command(mut srv, "data remove entity $cu leash")
+        assert !srv.stage8.mobs.leashed_to.contains(cow.cast_unsigned())
+        assert ln_count_knots(srv, 0u8, 6, 64, 4) == 0u64
+        let d3 = s7_data_entity_compound(srv, cow)
+        assert !d3.contains("leash")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob uuid leash holder round-trips through data commands and reverse chunk load" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_uuid_rt")
+        assert ok
+        let u_holder = xb_proto.Uuid { hi: 0x0000000100000002u64, lo: 0x0000000300000004u64 }
+        let u_leashee = xb_proto.Uuid { hi: 0x0000000500000006u64, lo: 0x0000000700000008u64 }
+
+        // Summon leashee FIRST so chunk entity order exercises deferred UUID resolution.
+        let (m1, _) = handle_rcon_command(mut srv, "summon minecraft:cow 4 64 4 {UUID:${ln_uuid_snbt(u_leashee)},NoAI:1b}")
+        let (m2, _) = handle_rcon_command(mut srv, "summon minecraft:pig 6 64 4 {UUID:${ln_uuid_snbt(u_holder)},NoAI:1b}")
+        assert m1.starts_with("Summoned new ") && m2.starts_with("Summoned new ")
+        let cow = srv.stage8.mobs.hot.view_of().entity_id[0]
+        let pig = srv.stage8.mobs.hot.view_of().entity_id[1]
+        assert entity_uuid(srv, pig) == u_holder
+
+        let _ = handle_rcon_command(mut srv, "data merge entity ${u_leashee.to_dashed_str()} {leash:{UUID:${ln_uuid_snbt(u_holder)}}}")
+        assert srv.stage8.mobs.leashed_to.lookup(cow) == .Some(pig)
+        let data = s7_data_entity_compound(srv, cow.cast_signed())
+        let .Some(lc) = data.get_compound("leash") else {
+            assert false
+            return
+        }
+        assert lc.get_int_array("UUID") == .Some(ln_uuid_ints(u_holder))
+
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        ln_clear_live_entities(mut srv)
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let .Some(rcow) = pe_find_non_player_by_uuid(srv, u_leashee) else {
+            assert false
+            return
+        }
+        let .Some(rpig) = pe_find_non_player_by_uuid(srv, u_holder) else {
+            assert false
+            return
+        }
+        assert srv.stage8.mobs.leashed_to.lookup(rcow.cast_unsigned()) == .Some(rpig.cast_unsigned())
+        let rdata = s7_data_entity_compound(srv, rcow)
+        let .Some(rlc) = rdata.get_compound("leash") else {
+            assert false
+            return
+        }
+        assert rlc.get_int_array("UUID") == .Some(ln_uuid_ints(u_holder))
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "boat fence and uuid leashes round-trip and do not retain stale leash after detach" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ln_setup_world("/tmp/xb_test_leash_boat_rt")
+        assert ok
+        let u_boat_k = xb_proto.Uuid { hi: 0x0000001100000012u64, lo: 0x0000001300000014u64 }
+        let u_boat_u = xb_proto.Uuid { hi: 0x0000002100000022u64, lo: 0x0000002300000024u64 }
+        let u_pig = xb_proto.Uuid { hi: 0x0000003100000032u64, lo: 0x0000003300000034u64 }
+
+        let _ = handle_rcon_command(mut srv, "summon minecraft:pig 6 64 4 {UUID:${ln_uuid_snbt(u_pig)},NoAI:1b}")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:oak_boat 4 64 4 {UUID:${ln_uuid_snbt(u_boat_k)},leash:[I;4,64,4]}")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:oak_boat 6 64 6 {UUID:${ln_uuid_snbt(u_boat_u)},leash:{UUID:${ln_uuid_snbt(u_pig)}}}")
+
+        let .Some(bk) = pe_find_non_player_by_uuid(srv, u_boat_k) else { assert false; return }
+        let .Some(bu) = pe_find_non_player_by_uuid(srv, u_boat_u) else { assert false; return }
+        let .Some(pig) = pe_find_non_player_by_uuid(srv, u_pig) else { assert false; return }
+        let .Some(knot) = ln_find_knot_eid(srv, 0u8, 4, 64, 4) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(bk.cast_unsigned()) == .Some(knot.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(bu.cast_unsigned()) == .Some(pig.cast_unsigned())
+
+        let saved = pe_save_entities(mut srv)
+        assert saved is .Ok(_)
+        ln_clear_live_entities(mut srv)
+
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let .Some(rbk) = pe_find_non_player_by_uuid(srv, u_boat_k) else { assert false; return }
+        let .Some(rbu) = pe_find_non_player_by_uuid(srv, u_boat_u) else { assert false; return }
+        let .Some(rpig) = pe_find_non_player_by_uuid(srv, u_pig) else { assert false; return }
+        let .Some(rknot) = ln_find_knot_eid(srv, 0u8, 4, 64, 4) else { assert false; return }
+        assert srv.stage8.mobs.leashed_to.lookup(rbk.cast_unsigned()) == .Some(rknot.cast_unsigned())
+        assert srv.stage8.mobs.leashed_to.lookup(rbu.cast_unsigned()) == .Some(rpig.cast_unsigned())
+
+        let _ = xb_mobs.detach_leash(mut srv.stage8.mobs, rbk.cast_unsigned())
+        let _ = xb_mobs.detach_leash(mut srv.stage8.mobs, rbu.cast_unsigned())
+        let dk = s7_data_entity_compound(srv, rbk)
+        let du = s7_data_entity_compound(srv, rbu)
+        assert !dk.contains("leash")
+        assert !du.contains("leash")
+        let saved2 = pe_save_entities(mut srv)
+        assert saved2 is .Ok(_)
+        ln_clear_live_entities(mut srv)
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let .Some(rbk2) = pe_find_non_player_by_uuid(srv, u_boat_k) else { assert false; return }
+        let .Some(rbu2) = pe_find_non_player_by_uuid(srv, u_boat_u) else { assert false; return }
+        assert !srv.stage8.mobs.leashed_to.contains(rbk2.cast_unsigned())
+        assert !srv.stage8.mobs.leashed_to.contains(rbu2.cast_unsigned())
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

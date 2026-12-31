@@ -1,0 +1,404 @@
+/// Offline regression tests verifying that item prototype defaults, overrides,
+/// explicit `!` removals, and exact equality are honored across `execute if items`,
+/// advancement `ItemPredicate`, container lock predicates, and merchant offers
+/// (NBT load/save, payment matching, and wire encoding).
+namespace xb_server
+
+priv fn cd_block_reg_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+}
+
+priv fn cd_item_reg_json() -> str {
+    """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:emerald","class":"Item","max_stack_size":64,"components":"{\\"minecraft:max_stack_size\\":64,\\"minecraft:rarity\\":\\"common\\",\\"minecraft:repair_cost\\":0,\\"minecraft:enchantments\\":{}}"},{"id":2,"name":"minecraft:apple","class":"Item","max_stack_size":64,"components":"{\\"minecraft:max_stack_size\\":64,\\"minecraft:rarity\\":\\"common\\",\\"minecraft:food\\":{nutrition:4,saturation:2.4f},\\"minecraft:repair_cost\\":0,\\"minecraft:enchantments\\":{}}"},{"id":3,"name":"minecraft:diamond_sword","class":"Item","max_stack_size":1,"components":"{\\"minecraft:damage\\":0,\\"minecraft:max_damage\\":1561,\\"minecraft:max_stack_size\\":1,\\"minecraft:rarity\\":\\"common\\",\\"minecraft:repair_cost\\":0,\\"minecraft:enchantments\\":{}}"},{"id":4,"name":"minecraft:chest","class":"BlockItem","max_stack_size":64,"components":"{\\"minecraft:max_stack_size\\":64,\\"minecraft:rarity\\":\\"common\\"}"},{"id":5,"name":"minecraft:bread","class":"Item","max_stack_size":64,"components":"{\\"minecraft:max_stack_size\\":64,\\"minecraft:rarity\\":\\"common\\",\\"minecraft:food\\":{nutrition:5,saturation:6.0f},\\"minecraft:repair_cost\\":0,\\"minecraft:enchantments\\":{}}"}]}
+    """
+}
+
+priv fn cd_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(cd_block_reg_json()).view_of(), "mem:cd_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(cd_item_reg_json()).view_of(), "mem:cd_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert breg_opt.is_some()
+    assert ireg_opt.is_some()
+    let .Some(breg) = move breg_opt else { return move srv }
+    let .Some(ireg) = move ireg_opt else { return move srv }
+    for i in 0..breg.blocks.len() {
+        let .Some(item_name) = breg.blocks[i].item else { continue }
+        if ireg.by_name.lookup(item_name) is .Some(item_id) {
+            let idx = item_id.to_u64()
+            if idx < ireg.items.len() && ireg.items[idx].block_id.is_none() {
+                ireg.items[idx].block_id = .Some(breg.blocks[i].id)
+            }
+        }
+    }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 64, 2u64, 0u32)
+    srv
+}
+
+priv fn cd_set_mainhand(mut srv: ServerState, conn_raw: u64, move stack: xb_menu.ItemStack) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        let slot = xb_menu.selected_slot_index(s.inventory)
+        s.inventory.slots[slot] = move stack
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn cd_exec_passes(mut srv: ServerState, cmd: str) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, failed) = run_server_command(mut srv, cmd, true)
+    !failed && !reply.starts_with("Test failed")
+}
+
+priv fn cd_json_val(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null }
+        },
+    }
+}
+
+priv fn cd_parse_pred(raw: str) -> xb_advancements.ItemPredicate {
+    let owned: Option<std.json.Value> = .Some(cd_json_val(raw))
+    let v_opt: Option<view std.json.Value> = match owned {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(jv) = v_opt else {
+        assert false
+        return xb_advancements.ItemPredicate.any()
+    }
+    xb_advancements.parse_item_predicate(jv)
+}
+
+test "execute if items honors prototype defaults overrides and explicit removals" {
+    let srv = cd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "Tester")
+
+        // Plain apple: matches prototype defaults, rejects mismatched values and `!food`.
+        cd_set_mainhand(mut srv, p.raw, menu_make_stack(srv, 2u32, 1u8))
+        let plain_max64 = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:max_stack_size=64]")
+        let plain_max32 = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:max_stack_size=32]")
+        let plain_common = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:rarity=\"common\"]")
+        let plain_rare = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:rarity=\"rare\"]")
+        let plain_food_val = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:food={nutrition:4,saturation:2.4f}]")
+        let plain_food_has = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:food]")
+        let plain_no_food = cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[!minecraft:food]")
+        assert plain_max64
+        assert !plain_max32
+        assert plain_common
+        assert !plain_rare
+        assert plain_food_val
+        assert plain_food_has
+        assert !plain_no_food
+
+        // Overridden apple (max_stack_size=16).
+        let apple16 = menu_make_stack(srv, 2u32, 1u8)
+        apple16.max_stack = 16u8
+        apple16.components.put_int("minecraft:max_stack_size", 16)
+        cd_set_mainhand(mut srv, p.raw, move apple16)
+        assert cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:max_stack_size=16]")
+        assert !cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:max_stack_size=64]")
+
+        // Explicitly removed default component (`!minecraft:food`).
+        let no_food = menu_make_stack(srv, 2u32, 1u8)
+        no_food.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+        cd_set_mainhand(mut srv, p.raw, move no_food)
+        assert !cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:food]")
+        assert !cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:food={nutrition:4,saturation:2.4f}]")
+        assert cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[!minecraft:food]")
+
+        // Exactness negative control: subset of custom_data must fail `=`.
+        let with_cd = menu_make_stack(srv, 2u32, 1u8)
+        let cd_tag = xb_nbt.NbtCompound.new()
+        cd_tag.put_int("a", 1)
+        cd_tag.put_int("b", 2)
+        with_cd.components.put_compound("minecraft:custom_data", move cd_tag)
+        cd_set_mainhand(mut srv, p.raw, move with_cd)
+        assert !cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:custom_data={a:1}]")
+        assert cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:apple[minecraft:custom_data={a:1,b:2}]")
+
+        // Fresh diamond sword matches default damage=0; damaged sword does not.
+        let sword = menu_make_stack(srv, 3u32, 1u8)
+        cd_set_mainhand(mut srv, p.raw, move sword)
+        assert cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:diamond_sword[minecraft:damage=0]")
+        let dmg_sword = menu_make_stack(srv, 3u32, 1u8)
+        dmg_sword.damage = 5u16
+        cd_set_mainhand(mut srv, p.raw, move dmg_sword)
+        assert !cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:diamond_sword[minecraft:damage=0]")
+        assert cd_exec_passes(mut srv, "execute if items entity Tester weapon.mainhand minecraft:diamond_sword[minecraft:damage=5]")
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "advancement item predicate honors prototype defaults overrides and explicit removals" {
+    let srv = cd_setup_server()
+    let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let p_max64 = cd_parse_pred("{\"items\":\"minecraft:apple\",\"components\":{\"minecraft:max_stack_size\":64,\"minecraft:rarity\":\"common\"}}")
+    let p_food = cd_parse_pred("{\"items\":\"minecraft:bread\",\"components\":{\"minecraft:food\":{\"nutrition\":5,\"saturation\":6.0}}}")
+    let p_max32 = cd_parse_pred("{\"items\":\"minecraft:apple\",\"components\":{\"minecraft:max_stack_size\":32}}")
+    let p_dmg0 = cd_parse_pred("{\"components\":{\"minecraft:damage\":0}}")
+    let p_cd = cd_parse_pred("{\"items\":\"minecraft:apple\",\"components\":{\"minecraft:custom_data\":{\"a\":1}}}")
+
+    let plain = menu_make_stack(srv, 2u32, 1u8)
+    let plain_bread = menu_make_stack(srv, 5u32, 1u8)
+    assert xb_advancements.item_predicate_matches(p_max64, plain, "minecraft:apple", items_v, .None)
+    assert xb_advancements.item_predicate_matches(p_food, plain_bread, "minecraft:bread", items_v, .None)
+    assert !xb_advancements.item_predicate_matches(p_max32, plain, "minecraft:apple", items_v, .None)
+    // Apple has no default damage component.
+    assert !xb_advancements.item_predicate_matches(p_dmg0, plain, "minecraft:apple", items_v, .None)
+
+    let apple16 = menu_make_stack(srv, 2u32, 1u8)
+    apple16.max_stack = 16u8
+    apple16.components.put_int("minecraft:max_stack_size", 16)
+    assert !xb_advancements.item_predicate_matches(p_max64, apple16, "minecraft:apple", items_v, .None)
+
+    let no_food = menu_make_stack(srv, 2u32, 1u8)
+    no_food.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+    assert xb_advancements.item_predicate_matches(p_max64, no_food, "minecraft:apple", items_v, .None)
+    let no_food_bread = menu_make_stack(srv, 5u32, 1u8)
+    no_food_bread.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+    assert !xb_advancements.item_predicate_matches(p_food, no_food_bread, "minecraft:bread", items_v, .None)
+
+    let cd_stack = menu_make_stack(srv, 2u32, 1u8)
+    let cd_tag = xb_nbt.NbtCompound.new()
+    cd_tag.put_int("a", 1)
+    cd_tag.put_int("b", 2)
+    cd_stack.components.put_compound("minecraft:custom_data", move cd_tag)
+    assert !xb_advancements.item_predicate_matches(p_cd, cd_stack, "minecraft:apple", items_v, .None)
+
+    let sword = menu_make_stack(srv, 3u32, 1u8)
+    assert xb_advancements.item_predicate_matches(p_dmg0, sword, "minecraft:diamond_sword", items_v, .None)
+    let dmg_sword = menu_make_stack(srv, 3u32, 1u8)
+    dmg_sword.damage = 3u16
+    assert !xb_advancements.item_predicate_matches(p_dmg0, dmg_sword, "minecraft:diamond_sword", items_v, .None)
+}
+
+test "container lock item predicate honors prototype defaults overrides and explicit removals" {
+    let srv = cd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "Locker")
+        let pos = xb_math.BlockPos.new(1, 64, 0)
+        let _ = srv.world.set_block(pos, 1u32)
+
+        let pred = xb_nbt.NbtCompound.new()
+        pred.put_str("items", "minecraft:apple")
+        let comps = xb_nbt.NbtCompound.new()
+        comps.put_int("minecraft:max_stack_size", 64)
+        comps.put_str("minecraft:rarity", "common")
+        let food = xb_nbt.NbtCompound.new()
+        food.put_int("nutrition", 4)
+        food.put_float("saturation", 2.4f32)
+        comps.put_compound("minecraft:food", move food)
+        pred.put_compound("components", move comps)
+
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.extra.put_compound("lock", move pred)
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move chest))
+
+        cd_set_mainhand(mut srv, p.raw, menu_make_stack(srv, 2u32, 1u8))
+        let can_plain = match srv.sessions.get_view(p.raw) { .Some(s) => menu_container_can_open(srv, s, pos), .None => false }
+        assert can_plain
+
+        let apple16 = menu_make_stack(srv, 2u32, 1u8)
+        apple16.max_stack = 16u8
+        apple16.components.put_int("minecraft:max_stack_size", 16)
+        cd_set_mainhand(mut srv, p.raw, move apple16)
+        let can_16 = match srv.sessions.get_view(p.raw) { .Some(s) => menu_container_can_open(srv, s, pos), .None => true }
+        assert !can_16
+
+        let no_food = menu_make_stack(srv, 2u32, 1u8)
+        no_food.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+        cd_set_mainhand(mut srv, p.raw, move no_food)
+        let can_no_food = match srv.sessions.get_view(p.raw) { .Some(s) => menu_container_can_open(srv, s, pos), .None => true }
+        assert !can_no_food
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn cd_skip_component_payload(cid: i32, mut r: xb_proto.PacketReader) -> bool fails { xb_proto.ProtoError } {
+    if cid == xb_proto.COMP_MAX_STACK_SIZE {
+        let _ = r.read_varint()?
+        return true
+    }
+    if cid == xb_proto.COMP_RARITY {
+        let _ = r.read_varint()?
+        return true
+    }
+    false
+}
+
+priv fn cd_first_offer_wire_stats(frames: [Vec<u8>]) -> Option<(i32, i32, i32)> {
+    for i in 0..frames.len() {
+        let res: Option<(i32, i32, i32)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_MERCHANT_OFFERS {
+                let _cid = r.read_varint()?
+                let offer_count = r.read_varint()?
+                if offer_count > 0 {
+                    let _buy_id = r.read_varint()?
+                    let _buy_cnt = r.read_varint()?
+                    let buy_pred_n = r.read_varint()?
+                    let skip_ok = true
+                    for _ in 0..buy_pred_n.to_u64() {
+                        let comp_id = r.read_varint()?
+                        if !cd_skip_component_payload(comp_id, mut r)? {
+                            skip_ok = false
+                            break
+                        }
+                    }
+                    if skip_ok {
+                        let _res_cnt = r.read_varint()?
+                        let _res_id = r.read_varint()?
+                        let res_added = r.read_varint()?
+                        let res_removed = r.read_varint()?
+                        .Some((buy_pred_n, res_added, res_removed))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if res.is_some() {
+            return res
+        }
+    }
+    .None
+}
+
+test "merchant offers normalize sell defaults match buy cost defaults and sync exact cost predicates" {
+    let srv = cd_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let buyer = join_offline_player(mut srv, hub, "Buyer")
+        let .Some(player) = srv.sessions.remove(buyer.raw) else { assert false; return }
+        player.x = 0.5
+        player.y = 64.0
+        player.z = 0.5
+        srv.sessions.insert(buyer.raw, move player)
+        let cmd = "summon minecraft:villager 1.5 64.0 0.5 {NoAI:1b,VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:farmer\",level:1},Xp:0,Offers:{Recipes:[{buy:{id:\"minecraft:apple\",count:1,components:{\"minecraft:max_stack_size\":64,\"minecraft:rarity\":\"common\"}},sell:{id:\"minecraft:apple\",count:2,components:{\"minecraft:max_stack_size\":64,\"minecraft:rarity\":\"common\"}},maxUses:16,uses:0},{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:apple\",count:1,components:{\"minecraft:max_stack_size\":16,\"!minecraft:food\":{}}},maxUses:8,uses:0},{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:emerald\",count:1,components:{\"!minecraft:food\":{}}},maxUses:8,uses:0}]}}"
+        let (_, failed) = run_server_command(mut srv, cmd, true)
+        assert !failed
+        let eid = srv.stage8.last_summon_eid
+        assert eid > 0i32
+        let ueid = eid.cast_unsigned()
+
+        // 1. Saved NBT normalizes sell stacks while retaining explicit buy predicates.
+        let nbt = s7_data_entity_compound(srv, eid)
+        let .Some(offers_c) = nbt.get_compound("Offers") else { assert false; return }
+        let .Some(recipes) = offers_c.get_list("Recipes") else { assert false; return }
+        assert recipes.len() == 3u64
+        let .Some(r0) = recipes.get_compound(0u64) else { assert false; return }
+        let .Some(r0_sell) = r0.get_compound("sell") else { assert false; return }
+        assert r0_sell.get_compound("components").is_none()
+        let .Some(r0_buy) = r0.get_compound("buy") else { assert false; return }
+        let .Some(r0_buy_c) = r0_buy.get_compound("components") else { assert false; return }
+        assert r0_buy_c.get_int("minecraft:max_stack_size") == .Some(64i32)
+        assert r0_buy_c.get_str("minecraft:rarity") == .Some("common")
+
+        let .Some(r1) = recipes.get_compound(1u64) else { assert false; return }
+        let .Some(r1_sell) = r1.get_compound("sell") else { assert false; return }
+        let .Some(r1_sell_c) = r1_sell.get_compound("components") else { assert false; return }
+        assert r1_sell_c.get_int("minecraft:max_stack_size") == .Some(16i32)
+        assert r1_sell_c.contains("!minecraft:food")
+
+        let .Some(r2) = recipes.get_compound(2u64) else { assert false; return }
+        let .Some(r2_sell) = r2.get_compound("sell") else { assert false; return }
+        assert r2_sell.get_compound("components").is_none()
+
+        // 2. Wire packet sends non-empty buy exact predicates and empty sell patch for redundant defaults.
+        let _ = drain_s2c(hub, buyer)
+        assert trading_interact_villager(mut srv, buyer.raw, eid)
+        let .Some(viewer) = srv.sessions.get_view(buyer.raw) else { assert false; return }
+        assert menu_still_valid(srv, viewer)
+        let frames = drain_s2c(hub, buyer)
+        let .Some((buy_pred_n, res_added, res_removed)) = cd_first_offer_wire_stats(frames.view_of()) else {
+            assert false
+            return
+        }
+        assert buy_pred_n == 2i32
+        assert res_added == 0i32
+        assert res_removed == 0i32
+
+        // 3. Payment matching honors prototype defaults and rejects overridden values.
+        let .Some(vd) = srv.stage8.mobs.villagers.get_view(ueid) else { assert false; return }
+        let _ = vd
+        if srv.merchant_sessions.remove(buyer.raw) is .Some(ms) {
+            ms.payment_a = menu_make_stack(srv, 2u32, 1u8)
+            srv.merchant_sessions.insert(buyer.raw, move ms)
+        }
+        trading_select_trade(mut srv, buyer.raw, 0i32)
+        let plain_ok = match srv.merchant_sessions.get_view(buyer.raw) {
+            .Some(ms) => !xb_menu.is_empty(ms.result),
+            .None => false,
+        }
+        assert plain_ok
+
+        let apple16 = menu_make_stack(srv, 2u32, 1u8)
+        apple16.max_stack = 16u8
+        apple16.components.put_int("minecraft:max_stack_size", 16)
+        if srv.merchant_sessions.remove(buyer.raw) is .Some(ms) {
+            ms.payment_a = move apple16
+            srv.merchant_sessions.insert(buyer.raw, move ms)
+        }
+        trading_select_trade(mut srv, buyer.raw, 0i32)
+        let override_ok = match srv.merchant_sessions.get_view(buyer.raw) {
+            .Some(ms) => !xb_menu.is_empty(ms.result),
+            .None => true,
+        }
+        assert !override_ok
+
+        let no_food = menu_make_stack(srv, 2u32, 1u8)
+        no_food.components.put_compound("!minecraft:food", xb_nbt.NbtCompound.new())
+        if srv.merchant_sessions.remove(buyer.raw) is .Some(ms) {
+            ms.payment_a = move no_food
+            srv.merchant_sessions.insert(buyer.raw, move ms)
+        }
+        trading_select_trade(mut srv, buyer.raw, 0i32)
+        let unrelated_rem_ok = match srv.merchant_sessions.get_view(buyer.raw) {
+            .Some(ms) => !xb_menu.is_empty(ms.result),
+            .None => false,
+        }
+        assert unrelated_rem_ok
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

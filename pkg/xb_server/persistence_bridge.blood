@@ -123,7 +123,7 @@ priv fn pb_entity_base_defaults(mut c: xb_nbt.NbtCompound, srv: ServerState, eid
         c.put_byte("Invulnerable", 0i8)
     }
     if !c.contains("PortalCooldown") {
-        c.put_int("PortalCooldown", 0i32)
+        c.put_int("PortalCooldown", dt_entity_portal_cooldown_i32(srv, eid_u.cast_signed()))
     }
 }
 
@@ -507,6 +507,7 @@ priv fn pb_known_chunk_root_key(key: str) -> bool {
         || key == "block_entities"
         || key == "block_ticks"
         || key == "fluid_ticks"
+        || key == xb_anvil.STRUCTURE_PROV_NBT_KEY
 }
 
 priv fn pb_be_pos_key(c: xb_nbt.NbtCompound) -> Option<i64> {
@@ -839,7 +840,7 @@ pub fn persistence_load_dim_chunk(
     if !xb_anvil.status_has_blocks(rec.status) {
         return false
     }
-    let _ = stage6_import_chunk_block_entities(mut srv, dim, pos, rec.block_entities.view_of())
+    let _ = stage6_import_chunk_block_entities_versioned(mut srv, dim, pos, rec.block_entities.view_of(), rec.data_version)
     rec.chunk.dirty = true
     if dim == .Nether {
         srv.stage10.nether_world.insert_chunk(move rec.chunk)
@@ -1313,6 +1314,7 @@ priv fn persistence_on_chunk_loaded_inner(
         if srv.stage8.suspended_entities[dcode.to_u64()].remove(key) is .Some(list) {
             let prev_dim = srv.stage8.pending_dim
             srv.stage8.pending_dim = dcode
+            let loaded_eids: Vec<i32> = []
             for i in 0..list.len() {
                 let comp = list[i]
                 let .Some(id) = comp.get_str("id") else { continue }
@@ -1323,8 +1325,10 @@ priv fn persistence_on_chunk_loaded_inner(
                 }
                 let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
                 let .Some(eid) = pe_load_entity_compound(mut srv, norm, comp, dcode) else { continue }
-                pe_load_passengers(mut srv, eid, comp, dcode, 1u32)
+                loaded_eids.push(eid)
+                pe_load_passengers_collect(mut srv, eid, comp, dcode, 1u32, mut loaded_eids)
             }
+            leash_resolve_deferred_for(mut srv, loaded_eids.view_of())
             srv.stage8.pending_dim = prev_dim
             if dcode < 3u8 {
                 mark_entity_chunk_dirty(mut srv, dcode, key)
@@ -1422,11 +1426,19 @@ priv fn persistence_on_chunk_loaded_inner(
         return
     }
     let .Some(list) = named.root.get_list("Entities") else { return }
+    let ent_dv = named.root.get_int("DataVersion") ?? PB_DATA_VERSION
     let loaded_any = false
     let prev_dim = srv.stage8.pending_dim
     srv.stage8.pending_dim = dcode
+    let loaded_eids: Vec<i32> = []
     for i in 0..list.len() {
         let .Some(comp) = list.get_compound(i) else { continue }
+        if ent_dv < xb_menu.POT_DECORATIONS_COMPONENT_DATA_VERSION {
+            xb_menu.upgrade_pot_decorations_entity_items(mut comp, ent_dv)
+        }
+        if ent_dv < LEASH_BLOCK_POS_FIX_DATA_VERSION {
+            leash_migrate_entity_nbt(mut comp, ent_dv)
+        }
         let .Some(id) = comp.get_str("id") else { continue }
         if pb_comp_uuid(comp) is .Some(u) {
             if pe_has_live_or_player_uuid(srv, u) {
@@ -1435,9 +1447,11 @@ priv fn persistence_on_chunk_loaded_inner(
         }
         let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
         let .Some(eid) = pe_load_entity_compound(mut srv, norm, comp, dcode) else { continue }
-        pe_load_passengers(mut srv, eid, comp, dcode, 1u32)
+        loaded_eids.push(eid)
+        pe_load_passengers_collect(mut srv, eid, comp, dcode, 1u32, mut loaded_eids)
         loaded_any = true
     }
+    leash_resolve_deferred_for(mut srv, loaded_eids.view_of())
     srv.stage8.pending_dim = prev_dim
     if loaded_any && dcode < 3u8 {
         mark_entity_chunk_dirty(mut srv, dcode, key)

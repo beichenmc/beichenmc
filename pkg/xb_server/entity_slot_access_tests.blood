@@ -1,0 +1,234 @@
+namespace xb_server
+
+priv fn esa_run(mut srv: ServerState, line: str) -> (str, bool, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let ctx = make_rcon_ctx(srv)
+    let budget = s7_initial_execute_budget(srv)
+    if line.starts_with("execute ") {
+        let (reply, _, success, result) = exec_handle_raw_execute_result(mut srv, line, ctx, mut budget)
+        return (reply, success, result)
+    }
+    let cmd = xb_commands.parse_command(line) catch { _ => { assert false; return ("", false, 0i32) } }
+    let (reply, _, success, result) = exec_s7_parsed_result(mut srv, move cmd, ctx, mut budget)
+    (reply, success, result)
+}
+
+priv fn esa_install_items(mut srv: ServerState) {
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:arrow","class":"ArrowItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:shield","class":"ShieldItem","max_stack_size":1,"components":"{}"},{"id":4,"name":"minecraft:iron_boots","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"feet\\"}}"},{"id":5,"name":"minecraft:iron_leggings","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"legs\\"}}"},{"id":6,"name":"minecraft:iron_chestplate","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"chest\\"}}"},{"id":7,"name":"minecraft:iron_helmet","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"head\\"}}"},{"id":8,"name":"minecraft:wolf_armor","class":"AnimalArmorItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"body\\"}}"},{"id":9,"name":"minecraft:saddle","class":"SaddleItem","max_stack_size":1,"components":"{\\"minecraft:equippable\\":{\\"slot\\":\\"saddle\\"}}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { assert false; return }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+}
+
+priv fn esa_find_equip_entry(frames: [Vec<u8>], target_eid: i32, want_slot: u8) -> Option<i32> {
+    let found: Option<i32> = .None
+    for i in 0..frames.len() {
+        let parsed: Option<(i32, xb_proto.SetEquipment)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SET_EQUIPMENT {
+                .Some((pid, xb_proto.SetEquipment.decode(mut r)?))
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some((_, eq)) {
+            if eq.entity_id == target_eid {
+                for j in 0..eq.entries.len() {
+                    if eq.entries[j].slot == want_slot {
+                        found = .Some(eq.entries[j].stack.count)
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+test "dropped item exposes slot zero contents and rejects other slots" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    esa_install_items(mut srv)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let viewer = join_offline_player(mut srv, hub, "ItemWatch")
+        let st = xb_menu.ItemStack.new(1u32, 5u8, 64u8)
+        let eid = spawn_ground_item(mut srv, 3.0, -60.0, 0.0, 0.0, 0.0, 0.0, move st, 0u16)
+        assert eid > 0i32
+        let _ = drain_s2c(hub, viewer)
+
+        let target = "@e[type=minecraft:item,limit=1]"
+        let (_, ok_contents, n_contents) = esa_run(mut srv, "execute if items entity $target contents minecraft:stone")
+        assert ok_contents && n_contents == 5i32
+        let (_, ok_c0, n_c0) = esa_run(mut srv, "execute if items entity $target container.0 minecraft:stone")
+        assert ok_c0 && n_c0 == 5i32
+        let (_, ok_any, n_any) = esa_run(mut srv, "execute if items entity $target contents *")
+        assert ok_any && n_any == 5i32
+        let (_, ok_slot0, n_slot0) = esa_run(mut srv, "execute if slots entity $target contents")
+        assert ok_slot0 && n_slot0 == 1i32
+
+        let (_, bad_item, n_bad_item) = esa_run(mut srv, "execute if items entity $target contents minecraft:arrow")
+        assert !bad_item && n_bad_item == 0i32
+        let (_, bad_c1, n_bad_c1) = esa_run(mut srv, "execute if items entity $target container.1 *")
+        assert !bad_c1 && n_bad_c1 == 0i32
+        let (_, bad_hand, n_bad_hand) = esa_run(mut srv, "execute if items entity $target weapon.mainhand *")
+        assert !bad_hand && n_bad_hand == 0i32
+        let (_, bad_slot1, n_bad_slot1) = esa_run(mut srv, "execute if slots entity $target container.1")
+        assert !bad_slot1 && n_bad_slot1 == 0i32
+
+        let (_, ok_rep, n_rep) = esa_run(mut srv, "item replace entity $target contents with minecraft:arrow 3")
+        assert ok_rep && n_rep == 1i32
+        let rep_frames = drain_s2c(hub, viewer)
+        assert s5_count_pkt(rep_frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) >= 1u64
+        let (_, ok_arrow, n_arrow) = esa_run(mut srv, "execute if items entity $target contents minecraft:arrow")
+        assert ok_arrow && n_arrow == 3i32
+        let (_, ok_old, n_old) = esa_run(mut srv, "execute if items entity $target contents minecraft:stone")
+        assert !ok_old && n_old == 0i32
+        let (_, bad_rep1, n_bad_rep1) = esa_run(mut srv, "item replace entity $target container.1 with minecraft:stone 1")
+        assert !bad_rep1 && n_bad_rep1 == 0i32
+        if srv.ground_stacks.get_view(eid) is .Some(cur) {
+            assert cur.item_id == 2u32 && cur.count == 3u8
+        } else {
+            assert false
+        }
+        if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+            if srv.entities.handle_of_slot(slot) is .Some(h) {
+                if srv.entities.get_row(h) is .Some(row) {
+                    assert row.item_id == 2u32 && row.item_count == 3u8
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+
+        let (_, ok_clear, n_clear) = esa_run(mut srv, "item replace entity $target contents with minecraft:air")
+        assert ok_clear && n_clear == 1i32
+        let (_, after_clear, n_after_clear) = esa_run(mut srv, "execute if items entity $target contents *")
+        assert !after_clear && n_after_clear == 0i32
+        s8_tick_ground_items(mut srv)
+        assert !srv.ground_stacks.contains(eid)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "armor stand equipment slots 98 through 106 stay consistent across replace and execute" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    esa_install_items(mut srv)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let viewer = join_offline_player(mut srv, hub, "StandWatch")
+        let (summon, _) = handle_rcon_command(mut srv, "summon minecraft:armor_stand 3 -60 0 {Tags:[\"StandEq\"],ShowArms:0b,DisabledSlots:0}")
+        assert summon.starts_with("Summoned ")
+        let eid = srv.stage8.last_summon_eid
+        assert eid > 0i32
+        let _ = drain_s2c(hub, viewer)
+        let target = "@e[tag=StandEq,limit=1]"
+
+        // Empty negative controls.
+        let (_, empty_feet, n_ef) = esa_run(mut srv, "execute if items entity $target armor.feet *")
+        assert !empty_feet && n_ef == 0i32
+        let (_, bad_slot, n_bs) = esa_run(mut srv, "item replace entity $target container.0 with minecraft:stone 1")
+        assert !bad_slot && n_bs == 0i32
+        let (_, bad_read, n_br) = esa_run(mut srv, "execute if items entity $target container.0 *")
+        assert !bad_read && n_br == 0i32
+
+        // Unconditional slots 98 (mainhand), 99 (offhand), 103 (head) accept non-armor even with ShowArms:0b.
+        let (_, ok_mh, n_mh) = esa_run(mut srv, "item replace entity $target weapon.mainhand with minecraft:stone 2")
+        assert ok_mh && n_mh == 1i32
+        let (_, ok_oh, n_oh) = esa_run(mut srv, "item replace entity $target weapon.offhand with minecraft:shield 1")
+        assert ok_oh && n_oh == 1i32
+        let (_, ok_hd, n_hd) = esa_run(mut srv, "item replace entity $target armor.head with minecraft:stone 1")
+        assert ok_hd && n_hd == 1i32
+        let (_, match_mh, nm_mh) = esa_run(mut srv, "execute if items entity $target weapon minecraft:stone")
+        assert match_mh && nm_mh == 2i32
+        let (_, match_oh, nm_oh) = esa_run(mut srv, "execute if items entity $target weapon.offhand minecraft:shield")
+        assert match_oh && nm_oh == 1i32
+        let (_, match_wp, nm_wp) = esa_run(mut srv, "execute if items entity $target weapon.* *")
+        assert match_wp && nm_wp == 3i32
+        let (_, miss_mh, nm_miss) = esa_run(mut srv, "execute if items entity $target weapon.mainhand minecraft:arrow")
+        assert !miss_mh && nm_miss == 0i32
+        let (_, match_hd, nm_hd) = esa_run(mut srv, "execute if items entity $target armor.head minecraft:stone")
+        assert match_hd && nm_hd == 1i32
+
+        // Armor slots 100 (feet), 101 (legs), 102 (chest) require matching equippable slot.
+        let (_, bad_feet, n_bf) = esa_run(mut srv, "item replace entity $target armor.feet with minecraft:stone 1")
+        assert !bad_feet && n_bf == 0i32
+        let (_, ok_ft, n_ft) = esa_run(mut srv, "item replace entity $target armor.feet with minecraft:iron_boots 1")
+        assert ok_ft && n_ft == 1i32
+        let (_, ok_lg, n_lg) = esa_run(mut srv, "item replace entity $target armor.legs with minecraft:iron_leggings 1")
+        assert ok_lg && n_lg == 1i32
+        let (_, ok_ch, n_ch) = esa_run(mut srv, "item replace entity $target armor.chest with minecraft:iron_chestplate 1")
+        assert ok_ch && n_ch == 1i32
+        let (_, match_ft, nm_ft) = esa_run(mut srv, "execute if items entity $target armor.feet minecraft:iron_boots")
+        assert match_ft && nm_ft == 1i32
+        let (_, match_lg, nm_lg) = esa_run(mut srv, "execute if items entity $target armor.legs minecraft:iron_leggings")
+        assert match_lg && nm_lg == 1i32
+        let (_, match_ch, nm_ch) = esa_run(mut srv, "execute if items entity $target armor.chest minecraft:iron_chestplate")
+        assert match_ch && nm_ch == 1i32
+        let (_, miss_ft, nm_mft) = esa_run(mut srv, "execute if items entity $target armor.feet minecraft:iron_helmet")
+        assert !miss_ft && nm_mft == 0i32
+        let (_, match_ar, nm_ar) = esa_run(mut srv, "execute if items entity $target armor.* *")
+        assert match_ar && nm_ar == 4i32
+
+        // Slots 105 (body) and 106 (saddle) reject non-empty writes on armor stands.
+        let (_, bad_body, n_bb) = esa_run(mut srv, "item replace entity $target armor.body with minecraft:wolf_armor 1")
+        assert !bad_body && n_bb == 0i32
+        let (_, bad_saddle, n_bsd) = esa_run(mut srv, "item replace entity $target saddle with minecraft:saddle 1")
+        assert !bad_saddle && n_bsd == 0i32
+
+        // Equipment broadcast and explicit clear on last remaining equipped item.
+        let (summon2, _) = handle_rcon_command(mut srv, "summon minecraft:armor_stand 4 -60 0 {Tags:[\"StandClear\"],DisabledSlots:2}")
+        assert summon2.starts_with("Summoned ")
+        let eid2 = srv.stage8.last_summon_eid
+        let _ = drain_s2c(hub, viewer)
+        let target2 = "@e[tag=StandClear,limit=1]"
+
+        // DisabledSlots bit 1 (value 2) disables feet writes, while head remains unconditional.
+        let (_, dis_feet, n_df) = esa_run(mut srv, "item replace entity $target2 armor.feet with minecraft:iron_boots 1")
+        assert !dis_feet && n_df == 0i32
+        let (_, ok_h2, n_h2) = esa_run(mut srv, "item replace entity $target2 armor.head with minecraft:iron_helmet 1")
+        assert ok_h2 && n_h2 == 1i32
+        let eq_frames = drain_s2c(hub, viewer)
+        assert esa_find_equip_entry(eq_frames.view_of(), eid2, xb_proto.EQUIP_HEAD) == .Some(1i32)
+
+        let (_, ok_clr, n_clr) = esa_run(mut srv, "item replace entity $target2 armor.head with minecraft:air")
+        assert ok_clr && n_clr == 1i32
+        let clr_frames = drain_s2c(hub, viewer)
+        assert esa_find_equip_entry(clr_frames.view_of(), eid2, xb_proto.EQUIP_HEAD) == .Some(0i32)
+        let (_, after_clr, n_ac) = esa_run(mut srv, "execute if items entity $target2 armor.head *")
+        assert !after_clr && n_ac == 0i32
+
+        // NBT-loaded body (105) and saddle (106) are readable, body is in armor.*, and air clears sync.
+        let (summon3, _) = handle_rcon_command(mut srv, "summon minecraft:armor_stand 5 -60 0 {Tags:[\"StandExtra\"],equipment:{body:{id:\"minecraft:wolf_armor\",count:1},saddle:{id:\"minecraft:saddle\",count:1}}}")
+        assert summon3.starts_with("Summoned ")
+        let eid3 = srv.stage8.last_summon_eid
+        let _ = drain_s2c(hub, viewer)
+        let target3 = "@e[tag=StandExtra,limit=1]"
+        let (_, ok_bd, n_bd) = esa_run(mut srv, "execute if items entity $target3 armor.body minecraft:wolf_armor")
+        assert ok_bd && n_bd == 1i32
+        let (_, ok_ba, n_ba) = esa_run(mut srv, "execute if items entity $target3 armor.* minecraft:wolf_armor")
+        assert ok_ba && n_ba == 1i32
+        let (_, ok_sd, n_sd) = esa_run(mut srv, "execute if items entity $target3 saddle minecraft:saddle")
+        assert ok_sd && n_sd == 1i32
+        let (_, clr_bd, n_cbd) = esa_run(mut srv, "item replace entity $target3 armor.body with minecraft:air")
+        assert clr_bd && n_cbd == 1i32
+        let (_, clr_sd, n_csd) = esa_run(mut srv, "item replace entity $target3 saddle with minecraft:air")
+        assert clr_sd && n_csd == 1i32
+        let clr3_frames = drain_s2c(hub, viewer)
+        assert esa_find_equip_entry(clr3_frames.view_of(), eid3, xb_proto.EQUIP_BODY) == .Some(0i32)
+        assert esa_find_equip_entry(clr3_frames.view_of(), eid3, xb_proto.EQUIP_SADDLE) == .Some(0i32)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

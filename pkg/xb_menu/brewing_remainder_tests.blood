@@ -1,0 +1,126 @@
+/// Tests for brewing reagent crafting remainders across single and stacked
+/// ingredient inputs, including non-remainder negative controls.
+namespace xb_menu
+
+priv fn make_test_brewing_data() -> Option<(xb_data.ItemRegistry, RecipeBook)> {
+    let items_json = "{\"items\":[{\"id\":0,\"name\":\"minecraft:air\",\"max_stack_size\":64},{\"id\":1,\"name\":\"minecraft:splash_potion\",\"max_stack_size\":1},{\"id\":2,\"name\":\"minecraft:lingering_potion\",\"max_stack_size\":1},{\"id\":3,\"name\":\"minecraft:dragon_breath\",\"max_stack_size\":64},{\"id\":4,\"name\":\"minecraft:glass_bottle\",\"max_stack_size\":64},{\"id\":5,\"name\":\"minecraft:nether_wart\",\"max_stack_size\":64},{\"id\":6,\"name\":\"minecraft:blaze_powder\",\"max_stack_size\":64}]}"
+    let items_bytes = std.bytes.of_str(items_json)
+    let items = try {
+        xb_data.ItemRegistry.parse(items_bytes.view_of(), "synthetic")?
+    } catch {
+        xb_data.DataError.Io { .. }
+        | xb_data.DataError.Malformed { .. }
+        | xb_data.DataError.MissingField { .. }
+        | xb_data.DataError.InvalidSchema { .. }
+        | xb_data.DataError.NotFound { .. } => return .None,
+    }
+    let book = RecipeBook.empty()
+    let recipes_json = "[{\"_id\":\"minecraft:brewing/splash_awkward_dragon_breath\",\"input\":{\"item\":\"minecraft:splash_potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"reagent\":{\"item\":\"minecraft:dragon_breath\"},\"output\":{\"id\":\"minecraft:lingering_potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:awkward\"}}}},{\"_id\":\"minecraft:brewing/splash_water_nether_wart\",\"input\":{\"item\":\"minecraft:splash_potion\",\"potion_contents\":{\"potions\":\"minecraft:water\"}},\"reagent\":{\"item\":\"minecraft:nether_wart\"},\"output\":{\"id\":\"minecraft:splash_potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:awkward\"}}}}]"
+    let recipes_bytes = std.bytes.of_str(recipes_json)
+    let ok = try {
+        parse_brewing_json(recipes_bytes.view_of(), items, .None, mut book)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    brewing_register_remainders(mut book, items)
+    .Some((move items, move book))
+}
+
+priv fn run_brew_to_completion(mut s: BrewingSession, book: RecipeBook) -> u32 {
+    let completions = 0u32
+    for tick in 0..410u32 {
+        if tick_brewing(mut s, book) {
+            completions += 1u32
+        }
+        if tick == 0u32 {
+            assert brewing_remaining_ticks(s) == 400u32
+        }
+    }
+    completions
+}
+
+test "brewing dragon breath remainder keeps bottle on count 1 and drops on count 2" {
+    let .Some((items, book)) = make_test_brewing_data() else {
+        assert false
+        return
+    }
+    let splash_id = items.id_by_name("minecraft:splash_potion") ?? 0u32
+    let lingering_id = items.id_by_name("minecraft:lingering_potion") ?? 0u32
+    let dragon_id = items.id_by_name("minecraft:dragon_breath") ?? 0u32
+    let bottle_id = items.id_by_name("minecraft:glass_bottle") ?? 0u32
+    let wart_id = items.id_by_name("minecraft:nether_wart") ?? 0u32
+    let fuel_id = items.id_by_name("minecraft:blaze_powder") ?? 0u32
+    assert splash_id != 0u32 && lingering_id != 0u32 && dragon_id != 0u32 && bottle_id != 0u32
+
+    assert crafting_remainder_name("minecraft:dragon_breath") == "minecraft:glass_bottle"
+    assert crafting_remainder_name("minecraft:nether_wart") == ""
+
+    // Single dragon breath: emptied slot receives glass bottle, no ground drop.
+    let s1 = BrewingSession.new()
+    s1.blaze_powder_id = fuel_id
+    s1.fuel_charges = 1u8
+    s1.fuel_total = 20u8
+    s1.bottles[0] = ItemStack.new_potion(splash_id, POTION_AWKWARD)
+    s1.ingredient = ItemStack.new(dragon_id, 1u8, 64u8)
+    assert run_brew_to_completion(mut s1, book) == 1u32
+    assert s1.bottles[0].item_id == lingering_id && s1.bottles[0].potion_id == POTION_AWKWARD
+    assert s1.ingredient.item_id == bottle_id && s1.ingredient.count == 1u8
+    assert is_empty(s1.pending_drop)
+    assert brewing_remaining_ticks(s1) == 0u32
+
+    // Two dragon breaths: remaining reagent stays in slot, glass bottle is pending drop.
+    let s2 = BrewingSession.new()
+    s2.blaze_powder_id = fuel_id
+    s2.fuel_charges = 1u8
+    s2.fuel_total = 20u8
+    s2.bottles[0] = ItemStack.new_potion(splash_id, POTION_AWKWARD)
+    s2.ingredient = ItemStack.new(dragon_id, 2u8, 64u8)
+    assert run_brew_to_completion(mut s2, book) == 1u32
+    assert s2.bottles[0].item_id == lingering_id && s2.bottles[0].potion_id == POTION_AWKWARD
+    assert s2.ingredient.item_id == dragon_id && s2.ingredient.count == 1u8
+    assert s2.pending_drop.item_id == bottle_id && s2.pending_drop.count == 1u8
+
+    // Three bottles consume only one reagent and emit one dropped remainder.
+    let s3 = BrewingSession.new()
+    s3.blaze_powder_id = fuel_id
+    s3.fuel_charges = 1u8
+    s3.fuel_total = 20u8
+    s3.bottles[0] = ItemStack.new_potion(splash_id, POTION_AWKWARD)
+    s3.bottles[1] = ItemStack.new_potion(splash_id, POTION_AWKWARD)
+    s3.bottles[2] = ItemStack.new_potion(splash_id, POTION_AWKWARD)
+    s3.ingredient = ItemStack.new(dragon_id, 2u8, 64u8)
+    assert run_brew_to_completion(mut s3, book) == 1u32
+    assert s3.bottles[0].item_id == lingering_id
+    assert s3.bottles[1].item_id == lingering_id
+    assert s3.bottles[2].item_id == lingering_id
+    assert s3.ingredient.item_id == dragon_id && s3.ingredient.count == 1u8
+    assert s3.pending_drop.item_id == bottle_id && s3.pending_drop.count == 1u8
+
+    // Negative control: non-remainder ingredient leaves empty slot on count 1.
+    let n1 = BrewingSession.new()
+    n1.blaze_powder_id = fuel_id
+    n1.fuel_charges = 1u8
+    n1.fuel_total = 20u8
+    n1.bottles[0] = ItemStack.new_potion(splash_id, POTION_WATER)
+    n1.ingredient = ItemStack.new(wart_id, 1u8, 64u8)
+    assert run_brew_to_completion(mut n1, book) == 1u32
+    assert n1.bottles[0].item_id == splash_id && n1.bottles[0].potion_id == POTION_AWKWARD
+    assert is_empty(n1.ingredient)
+    assert is_empty(n1.pending_drop)
+
+    // Negative control: non-remainder ingredient with count 2 emits no drop.
+    let n2 = BrewingSession.new()
+    n2.blaze_powder_id = fuel_id
+    n2.fuel_charges = 1u8
+    n2.fuel_total = 20u8
+    n2.bottles[0] = ItemStack.new_potion(splash_id, POTION_WATER)
+    n2.ingredient = ItemStack.new(wart_id, 2u8, 64u8)
+    assert run_brew_to_completion(mut n2, book) == 1u32
+    assert n2.bottles[0].item_id == splash_id && n2.bottles[0].potion_id == POTION_AWKWARD
+    assert n2.ingredient.item_id == wart_id && n2.ingredient.count == 1u8
+    assert is_empty(n2.pending_drop)
+}

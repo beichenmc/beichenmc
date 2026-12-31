@@ -8,6 +8,8 @@ namespace xb_server
 pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     entity_pushing_tick(mut srv)
     entity_tracking_tick(mut srv)
+    flush_dirty_max_health_mobs(mut srv)
+    flush_dirty_max_health_players(mut srv)
     if !srv.stage8.mob_effects.is_empty() {
         s8_tick_mob_effects(mut srv)
     }
@@ -395,6 +397,7 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
         }
     }
     enderman_tick_post(mut srv)
+    s8_tick_water_sensitive_mobs(mut srv)
     dragon_tick_crystals(mut srv)
     shulker_tick(mut srv)
     et_sync_shulker_peek(mut srv)
@@ -708,12 +711,18 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
             }
             let age_u = if v.age_ticks[i] < 0 { 0u32 } else { v.age_ticks[i].to_u32() }
             if s8_type_due(age_u, s8_type_update_interval(srv, t_id)) {
+                let mhead = srv.stage8.mob_head_yaw.lookup(eid) ?? myaw
                 let old_pos = srv.stage8.last_sent_pos.lookup(eid)
                 let old_ang = srv.stage8.last_sent_ang.lookup(eid)
-                if s8_move_is_news((mx, my, mz), myaw, mpitch, og, old_pos, old_ang) {
+                let old_head_ang = srv.stage8.last_sent_head_ang.lookup(eid)
+                let head_news = match old_head_ang {
+                    .Some(oh) => xb_proto.pack_angle_byte(mhead) != oh,
+                    .None => mhead != myaw,
+                }
+                if s8_move_is_news((mx, my, mz), myaw, mpitch, og, old_pos, old_ang) || head_news {
                     let edim = if has_dims { srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8 } else { 0u8 }
                     moved.push(PendingMobMove {
-                        eid, type_id: t_id, dim: edim, mx, my, mz, yaw: myaw, pitch: mpitch, on_ground: og, old_pos, old_ang,
+                        eid, type_id: t_id, dim: edim, mx, my, mz, yaw: myaw, head_yaw: mhead, pitch: mpitch, on_ground: og, old_pos, old_ang, old_head_ang,
                     })
                 }
                 if s8_type_track_deltas(srv, t_id) {
@@ -761,14 +770,16 @@ pub fn step_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTran
     for i in 0..fire_changes.len() {
         let fc = fire_changes[i]
         let flags = s8_entity_flags_for(fc.burning)
+        let pose = s8_mob_alive_pose(srv, fc.eid, true)
         srv.stage8.last_sent_on_fire.insert(fc.eid, fc.burning)
-        s8_send_mob_metadata_packet(mut srv, fc.eid, fc.mx, fc.mz, flags, xb_proto.POSE_STANDING, fc.hp)
+        s8_send_mob_metadata_packet(mut srv, fc.eid, fc.mx, fc.mz, flags, pose, fc.hp)
     }
     for i in 0..moved.len() {
         let mv = moved[i]
         srv.stage8.last_sent_pos.insert(mv.eid, (mv.mx, mv.my, mv.mz))
         srv.stage8.last_sent_ang.insert(mv.eid, (xb_proto.pack_angle_byte(mv.yaw), xb_proto.pack_angle_byte(mv.pitch), mv.on_ground))
-        s8_send_move(mut srv, mv.eid.cast_signed(), mv.type_id, mv.dim, (mv.mx, mv.my, mv.mz), mv.yaw, mv.pitch, mv.on_ground, mv.old_pos, mv.old_ang)
+        srv.stage8.last_sent_head_ang.insert(mv.eid, xb_proto.pack_angle_byte(mv.head_yaw))
+        s8_send_move_head(mut srv, mv.eid.cast_signed(), mv.type_id, mv.dim, (mv.mx, mv.my, mv.mz), mv.yaw, mv.head_yaw, mv.pitch, mv.on_ground, mv.old_pos, mv.old_ang, mv.old_head_ang)
     }
     for i in 0..moved_vel.len() {
         let (eid, vx, vy, vz) = moved_vel[i]
@@ -1067,7 +1078,13 @@ pub fn handle_stage8_mob_interact(
     } else {
         -1i32
     }
+    if leash_shear_entity(mut srv, conn_raw, target_eid, hand) {
+        return true
+    }
     game_event_dispatch(mut srv, pdim, GE_ENTITY_INTERACT, mx, my, mz, peid_inter)
+    if leash_untie_by_hand(mut srv, conn_raw, target_eid, hand) {
+        return true
+    }
     if item_use_on_entity(mut srv, conn_raw, target_eid, hand) {
         return true
     }
@@ -1262,11 +1279,47 @@ priv fn s8_entity_in_portal(srv: ServerState, dim: u8, x: f64, y: f64, z: f64) -
     let bx = xb_math.floor_f64(x)
     let by = xb_math.floor_f64(y)
     let bz = xb_math.floor_f64(z)
-    let portal_id = srv.stage10.nether_portal_state_id
-    if s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz)) == portal_id {
+    if dt_state_is_nether_portal(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))) {
         return true
     }
-    s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by + 1, bz)) == portal_id
+    dt_state_is_nether_portal(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by + 1, bz)))
+}
+
+/// Returns the portal cooldown duration for a Stage 8 mob or vehicle entity.
+priv fn s8_mob_portal_cooldown_ticks(srv: ServerState, eid: u32) -> u32 {
+    if srv.stage8.mobs.kind_of(eid) is .Some(k) {
+        if xb_mobs.mob_spec(k).is_vehicle {
+            return xb_survival.VEHICLE_PORTAL_COOLDOWN_TICKS
+        }
+    }
+    xb_survival.PORTAL_COOLDOWN_TICKS
+}
+
+/// Decrements a non-player entity's portal cooldown before checking portal entry,
+/// refreshing it to `cooldown_ticks` when still on cooldown inside a portal and
+/// arming `cooldown_ticks` when eligible to transfer.
+priv fn s8_tick_non_player_portal_entity(
+    mut srv: ServerState,
+    eid: u32,
+    inside: bool,
+    cooldown_ticks: u32,
+) -> xb_survival.PortalTickOutcome {
+    if srv.stage10.portal_tracker.cooldown_remaining(eid) > 0u32 {
+        let outcome = srv.stage10.portal_tracker.tick_entity(eid, .Outside)
+        if inside && srv.stage10.portal_tracker.cooldown_remaining(eid) > 0u32 {
+            srv.stage10.portal_tracker.apply_cooldown_ticks(eid, cooldown_ticks)
+            return .Cooldown(cooldown_ticks)
+        }
+        return outcome
+    }
+    let outcome = srv.stage10.portal_tracker.tick_entity(
+        eid,
+        if inside { .NonPlayerInside } else { .Outside },
+    )
+    if outcome is .TransferReady && cooldown_ticks != xb_survival.PORTAL_COOLDOWN_TICKS {
+        srv.stage10.portal_tracker.apply_cooldown_ticks(eid, cooldown_ticks)
+    }
+    outcome
 }
 
 /// Ticks portal warmup/cooldown for mobs, extras and experience orbs and moves them
@@ -1301,10 +1354,8 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         if !inside && pst.warmup_ticks == 0u32 && pst.cooldown_ticks == 0u32 {
             continue
         }
-        let outcome = srv.stage10.portal_tracker.tick_entity(
-            eid,
-            if inside { .NonPlayerInside } else { .Outside },
-        )
+        let cooldown_ticks = s8_mob_portal_cooldown_ticks(srv, eid)
+        let outcome = s8_tick_non_player_portal_entity(mut srv, eid, inside, cooldown_ticks)
         if outcome is .TransferReady && (dim == 0u8 || dim == 1u8) {
             mobs_tele.push((eid, dim, mx, my, mz, myaw, mpitch))
         }
@@ -1342,10 +1393,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         if !inside && pst.warmup_ticks == 0u32 && pst.cooldown_ticks == 0u32 {
             continue
         }
-        let outcome = srv.stage10.portal_tracker.tick_entity(
-            e.entity_id.cast_unsigned(),
-            if inside { .NonPlayerInside } else { .Outside },
-        )
+        let outcome = s8_tick_non_player_portal_entity(mut srv, e.entity_id.cast_unsigned(), inside, xb_survival.PORTAL_COOLDOWN_TICKS)
         if outcome is .TransferReady && (e.dim == 0u8 || e.dim == 1u8) {
             extra_tele.push(i)
         }
@@ -1380,10 +1428,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         if !inside && pst.warmup_ticks == 0u32 && pst.cooldown_ticks == 0u32 {
             continue
         }
-        let outcome = srv.stage10.portal_tracker.tick_entity(
-            o.entity_id.cast_unsigned(),
-            if inside { .NonPlayerInside } else { .Outside },
-        )
+        let outcome = s8_tick_non_player_portal_entity(mut srv, o.entity_id.cast_unsigned(), inside, xb_survival.PORTAL_COOLDOWN_TICKS)
         if outcome is .TransferReady && (o.dim == 0u8 || o.dim == 1u8) {
             orb_tele.push(i)
         }
@@ -1437,10 +1482,7 @@ priv fn s8_tick_entity_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.
         if !inside && pst.warmup_ticks == 0u32 && pst.cooldown_ticks == 0u32 {
             continue
         }
-        let outcome = srv.stage10.portal_tracker.tick_entity(
-            eid.cast_unsigned(),
-            if inside { .NonPlayerInside } else { .Outside },
-        )
+        let outcome = s8_tick_non_player_portal_entity(mut srv, eid.cast_unsigned(), inside, xb_survival.PORTAL_COOLDOWN_TICKS)
         if outcome is .TransferReady && (dim == 0u8 || dim == 1u8) {
             item_tele.push(idx)
         }

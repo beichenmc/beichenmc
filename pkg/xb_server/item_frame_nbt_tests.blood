@@ -1,0 +1,119 @@
+/// Consumer-visible NBT tests verifying item frames and glow item frames emit
+/// `Fixed: 0b` / `Fixed: 1b` across summon defaults, explicit flags, `/data`,
+/// and chunk entity save/reload round-trips.
+namespace xb_server
+
+priv fn ifn_check_data_get_fixed(
+    mut srv: ServerState,
+    eid: i32,
+    expected_byte: i8,
+    expected_snbt: str,
+    label: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let uuid_s = entity_uuid(srv, eid.cast_unsigned()).to_dashed_str()
+    let (single_out, _) = handle_rcon_command(mut srv, "data get entity $uuid_s Fixed")
+    assert single_out.ends_with("has the following entity data: $expected_snbt")
+    let (full_out, _) = handle_rcon_command(mut srv, "data get entity $uuid_s")
+    assert full_out.contains("Fixed: $expected_snbt")
+    let found = false
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            let saved = pe_extra_nbt(srv, e)
+            assert saved.get_byte("Fixed") == .Some(expected_byte)
+            found = true
+        }
+    }
+    let _ = label
+    assert found
+}
+
+priv fn ifn_find_extra_by_fixed_pos(srv: ServerState, x: f64, y: f64, z: f64) -> Option<i32> {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && (e.x - x).abs() < 0.6 && (e.y - y).abs() < 0.6 && (e.z - z).abs() < 0.6 {
+            return .Some(e.entity_id)
+        }
+    }
+    .None
+}
+
+test "item_frame_and_glow_item_frame_preserve_explicit_false_true_and_default_fixed_in_data_and_save_reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "/tmp/xb_test_item_frame_nbt"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        cfg.compression_threshold = -1
+        let srv = ServerState.minimal(move cfg)
+        let store = xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert false; return } }
+        srv.anvil = .Some(move store)
+
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        persistence_on_chunk_loaded(mut srv, .Overworld, c0)
+
+        let types = ["minecraft:item_frame", "minecraft:glow_item_frame"]
+        let saved_eids: Vec<(i32, i8, f64, f64)> = Vec.new()
+        let base_z: f64 = 2.0
+        for ti in 0..types.len() {
+            let etype = types[ti]
+            let z: f64 = base_z + ti.to_f64() * 4.0
+
+            // 1. Explicit Fixed:0b
+            let x0: f64 = 2.0
+            let (_, _) = handle_rcon_command(mut srv, "summon $etype 2 65 $z {Facing:3b,Fixed:0b}")
+            let eid0 = srv.stage8.last_summon_eid
+            assert eid0 > 0i32
+            ifn_check_data_get_fixed(mut srv, eid0, 0i8, "0b", "explicit false")
+            saved_eids.push((eid0, 0i8, x0, z))
+
+            // 2. Explicit Fixed:1b
+            let x1: f64 = 5.0
+            let (_, _) = handle_rcon_command(mut srv, "summon $etype 5 65 $z {Facing:3b,Fixed:1b}")
+            let eid1 = srv.stage8.last_summon_eid
+            assert eid1 > 0i32 && eid1 != eid0
+            ifn_check_data_get_fixed(mut srv, eid1, 1i8, "1b", "explicit true")
+            saved_eids.push((eid1, 1i8, x1, z))
+
+            // 3. Omitted Fixed (default false -> 0b)
+            let x2: f64 = 8.0
+            let (_, _) = handle_rcon_command(mut srv, "summon $etype 8 65 $z {Facing:3b}")
+            let eid2 = srv.stage8.last_summon_eid
+            assert eid2 > 0i32 && eid2 != eid1
+            ifn_check_data_get_fixed(mut srv, eid2, 0i8, "0b", "default")
+            saved_eids.push((eid2, 0i8, x2, z))
+
+            // 4. Toggle via /data merge: 1b -> 0b and back to 1b
+            let u1 = entity_uuid(srv, eid1.cast_unsigned()).to_dashed_str()
+            let (m0, _) = handle_rcon_command(mut srv, "data merge entity $u1 {Fixed:0b}")
+            assert m0.starts_with("Modified entity data")
+            ifn_check_data_get_fixed(mut srv, eid1, 0i8, "0b", "merged false")
+            let (m1, _) = handle_rcon_command(mut srv, "data merge entity $u1 {Fixed:1b}")
+            assert m1.starts_with("Modified entity data")
+            ifn_check_data_get_fixed(mut srv, eid1, 1i8, "1b", "merged true")
+        }
+
+        // Real save/reload round-trip via pe_save_entities + persistence_on_chunk_loaded.
+        let saved_res = pe_save_entities(mut srv)
+        assert saved_res.is_ok()
+        srv.stage8.extras.clear()
+        srv.stage7.extra_summon_nbt.clear()
+        srv.stage8.sent_extra_add.clear()
+        srv.stage8.dirty_entity_chunks.clear()
+        persistence_on_chunk_loaded(mut srv, .Overworld, c0)
+        assert srv.stage8.extras.len() == saved_eids.len()
+
+        for i in 0..saved_eids.len() {
+            let (_old_eid, want_byte, fx, fz) = saved_eids[i]
+            let want_snbt = if want_byte != 0i8 { "1b" } else { "0b" }
+            let .Some(new_eid) = ifn_find_extra_by_fixed_pos(srv, fx + 0.5, 65.5, fz + 0.5) else {
+                assert false
+                return
+            }
+            ifn_check_data_get_fixed(mut srv, new_eid, want_byte, want_snbt, "reloaded")
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

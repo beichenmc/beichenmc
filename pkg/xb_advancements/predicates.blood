@@ -588,15 +588,117 @@ pub fn parse_item_predicate(v: view std.json.Value) -> ItemPredicate {
     ItemPredicate { items, has_items, count, has_count, components, sub_predicates }
 }
 
+priv fn item_default_component_tag(
+    items: Option<view xb_data.ItemRegistry>,
+    item_id: u32,
+    key: str,
+) -> Option<xb_nbt.NbtTag> {
+    let .Some(reg) = items else { return .None }
+    let .Some(rec) = reg.by_id(item_id) else { return .None }
+    if rec.components.is_empty() {
+        return .None
+    }
+    let parsed: Option<xb_nbt.NbtCompound> = try {
+        .Some(xb_nbt.parse_snbt_compound(rec.components)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    match parsed {
+        .Some(defaults) => defaults.get_cloned(key),
+        .None => .None,
+    }
+}
+
 priv fn item_component_value(
     stack: xb_menu.ItemStack,
+    item_name: str,
     key: str,
+    items: Option<view xb_data.ItemRegistry>,
 ) -> Option<JVal> {
-    if key == "minecraft:damage" {
-        return .Some(.Num(stack.damage.to_f64()))
+    let canon = if key.contains(":") { key.clone() } else { "minecraft:$key" }
+    if stack.components.contains("!$canon") {
+        return .None
     }
-    if stack.components.get_view(key) is .Some(tag) {
+    if canon == "minecraft:damage" {
+        if stack.damage > 0u16 {
+            return .Some(.Num(stack.damage.to_f64()))
+        }
+        if stack.components.get_view(canon) is .Some(tag) {
+            return .Some(nbt_to_jval(tag))
+        }
+        if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+            return .Some(nbt_to_jval(def_tag))
+        }
+        return .None
+    }
+    if canon == "minecraft:max_stack_size" {
+        if stack.components.get_view(canon) is .Some(tag) {
+            return .Some(nbt_to_jval(tag))
+        }
+        if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+            return .Some(nbt_to_jval(def_tag))
+        }
+        return if stack.max_stack > 0u8 { .Some(.Num(stack.max_stack.to_f64())) } else { .None }
+    }
+    if canon == "minecraft:max_damage" {
+        if stack.components.get_view(canon) is .Some(tag) {
+            return .Some(nbt_to_jval(tag))
+        }
+        if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+            return .Some(nbt_to_jval(def_tag))
+        }
+        return if stack.max_damage > 0u16 { .Some(.Num(stack.max_damage.to_f64())) } else { .None }
+    }
+    if canon == "minecraft:enchantments" || canon == "minecraft:stored_enchantments" {
+        if stack.components.get_view(canon) is .Some(tag) {
+            return .Some(nbt_to_jval(tag))
+        }
+        let primary = if item_name == "minecraft:enchanted_book" {
+            "minecraft:stored_enchantments"
+        } else {
+            "minecraft:enchantments"
+        }
+        if !stack.enchants.is_empty() && canon == primary {
+            let out: Vec<(str, JVal)> = []
+            for i in 0..stack.enchants.len() {
+                if stack.enchants.get_view(i) is .Some(e) {
+                    if e.level > 0u8 {
+                        out.push((e.name.clone(), .Num(e.level.to_f64())))
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return .Some(.Map(move out))
+            }
+        }
+        if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+            return .Some(nbt_to_jval(def_tag))
+        }
+        return .None
+    }
+    if canon == "minecraft:potion_contents" {
+        if stack.components.get_view(canon) is .Some(tag) {
+            return .Some(nbt_to_jval(tag))
+        }
+        if stack.potion_id > 0u8 {
+            let pname = xb_menu.potion_name_of(stack.potion_id)
+            if !pname.is_empty() {
+                return .Some(.Map([("potion", .Str(move pname))]))
+            }
+        }
+        if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+            return .Some(nbt_to_jval(def_tag))
+        }
+        return .None
+    }
+    if stack.components.get_view(canon) is .Some(tag) {
         return .Some(nbt_to_jval(tag))
+    }
+    if item_default_component_tag(items, stack.item_id, canon) is .Some(def_tag) {
+        return .Some(nbt_to_jval(def_tag))
     }
     .None
 }
@@ -634,11 +736,43 @@ pub fn nbt_to_jval(tag: view xb_nbt.NbtTag) -> JVal {
     }
 }
 
+priv fn jval_to_nbt(v: JVal) -> xb_nbt.NbtTag {
+    match v {
+        .Null => .End,
+        .Bool(b) => .Byte(if b { 1i8 } else { 0i8 }),
+        .Num(n) => .Int(n.to_i32()),
+        .Str(s) => .String(s.clone()),
+        .List(items) => {
+            let out = xb_nbt.NbtList.new()
+            for i in 0..items.len() {
+                out.push(jval_to_nbt(items[i]))
+            }
+            .List(move out)
+        },
+        .Map(entries) => {
+            let out = xb_nbt.NbtCompound.new()
+            for i in 0..entries.len() {
+                out.insert(entries[i].0.clone(), jval_to_nbt(entries[i].1))
+            }
+            .Compound(move out)
+        },
+    }
+}
+
 priv fn item_component_matches(
     ce: ComponentEntry,
     stack: xb_menu.ItemStack,
+    item_name: str,
+    items: Option<view xb_data.ItemRegistry>,
 ) -> bool {
-    if item_component_value(stack, ce.key) is .Some(actual) {
+    if ce.key == "minecraft:pot_decorations" {
+        let .Some(actual_tag) = xb_menu.effective_pot_decorations_tag(stack, items) else {
+            return false
+        }
+        let expected_tag = jval_to_nbt(ce.value)
+        return xb_menu.pot_decorations_canonical_eq(expected_tag, actual_tag, items)
+    }
+    if item_component_value(stack, item_name, ce.key, items) is .Some(actual) {
         return jval_equal(ce.value, actual)
     }
     false
@@ -672,13 +806,17 @@ priv fn item_sub_matches(sub: ItemSubPredicate, stack: xb_menu.ItemStack, items:
             if key == "minecraft:enchantments" {
                 return true
             }
-            if stack.components.get_view(key) is .Some(tag) {
+            let canon = if key.contains(":") { key.clone() } else { "minecraft:$key" }
+            if stack.components.contains("!$canon") {
+                return false
+            }
+            if stack.components.get_view(canon) is .Some(tag) {
                 let actual = nbt_to_jval(tag)
                 return jval_equal(value, actual)
             }
             if items is .Some(reg) {
                 if reg.by_id(stack.item_id) is .Some(rec) {
-                    if rec.components.contains(key) {
+                    if rec.components.contains(canon) {
                         return true
                     }
                 }
@@ -710,7 +848,7 @@ pub fn item_predicate_matches(
         }
     }
     for i in 0..p.components.len() {
-        if !item_component_matches(p.components[i], stack) {
+        if !item_component_matches(p.components[i], stack, item_name, items) {
             return false
         }
     }

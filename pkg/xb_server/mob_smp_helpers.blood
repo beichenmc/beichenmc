@@ -247,10 +247,20 @@ pub fn smp_mob_sync_effect_applied(
     amp: u8,
 ) {
     if kind == .Absorption {
-        let grant = 4.0f32 * (amp.to_u32() + 1u32).to_f32()
+        let grant = xb_player.absorption_for_amplifier(amp.to_i32())
+        let max_abs = match srv.stage8.mob_effects.get_view(ueid) {
+            .Some(es) => match xb_player.get_effect(es, .Absorption) {
+                .Some(active) => xb_player.absorption_for_amplifier(active.amplifier.to_i32()),
+                .None => 0.0f32,
+            },
+            .None => 0.0f32,
+        }
         let cur = srv.stage8.mobs.absorption.lookup(ueid) ?? 0.0f32
-        if grant > cur {
-            srv.stage8.mobs.absorption.insert(ueid, grant)
+        let next = std.f32.min(std.f32.max(cur, grant), max_abs)
+        if next > 0.0f32 {
+            srv.stage8.mobs.absorption.insert(ueid, next)
+        } else {
+            let _ = srv.stage8.mobs.absorption.remove(ueid)
         }
     } else if kind == .Resistance {
         if srv.stage8.mob_effects.get_view(ueid) is .Some(es) {
@@ -264,24 +274,302 @@ pub fn smp_mob_sync_effect_applied(
     }
 }
 
-/// Drops stale mob absorption values once the entity despawns or its Absorption effect expires.
+/// Drops stale mob absorption values once the entity despawns or its Absorption effect expires,
+/// and clamps absorption down to the active amplifier cap after hidden-effect downgrades.
 pub fn smp_mob_prune_expired_absorption(mut srv: ServerState) {
     if srv.stage8.mobs.absorption.is_empty() {
         return
     }
     let drop_ids: Vec<u32> = []
+    let clamp_ids: Vec<(u32, f32)> = []
     let keys = srv.stage8.mobs.absorption.keys_view()
     for i in 0..keys.len() {
         let ueid = keys[i]
-        let active = srv.stage8.mobs.contains(ueid) && match srv.stage8.mob_effects.get_view(ueid) {
-            .Some(es) => xb_player.has(es, .Absorption),
-            .None => false,
-        }
-        if !active {
+        if !srv.stage8.mobs.contains(ueid) {
             drop_ids.push(ueid)
+            continue
+        }
+        match srv.stage8.mob_effects.get_view(ueid) {
+            .Some(es) => match xb_player.get_effect(es, .Absorption) {
+                .Some(inst) => {
+                    let max_abs = xb_player.absorption_for_amplifier(inst.amplifier.to_i32())
+                    let cur = srv.stage8.mobs.absorption.lookup(ueid) ?? 0.0f32
+                    if cur > max_abs {
+                        clamp_ids.push((ueid, max_abs))
+                    }
+                },
+                .None => drop_ids.push(ueid),
+            },
+            .None => drop_ids.push(ueid),
         }
     }
     for i in 0..drop_ids.len() {
         let _ = srv.stage8.mobs.absorption.remove(drop_ids[i])
     }
+    for i in 0..clamp_ids.len() {
+        srv.stage8.mobs.absorption.insert(clamp_ids[i].0, clamp_ids[i].1)
+    }
+}
+
+priv const SMP_PIGLIN_EAT_COOLDOWN: i64 = 200i64
+
+priv fn smp_is_piglin_food(name: str) -> bool {
+    let n = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    n == "porkchop" || n == "cooked_porkchop"
+}
+
+/// Updates only the `offhand` slot in `mob_nbt_extra["equipment"]`, keeping all sibling slots intact.
+priv fn smp_set_mob_offhand(mut srv: ServerState, ueid: u32, item_name: str, count: i32) {
+    let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let eq = match c.get_compound("equipment") {
+        .Some(old_eq) => old_eq,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    if count > 0 {
+        let oh = xb_nbt.NbtCompound.new()
+        oh.put_str("id", item_name.clone())
+        oh.put_int("count", count)
+        eq.put_compound("offhand", move oh)
+        c.put_compound("equipment", move eq)
+    } else {
+        let _ = eq.remove("offhand")
+        if eq.is_empty() {
+            let _ = c.remove("equipment")
+        } else {
+            c.put_compound("equipment", move eq)
+        }
+    }
+    if !c.is_empty() {
+        srv.stage8.mob_nbt_extra.insert(ueid, move c)
+    }
+}
+
+/// Consumes one `#minecraft:piglin_food` item without healing and starts the 200-tick `ATE_RECENTLY` cooldown.
+priv fn smp_piglin_try_eat(
+    mut srv: ServerState,
+    piglin_eid: u32,
+    item_eid: i32,
+    thrower_eid: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let now = srv.tick.to_i64()
+    if srv.stage8.mob_nbt_extra.get_view(piglin_eid) is .Some(extra) {
+        if extra.get_long("AteRecentlyUntil") is .Some(until) {
+            if now < until {
+                return false
+            }
+        }
+    }
+    let item_id: u32 = 0u32
+    let item_count: u8 = 0u8
+    if srv.ground_stacks.get_view(item_eid) is .Some(st) {
+        item_id = st.item_id
+        item_count = st.count
+    } else {
+        return false
+    }
+    if item_count == 0u8 {
+        return false
+    }
+    let can_add = match srv.stage8.mob_inventory.get_view(piglin_eid) {
+        .Some(inv) => {
+            if inv.len() < 8u64 {
+                true
+            } else {
+                let room = false
+                for i in 0..inv.len() {
+                    if inv[i].item_id == item_id && inv[i].count < xb_menu.max_stack_size(inv[i]) {
+                        room = true
+                    }
+                }
+                room
+            }
+        },
+        .None => true,
+    }
+    if !can_add {
+        return false
+    }
+    let taken_opt: Option<xb_menu.ItemStack> = if item_count <= 1u8 {
+        smp_take_ground_item(mut srv, item_eid)
+    } else {
+        match srv.ground_stacks.remove(item_eid) {
+            .Some(rem) => {
+                let one = xb_menu.clone_stack(rem)
+                one.count = 1u8
+                rem.count -= 1u8
+                let new_count = rem.count
+                if srv.entities.slot_by_entity_id(item_eid) is .Some(slot) {
+                    let v = srv.entities.rows.view_of_mut()
+                    v.item_count[slot.to_u64()] = new_count
+                }
+                send_item_entity_metadata(mut srv, item_eid, rem)
+                srv.ground_stacks.insert(item_eid, move rem)
+                .Some(move one)
+            },
+            .None => .None,
+        }
+    }
+    let .Some(taken) = move taken_opt else { return false }
+    if thrower_eid >= 0 {
+        if find_conn_by_entity_id(srv, thrower_eid) is .Some(tc) {
+            adv_on_picked_up_item(mut srv, tc, taken, true, piglin_eid.cast_signed(), false)
+        }
+    }
+    let extra = match srv.stage8.mob_nbt_extra.remove(piglin_eid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    extra.put_long("AteRecentlyUntil", now + SMP_PIGLIN_EAT_COOLDOWN)
+    srv.stage8.mob_nbt_extra.insert(piglin_eid, move extra)
+    true
+}
+
+/// Drops an admired offhand item and any internal inventory items before converting a piglin.
+priv fn smp_finish_piglin_zombify(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let _ = srv.stage8.mob_zombify_ticks.remove(ueid)
+    let was_admiring = srv.stage8.mob_barter.remove(ueid).is_some()
+    let pos_opt = srv.stage8.mobs.pos_of(ueid)
+    if was_admiring {
+        let dropped: Option<xb_menu.ItemStack> = .None
+        if srv.stage8.mob_nbt_extra.remove(ueid) is .Some(c) {
+            if c.get_compound("equipment") is .Some(eq) {
+                if eq.remove("offhand") is .Some(xb_nbt.NbtTag.Compound(oh)) {
+                    dropped = .Some(sf_equipment_stack(srv, oh))
+                }
+                if eq.is_empty() {
+                    let _ = c.remove("equipment")
+                } else {
+                    c.put_compound("equipment", move eq)
+                }
+            }
+            if !c.is_empty() {
+                srv.stage8.mob_nbt_extra.insert(ueid, move c)
+            }
+        }
+        if dropped is .Some(st) {
+            if !xb_menu.is_empty(st) {
+                if pos_opt is .Some((mx, my, mz)) {
+                    let _ = drop_at(mut srv, mx, my + 0.5, mz, move st)
+                }
+            }
+        }
+    }
+    if srv.stage8.mob_inventory.remove(ueid) is .Some(inv) {
+        if pos_opt is .Some((mx, my, mz)) {
+            for i in 0..inv.len() {
+                let st = xb_menu.clone_stack(inv[i])
+                if !xb_menu.is_empty(st) {
+                    let _ = drop_at(mut srv, mx, my + 0.5, mz, move st)
+                }
+            }
+        }
+        smp_sync_inventory_nbt(mut srv, ueid)
+    }
+}
+
+/// Vanilla `isSensitiveToWater()` species handled by `s8_tick_water_sensitive_mobs`
+/// (Enderman is handled by `enderman_tick_post` in `enderman.blood`).
+priv fn s8_mob_is_water_sensitive(kind: xb_mobs.MobKind) -> bool {
+    kind == .Blaze || kind == .SnowGolem || kind == .Strider
+}
+
+/// True when `ueid`'s bounding box intersects actual water (or a bubble column),
+/// excluding powder snow and cauldrons, and honoring non-underwater boat shelter.
+priv fn s8_mob_in_water_for_damage(
+    srv: ServerState,
+    ueid: u32,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+) -> bool {
+    let half = width * 0.5
+    let (x0, x1) = (xb_math.floor_f64(x - half), xb_math.floor_f64(x + half - 1.0e-7))
+    let (y0, y1) = (xb_math.floor_f64(y), xb_math.floor_f64(y + height - 1.0e-7))
+    let (z0, z1) = (xb_math.floor_f64(z - half), xb_math.floor_f64(z + half - 1.0e-7))
+    let rim: Option<f64> = .None
+    let rim_ok = false
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
+                if st != 0u32 {
+                    let fs = srv.stage6.fluids.table.fluid_of(st)
+                    let is_bubble = s6_state_name_is(srv, st, "minecraft:bubble_column")
+                    if is_bubble || s8_is_water_state(fs) {
+                        let fh = if is_bubble { 1.0 } else { s8_fluid_height_in_dim(srv, dim, bx, by, bz) }
+                        let top = by.to_f64() + fh
+                        if y < top {
+                            if !rim_ok {
+                                rim = s8_boat_sheltered_water_rim_for(srv, ueid, dim, x, y, z)
+                                rim_ok = true
+                            }
+                            let dry = match rim { .Some(r) => top <= r, .None => false }
+                            if !dry {
+                                return true
+                            }
+                        }
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    false
+}
+
+/// Applies `LivingEntity.aiStep()` water/rain sensitivity damage (`1.0f32`) to
+/// Blaze, SnowGolem, and Strider outside the `NoAI` guard.
+pub fn s8_tick_water_sensitive_mobs(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    ids.clear()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+                if s8_mob_is_water_sensitive(kind) {
+                    ids.push(v.entity_id[i])
+                }
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let ueid = ids[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        let spec = xb_mobs.mob_spec(kind)
+        let in_water = s8_mob_in_water_for_damage(srv, ueid, dim, mx, my, mz, spec.width, spec.height)
+        let in_rain = false
+        if !in_water && dim == 0u8 && srv.stage7.weather.raining {
+            let bx = xb_math.floor_f64(mx)
+            let by = xb_math.floor_f64(my)
+            let bz = xb_math.floor_f64(mz)
+            let upper_y = xb_math.floor_f64(my + spec.height)
+            in_rain = er_is_raining_at(mut srv, dim, bx, by, bz)
+                || (upper_y != by && er_is_raining_at(mut srv, dim, bx, upper_y, bz))
+        }
+        if in_water || in_rain {
+            let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+        }
+    }
+    ids.clear()
+    srv.stage8.smp_ids_buf = move ids
 }

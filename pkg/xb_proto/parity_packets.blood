@@ -1954,32 +1954,109 @@ pub fn TickingStep.encode(p: TickingStep, mut w: PacketWriter) {
 // Merchant trading (26.4: ClientboundMerchantOffers id 54,
 // ServerboundSelectTrade id 52)
 // ---------------------------------------------------------------------------
-@derive(Show, Copy)
+@derive(Show)
 pub struct MerchantCostWire {
     pub item_id: i32,
     pub count: i32,
+    pub components: Vec<WireComponentRef>,
+    pub payload: Vec<u8>,
+}
+
+pub fn MerchantCostWire.plain(item_id: i32, count: i32) -> MerchantCostWire {
+    MerchantCostWire { item_id, count, components: [], payload: [] }
+}
+
+pub fn MerchantCostWire.add_payload(mut c: MerchantCostWire, id: i32, bytes: Vec<u8>) {
+    let off = c.payload.len()
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        c.payload.push(bytes[i])
+        i += 1u64
+    }
+    c.components.push(WireComponentRef { id, offset: off, len: n })
+}
+
+/// Encodes an `ItemCost` with its `DataComponentExactPredicate` payload.
+pub fn build_merchant_cost_wire(
+    item_id: i32,
+    count: i32,
+    comps: xb_nbt.NbtCompound,
+    items: Option<view xb_data.ItemRegistry>,
+    blocks: Option<view xb_data.BlockRegistry>,
+    synced: Option<view xb_synced_reg.SyncedRegistries>,
+) -> MerchantCostWire {
+    let out = MerchantCostWire.plain(item_id, count)
+    if item_id <= 0 || count <= 0 || comps.is_empty() {
+        return out
+    }
+    let keys = comps.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("!") {
+            continue
+        }
+        let cid = component_id_by_name(k)
+        if cid < 0 || !component_is_network_synced(cid) {
+            continue
+        }
+        if comps.get_cloned(k) is .Some(tag) {
+            if encode_component_value(cid, tag, items, blocks, synced) is .Some(bytes) {
+                out.add_payload(cid, bytes)
+            }
+        }
+    }
+    out
 }
 
 pub fn MerchantCostWire.encode(c: MerchantCostWire, mut w: PacketWriter) {
     w.write_varint(c.item_id)
     w.write_varint(c.count)
-    // Empty DataComponentExactPredicate.
-    w.write_varint(0)
+    w.write_varint(c.components.len().to_i32())
+    for i in 0..c.components.len() {
+        let ref_c = c.components[i]
+        w.write_varint(ref_c.id)
+        let end = ref_c.offset + ref_c.len
+        let j: u64 = ref_c.offset
+        while j < end {
+            w.write_u8(c.payload[j])
+            j += 1u64
+        }
+    }
 }
 
-pub fn MerchantCostWire.decode(mut r: PacketReader) -> MerchantCostWire fails { ProtoError } {
+pub fn decode_merchant_cost_stream(
+    items: Option<view xb_data.ItemRegistry>,
+    blocks: Option<view xb_data.BlockRegistry>,
+    synced: Option<view xb_synced_reg.SyncedRegistries>,
+    mut r: PacketReader,
+) -> MerchantCostWire fails { ProtoError } {
     let item_id = r.read_varint()?
     let count = r.read_varint()?
     let predicate_count = r.read_varint()?
     if predicate_count < 0 || predicate_count > 128 {
         fail .InvalidData("invalid ItemCost predicate count")
     }
-    // The client never sends merchant offers, so predicate payloads are skipped.
+    let out = MerchantCostWire.plain(item_id, count)
     for _ in 0..predicate_count.to_u64() {
-        let _ = r.read_varint()?
-        let _ = r.read_varint()?
+        let cid = r.read_varint()?
+        if cid < 0 || cid >= COMP_COUNT {
+            fail .InvalidData("unknown ItemCost component id")
+        }
+        let start = PacketReader.position(r)
+        let _tag = decode_component_value(cid, mut r, items, blocks, synced)?
+        let end = PacketReader.position(r)
+        if end <= start {
+            fail .InvalidData("empty ItemCost component value")
+        }
+        let raw = PacketReader.slice_between(r, start, end)
+        out.add_payload(cid, raw)
     }
-    MerchantCostWire { item_id, count }
+    out
+}
+
+pub fn MerchantCostWire.decode(mut r: PacketReader) -> MerchantCostWire fails { ProtoError } {
+    decode_merchant_cost_stream(.None, .None, .None, mut r)?
 }
 
 @derive(Show)

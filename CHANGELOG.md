@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [v1.0.0-alpha.9] — Linux Java playtest
+
+- Generate the same terrain when streaming chunks in a different order within the same region. This includes mixed-sign coordinates and chunks evicted and loaded again.
+- Fix leash persistence, mount inventory closing, hopper and dropper transfers into shelves, and item commands for dropped items and armor stands.
+- Respect default and removed item components in trades, locked containers, commands and advancements. Read older decorated pot saves without accepting obsolete item syntax in new commands.
+- Correct villager trading and conversion, piglin equipment and food pickup, minecart collisions, campfire damage, health and absorption changes, and projectile effects.
+- Respect rain cover for water-sensitive mobs. Refresh boat and minecart portal cooldowns to 10 ticks, and preserve the current cooldown in entity data.
+- Fix advancement rewards, time command results, structure and feature validation, copper doors, falling dripstone and waterlogged block placement.
+- Use the registered axe, hoe, shovel and waxing rules, including component overrides and removals. Unknown transformer names are rejected without replacing the held item.
+- Evaluate inline loot location checks in the execution dimension and report the correct number of items or slots to `execute store`.
+- Reduce replay recording work for unchanged chunks and teams. Preserve edit order when a large burst of block changes spans multiple ticks.
+- Let plugins inspect generated structure pieces in loaded chunks and replace untouched blocks without overwriting player edits. Rebuild all native plugins with the matching SDK.
+- Allow larger match records in the local event log, up to 256 KiB per payload and 384 KiB per encoded line.
+- Keep the generic Linux x86_64 and ARM64 builds on Blood 0.0.26 with system OpenSSL 3. Use a disposable world and matching native plugins.
+
 ## [v1.0.0-alpha.8] — Linux Java playtest
 
 - Offer separate generic Linux x86_64 and ARM64 archives. Both use the system OpenSSL 3 libraries.

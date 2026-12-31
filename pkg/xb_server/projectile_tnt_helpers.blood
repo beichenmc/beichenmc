@@ -59,3 +59,121 @@ priv fn pt_ignite_perched_projectile(
         pe_send_on_fire_flag(mut srv, proj_eid, true)
     }
 }
+
+/// Returns arrow ignition ticks for a mob ranged shot matching MC 26.4.1:
+/// wither skeletons always ignite arrows for 100s (2000 ticks), and bows
+/// holding `minecraft:flame` ignite spawned arrows for 100s (2000 ticks).
+priv fn pt_mob_arrow_fire_ticks(srv: ServerState, kind: xb_mobs.MobKind, shooter_eid: u32) -> i32 {
+    if kind == .WitherSkeleton {
+        return 2000i32
+    }
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(shooter_eid) else { return 0i32 }
+    let .Some(eq) = extra.get_compound("equipment") else { return 0i32 }
+    let bow_slot = if sf_strip_mc(sf_item_name(srv, eq, "mainhand")) == "bow" {
+        "mainhand"
+    } else if sf_strip_mc(sf_item_name(srv, eq, "offhand")) == "bow" {
+        "offhand"
+    } else {
+        ""
+    }
+    if bow_slot.is_empty() {
+        return 0i32
+    }
+    let .Some(ic) = eq.get_compound(bow_slot) else { return 0i32 }
+    let st = sf_equipment_stack(srv, ic)
+    if !xb_menu.is_empty(st) && ip_enchant_level_named(st, "minecraft:bow", "minecraft:flame") > 0u8 {
+        2000i32
+    } else {
+        0i32
+    }
+}
+
+/// Populates persistent shooter UUID and launch ignition ticks on a mob arrow.
+priv fn pt_apply_mob_arrow_launch_meta(
+    srv: ServerState,
+    kind: xb_mobs.MobKind,
+    shooter_id: u32,
+    mut m: S8ExtraMeta,
+) -> i32 {
+    let owner_u = entity_uuid(srv, shooter_id)
+    m.owner_hi = owner_u.hi
+    m.owner_lo = owner_u.lo
+    let fire_ticks = pt_mob_arrow_fire_ticks(srv, kind, shooter_id)
+    if fire_ticks > m.fire_ticks {
+        m.fire_ticks = fire_ticks
+    }
+    fire_ticks
+}
+
+/// Finds an alive mob entity id matching `u`.
+priv fn pt_find_mob_by_uuid(srv: ServerState, u: xb_proto.Uuid) -> Option<i32> {
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        let ueid = {
+            let v = srv.stage8.mobs.hot.view_of()
+            if !v.alive[i] { 0u32 } else { v.entity_id[i] }
+        }
+        if ueid != 0u32 && pe_uuid_eq(entity_uuid(srv, ueid), u) {
+            return .Some(ueid.cast_signed())
+        }
+    }
+    .None
+}
+
+/// Resolves the persistent UUID of a live player or mob owner entity id.
+priv fn pt_owner_uuid_for_eid(srv: ServerState, owner_eid: i32) -> Option<xb_proto.Uuid> {
+    if owner_eid <= 0i32 {
+        return .None
+    }
+    if find_conn_by_entity_id(srv, owner_eid) is .Some(cid) {
+        return match srv.sessions.get_view(cid) {
+            .Some(ps) => .Some(ps.uuid),
+            .None => .None,
+        }
+    }
+    let ueid = owner_eid.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        return .Some(entity_uuid(srv, ueid))
+    }
+    .None
+}
+
+/// Resolves an extra entity's owner entity id against live players and mobs,
+/// falling back to the saved `Owner` UUID across reconnects and deferred loads.
+priv fn pt_resolve_owner_eid(srv: ServerState, m: S8ExtraMeta) -> i32 {
+    let has_uuid = m.owner_hi != 0u64 || m.owner_lo != 0u64
+    let want = xb_proto.Uuid { hi: m.owner_hi, lo: m.owner_lo }
+    if m.owner_eid > 0i32 {
+        if find_conn_by_entity_id(srv, m.owner_eid) is .Some(cid) {
+            if !has_uuid {
+                return m.owner_eid
+            }
+            if srv.sessions.get_view(cid) is .Some(ps) {
+                if pe_uuid_eq(ps.uuid, want) {
+                    return m.owner_eid
+                }
+            }
+        } else {
+            let ueid = m.owner_eid.cast_unsigned()
+            if srv.stage8.mobs.contains(ueid) {
+                if !has_uuid || pe_uuid_eq(entity_uuid(srv, ueid), want) {
+                    return m.owner_eid
+                }
+            }
+        }
+    }
+    if has_uuid {
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            if srv.sessions.get_view(ids[i]) is .Some(ps) {
+                if pe_uuid_eq(ps.uuid, want) {
+                    return ps.entity_id
+                }
+            }
+        }
+        if pt_find_mob_by_uuid(srv, want) is .Some(mob_eid) {
+            return mob_eid
+        }
+    }
+    if m.owner_eid > 0i32 { m.owner_eid } else { -1i32 }
+}

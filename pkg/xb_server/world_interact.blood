@@ -285,7 +285,7 @@ priv fn wi_dig_drop_and_tool_wear(
                     .None => [],
                 },
                 additional_cost_component_allowed: false,
-                block_entity: be_nbt.clone(),
+                block_entity: be_nbt.clone(), dimension: .None,
             }
             let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
                 .Some(reg) => .Some(reg),
@@ -327,42 +327,7 @@ priv fn wi_dig_drop_and_tool_wear(
             }
         }
     }
-    wi_mined_stats_and_wear(mut srv, mut s, mined_name0, meta, tool)
-}
-
-priv fn wi_mined_stats_and_wear(
-    mut srv: ServerState,
-    mut s: Session,
-    mined_name: str,
-    meta: xb_blocks.BlockMeta,
-    tool: xb_blocks.ToolSpec,
-) needs { xb_net.NetTransport } {
-    award_block_mined_holder(mut srv, s.name, mined_name)
-    let wear_block = meta.hardness != 0.0f32
-        || (tool.kind == xb_blocks.ToolKind.Shears && dp_is_shears_zero_hardness_block(mined_name))
-    if s.vitals.gamemode == .Survival && wear_block {
-        let sel = xb_menu.selected_slot_index(s.inventory)
-        if sel < s.inventory.slots.len() && s.inventory.slots[sel].max_damage > 0u16 {
-            let dmg_amt = dp_tool_damage_per_block(srv, s.inventory.slots[sel])
-            if dmg_amt > 0u16 {
-                let tool_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
-                let broke = cf_damage_item_slot_session(mut srv, mut s, sel, dmg_amt)
-                if broke {
-                    award_item_broken_holder(mut srv, s.name, tool_name)
-                }
-                let _ = xb_menu.next_state_id(mut s.inventory)
-                let rem = xb_menu.clone_stack(s.inventory.slots[sel])
-                let _ = send_container_slot(
-                    mut srv,
-                    s.conn_id,
-                    s.inventory.state_id,
-                    sel.to_i16(),
-                    rem,
-                )
-                broadcast_player_equipment(mut srv, s, false)
-            }
-        }
-    }
+    dp_mined_stats_and_wear(mut srv, mut s, mined_name0, meta, tool)
 }
 
 // ---------------------------------------------------------------------------
@@ -3121,6 +3086,13 @@ pub fn handle_container_close_pkt(
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
     if s.open_container_id != 0 && container_id == s.open_container_id {
         wi_close_open_container(mut srv, mut s, false)
+    } else if s.open_container_id != 0 && container_id == 0 {
+        let before = menu_content_hash(0, s.inventory.slots.view_of(), s.inventory.cursor, -1, "", "")
+        wi_close_open_container(mut srv, mut s, false)
+        if menu_content_hash(0, s.inventory.slots.view_of(), s.inventory.cursor, -1, "", "") == before {
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+        }
     } else if s.open_container_id == 0 && container_id == 0 {
         let known_to_client = menu_content_hash(0, s.inventory.slots.view_of(), s.inventory.cursor, -1, "", "")
         let overflow = xb_menu.return_cursor_and_craft_grid_or_drop(mut s.inventory)
@@ -3202,23 +3174,6 @@ priv fn wi_set_block_state(
         stage6_on_block_mutated(mut srv, pos, old_state, new_state)
         wi_apply_neighbor_shape_updates(mut srv, pos)
     }
-}
-
-priv fn wi_is_water_potion(srv: ServerState, st: xb_menu.ItemStack) -> bool {
-    if item_name_by_id(srv, st.item_id) != "minecraft:potion" {
-        return false
-    }
-    if st.potion_id == xb_menu.POTION_WATER && !st.components.contains("minecraft:potion_contents") {
-        return true
-    }
-    if st.components.get_compound("minecraft:potion_contents") is .Some(pc) {
-        if pc.get_str("potion") is .Some(p) {
-            if p == "minecraft:water" && pc.get_list("custom_effects") is .None {
-                return true
-            }
-        }
-    }
-    false
 }
 
 /// `ItemUtils.createFilledResult` for the cauldron arms: creative keeps the held
@@ -3597,8 +3552,13 @@ priv fn wi_use_campfire(
     let held = item_name_by_id(srv, stack.item_id)
     let holder = s.name.clone()
     let lit = s6_prop_bool(srv, state, "lit")
-    // `CampfireBlock` douse: a shovel on a lit campfire.
-    if lit && held.ends_with("_shovel") {
+    // `CampfireBlock` douse: items in `minecraft:douses_campfires` on a lit campfire.
+    let douses = if srv.tags is .Some(_) {
+        uo_item_tag_has(srv, "minecraft:douses_campfires", stack.item_id)
+    } else {
+        held.ends_with("_shovel")
+    }
+    if lit && douses {
         broadcast_level_event(mut srv, 1009, pos, 0, false, .None)
         if s6_state_with_prop(srv, state, "lit", "false") is .Some(new_st) {
             wi_set_block_state(mut srv, pos, new_st)

@@ -1,0 +1,185 @@
+/// Strict NBT persistence for per-chunk generated structure-piece provenance
+/// and post-generation cell taint tracking (`"xb_structure_prov"`).
+///
+/// Omitted completely for chunks with zero recorded provenance so normal chunks
+/// keep byte-for-byte identical Anvil encodings. Corrupt, truncated, unknown-version,
+/// or out-of-bounds records fail closed (empty pieces, unarmed, `tainted_all = false`).
+namespace xb_anvil
+
+pub const STRUCTURE_PROV_NBT_KEY: str = "xb_structure_prov"
+priv const STRUCTURE_PROV_VERSION: i32 = 1i32
+
+/// Encodes `chunk`'s structure provenance compound, or `.None` when absent.
+pub fn encode_structure_prov_tag(chunk: xb_world_core.ChunkColumn) -> Option<xb_nbt.NbtCompound> {
+    if chunk.generated_structure_pieces.is_empty() && !chunk.provenance_tainted_all {
+        return .None
+    }
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_int("v", STRUCTURE_PROV_VERSION)
+    comp.put_bool("armed", chunk.provenance_armed)
+    comp.put_bool("tainted_all", chunk.provenance_tainted_all)
+    let pieces_list = xb_nbt.NbtList.with_capacity(chunk.generated_structure_pieces.len())
+    for i in 0u64..chunk.generated_structure_pieces.len() {
+        let p = chunk.generated_structure_pieces[i]
+        let pc = xb_nbt.NbtCompound.new()
+        pc.put_str("structure_id", p.structure_id.clone())
+        pc.put_str("piece_kind", p.piece_kind.clone())
+        pc.put_int("min_x", p.min_x)
+        pc.put_int("min_y", p.min_y)
+        pc.put_int("min_z", p.min_z)
+        pc.put_int("max_x", p.max_x)
+        pc.put_int("max_y", p.max_y)
+        pc.put_int("max_z", p.max_z)
+        pc.put_str("source", p.source.clone())
+        pieces_list.push(.Compound(move pc))
+    }
+    comp.put_list("pieces", move pieces_list)
+    if !chunk.modified_structure_cells.is_empty() {
+        let raw_keys = chunk.modified_structure_cells.items_view()
+        let arr: Vec<i32> = Vec.with_capacity(raw_keys.len())
+        for i in 0u64..raw_keys.len() {
+            arr.push(raw_keys[i].cast_signed())
+        }
+        arr.sort()
+        comp.put_int_array("modified", move arr)
+    }
+    .Some(move comp)
+}
+
+/// Streams `"xb_structure_prov"` directly into `raw` (byte-identical to `encode_chunk_nbt`).
+pub fn write_structure_prov_direct(
+    chunk: xb_world_core.ChunkColumn,
+    mut raw: std.bytes.Bytes,
+) fails { AnvilError } {
+    let .Some(comp) = encode_structure_prov_tag(chunk) else {
+        return
+    }
+    xb_nbt.encode_named(STRUCTURE_PROV_NBT_KEY, comp, mut raw) catch {
+        err => { fail .Nbt(err) }
+    }
+}
+
+/// Validates and restores `"xb_structure_prov"` into `chunk`.
+/// Any schema mismatch, bad bounds, unknown version, or overflow fails closed.
+pub fn decode_structure_prov_into(
+    root: xb_nbt.NbtCompound,
+    mut chunk: xb_world_core.ChunkColumn,
+) {
+    let .Some(xb_nbt.NbtTag.Compound(comp)) = root.get_view(STRUCTURE_PROV_NBT_KEY) else {
+        return
+    }
+    let .Some(ver) = comp.get_int("v") else {
+        return
+    }
+    if ver != STRUCTURE_PROV_VERSION {
+        return
+    }
+    let armed_ok = match comp.get_view("armed") {
+        .Some(xb_nbt.NbtTag.Byte(b)) => b == 1i8,
+        _ => false,
+    }
+    if !armed_ok {
+        return
+    }
+    let tainted_all = match comp.get_view("tainted_all") {
+        .Some(xb_nbt.NbtTag.Byte(b)) => {
+            if b == 0i8 {
+                false
+            } else if b == 1i8 {
+                true
+            } else {
+                return
+            }
+        },
+        .None => false,
+        _ => return,
+    }
+    let .Some(xb_nbt.NbtTag.List(pieces_list)) = comp.get_view("pieces") else {
+        return
+    }
+    if pieces_list.len() > xb_world_core.MAX_PROVENANCE_PIECES {
+        return
+    }
+    if chunk.pos.x < -xb_world_core.MAX_PROVENANCE_CHUNK_COORD
+        || chunk.pos.x > xb_world_core.MAX_PROVENANCE_CHUNK_COORD
+        || chunk.pos.z < -xb_world_core.MAX_PROVENANCE_CHUNK_COORD
+        || chunk.pos.z > xb_world_core.MAX_PROVENANCE_CHUNK_COORD
+    {
+        return
+    }
+    let chunk_min_x = chunk.pos.x << 4
+    let chunk_min_z = chunk.pos.z << 4
+    let chunk_max_x = chunk_min_x + 15
+    let chunk_max_z = chunk_min_z + 15
+    let pieces: Vec<xb_world_core.GeneratedStructurePiece> = Vec.with_capacity(pieces_list.len())
+    for i in 0u64..pieces_list.len() {
+        let .Some(xb_nbt.NbtTag.Compound(pc)) = pieces_list.get_view(i) else {
+            return
+        }
+        let .Some(sid) = pc.get_str("structure_id") else { return }
+        let .Some(pkind) = pc.get_str("piece_kind") else { return }
+        let .Some(source) = pc.get_str("source") else { return }
+        let .Some(min_x) = pc.get_int("min_x") else { return }
+        let .Some(min_y) = pc.get_int("min_y") else { return }
+        let .Some(min_z) = pc.get_int("min_z") else { return }
+        let .Some(max_x) = pc.get_int("max_x") else { return }
+        let .Some(max_y) = pc.get_int("max_y") else { return }
+        let .Some(max_z) = pc.get_int("max_z") else { return }
+        if sid.is_empty()
+            || pkind.is_empty()
+            || sid.len() > 128u64
+            || pkind.len() > 128u64
+            || source != xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN
+            || min_x > max_x
+            || min_y > max_y
+            || min_z > max_z
+            || max_x < chunk_min_x
+            || min_x > chunk_max_x
+            || max_z < chunk_min_z
+            || min_z > chunk_max_z
+        {
+            return
+        }
+        pieces.push(xb_world_core.GeneratedStructurePiece {
+            structure_id: sid.clone(),
+            piece_kind: pkind.clone(),
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+            source: source.clone(),
+        })
+    }
+    if pieces.is_empty() && !tainted_all {
+        return
+    }
+    let modified: Set<u32> = Set.new()
+    let max_rel_y = chunk.height().to_u64()
+    match comp.get_view("modified") {
+        .Some(xb_nbt.NbtTag.IntArray(arr)) => {
+            if arr.len() > xb_world_core.MAX_MODIFIED_STRUCTURE_CELLS {
+                return
+            }
+            for i in 0u64..arr.len() {
+                let raw_i = arr[i]
+                if raw_i < 0i32 {
+                    return
+                }
+                let key = raw_i.cast_unsigned()
+                let rel_y = (key >> 8u32).to_u64()
+                if rel_y >= max_rel_y {
+                    return
+                }
+                let _ = modified.insert(key)
+            }
+        },
+        .None => {},
+        _ => return,
+    }
+    chunk.generated_structure_pieces = move pieces
+    chunk.modified_structure_cells = move modified
+    chunk.provenance_armed = true
+    chunk.provenance_tainted_all = tainted_all
+}

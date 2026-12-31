@@ -1036,8 +1036,10 @@ priv fn tr_build_offer(
     .Some(xb_mobs.MerchantOffer {
         buy_a_item: buy_a_name,
         buy_a_count: wants_clamped,
+        buy_a_components: xb_nbt.NbtCompound.new(),
         buy_b_item: add_item,
         buy_b_count: add_count,
+        buy_b_components: xb_nbt.NbtCompound.new(),
         sell_item: sell_name,
         sell_count,
         sell_stack: xb_menu.clone_stack(stack),
@@ -1272,6 +1274,9 @@ priv fn trading_payment_ok(
     if ms.payment_a.count.to_i32() < cost_a {
         return false
     }
+    if !ip_exact_components_match(srv, ms.payment_a, offer.buy_a_components) {
+        return false
+    }
     if offer.buy_b_count > 0i32 && !offer.buy_b_item.is_empty() {
         if xb_menu.is_empty(ms.payment_b) {
             return false
@@ -1280,6 +1285,9 @@ priv fn trading_payment_ok(
             return false
         }
         if ms.payment_b.count.to_i32() < offer.buy_b_count {
+            return false
+        }
+        if !ip_exact_components_match(srv, ms.payment_b, offer.buy_b_components) {
             return false
         }
     }
@@ -1338,18 +1346,35 @@ priv fn trading_send_offers(
     vd: xb_mobs.VillagerData,
     is_wandering: bool,
 ) needs { xb_net.NetTransport } {
+    let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let blocks_v: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let synced_v: Option<view xb_synced_reg.SyncedRegistries> = some_synced_view(srv.synced_registries)
     let wires: Vec<xb_proto.MerchantOfferWire> = Vec.with_capacity(vd.offers.len())
     for i in 0..vd.offers.len() {
         let offer = vd.offers[i]
-        let cost_a = xb_proto.MerchantCostWire {
-            item_id: tr_item_id(srv, offer.buy_a_item),
-            count: offer.buy_a_count,
-        }
+        let cost_a = xb_proto.build_merchant_cost_wire(
+            tr_item_id(srv, offer.buy_a_item),
+            offer.buy_a_count,
+            offer.buy_a_components,
+            items_v,
+            blocks_v,
+            synced_v,
+        )
         let cost_b_opt: Option<xb_proto.MerchantCostWire> = if offer.buy_b_count > 0i32 && !offer.buy_b_item.is_empty() {
-            .Some(xb_proto.MerchantCostWire {
-                item_id: tr_item_id(srv, offer.buy_b_item),
-                count: offer.buy_b_count,
-            })
+            .Some(xb_proto.build_merchant_cost_wire(
+                tr_item_id(srv, offer.buy_b_item),
+                offer.buy_b_count,
+                offer.buy_b_components,
+                items_v,
+                blocks_v,
+                synced_v,
+            ))
         } else {
             .None
         }
@@ -1496,9 +1521,14 @@ pub fn trading_interact_villager(
     let viewers = srv.merchant_sessions.keys_view()
     for i in 0..viewers.len() {
         let other = viewers[i]
-        if other != conn_raw && srv.merchant_sessions.get_view(other) is .Some(ms)
-            && ms.entity_id == entity_id && srv.sessions.get_view(other) is .Some(viewer)
-            && viewer.open_container_kind == OPEN_CONT_TRADING && !viewer.vitals.dead {
+        let active_viewer = if other == conn_raw {
+            s.open_container_kind == OPEN_CONT_TRADING && !s.vitals.dead
+        } else {
+            srv.sessions.get_view(other) is .Some(viewer)
+                && viewer.open_container_kind == OPEN_CONT_TRADING && !viewer.vitals.dead
+        }
+        if srv.merchant_sessions.get_view(other) is .Some(ms)
+            && ms.entity_id == entity_id && active_viewer {
             srv.sessions.insert(conn_raw, move s)
             return false
         }
@@ -1514,7 +1544,8 @@ pub fn trading_select_trade(
     item_index: i32,
 ) needs { xb_net.NetTransport } {
     let .Some(s) = srv.sessions.remove(conn_raw) else { return }
-    if s.open_container_kind != OPEN_CONT_TRADING {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator
+        || s.open_container_kind != OPEN_CONT_TRADING || !menu_still_valid(srv, s) {
         srv.sessions.insert(conn_raw, move s)
         return
     }
@@ -1673,39 +1704,23 @@ pub fn trading_click(
                 adv_on_villager_trade_session(mut srv, s, ms.entity_id, adv_res)
                 adv_on_inventory_changed_session(mut srv, s, -1i64)
                 // Update offer uses and villager xp/level.
-                let upd = xb_mobs.MerchantOffer {
-                    buy_a_item: offer.buy_a_item.clone(),
-                    buy_a_count: offer.buy_a_count,
-                    buy_b_item: offer.buy_b_item.clone(),
-                    buy_b_count: offer.buy_b_count,
-                    sell_item: offer.sell_item.clone(),
-                    sell_count: offer.sell_count,
-                    sell_stack: xb_menu.clone_stack(offer.sell_stack),
-                    uses: if offer.max_uses > 0u32 && offer.uses >= offer.max_uses { offer.uses } else { offer.uses + 1u32 },
-                    max_uses: offer.max_uses,
-                    xp: offer.xp,
-                    price_multiplier: offer.price_multiplier,
-                    demand: offer.demand,
-                    special_price_diff: offer.special_price_diff,
-                    reward_exp: offer.reward_exp,
-                }
+                let upd = xb_mobs.MerchantOffer.clone_offer(offer)
+                upd.uses = if offer.max_uses > 0u32 && offer.uses >= offer.max_uses { offer.uses } else { offer.uses + 1u32 }
                 vd.offers[oi] = move upd
                 let is_villager = kind == .Villager
                 let pop_xp = 0i32
                 if is_villager {
                     pop_xp = 3i32 + srv.stage8.rng.next_int_bounded(4)
                     vd.xp += offer_xp
-                    let new_lvl = xb_mobs.villager_level_for_xp(vd.xp)
-                    if new_lvl > vd.level && vd.level < xb_mobs.VILLAGER_MAX_LEVEL {
-                        let old_lvl = vd.level
-                        vd.level = if new_lvl > xb_mobs.VILLAGER_MAX_LEVEL { xb_mobs.VILLAGER_MAX_LEVEL } else { new_lvl }
+                    if vd.level >= 1u8 && vd.level < xb_mobs.VILLAGER_MAX_LEVEL
+                        && vd.xp >= xb_mobs.villager_xp_for_level(vd.level + 1u8)
+                    {
+                        vd.level = vd.level + 1u8
                         let variant = tr_villager_variant(srv, ueid)
-                        for lvl in (old_lvl + 1u8)..=vd.level {
-                            let rng_l = trading_seed_rng(mut srv)
-                            let added = trading_generate_level_offers(srv, vd.profession, lvl, variant, mut rng_l)
-                            for j in 0..added.len() {
-                                vd.offers.push(xb_mobs.MerchantOffer.clone_offer(added[j]))
-                            }
+                        let rng_l = trading_seed_rng(mut srv)
+                        let added = trading_generate_level_offers(srv, vd.profession, vd.level, variant, mut rng_l)
+                        for j in 0..added.len() {
+                            vd.offers.push(xb_mobs.MerchantOffer.clone_offer(added[j]))
                         }
                         pop_xp += 5i32
                         smp_apply_effect_to_mob(mut srv, ueid.cast_signed(), .Regeneration, 0u8, 200)

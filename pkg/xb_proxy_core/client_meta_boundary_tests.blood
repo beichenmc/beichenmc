@@ -1,0 +1,128 @@
+/// Negative-control and non-conflation tests for proxy `beichen:client_meta`
+/// framing and reserved client-to-backend plugin-message channel suppression.
+namespace xb_proxy_core
+
+priv fn cmb_cp_body(channel: str, tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(channel.len() + tail.len() + 8u64)
+    write_string(mut out, channel)
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "client_meta does not conflate legacy Java translation with Bedrock" {
+    provide { xb_ossl.Ossl } {
+        let secret = std.bytes.of_str("boundary-test-secret-0123456789")
+        let legacy_protos: [i32; 3] = [763, 769, 778]
+        for i in 0u64..3u64 {
+            let p = legacy_protos[i]
+            let em = build_edge_client_meta(p, 779, false)
+            assert em.protocol_version == p
+            assert !em.is_bedrock
+            assert em.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+            assert em.translator_kind != xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+
+            let .Some(body) = build_client_meta_packet_body(p, 779, false, secret.view_of()) else {
+                assert false
+                return
+            }
+            let .Some((ch, at)) = read_string(body.view_of(), 0u64, 32767u64) else {
+                assert false
+                return
+            }
+            assert ch == CLIENT_META_CHANNEL
+            let .Some(dec) = xb_proxy_addons.decode_and_verify_client_meta(body.view_of()[at..body.len()], secret.view_of()) else {
+                assert false
+                return
+            }
+            assert dec.protocol_version == p
+            assert !dec.is_bedrock
+            assert dec.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+        }
+
+        // Native same-version Java stays native and non-Bedrock.
+        let nat_em = build_edge_client_meta(779, 779, false)
+        assert !nat_em.is_bedrock
+        assert nat_em.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_NATIVE
+        let .Some(nat_body) = build_client_meta_packet_body(779, 779, false, secret.view_of()) else {
+            assert false
+            return
+        }
+        let .Some((_, nat_at)) = read_string(nat_body.view_of(), 0u64, 32767u64) else {
+            assert false
+            return
+        }
+        let .Some(nat_dec) = xb_proxy_addons.decode_and_verify_client_meta(nat_body.view_of()[nat_at..nat_body.len()], secret.view_of()) else {
+            assert false
+            return
+        }
+        assert nat_dec.protocol_version == 779 && !nat_dec.is_bedrock
+        assert nat_dec.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_NATIVE
+
+        // Explicit Bedrock flag stays distinct on the wire, and bit flips fail HMAC verification.
+        let br_em = build_edge_client_meta(779, 779, true)
+        assert br_em.is_bedrock
+        assert br_em.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+        let .Some(br_body) = build_client_meta_packet_body(779, 779, true, secret.view_of()) else {
+            assert false
+            return
+        }
+        let .Some((_, br_at)) = read_string(br_body.view_of(), 0u64, 32767u64) else {
+            assert false
+            return
+        }
+        let br_wire: Vec<u8> = []
+        br_wire.push_bytes(br_body.view_of()[br_at..br_body.len()])
+        assert br_wire.len() == xb_proxy_addons.CLIENT_META_PAYLOAD_LEN
+        assert (br_wire[5] & xb_proxy_addons.CLIENT_META_FLAG_BEDROCK) != 0u8
+        assert br_wire[6] == xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+        let .Some(br_dec) = xb_proxy_addons.decode_and_verify_client_meta(br_wire.view_of(), secret.view_of()) else {
+            assert false
+            return
+        }
+        assert br_dec.protocol_version == 779 && br_dec.is_bedrock
+        assert br_dec.translator_kind == xb_proxy_addons.TRANSLATOR_KIND_GEYSER
+
+        let flip_flag = br_wire.clone()
+        flip_flag[5] = flip_flag[5] ^ xb_proxy_addons.CLIENT_META_FLAG_BEDROCK
+        assert xb_proxy_addons.decode_and_verify_client_meta(flip_flag.view_of(), secret.view_of()) is .None
+
+        let flip_kind = br_wire.clone()
+        flip_kind[6] = xb_proxy_addons.TRANSLATOR_KIND_BEICHEN_VIA
+        assert xb_proxy_addons.decode_and_verify_client_meta(flip_kind.view_of(), secret.view_of()) is .None
+
+        // Unconfigured secret refuses to emit unsigned metadata.
+        assert build_client_meta_packet_body(779, 779, true, []) is .None
+        assert build_client_meta_packet_body(769, 779, false, []) is .None
+    }
+}
+
+test "reserved proxy channels drop spoofed forwarding and metadata frames" {
+    assert effective_tcp_info_channel("  BEICHEN:CLIENT_META  ") == "beichen:tcp_info"
+
+    let dropped: Vec<str> = [
+        "beichen:client_meta",
+        " BEICHEN:CLIENT_META ",
+        "velocity:player_info",
+        "Velocity:Player_Info",
+        "bungeecord:main",
+        "BungeeCord",
+        "beichen:vanish",
+        "beichen:restart_limbo",
+        "sr:messagechannel",
+        "SR:MessageChannel",
+    ]
+    for i in 0u64..dropped.len() {
+        let ch = dropped[i]
+        assert is_proxy_reserved_channel(ch, "beichen:tcp_info")
+        let body = cmb_cp_body(ch, [1u8, 2u8, 3u8])
+        assert inspect_c2s_custom_payload(body.view_of(), "beichen:tcp_info") is .Drop
+    }
+
+    let spoof_tcp = cmb_cp_body(" Beichen:Tcp_Info ", [1u8])
+    assert inspect_c2s_custom_payload(spoof_tcp.view_of(), "beichen:tcp_info") is .DropSpoofedTcpInfo
+
+    // `minecraft:brand` is an ordinary unauthenticated client payload, not a reserved proxy header.
+    let brand_payload = cmb_cp_body("minecraft:brand", std.bytes.of_str("Geyser").view_of())
+    assert !is_proxy_reserved_channel("minecraft:brand", "beichen:tcp_info")
+    assert inspect_c2s_custom_payload(brand_payload.view_of(), "beichen:tcp_info") is .Allow
+}

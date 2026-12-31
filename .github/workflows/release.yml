@@ -4,21 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label / tag (for example v1.0.0-alpha.5)"
+        description: "Release version SemVer tag (for example v1.0.0-alpha.1 or v1.0.0-rc.1+build.1)"
         required: true
         type: string
       publish_release:
-        description: "Create/update GitHub Release with built assets (leave false for artifact-only)"
+        description: "Create a new GitHub Release with built assets (refuses overwrite; never moves latest; leave false for artifact-only)"
         required: false
         default: false
         type: boolean
       portable:
-        description: "Require the strict portable Linux profile, in addition to the system-library checks"
+        description: "Run strict shipping Linux portability verification (shared-openssl3; required when publish_release=true)"
         required: false
-        default: false
+        default: true
         type: boolean
       plugin_set:
-        description: "Plugin bundling policy: priority (default, 14 Tier-1 plugins) or full (27 MIT plugins, Linux only)"
+        description: "Plugin bundling policy: priority (default, 14 Tier-1 plugins) or full (27 MIT plugins, Linux artifact-only)"
         required: false
         default: "priority"
         type: choice
@@ -39,6 +39,9 @@ env:
   BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
   BLOOD_INSTALLER_PS1_SHA256: "1c80c4dfb0140b60b75ca2821d3651321e045806b4325b7913be9db40be9d156"
   BLOOD_CPU: "generic"
+  BLOOD_TOOLCHAIN_AUTO: "0"
+  BLOOD_OBJ_CACHE: "0"
+  MAX_GLIBC: "2.38"
   BLOOD_JOBS: ${{ vars.BLOOD_JOBS || '4' }}
   BLOOD_CACHE_MAX_GB: ${{ vars.BLOOD_CACHE_MAX_GB || '40' }}
 
@@ -55,35 +58,56 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: linux-x86_64
+            portable_target: linux-x86_64-baseline
             elf_machine: 62
+            qemu_bin: qemu-x86_64
           - runner: ubuntu-24.04-arm
             arch: linux-arm64
+            portable_target: linux-arm64
             elf_machine: 183
+            qemu_bin: qemu-aarch64
     env:
       BLOOD_CPU: "generic"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Configure Blood cache paths
-        run: |
-          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
-          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
-
       - name: Determine release version
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PORTABLE: ${{ inputs.portable }}
           INPUT_PLUGIN_SET: ${{ inputs.plugin_set }}
           TARGET_ARCH: ${{ matrix.arch }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          VERSION="$INPUT_VERSION"
-          PLUGIN_SET="${INPUT_PLUGIN_SET:-priority}"
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          PUBLISH_RELEASE="${PUBLISH_RELEASE:-false}"
+          if [ "$PUBLISH_RELEASE" = "true" ]; then
+            if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+              echo "FAIL: publish_release requires refs/heads/main (got: ${GITHUB_REF:-<empty>})" >&2
+              exit 1
+            fi
+            if ! [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "FAIL: publish_release requires a 40-character lowercase hex GITHUB_SHA (got: ${GITHUB_SHA:-<empty>})" >&2
+              exit 1
+            fi
+            PLUGIN_SET="${INPUT_PLUGIN_SET:-}"
+            PORTABLE="${INPUT_PORTABLE:-}"
+          else
+            PLUGIN_SET="${INPUT_PLUGIN_SET:-priority}"
+            PORTABLE="${INPUT_PORTABLE:-true}"
+          fi
           if [ -z "$VERSION" ]; then
             echo "FAIL: version input is required" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RELEASE" = "true" ] && [ "$PLUGIN_SET" != "priority" ]; then
+            echo "FAIL: publish_release requires plugin_set=priority so Linux and Windows publish matching plugin sets (got: ${PLUGIN_SET:-<empty>})" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RELEASE" = "true" ] && [ "$PORTABLE" != "true" ]; then
+            echo "FAIL: publish_release requires portable=true (strict shared-openssl3 portability policy)" >&2
             exit 1
           fi
           case "$PLUGIN_SET" in
@@ -94,16 +118,9 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$PUBLISH_RELEASE" = "true" ] && [ "$PLUGIN_SET" != "priority" ]; then
-            echo "FAIL: publish_release requires plugin_set=priority so Linux and Windows publish matching plugin sets (got: $PLUGIN_SET)" >&2
-            exit 1
-          fi
-          if ! [[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-            echo "FAIL: invalid version label: $VERSION" >&2
-            exit 1
-          fi
-          if [ "$PUBLISH_RELEASE" = "true" ] && ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "FAIL: publish_release requires a semver tag like v1.0.0-alpha.1 (got: $VERSION)" >&2
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          if ! [[ "$VERSION" =~ $SEMVER_RE ]]; then
+            echo "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.1 or v1.0.0-rc.1+build.1 (got: $VERSION)" >&2
             exit 1
           fi
           mach="$(uname -m)"
@@ -119,31 +136,70 @@ jobs:
             echo "FAIL: runner arch mismatch: expected $TARGET_ARCH, got $ACTUAL_ARCH (uname -m=$mach)" >&2
             exit 1
           fi
-          case "$VERSION" in
+          NO_BUILD="${VERSION%%+*}"
+          case "$NO_BUILD" in
             *-*) PRERELEASE="true" ;;
             *)   PRERELEASE="false" ;;
           esac
+          # Role binaries emit major.minor.patch[-prerelease] without leading 'v' or '+build'.
+          EXPECTED_CLI_VERSION="${NO_BUILD#v}"
           ARTIFACT_NAME="beichenmc-${VERSION}-${TARGET_ARCH}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "expected_cli_version=$EXPECTED_CLI_VERSION" >> "$GITHUB_OUTPUT"
           echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
           echo "arch=$TARGET_ARCH" >> "$GITHUB_OUTPUT"
           echo "plugin_set=$PLUGIN_SET" >> "$GITHUB_OUTPUT"
           echo "expected_plugin_count=$EXPECTED_PLUGIN_COUNT" >> "$GITHUB_OUTPUT"
-          echo "Release version: $VERSION (arch=$TARGET_ARCH, prerelease=$PRERELEASE, publish=$PUBLISH_RELEASE, plugin_set=$PLUGIN_SET, BLOOD_CPU=$BLOOD_CPU)"
+          echo "Release version: $VERSION (cli=$EXPECTED_CLI_VERSION, arch=$TARGET_ARCH, prerelease=$PRERELEASE, publish=$PUBLISH_RELEASE, portable=$PORTABLE, plugin_set=$PLUGIN_SET, BLOOD_CPU=$BLOOD_CPU)"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checked-out source commit
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: GITHUB_SHA must be a 40-character lowercase hex commit SHA (got: ${GITHUB_SHA:-<empty>})" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse --verify HEAD)"
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "FAIL: checked-out HEAD ($head_sha) does not match GITHUB_SHA ($GITHUB_SHA)" >&2
+            exit 1
+          fi
+
+      - name: Configure Blood cache paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+          echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-cache/v1/pkgs" >> "$GITHUB_ENV"
 
       - name: Install system prerequisites
+        env:
+          QEMU_BIN: ${{ matrix.qemu_bin }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
             libssl-dev \
+            libcrypt-dev \
+            pkg-config \
             binutils \
+            qemu-user \
             curl \
             ca-certificates \
             tar \
             gzip \
             python3
+          "$QEMU_BIN" --version
 
       - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
         id: cache-blood
@@ -153,7 +209,7 @@ jobs:
             ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
             ~/.blood/bin
             ~/.blood/default
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-5e39bf1d
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_INSTALLER_REF }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         if: steps.cache-blood.outputs.cache-hit != 'true'
@@ -161,13 +217,22 @@ jobs:
           installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
           trap 'rm -f "$installer"' EXIT
           curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
-          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum --strict -c -
           sh "$installer" --version "$BLOOD_VERSION"
 
       - name: Add Blood to PATH and verify
         run: |
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          set -euo pipefail
+          tc="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          test -x "$tc/blood"
+          ver="$("$tc/blood" --version)"
+          printf '%s\n' "$ver"
+          if ! grep -Fq "blood ${BLOOD_VERSION} (" <<< "$ver"; then
+            echo "FAIL: expected blood ${BLOOD_VERSION}, got: $ver" >&2
+            exit 1
+          fi
+          PATH="$tc:$HOME/.blood/bin:$PATH" command -v blood-dev
+          printf '%s\n' "$tc" "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Cache Blood incremental store
         uses: actions/cache@v4
@@ -175,12 +240,35 @@ jobs:
           path: |
             ${{ env.BLOOD_CACHE_DIR }}
             ${{ env.BLOOD_DB }}
-          key: blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          key: blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
           restore-keys: |
-            blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+            blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-
 
-      - name: Fetch locked test dependencies
-        run: blood pkg fetch
+      - name: Configure no-RELR compiler wrapper
+        run: |
+          set -euo pipefail
+          cc_wrap="$RUNNER_TEMP/cc-host"
+          cat >"$cc_wrap" <<'DRIVER'
+          #!/bin/bash
+          set -eu
+          for arg in "$@"; do
+            case "$arg" in
+              -c|-S|-E|-fsyntax-only|--version|-dumpmachine|-v|-###) exec clang "$@" ;;
+            esac
+          done
+          exec clang "$@" -Wl,-z,nopack-relative-relocs
+          DRIVER
+          chmod 700 "$cc_wrap"
+          echo "BLOOD_CC=$cc_wrap" >> "$GITHUB_ENV"
+
+      - name: Fetch locked dependencies and run repo gates
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          python3 tools/plugin_sources.py verify
+          ./tools/check-arch.sh --self-test
+          ./tools/check-arch.sh
+          ./tools/check-eula.sh
 
       - name: Build and stage release bundle
         env:
@@ -195,29 +283,66 @@ jobs:
             --out "dist/release"
 
       - name: Verify SHA256SUMS
+        env:
+          ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
         run: |
+          set -euo pipefail
           cd dist/release
-          sha256sum -c SHA256SUMS
+          expected_file="${ARTIFACT_NAME}.tar.gz"
+          mapfile -t sum_lines < SHA256SUMS
+          if [ "${#sum_lines[@]}" -ne 1 ]; then
+            echo "FAIL: expected exactly 1 entry in SHA256SUMS, got ${#sum_lines[@]}" >&2
+            exit 1
+          fi
+          sum_hash="${sum_lines[0]%%  *}"
+          sum_name="${sum_lines[0]#*  }"
+          if [ "${sum_lines[0]}" != "${sum_hash}  ${expected_file}" ] || ! [[ "$sum_hash" =~ ^[0-9a-f]{64}$ ]] || [ "$sum_name" != "$expected_file" ]; then
+            echo "FAIL: malformed or unexpected SHA256SUMS entry for '${expected_file}'" >&2
+            exit 1
+          fi
+          sha256sum --strict -c SHA256SUMS
           cat SHA256SUMS
 
       - name: Check portable Linux candidates
-        if: inputs.portable
+        id: portable
+        if: inputs.portable || inputs.publish_release
         env:
           ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          TARGET_ARCH: ${{ steps.meta.outputs.arch }}
+          PORTABLE_TARGET: ${{ matrix.portable_target }}
+          PLUGIN_SET: ${{ steps.meta.outputs.plugin_set }}
         run: |
-          tar -xzf "dist/release/${ARTIFACT_NAME}.tar.gz" -C "$RUNNER_TEMP"
-          ./tools/release_check_candidate.sh "$RUNNER_TEMP/$ARTIFACT_NAME" "$RUNNER_TEMP/portable"
+          set -euo pipefail
+          command -v blood-dev
+          portable_extract="$(mktemp -d "$RUNNER_TEMP/portable-extract.XXXXXX")"
+          trap 'rm -rf -- "$portable_extract"' EXIT
+          tar -xzf "dist/release/${ARTIFACT_NAME}.tar.gz" -C "$portable_extract"
+          mkdir -p -- "$RUNNER_TEMP/portable"
+          cmd=(
+            ./tools/release_check_candidate.sh
+            --target "$PORTABLE_TARGET"
+            --profile shared-openssl3
+            --max-glibc "$MAX_GLIBC"
+            --plugin-set "$PLUGIN_SET"
+          )
+          if [ "$TARGET_ARCH" = "linux-arm64" ]; then
+            cmd+=(--aarch64-sysroot /)
+          fi
+          cmd+=("$portable_extract/$ARTIFACT_NAME" "$RUNNER_TEMP/portable")
+          "${cmd[@]}"
+
       - name: Retain strict portability reports
-        if: always() && inputs.portable
+        if: always() && (steps.portable.outcome == 'success' || steps.portable.outcome == 'failure') && (inputs.portable || inputs.publish_release)
         uses: actions/upload-artifact@v4
         with:
-          name: portability-${{ matrix.arch }}
-          path: ${{ runner.temp }}/portable/*.log
+          name: portability-${{ steps.meta.outputs.version }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/portable/**
           if-no-files-found: error
 
-      - name: Verify archived release bundle (role dispatch, help, preflight)
+      - name: Verify archived release bundle (ELF/no-RELR, version, EULA refusal, loader cycles=2, role dispatch, preflight)
         env:
           ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          EXPECTED_CLI_VERSION: ${{ steps.meta.outputs.expected_cli_version }}
           PLUGIN_SET: ${{ steps.meta.outputs.plugin_set }}
           EXPECTED_PLUGIN_COUNT: ${{ steps.meta.outputs.expected_plugin_count }}
           EXPECTED_ELF_MACHINE: ${{ matrix.elf_machine }}
@@ -260,20 +385,43 @@ jobs:
           so_count="$(find "$pkg_dir/plugins" -maxdepth 1 -type f -name '*.so' | wc -l)"
           test "$so_count" -eq "$EXPECTED_PLUGIN_COUNT"
 
-          # Enforce ELF64 LE and exact target e_machine on every binary and plugin.
+          # Enforce ELF64 LE, exact target e_machine, zero RELR, and zero GLIBC_PRIVATE via shared elf_policy.
           python3 -c '
-          import glob, os, struct, sys
+          import glob, os, re, struct, subprocess, sys
+          sys.path.insert(0, os.path.join(os.getcwd(), "tools", "portable_lab"))
+          import elf_policy as ep
           pkg_dir, want = sys.argv[1], int(sys.argv[2])
           paths = [os.path.join(pkg_dir, n) for n in ("xbeichen", "xbeichen_proxy", "xb_pregen")]
           paths.extend(sorted(glob.glob(os.path.join(pkg_dir, "plugins", "*.so"))))
+          issues = []
           for p in paths:
+              rel = os.path.relpath(p, pkg_dir)
               with open(p, "rb") as fh:
                   hdr = fh.read(20)
-              assert len(hdr) == 20 and hdr[:4] == b"\x7fELF", f"not ELF: {p}"
-              assert hdr[4] == 2 and hdr[5] == 1, f"expected ELF64 LE: {p}"
+              if len(hdr) != 20 or hdr[:4] != b"\x7fELF":
+                  issues.append(f"{rel}: not ELF")
+                  continue
+              if hdr[4] != 2 or hdr[5] != 1:
+                  issues.append(f"{rel}: expected ELF64 LE")
+                  continue
               got = struct.unpack_from("<H", hdr, 18)[0]
-              assert got == want, f"ELF e_machine mismatch for {p}: expected {want}, got {got}"
-          print(f"ok: {len(paths)} ELF64 LE artifacts match e_machine={want}")
+              if got != want:
+                  issues.append(f"{rel}: ELF e_machine mismatch: expected {want}, got {got}")
+                  continue
+              dyn_raw = subprocess.check_output(["readelf", "-d", "-W", "--", p], text=True)
+              sec_raw = subprocess.check_output(["readelf", "-S", "-W", "--", p], text=True)
+              ver_raw = subprocess.check_output(["readelf", "--version-info", "--", p], text=True)
+              dyn = ep.parse_dynamic_text(dyn_raw)
+              secs = ep.parse_sections_for_relr(sec_raw)
+              vn = ep.parse_verneed_text(ver_raw)
+              issues.extend(ep.detect_relr_issues(rel, dyn, secs, vn))
+              if re.search(r"\bRELRCOUNT\b", dyn_raw):
+                  issues.append(f"{rel}: packed relocation count (DT_RELRCOUNT) forbidden")
+              if vn.get("glibc_private"):
+                  issues.append(f"{rel}: GLIBC_PRIVATE symbol-version requirement forbidden")
+          if issues:
+              raise SystemExit("FAIL:\n" + "\n".join(issues))
+          print(f"ok: {len(paths)} ELF64 LE artifacts match e_machine={want} with zero RELR/GLIBC_ABI_DT_RELR/GLIBC_PRIVATE")
           ' "$pkg_dir" "$EXPECTED_ELF_MACHINE"
 
           # Run strict archive verifier (allowlist, modes, ELF machine, leaks, SHA256SUMS, CLI checks).
@@ -286,11 +434,14 @@ jobs:
           bash -n "$pkg_dir/beichenmc" "$pkg_dir/beichenmc-geyser"
 
           # Exercise Blood dynamic loader probe (with exported __blood_* runtime) against every packaged plugin before changing cwd.
-          loader_smoke_bin="$smoke_root/xbeichen"
+          loader_smoke_bin="$smoke_root/loader"
           blood build --release --export-rt xb_plugin_smoke.main -o "$loader_smoke_bin"
           mapfile -t plugin_sos < <(find "$(readlink -f "$pkg_dir/plugins")" -maxdepth 1 -type f -name '*.so' | sort)
           test "${#plugin_sos[@]}" -eq "$EXPECTED_PLUGIN_COUNT"
-          "$loader_smoke_bin" "${plugin_sos[@]}"
+          "$loader_smoke_bin" "${plugin_sos[@]}" | tee "$smoke_root/loader.txt"
+          grep -Fx "ok: ${EXPECTED_PLUGIN_COUNT} plugin(s) passed loader smoke check (cycles=2)" "$smoke_root/loader.txt"
+          per_plugin_ok="$(grep -cE '^ok: /.* \(cycles=2\)$' "$smoke_root/loader.txt")"
+          test "$per_plugin_ok" -eq "$EXPECTED_PLUGIN_COUNT"
 
           # Exercise role dispatch from an empty caller dir with minimal PATH (no blood, Java, or Python).
           caller_dir="$smoke_root/caller"
@@ -299,6 +450,25 @@ jobs:
             env -i PATH="/usr/bin:/bin" HOME="$smoke_root/home" "$@"
           }
           cd "$caller_dir"
+
+          # 0. Direct role --version probes and direct runtime EULA refusal (no acceptance).
+          for app in xbeichen xbeichen_proxy xb_pregen; do
+            ver_file="$smoke_root/${app}-version.txt"
+            run_clean "$pkg_dir/$app" --version > "$ver_file"
+            test "$(wc -l < "$ver_file")" -eq 1
+            grep -Fx "$app ${EXPECTED_CLI_VERSION}" "$ver_file"
+          done
+
+          refusal_dir="$smoke_root/runtime-eula-refusal"
+          mkdir -p "$refusal_dir"
+          rc=0
+          run_clean "$pkg_dir/xbeichen" --work-dir "$refusal_dir" --threads 2 >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -ne 2 ]; then
+            echo "FAIL: expected direct xbeichen without eula.txt to exit 2, got $rc" >&2
+            exit 1
+          fi
+          test -f "$refusal_dir/eula.txt" && test ! -L "$refusal_dir/eula.txt"
+          grep -Fx 'eula=false' "$refusal_dir/eula.txt"
 
           # 1. Help outputs for launcher pair and direct role executables.
           run_clean "$pkg_dir/beichenmc" --help > "$smoke_root/launcher-help.txt"
@@ -514,6 +684,7 @@ jobs:
 
   build-and-stage-windows:
     name: Build & Stage (windows-x86_64)
+    if: inputs.plugin_set == 'priority'
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -524,42 +695,83 @@ jobs:
     env:
       BLOOD_CPU: "generic"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Configure Blood cache paths
-        run: |
-          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "BLOOD_DB=$env:RUNNER_TEMP\blood-db" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
       - name: Determine release version
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PORTABLE: ${{ inputs.portable }}
           INPUT_PLUGIN_SET: ${{ inputs.plugin_set }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:INPUT_VERSION
           if ([string]::IsNullOrEmpty($version)) {
             throw "FAIL: version input is required"
           }
-          if ($version -notmatch '^[A-Za-z0-9._+-]+$') {
-            throw "FAIL: invalid version label: $version"
+          if ($env:PUBLISH_RELEASE -ceq 'true') {
+            if ($env:GITHUB_REF -cne 'refs/heads/main') {
+              throw "FAIL: publish_release requires refs/heads/main (got: $($env:GITHUB_REF))"
+            }
+            if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+              throw "FAIL: publish_release requires a 40-character lowercase hex GITHUB_SHA (got: $($env:GITHUB_SHA))"
+            }
+            if ($env:INPUT_PLUGIN_SET -cne 'priority') {
+              throw "FAIL: publish_release requires plugin_set=priority (got: $($env:INPUT_PLUGIN_SET))"
+            }
+            if ($env:INPUT_PORTABLE -cne 'true') {
+              throw "FAIL: publish_release requires portable=true (strict shared-openssl3 portability policy)"
+            }
           }
-          if ($env:PUBLISH_RELEASE -eq 'true' -and $version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
-            throw "FAIL: publish_release requires a semver tag like v1.0.0-alpha.1 (got: $version)"
+          $semverRe = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?\z'
+          if ($version -cnotmatch $semverRe) {
+            throw "FAIL: version must be a valid SemVer 2.0.0 tag like v1.0.0-alpha.1 or v1.0.0-rc.1+build.1 (got: $version)"
           }
           $pluginSet = if ([string]::IsNullOrEmpty($env:INPUT_PLUGIN_SET)) { "priority" } else { $env:INPUT_PLUGIN_SET }
-          if ($pluginSet -ne "priority") {
+          if ($pluginSet -cne "priority") {
             throw "FAIL: Windows release job only supports plugin_set=priority (got: $pluginSet)"
           }
+          $noBuild = $version -replace '\+.*$', ''
+          $prerelease = if ($noBuild.Contains('-')) { 'true' } else { 'false' }
+          $expectedCliVersion = $noBuild.Substring(1)
           $artifactName = "beichenmc-$version-windows-x86_64"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "expected_cli_version=$expectedCliVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Release version: $version (arch=windows-x86_64, plugin_set=priority, BLOOD_CPU=$($env:BLOOD_CPU))"
+          "expected_plugin_count=14" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release version: $version (cli=$expectedCliVersion, arch=windows-x86_64, prerelease=$prerelease, plugin_set=priority, BLOOD_CPU=$($env:BLOOD_CPU))"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checked-out source commit
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw "FAIL: GITHUB_SHA must be a 40-character lowercase hex commit SHA (got: $($env:GITHUB_SHA))"
+          }
+          $headRaw = (& git rev-parse --verify HEAD)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headRaw)) {
+            throw "FAIL: unable to resolve checked-out HEAD commit"
+          }
+          $headSha = "$headRaw".Trim()
+          if ($headSha -cnotmatch '\A[0-9a-f]{40}\z' -or $headSha -cne $env:GITHUB_SHA) {
+            throw "FAIL: checked-out HEAD ($headSha) does not match GITHUB_SHA ($($env:GITHUB_SHA))"
+          }
+
+      - name: Configure Blood cache paths
+        run: |
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_DB=$env:RUNNER_TEMP\blood-db" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP\blood-cache\v1\pkgs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
         id: cache-blood
@@ -567,7 +779,7 @@ jobs:
         with:
           path: |
             ~\AppData\Local\Programs\Blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-5e39bf1d
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_INSTALLER_REF }}
 
       - name: Configure MSVC and Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
@@ -691,8 +903,8 @@ jobs:
           $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           $ver = & (Join-Path $bloodBin "blood.exe") --version
           Write-Host $ver
-          if ($LASTEXITCODE -ne 0 -or $ver -notmatch [regex]::Escape($env:BLOOD_VERSION)) {
-            throw "Expected Blood $($env:BLOOD_VERSION), got: $ver"
+          if ($LASTEXITCODE -ne 0 -or $ver -cnotmatch ("blood " + [regex]::Escape($env:BLOOD_VERSION) + " \(")) {
+            throw "Expected blood $($env:BLOOD_VERSION), got: $ver"
           }
 
       - name: Cache Blood incremental store
@@ -701,9 +913,9 @@ jobs:
           path: |
             ${{ env.BLOOD_CACHE_DIR }}
             ${{ env.BLOOD_DB }}
-          key: blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          key: blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
           restore-keys: |
-            blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+            blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_CPU }}-
 
       - name: Fetch locked dependencies
         run: blood pkg fetch
@@ -728,6 +940,8 @@ jobs:
       - name: Verify SHA256SUMS, archived Windows ZIP, and run launcher fail-closed checks
         env:
           ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          EXPECTED_CLI_VERSION: ${{ steps.meta.outputs.expected_cli_version }}
+          EXPECTED_PLUGIN_COUNT: ${{ steps.meta.outputs.expected_plugin_count }}
         run: |
           $ErrorActionPreference = 'Stop'
           $zipPath = "dist/release/$($env:ARTIFACT_NAME).zip"
@@ -737,6 +951,19 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
             throw "FAIL: expected SHA256SUMS not found: $sumsPath"
+          }
+          [string[]]$sumsLines = [System.IO.File]::ReadAllLines($sumsPath)
+          if ($sumsLines.Count -ne 1) {
+            throw "FAIL: expected exactly 1 entry in SHA256SUMS, got $($sumsLines.Count)"
+          }
+          $expectedZipName = "$($env:ARTIFACT_NAME).zip"
+          $sumParts = $sumsLines[0] -split '  ', 2
+          if ($sumParts.Count -ne 2 -or $sumParts[0] -cnotmatch '^[0-9a-f]{64}$' -or $sumParts[1] -cne $expectedZipName) {
+            throw "FAIL: malformed or unexpected SHA256SUMS entry for '$expectedZipName': $($sumsLines[0])"
+          }
+          $actualZipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          if ($actualZipHash -cne $sumParts[0]) {
+            throw "FAIL: SHA256SUMS mismatch for '$expectedZipName': expected $($sumParts[0]), got $actualZipHash"
           }
           Get-Content $sumsPath
           python tools/test_release_archive.py `
@@ -757,15 +984,40 @@ jobs:
                 throw "FAIL: missing expected file in extracted Windows bundle: $f"
               }
             }
-            $dllCount = (Get-ChildItem -LiteralPath (Join-Path $pkgDir "plugins") -File -Filter "*.dll").Count
-            if ($dllCount -ne 14) {
-              throw "FAIL: expected 14 priority plugin DLLs, got $dllCount"
+            $expectedPlugins = [int]$env:EXPECTED_PLUGIN_COUNT
+            $pluginDlls = @(Get-ChildItem -LiteralPath (Join-Path $pkgDir "plugins") -File -Filter "*.dll" | Sort-Object Name | ForEach-Object { $_.FullName })
+            if ($pluginDlls.Count -ne $expectedPlugins) {
+              throw "FAIL: expected $expectedPlugins priority plugin DLLs, got $($pluginDlls.Count)"
+            }
+
+            $loaderSmokeExe = Join-Path $smokeRoot "loader.exe"
+            blood build --release --export-rt xb_plugin_smoke.main -o $loaderSmokeExe
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: failed to build xb_plugin_smoke.exe"
+            }
+            $loaderLines = @(& $loaderSmokeExe @pluginDlls 2>&1 | ForEach-Object { "$_" })
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: xb_plugin_smoke.exe exited with code $LASTEXITCODE`: $($loaderLines -join "`n")"
+            }
+            $expectedSummary = "ok: $expectedPlugins plugin(s) passed loader smoke check (cycles=2)"
+            if ($loaderLines -cnotcontains $expectedSummary) {
+              throw "FAIL: missing exact loader smoke summary '$expectedSummary': $($loaderLines -join "`n")"
+            }
+            $perPluginOk = @($loaderLines | Where-Object { $_ -cmatch '^ok: .+ \(cycles=2\)$' }).Count
+            if ($perPluginOk -ne $expectedPlugins) {
+              throw "FAIL: expected $expectedPlugins per-plugin cycles=2 lines, got $perPluginOk"
             }
 
             $callerDir = Join-Path $smokeRoot "caller"
             New-Item -ItemType Directory -Path $callerDir -Force | Out-Null
             Push-Location -LiteralPath $callerDir
             try {
+              foreach ($app in @("xbeichen", "xbeichen_proxy", "xb_pregen")) {
+                $verLines = @(& (Join-Path $pkgDir "$app.exe") --version 2>&1 | ForEach-Object { "$_" })
+                if ($LASTEXITCODE -ne 0 -or $verLines.Count -ne 1 -or $verLines[0] -cne "$app $($env:EXPECTED_CLI_VERSION)") {
+                  throw "FAIL: $app.exe --version mismatch: expected single line '$app $($env:EXPECTED_CLI_VERSION)', got '$($verLines -join "`n")' (exit=$LASTEXITCODE)"
+                }
+              }
               $helpOut = & (Join-Path $pkgDir "beichenmc.cmd") --help 2>&1 | Out-String
               if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch '--standalone' -or $helpOut -notmatch '--backend' -or $helpOut -notmatch '--proxy' -or $helpOut -notmatch '--check-config') {
                 throw "FAIL: beichenmc.cmd --help failed or missing expected flags"
@@ -927,7 +1179,14 @@ jobs:
     needs:
       - build-and-stage
       - build-and-stage-windows
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish_release == true &&
+      inputs.portable == true &&
+      inputs.plugin_set == 'priority' &&
+      needs.build-and-stage.result == 'success' &&
+      needs.build-and-stage-windows.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -937,9 +1196,44 @@ jobs:
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PORTABLE: ${{ inputs.portable }}
+          INPUT_PLUGIN_SET: ${{ inputs.plugin_set }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          VERSION="$INPUT_VERSION"
-          case "$VERSION" in
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          PUBLISH_RELEASE="${PUBLISH_RELEASE:-false}"
+          PORTABLE="${INPUT_PORTABLE:-}"
+          PLUGIN_SET="${INPUT_PLUGIN_SET:-}"
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "FAIL: publish-release requires refs/heads/main (got: ${GITHUB_REF:-<empty>})" >&2
+            exit 1
+          fi
+          if ! [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: publish-release requires a 40-character lowercase hex GITHUB_SHA (got: ${GITHUB_SHA:-<empty>})" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RELEASE" != "true" ]; then
+            echo "FAIL: publish-release requires publish_release=true" >&2
+            exit 1
+          fi
+          if [ "$PLUGIN_SET" != "priority" ]; then
+            echo "FAIL: publish-release requires plugin_set=priority (got: ${PLUGIN_SET:-<empty>})" >&2
+            exit 1
+          fi
+          if [ "$PORTABLE" != "true" ]; then
+            echo "FAIL: publish-release requires portable=true (got: ${PORTABLE:-<empty>})" >&2
+            exit 1
+          fi
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          if ! [[ "$VERSION" =~ $SEMVER_RE ]]; then
+            echo "FAIL: invalid SemVer 2.0.0 release tag: $VERSION" >&2
+            exit 1
+          fi
+          NO_BUILD="${VERSION%%+*}"
+          case "$NO_BUILD" in
             *-*) PRERELEASE="true" ;;
             *)   PRERELEASE="false" ;;
           esac
@@ -949,19 +1243,19 @@ jobs:
       - name: Download linux-x86_64 artifact
         uses: actions/download-artifact@v4
         with:
-          name: beichenmc-${{ inputs.version }}-linux-x86_64
+          name: beichenmc-${{ steps.meta.outputs.version }}-linux-x86_64
           path: dist/staged/linux-x86_64
 
       - name: Download linux-arm64 artifact
         uses: actions/download-artifact@v4
         with:
-          name: beichenmc-${{ inputs.version }}-linux-arm64
+          name: beichenmc-${{ steps.meta.outputs.version }}-linux-arm64
           path: dist/staged/linux-arm64
 
       - name: Download windows-x86_64 artifact
         uses: actions/download-artifact@v4
         with:
-          name: beichenmc-${{ inputs.version }}-windows-x86_64
+          name: beichenmc-${{ steps.meta.outputs.version }}-windows-x86_64
           path: dist/staged/windows-x86_64
 
       - name: Verify all 3 platform artifacts and build combined SHA256SUMS
@@ -970,37 +1264,183 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/publish
+          expected_names=()
           for pair in \
             "linux-x86_64:beichenmc-${VERSION}-linux-x86_64.tar.gz" \
             "linux-arm64:beichenmc-${VERSION}-linux-arm64.tar.gz" \
             "windows-x86_64:beichenmc-${VERSION}-windows-x86_64.zip"; do
             plat="${pair%%:*}"
             fname="${pair#*:}"
+            expected_names+=("$fname")
             dir="dist/staged/$plat"
             test -f "$dir/$fname" && test ! -L "$dir/$fname"
             test -f "$dir/SHA256SUMS" && test ! -L "$dir/SHA256SUMS"
-            (cd "$dir" && sha256sum -c SHA256SUMS)
+            mapfile -t plat_lines < "$dir/SHA256SUMS"
+            if [ "${#plat_lines[@]}" -ne 1 ]; then
+              echo "FAIL: expected exactly 1 entry in $dir/SHA256SUMS, got ${#plat_lines[@]}" >&2
+              exit 1
+            fi
+            sum_hash="${plat_lines[0]%%  *}"
+            sum_name="${plat_lines[0]#*  }"
+            if [ "${plat_lines[0]}" != "${sum_hash}  ${fname}" ] || ! [[ "$sum_hash" =~ ^[0-9a-f]{64}$ ]] || [ "$sum_name" != "$fname" ]; then
+              echo "FAIL: malformed or unexpected SHA256SUMS entry in $dir for '$fname'" >&2
+              exit 1
+            fi
+            (cd "$dir" && sha256sum --strict -c SHA256SUMS)
             cp -- "$dir/$fname" "dist/publish/$fname"
           done
           (
             cd dist/publish
-            LC_ALL=C sha256sum \
-              "beichenmc-${VERSION}-linux-x86_64.tar.gz" \
-              "beichenmc-${VERSION}-linux-arm64.tar.gz" \
-              "beichenmc-${VERSION}-windows-x86_64.zip" \
-              | sort -k2 > SHA256SUMS
-            sha256sum -c SHA256SUMS
+            LC_ALL=C sha256sum "${expected_names[@]}" | sort -k2 > SHA256SUMS
+            mapfile -t combined_lines < SHA256SUMS
+            if [ "${#combined_lines[@]}" -ne 3 ]; then
+              echo "FAIL: expected 3 entries in combined SHA256SUMS, got ${#combined_lines[@]}" >&2
+              exit 1
+            fi
+            sha256sum --strict -c SHA256SUMS
             cat SHA256SUMS
           )
 
-      - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.version }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/publish/*.tar.gz
-            dist/publish/*.zip
-            dist/publish/SHA256SUMS
+      - name: Refuse to overwrite existing GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "FAIL: publish-release requires refs/heads/main (got: ${GITHUB_REF:-<empty>})" >&2
+            exit 1
+          fi
+          if ! [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: GITHUB_SHA must be a 40-character lowercase hex commit SHA (got: ${GITHUB_SHA:-<empty>})" >&2
+            exit 1
+          fi
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "FAIL: GITHUB_REPOSITORY is required" >&2
+            exit 1
+          fi
+          if [ -z "${VERSION:-}" ]; then
+            echo "FAIL: VERSION is required" >&2
+            exit 1
+          fi
+          command -v gh >/dev/null 2>&1 || { echo "FAIL: gh CLI is required" >&2; exit 1; }
+          encoded_tag="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$VERSION")"
+          hdr_file="$(mktemp)"
+          err_file="$(mktemp)"
+          releases_file="$(mktemp)"
+          trap 'rm -f -- "$hdr_file" "$err_file" "$releases_file"' EXIT
+          rc=0
+          gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${encoded_tag}" >"$hdr_file" 2>"$err_file" || rc=$?
+          status="$(python3 - "$hdr_file" <<'PY'
+          import re, sys
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+          blocks = re.split(r"\r?\n\r?\n", raw)
+          status = ""
+          for blk in blocks:
+              lines = blk.splitlines()
+              if not lines:
+                  continue
+              m = re.match(r"^HTTP/[0-9.]+\s+([0-9]{3})(?:\s|$)", lines[0])
+              if not m:
+                  break
+              status = m.group(1)
+          print(status)
+          PY
+          )"
+          if [ "$status" = "404" ]; then
+            echo "ok: no published GitHub Release for tag $VERSION (HTTP 404)"
+          elif [ "$status" = "200" ]; then
+            echo "FAIL: GitHub Release already exists for tag $VERSION; refusing to overwrite" >&2
+            exit 1
+          else
+            echo "FAIL: unable to verify whether GitHub Release $VERSION exists (rc=$rc, http_status=${status:-none})" >&2
+            cat "$err_file" >&2 || true
+            exit 1
+          fi
+          # GET /releases/tags/{tag} returns 404 for unpublished drafts; scan paginated /releases too.
+          if ! gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" >"$releases_file" 2>"$err_file"; then
+            echo "FAIL: unable to list GitHub Releases to check for existing draft of $VERSION" >&2
+            cat "$err_file" >&2 || true
+            exit 1
+          fi
+          python3 - "$releases_file" "$VERSION" <<'PY'
+          import json, sys
+          path, target_tag = sys.argv[1], sys.argv[2]
+          try:
+              data = json.load(open(path, "r", encoding="utf-8"))
+          except Exception as exc:
+              raise SystemExit(f"FAIL: invalid JSON from releases listing: {exc}")
+          if not isinstance(data, list):
+              raise SystemExit("FAIL: unexpected releases listing payload (expected JSON array)")
+          releases = []
+          for entry in data:
+              if isinstance(entry, list):
+                  releases.extend(entry)
+              elif isinstance(entry, dict):
+                  releases.append(entry)
+              else:
+                  raise SystemExit("FAIL: unexpected releases page entry")
+          for rel in releases:
+              if not isinstance(rel, dict):
+                  raise SystemExit("FAIL: unexpected release entry (expected JSON object)")
+              if rel.get("tag_name") == target_tag:
+                  kind = "draft" if rel.get("draft") is True else "existing"
+                  raise SystemExit(f"FAIL: {kind} GitHub Release already exists for tag {target_tag}; refusing to overwrite")
+          print(f"ok: no draft or published GitHub Release for tag {target_tag} across {len(releases)} release(s)")
+          PY
+
+      - name: Create GitHub Release without updating an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "FAIL: publish-release requires refs/heads/main (got: ${GITHUB_REF:-<empty>})" >&2
+            exit 1
+          fi
+          if ! [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: GITHUB_SHA must be a 40-character lowercase hex commit SHA (got: ${GITHUB_SHA:-<empty>})" >&2
+            exit 1
+          fi
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "FAIL: GITHUB_REPOSITORY is required" >&2
+            exit 1
+          fi
+          if [ -z "${VERSION:-}" ]; then
+            echo "FAIL: VERSION is required" >&2
+            exit 1
+          fi
+          case "${PRERELEASE:-}" in
+            true)  flags=(--prerelease) ;;
+            false) flags=() ;;
+            *)
+              echo "FAIL: PRERELEASE must be true or false (got: ${PRERELEASE:-<empty>})" >&2
+              exit 1
+              ;;
+          esac
+          command -v gh >/dev/null 2>&1 || { echo "FAIL: gh CLI is required" >&2; exit 1; }
+          encoded_tag="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$VERSION")"
+          # Never publish this build against a tag belonging to another commit.
+          tags="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${encoded_tag}" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/${VERSION}" <<< "$tags"; then
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${encoded_tag}" --jq .sha)"
+            if ! [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "FAIL: existing tag refs/tags/${VERSION} resolves to '${tag_sha:-<empty>}', expected ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+          fi
+          # Create, never upsert: a concurrent publisher must win rather than be overwritten.
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest=false --generate-notes "${flags[@]}" \
+            "dist/publish/beichenmc-${VERSION}-linux-x86_64.tar.gz" \
+            "dist/publish/beichenmc-${VERSION}-linux-arm64.tar.gz" \
+            "dist/publish/beichenmc-${VERSION}-windows-x86_64.zip" \
+            "dist/publish/SHA256SUMS"

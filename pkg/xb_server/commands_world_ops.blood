@@ -1491,6 +1491,7 @@ priv fn s7_expand_item_slots(slot: str, for_block: bool) -> Vec<str> {
         out.push("armor.chest")
         out.push("armor.legs")
         out.push("armor.feet")
+        out.push("armor.body")
     } else if low == "weapon.*" {
         out.push("weapon.mainhand")
         out.push("weapon.offhand")
@@ -1652,6 +1653,52 @@ priv fn s7_write_mob_equipment(
     key: str,
     st: xb_menu.ItemStack,
 ) -> bool needs { xb_net.NetTransport } {
+    if decor_find_index(srv, eid) is .Some(didx) {
+        if srv.stage8.extras[didx].kind == S8_EXTRA_ARMOR_STAND {
+            if key.is_empty() { return false }
+            let empty = xb_menu.is_empty(st)
+            let nbt = decor_get_nbt(srv, eid)
+            if !empty {
+                if key == "body" || key == "saddle" { return false }
+                if key != "mainhand" && key != "offhand" && key != "head" {
+                    let mask: i32 = match key {
+                        "feet" => 2i32,
+                        "legs" => 4i32,
+                        "chest" => 8i32,
+                        _ => 0i32,
+                    }
+                    let disabled = nbt.get_int("DisabledSlots") ?? 0i32
+                    if mask != 0i32 && (disabled & mask) != 0i32 { return false }
+                    let .Some(def) = equippable_of(srv, st) else { return false }
+                    if def.slot != key { return false }
+                }
+            }
+            let eq = match nbt.get_compound("equipment") {
+                .Some(c) => xb_nbt.clone_compound(c),
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            let changed = false
+            if empty {
+                changed = eq.remove(key).is_some()
+            } else {
+                let item = s7_item_stack_compound(srv, st)
+                changed = if eq.get_compound(key) is .Some(prev) {
+                    !xb_nbt.compounds_equal_unordered(prev, item)
+                } else { true }
+                if changed { eq.put_compound(key.clone(), move item) }
+            }
+            if changed {
+                if eq.is_empty() {
+                    let _ = nbt.remove("equipment")
+                } else {
+                    nbt.put_compound("equipment", move eq)
+                }
+                decor_put_nbt(mut srv, eid, nbt)
+                decor_send_equipment_cleared(mut srv, eid, if empty { key } else { "" })
+            }
+            return true
+        }
+    }
     let id = eid.cast_unsigned()
     let .Some(kind) = srv.stage8.mobs.kind_of(id) else { return false }
     if !s8_has_living_wire_data(kind) { return false }
@@ -1719,6 +1766,8 @@ priv fn s7_item_ensure_container(mut srv: ServerState, bpos: xb_math.BlockPos, c
             srv.stage6.block_entities.insert(bpos, .Jukebox(xb_block_entities.JukeboxBe.new()))
         } else if bname == "minecraft:chiseled_bookshelf" {
             srv.stage6.block_entities.insert(bpos, .ChiseledBookshelf(xb_block_entities.BookshelfBe.new()))
+        } else if s6_is_wooden_shelf_name(bname) {
+            srv.stage6.block_entities.insert(bpos, .Shelf(xb_block_entities.ShelfBe.new()))
         }
     }
 }
@@ -1786,6 +1835,10 @@ priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtComp
             let _ = srv.stage7.entity_invulnerable.remove(eid_i)
         }
     }
+    if pb_get_i32_any(comp, "PortalCooldown") is .Some(pc) {
+        let ticks = if pc > 0i32 { pc.cast_unsigned() } else { 0u32 }
+        srv.stage10.portal_tracker.apply_cooldown_ticks(eid, ticks)
+    }
     if comp.get_list("Motion") is .Some(list) {
         if list.len() >= 3u64 {
             let mvx = s7_nbt_list_f64(list, 0u64) ?? 0.0
@@ -1801,15 +1854,52 @@ priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtComp
             }
         }
     }
+    let had_nbt_mh = false
+    if srv.stage8.mobs.kind_of(eid) is .Some(mk) && mk != .Boat && mk != .Minecart {
+        if s8_parse_nbt_max_health(comp) is .Some((raw_base, mods)) {
+            had_nbt_mh = true
+            s8_seed_stage7_max_health_from_nbt(mut srv, eid_i, raw_base, mods.view_of())
+            let eff_max = sanitize_max_health(s8_eval_attr_prop(S8AttrProp {
+                attr_id: S8_ATTR_MAX_HEALTH,
+                base: raw_base,
+                modifiers: move mods,
+            })).to_f32()
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.max_hp[row] = eff_max
+                    if v.hp[row] > eff_max {
+                        v.hp[row] = eff_max
+                    }
+                }
+            }
+        }
+    }
     if comp.get_cloned("Health") is .Some(tag) {
         if tag.as_f64() is .Some(h) {
             if srv.stage8.mobs.row_of(eid) is .Some(row) {
                 if row < srv.stage8.mobs.hot.len() {
                     let v = srv.stage8.mobs.hot.view_of_mut()
-                    let max_hp = v.max_hp[row]
-                    let nh = if h < 0.0 { 0.0f32 } else { h.to_f32() }
-                    v.hp[row] = if max_hp > 0.0f32 && nh > max_hp { max_hp } else { nh }
+                    v.hp[row] = clamp_mob_health_to_max(h, v.max_hp[row])
                 }
+            }
+        }
+    }
+    if srv.stage8.mobs.kind_of(eid) is .Some(mk) && mk != .Boat && mk != .Minecart {
+        if comp.get_cloned("AbsorptionAmount") is .Some(tag) {
+            if tag.as_f64() is .Some(a) {
+                let af = a.to_f32()
+                if std.f32.is_finite(af) && af > 0.0f32 {
+                    srv.stage8.mobs.absorption.insert(eid, af)
+                } else {
+                    let _ = srv.stage8.mobs.absorption.remove(eid)
+                }
+            }
+        }
+        if !srv.stage8.mob_effects.contains(eid) && comp.get_list("active_effects") is .Some(_) {
+            let es = pe_load_effects_into(comp, xb_player.EffectSet.new())
+            if !xb_player.EffectSet.is_empty(es) {
+                srv.stage8.mob_effects.insert(eid, move es)
             }
         }
     }
@@ -1955,38 +2045,7 @@ priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtComp
             srv.stage8.mobs.villagers.insert(eid, move cur)
         }
     }
-    if comp.get_int_array("leash") is .Some(larr) {
-        if larr.len() >= 3u64 {
-            let lx = larr[0]
-            let ly = larr[1]
-            let lz = larr[2]
-            let want_dim = srv.stage8.pending_dim
-            let knot_id: i32 = 0i32
-            for i in 0..srv.stage8.extras.len() {
-                let ex = srv.stage8.extras[i]
-                if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == want_dim
-                    && xb_math.floor_f64(ex.x) == lx
-                    && xb_math.floor_f64(ex.y) == ly
-                    && xb_math.floor_f64(ex.z) == lz
-                {
-                    knot_id = ex.entity_id
-                    break
-                }
-            }
-            if knot_id == 0i32 {
-                let prev_dim = srv.stage8.pending_dim
-                srv.stage8.pending_dim = want_dim
-                let kres = s8_load_extra_nbt(mut srv, "minecraft:leash_knot", lx.to_f64() + 0.5, ly.to_f64() + 0.5, lz.to_f64() + 0.5, .None)
-                srv.stage8.pending_dim = prev_dim
-                if kres is .Ok(k) {
-                    knot_id = k
-                }
-            }
-            if knot_id > 0i32 {
-                srv.stage8.mobs.leashed_to.insert(eid, knot_id.cast_unsigned())
-            }
-        }
-    }
+    let deferred_leash = leash_apply_nbt(mut srv, eid, comp)
     if srv.stage8.vehicle_kinds.lookup(eid) is .Some(_) {
         pb_apply_vehicle_items_nbt(mut srv, eid, comp)
     }
@@ -1996,7 +2055,7 @@ priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtComp
     if srv.stage8.mob_nbt_extra.remove(eid) is .Some(old) {
         let ok = old.keys_view()
         for i in 0..ok.len() {
-            if ok[i] == "Passengers" {
+            if ok[i] == "Passengers" || ok[i] == "leash" || ok[i] == "PortalCooldown" {
                 continue
             }
             if old.get_cloned(ok[i]) is .Some(tag) {
@@ -2010,15 +2069,21 @@ priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtComp
     let is_enderman = srv.stage8.mobs.kind_of(eid) is .Some(.Enderman)
     let ck = comp.keys_view()
     for i in 0..ck.len() {
-        if ck[i] == "Passengers" || (is_enderman && ck[i] == "carriedBlockState") {
+        if ck[i] == "Passengers" || ck[i] == "leash" || ck[i] == "PortalCooldown" || (is_enderman && ck[i] == "carriedBlockState") {
             continue
         }
         if comp.get_cloned(ck[i]) is .Some(tag) {
             merged.insert(ck[i].clone(), move tag)
         }
     }
+    if deferred_leash is .Some(dl) {
+        merged.put_compound("leash", move dl)
+    }
     s7_apply_mob_extra_fields(mut srv, eid, comp, mut merged)
     srv.stage8.mob_nbt_extra.insert(eid, move merged)
+    if had_nbt_mh {
+        s8_sync_mob_nbt_max_health_from_stage7(mut srv, eid)
+    }
     special_sync_skeleton_trap(mut srv, eid, comp)
     s8_sync_mob_extra_synced_after_nbt(mut srv, eid)
     s8_refresh_mob_equipment_stats(mut srv, eid)
@@ -2062,9 +2127,13 @@ priv fn s7_parse_offer_nbt(rc: xb_nbt.NbtCompound, srv: ServerState) -> Option<x
     let reward = rc.get_byte("rewardExp") ?? 1i8
     let buy_b_id = ""
     let buy_b_count = 0i32
+    let buy_b_comps = xb_nbt.NbtCompound.new()
     if rc.get_compound("buyB") is .Some(bb) {
         buy_b_id = bb.get_str("id") ?? ""
         buy_b_count = bb.get_int("count") ?? 0
+        if bb.get_compound("components") is .Some(bc) {
+            buy_b_comps = xb_nbt.clone_compound(bc)
+        }
     }
     let offer = xb_mobs.MerchantOffer.new(
         buy_id,
@@ -2075,8 +2144,12 @@ priv fn s7_parse_offer_nbt(rc: xb_nbt.NbtCompound, srv: ServerState) -> Option<x
         if xp < 0 { 0u32 } else { xp.to_u32() },
         mult,
     )
+    if buy.get_compound("components") is .Some(ac) {
+        offer.buy_a_components = xb_nbt.clone_compound(ac)
+    }
     offer.buy_b_item = buy_b_id
     offer.buy_b_count = buy_b_count
+    offer.buy_b_components = move buy_b_comps
     offer.sell_stack = s7_nbt_item_stack(srv, sell)
     offer.uses = if uses < 0 { 0u32 } else { uses.to_u32() }
     offer.demand = demand
@@ -2264,7 +2337,13 @@ priv fn s7_summon_root_at(
                 let seid = srv.stage8.last_summon_eid
                 s8_set_entity_dim(mut srv, seid, dim)
                 if seid >= 0 && nbt is .Some(comp) {
-                    srv.stage7.extra_summon_nbt.insert(seid.cast_unsigned(), xb_nbt.clone_compound(comp))
+                    if pb_get_i32_any(comp, "PortalCooldown") is .Some(pc) {
+                        let ticks = if pc > 0i32 { pc.cast_unsigned() } else { 0u32 }
+                        srv.stage10.portal_tracker.apply_cooldown_ticks(seid.cast_unsigned(), ticks)
+                    }
+                    let ec = xb_nbt.clone_compound(comp)
+                    let _ = ec.remove("PortalCooldown")
+                    srv.stage7.extra_summon_nbt.insert(seid.cast_unsigned(), move ec)
                 }
                 let disp = if norm_type == "minecraft:spectral_arrow" {
                     s7_entity_type_display_name(srv, norm_type)
@@ -2284,6 +2363,18 @@ priv fn s7_summon_root_at(
             let dim_u8 = s8_dim_to_u8(dim)
             if nbt is .Some(comp) {
                 s7_apply_summon_nbt(mut srv, eid_u, comp)
+                if comp.get_cloned("Health").is_none() {
+                    if srv.stage8.mobs.kind_of(eid_u) is .Some(mk) && mk != .Boat && mk != .Minecart {
+                        if s8_eval_nbt_max_health(comp) is .Some(eff_max) {
+                            if srv.stage8.mobs.row_of(eid_u) is .Some(row) {
+                                if row < srv.stage8.mobs.hot.len() {
+                                    let v = srv.stage8.mobs.hot.view_of_mut()
+                                    v.hp[row] = eff_max
+                                }
+                            }
+                        }
+                    }
+                }
             } else if srv.stage8.mobs.kind_of(eid_u) is .Some(k) {
                 s8_finalize_spawn(mut srv, eid_u, k, dim_u8, sx, sy, sz, .Command)
             }
@@ -2519,6 +2610,8 @@ priv fn s7_step_one_falling_block(
             let _ = srv.world.set_block_checked(pos, fb.state_id)
             stage6_update_light_for_change(mut srv, pos, cur, fb.state_id)
             stage6_broadcast_block_update(mut srv, pos, fb.state_id)
+        } else if srv.stage7.gamerules.do_entity_drops {
+            stage6_spawn_falling_drop(mut srv, pos, fb.state_id)
         }
         fb.alive = false
     }

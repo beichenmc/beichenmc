@@ -33,6 +33,7 @@ priv fn make_ctx(silk: bool, fortune: u8, looting: u8, killed_by_player: bool, o
         block_props: [],
         additional_cost_component_allowed: false,
         block_entity: .None,
+        dimension: .None,
     }
 }
 
@@ -522,6 +523,7 @@ test "real zombie, slime, and amethyst_cluster loot tables match MC 26.4 predica
             block_props: [],
             additional_cost_component_allowed: false,
             block_entity: .None,
+            dimension: .None,
         }
         out.clear()
         roll_loot_table(reg, "minecraft:blocks/amethyst_cluster", ctx_pick, .None, mut rng, mut out)
@@ -631,6 +633,7 @@ test "vm fuzz loot rolls never trap, emit valid stacks, and honor recursion guar
             block_props: [],
             additional_cost_component_allowed: false,
             block_entity: .None,
+            dimension: .None,
         }
         out.clear()
         roll_loot_table(reg, tid, ctx, .None, mut rng, mut out)
@@ -700,6 +703,7 @@ test "copy_components preserves skull profile and note_block_sound only when inc
         block_props: [],
         additional_cost_component_allowed: false,
         block_entity: .Some(xb_nbt.clone_compound(be)),
+        dimension: .None,
     }
     let ctx_skull = LootContext {
         luck: 0.0f32,
@@ -713,6 +717,7 @@ test "copy_components preserves skull profile and note_block_sound only when inc
         block_props: [],
         additional_cost_component_allowed: false,
         block_entity: .Some(move be),
+        dimension: .None,
     }
 
     let rng = xb_rng.LegacyRandom.new(7i64)
@@ -732,4 +737,209 @@ test "copy_components preserves skull profile and note_block_sound only when inc
     assert skull_out.len() == 1u64
     assert !skull_out[0].components.contains("minecraft:profile")
     assert !skull_out[0].components.contains("minecraft:note_block_sound")
+}
+
+priv fn lt_write_mem_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lt_parse_item_reg(json: str) -> Option<xb_data.ItemRegistry> {
+    try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+}
+
+test "creeper loot table json resolves skeleton and item tags from registry including overrides" {
+    provide { std.sys.MemFs } {
+        let entities_json = """
+        {"entities":[
+          {"id":0,"name":"minecraft:skeleton","width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/skeleton"},
+          {"id":1,"name":"minecraft:stray","width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/stray"},
+          {"id":2,"name":"minecraft:wither_skeleton","width":0.7,"height":2.4,"eye_height":2.1,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":true,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/wither_skeleton"},
+          {"id":3,"name":"minecraft:skeleton_horse","width":1.4,"height":1.6,"eye_height":1.52,"category":"creature","client_tracking_range":10,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/skeleton_horse"},
+          {"id":4,"name":"minecraft:bogged","width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/bogged"},
+          {"id":5,"name":"minecraft:parched","width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/parched"},
+          {"id":6,"name":"minecraft:zombie","width":0.6,"height":1.95,"eye_height":1.74,"category":"monster","client_tracking_range":8,"update_interval":3,"track_deltas":true,"fire_immune":false,"can_summon":true,"can_serialize":true,"loot_table":"minecraft:entities/zombie"},
+          {"id":7,"name":"minecraft:player","width":0.6,"height":1.8,"eye_height":1.62,"category":"misc","client_tracking_range":32,"update_interval":2,"track_deltas":true,"fire_immune":false,"can_summon":false,"can_serialize":false,"loot_table":null}
+        ]}
+        """
+        let items_json = """
+        {"items":[
+          {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+          {"id":1,"name":"minecraft:music_disc_13","class":"Item","max_stack_size":1,"components":"{}"},
+          {"id":2,"name":"minecraft:music_disc_cat","class":"Item","max_stack_size":1,"components":"{}"},
+          {"id":3,"name":"minecraft:emerald","class":"Item","max_stack_size":64,"components":"{}"},
+          {"id":4,"name":"minecraft:stick","class":"Item","max_stack_size":64,"components":"{}"}
+        ]}
+        """
+        let .Some(ireg) = lt_parse_item_reg(items_json) else { assert false; return }
+        let creeper_json = "{\"type\":\"minecraft:entity\",\"pools\":[{\"rolls\":1,\"condition\":{\"entity\":\"attacker\",\"predicate\":{\"minecraft:entity_type\":\"#minecraft:skeletons\"},\"type\":\"minecraft:entity_properties\"},\"entries\":[{\"type\":\"minecraft:tag\",\"expand\":true,\"items\":\"#minecraft:creeper_drop_music_discs\"}]}]}"
+        let custom_json = "{\"type\":\"minecraft:entity\",\"pools\":[{\"rolls\":1,\"condition\":{\"predicate\":{\"minecraft:entity_type\":\"#test:custom_shooters\"},\"entity\":\"attacker\",\"type\":\"minecraft:entity_properties\"},\"entries\":[{\"type\":\"minecraft:tag\",\"expand\":true,\"items\":\"#test:custom_drops\"}]}]}"
+
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all("mem_loot_std/data")?
+            std.sys.Fs.make_dir_all("mem_loot_std/loot/entities")?
+            std.sys.Fs.make_dir_all("mem_loot_ovr/data")?
+            std.sys.Fs.make_dir_all("mem_loot_ovr/loot/entities")?
+            std.sys.Fs.make_dir_all("mem_loot_emp/data")?
+            std.sys.Fs.make_dir_all("mem_loot_emp/loot/entities")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert mk_ok
+        let tags_std = "{\"minecraft:entity_type\":{\"minecraft:skeletons\":[0,1,2,3,4,5],\"test:custom_shooters\":[6]},\"minecraft:item\":{\"minecraft:creeper_drop_music_discs\":[1,2],\"test:custom_drops\":[3]}}"
+        let tags_ovr = "{\"minecraft:entity_type\":{\"minecraft:skeletons\":[6]},\"minecraft:item\":{\"minecraft:creeper_drop_music_discs\":[3]}}"
+        let tags_emp = "{\"minecraft:entity_type\":{},\"minecraft:item\":{}}"
+
+        assert lt_write_mem_file("mem_loot_std/data/entities.json", entities_json)
+        assert lt_write_mem_file("mem_loot_std/data/items.json", items_json)
+        assert lt_write_mem_file("mem_loot_std/data/tags.json", tags_std)
+        assert lt_write_mem_file("mem_loot_std/loot/entities/creeper.json", creeper_json)
+
+        let reg_std = LootTableRegistry.load_from_vanilla_data("mem_loot_std")
+        let .Some(rev_tbl) = parse_loot_table_json("test:reversed_keys", std.bytes.of_str(creeper_json).view_of()) else {
+            assert false
+            return
+        }
+        let .Some(cust_tbl) = parse_loot_table_json("test:custom_tags", std.bytes.of_str(custom_json).view_of()) else {
+            assert false
+            return
+        }
+        reg_std.insert(move rev_tbl)
+        reg_std.insert(move cust_tbl)
+
+        let skels: [str; 6] = [
+            "minecraft:skeleton", "minecraft:stray", "minecraft:wither_skeleton",
+            "minecraft:skeleton_horse", "minecraft:bogged", "minecraft:parched",
+        ]
+        let rng = xb_rng.LegacyRandom.new(123i64)
+        for si in 0..6u64 {
+            let ctx = LootContext.default()
+            ctx.attacker_type = skels[si].clone()
+            let out: Vec<xb_menu.ItemStack> = []
+            roll_loot_table(reg_std, "minecraft:entities/creeper", ctx, .Some(ireg), mut rng, mut out)
+            assert out.len() == 1u64
+            assert out[0].item_id == 1u32 || out[0].item_id == 2u32
+            let out_rev: Vec<xb_menu.ItemStack> = []
+            roll_loot_table(reg_std, "test:reversed_keys", ctx, .Some(ireg), mut rng, mut out_rev)
+            assert out_rev.len() == 1u64
+            assert out_rev[0].item_id == 1u32 || out_rev[0].item_id == 2u32
+        }
+        let non_skels: [str; 3] = ["minecraft:zombie", "minecraft:player", ""]
+        for ni in 0..3u64 {
+            let ctx = LootContext.default()
+            ctx.attacker_type = non_skels[ni].clone()
+            let out: Vec<xb_menu.ItemStack> = []
+            roll_loot_table(reg_std, "minecraft:entities/creeper", ctx, .Some(ireg), mut rng, mut out)
+            assert out.is_empty()
+        }
+        // Custom entity_type and item tags resolve exclusively from registry data.
+        let ctx_z = LootContext.default()
+        ctx_z.attacker_type = "minecraft:zombie"
+        let out_cz: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_std, "test:custom_tags", ctx_z, .Some(ireg), mut rng, mut out_cz)
+        assert out_cz.len() == 1u64 && out_cz[0].item_id == 3u32
+        let ctx_s = LootContext.default()
+        ctx_s.attacker_type = "minecraft:skeleton"
+        let out_cs: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_std, "test:custom_tags", ctx_s, .Some(ireg), mut rng, mut out_cs)
+        assert out_cs.is_empty()
+
+        // Overriding minecraft:skeletons and minecraft:creeper_drop_music_discs replaces builtins.
+        assert lt_write_mem_file("mem_loot_ovr/data/entities.json", entities_json)
+        assert lt_write_mem_file("mem_loot_ovr/data/items.json", items_json)
+        assert lt_write_mem_file("mem_loot_ovr/data/tags.json", tags_ovr)
+        assert lt_write_mem_file("mem_loot_ovr/loot/entities/creeper.json", creeper_json)
+        let reg_ovr = LootTableRegistry.load_from_vanilla_data("mem_loot_ovr")
+        let .Some(ovr_tbl) = parse_loot_table_json("test:parsed_override", std.bytes.of_str(creeper_json).view_of()) else {
+            assert false
+            return
+        }
+        reg_ovr.insert(move ovr_tbl)
+        let out_os: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_ovr, "minecraft:entities/creeper", ctx_s, .Some(ireg), mut rng, mut out_os)
+        assert out_os.is_empty()
+        let out_oz: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_ovr, "minecraft:entities/creeper", ctx_z, .Some(ireg), mut rng, mut out_oz)
+        assert out_oz.len() == 1u64 && out_oz[0].item_id == 3u32
+        let out_op: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_ovr, "test:parsed_override", ctx_z, .Some(ireg), mut rng, mut out_op)
+        assert out_op.len() == 1u64 && out_op[0].item_id == 3u32
+
+        // Removing tags completely leaves no hardcoded skeleton or disc fallback.
+        assert lt_write_mem_file("mem_loot_emp/data/entities.json", entities_json)
+        assert lt_write_mem_file("mem_loot_emp/data/items.json", items_json)
+        assert lt_write_mem_file("mem_loot_emp/data/tags.json", tags_emp)
+        assert lt_write_mem_file("mem_loot_emp/loot/entities/creeper.json", creeper_json)
+        let reg_emp = LootTableRegistry.load_from_vanilla_data("mem_loot_emp")
+        let out_es: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_emp, "minecraft:entities/creeper", ctx_s, .Some(ireg), mut rng, mut out_es)
+        assert out_es.is_empty()
+        let out_ez: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg_emp, "minecraft:entities/creeper", ctx_z, .Some(ireg), mut rng, mut out_ez)
+        assert out_ez.is_empty()
+    }
+}
+
+test "builtin creeper table preserves offline skeleton and music disc fixtures" {
+    let items_json = """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:gunpowder","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":2,"name":"minecraft:music_disc_13","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":3,"name":"minecraft:music_disc_cat","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":4,"name":"minecraft:music_disc_blocks","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":5,"name":"minecraft:music_disc_chirp","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":6,"name":"minecraft:music_disc_far","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":7,"name":"minecraft:music_disc_mall","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":8,"name":"minecraft:music_disc_mellohi","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":9,"name":"minecraft:music_disc_stal","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":10,"name":"minecraft:music_disc_strad","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":11,"name":"minecraft:music_disc_ward","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":12,"name":"minecraft:music_disc_11","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":13,"name":"minecraft:music_disc_wait","class":"Item","max_stack_size":1,"components":"{}"}
+    ]}
+    """
+    let .Some(ireg) = lt_parse_item_reg(items_json) else { assert false; return }
+    let reg = LootTableRegistry.default_builtin()
+    let skels: [str; 6] = [
+        "minecraft:skeleton", "minecraft:stray", "minecraft:wither_skeleton",
+        "minecraft:skeleton_horse", "minecraft:bogged", "minecraft:parched",
+    ]
+    let rng = xb_rng.LegacyRandom.new(77i64)
+    for si in 0..6u64 {
+        let ctx = LootContext.default()
+        ctx.attacker_type = skels[si].clone()
+        let out: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg, "minecraft:entities/creeper", ctx, .Some(ireg), mut rng, mut out)
+        let discs = 0u64
+        for i in 0..out.len() {
+            if out[i].item_id >= 2u32 && out[i].item_id <= 13u32 {
+                discs += out[i].count.to_u64()
+            }
+        }
+        assert discs == 1u64
+    }
+    let non_skels: [str; 3] = ["minecraft:zombie", "minecraft:player", ""]
+    for ni in 0..3u64 {
+        let ctx = LootContext.default()
+        ctx.attacker_type = non_skels[ni].clone()
+        let out: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg, "minecraft:entities/creeper", ctx, .Some(ireg), mut rng, mut out)
+        let discs = 0u64
+        for i in 0..out.len() {
+            if out[i].item_id >= 2u32 && out[i].item_id <= 13u32 {
+                discs += out[i].count.to_u64()
+            }
+        }
+        assert discs == 0u64
+    }
 }

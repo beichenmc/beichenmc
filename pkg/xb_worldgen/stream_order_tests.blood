@@ -1,0 +1,1099 @@
+/// Targeted, CPU-bounded acceptance tests and diagnostic probes for reverse
+/// streaming-order determinism at seed `424242`, chunk `(-32, 36)` in `xb_worldgen`.
+///
+/// Separates:
+/// 1. Decoration phase ordering (`vanilla_deco_phase_of`, `lr_ordered_3x3_coords`,
+///    `lr_collect_deco_passes`) around negative/mixed-sign coords `(-32, 36)`.
+/// 2. Density-function cache semantics (`DfEvalCache264.begin_point` / `dc_bump_pt_stamp`
+///    via `CompiledDensity264.compute_cached` vs uncached `compute` on graphs sharing
+///    subexpressions across `interpolated` and `find_top_surface`).
+/// 3. Pure terrain stages (`Biomes -> Noise -> Surface -> Carvers -> WG snapshots`)
+///    isolated from decoration.
+/// 4. Structure starts / beardifier canonical ordering and placement determinism.
+/// 5. Full `live_generate_chunk_vanilla_cached` forward vs reverse vs cardinal
+///    directions (both pinned `default_for_rect` and streaming `default()`),
+///    plus a negative/mixed-sign seam control near the origin.
+namespace xb_worldgen
+
+priv fn wsot_vanilla_root() -> str {
+    "vanilla-data"
+}
+
+priv fn wsot_load_overworld(seed: i64) -> Option<VanillaWorldGenerator> needs { std.sys.Fs } {
+    let reg_res: Result<xb_data.BlockRegistry, str> = try {
+        .Ok(xb_data.BlockRegistry.load(wsot_vanilla_root())?)
+    } catch {
+        _ => .Err("BlockRegistry.load failed"),
+    }
+    let .Ok(reg) = move reg_res else {
+        return .None
+    }
+    let resolver = BlockStateResolver.from_registry(move reg)
+    let cfg = WorldgenConfig.vanilla()
+    let data_res: Result<VanillaPipelineData, str> = try {
+        .Ok(VanillaPipelineData.load(wsot_vanilla_root(), seed, DimensionKind.Overworld, cfg, move resolver)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(msg) => .Err(msg),
+        xb_worldgen_noise.WorldgenDataError.Parse(msg) => .Err(msg),
+    }
+    let .Ok(data) = move data_res else {
+        return .None
+    }
+    .Some(VanillaWorldGenerator.new(seed, DimensionKind.Overworld, cfg, move data))
+}
+
+priv fn wsot_make_synthetic_density_rs(seed: i64) -> Option<xb_worldgen_noise.RandomState264> {
+    let params = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 1.0,
+        base_octave: -4,
+        octave_count: 1,
+        normalize: xb_worldgen_noise.Normalization263.Enabled,
+        amplitude_modifiers: [1.0],
+    }
+    let noises: Map<str, xb_worldgen_noise.NoiseParameters263> = Map.new()
+    noises.insert("minecraft:sot_noise", move params)
+
+    // Share `minecraft:sot_shared_y` across `find_top_surface.density` and the outer
+    // `add(...)` so removing `dc_bump_pt_stamp` or corrupting `begin_point` column/point
+    // memo invalidation exposes stale probe_y values against uncached `compute`.
+    let shared_y_json = "{\"type\":\"minecraft:add\",\"argument1\":{\"type\":\"minecraft:y_clamped_gradient\",\"from_y\":-64,\"to_y\":64,\"from_value\":1.0,\"to_value\":-1.0},\"argument2\":{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:sot_noise\",\"xz_scale\":0.25,\"y_scale\":0.125}}"
+    let shared_2d_json = "{\"type\":\"minecraft:noise\",\"noise\":\"minecraft:sot_noise\",\"xz_scale\":0.125,\"y_scale\":0.0}"
+    let densities: Map<str, str> = Map.new()
+    densities.insert("minecraft:sot_shared_y", shared_y_json)
+    densities.insert("minecraft:sot_shared_2d", shared_2d_json)
+
+    let final_json = "{\"type\":\"minecraft:add\",\"argument1\":{\"type\":\"minecraft:add\",\"argument1\":{\"type\":\"minecraft:interpolated\",\"cell_size_xz\":4,\"cell_size_y\":8,\"input\":\"minecraft:sot_shared_y\"},\"argument2\":{\"type\":\"minecraft:find_top_surface\",\"density\":\"minecraft:sot_shared_y\",\"upper_bound\":64,\"lower_bound\":-64,\"cell_height\":8}},\"argument2\":{\"type\":\"minecraft:add\",\"argument1\":\"minecraft:sot_shared_y\",\"argument2\":\"minecraft:sot_shared_2d\"}}"
+    let settings_json = "{\"legacy_random_source\":false,\"sea_level\":63,\"default_fluid\":\"minecraft:water\",\"noise\":{\"min_y\":-64,\"height\":128},\"noise_router\":{\"final_density\":$final_json,\"chunk_surface_level\":\"minecraft:sot_shared_2d\",\"temperature\":\"minecraft:sot_shared_2d\",\"vegetation\":\"minecraft:sot_shared_2d\"}}"
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:overworld", settings_json)
+
+    let pack = xb_worldgen_noise.NoisePack264 {
+        noises,
+        densities,
+        settings,
+    }
+    try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }
+}
+
+priv struct WsotChunkDiff {
+    shape_mismatch: bool,
+    block_diffs: u64,
+    first_blk_lx: u64,
+    first_blk_wy: i32,
+    first_blk_lz: u64,
+    first_blk_a: u32,
+    first_blk_b: u32,
+    biome_diffs: u64,
+    first_bio_si: u64,
+    first_bio_qx: u64,
+    first_bio_qy: u64,
+    first_bio_qz: u64,
+    first_bio_a: u32,
+    first_bio_b: u32,
+    hm_diffs: u64,
+    post_proc_diffs: u64,
+    block_tick_diffs: u64,
+    fluid_tick_diffs: u64,
+    gen_ent_diffs: u64,
+    pregen_ent_diffs: u64,
+}
+
+priv fn wsot_diff_any(d: WsotChunkDiff) -> bool {
+    d.shape_mismatch
+        || d.block_diffs > 0u64
+        || d.biome_diffs > 0u64
+        || d.hm_diffs > 0u64
+        || d.post_proc_diffs > 0u64
+        || d.block_tick_diffs > 0u64
+        || d.fluid_tick_diffs > 0u64
+        || d.gen_ent_diffs > 0u64
+        || d.pregen_ent_diffs > 0u64
+}
+
+priv fn wsot_diff_chunks(a: xb_world_core.ChunkColumn, b: xb_world_core.ChunkColumn) -> WsotChunkDiff {
+    let d = WsotChunkDiff {
+        shape_mismatch: false,
+        block_diffs: 0u64,
+        first_blk_lx: 0u64,
+        first_blk_wy: 0,
+        first_blk_lz: 0u64,
+        first_blk_a: 0u32,
+        first_blk_b: 0u32,
+        biome_diffs: 0u64,
+        first_bio_si: 0u64,
+        first_bio_qx: 0u64,
+        first_bio_qy: 0u64,
+        first_bio_qz: 0u64,
+        first_bio_a: 0u32,
+        first_bio_b: 0u32,
+        hm_diffs: 0u64,
+        post_proc_diffs: 0u64,
+        block_tick_diffs: 0u64,
+        fluid_tick_diffs: 0u64,
+        gen_ent_diffs: 0u64,
+        pregen_ent_diffs: 0u64,
+    }
+    if a.min_y != b.min_y || a.sections.len() != b.sections.len() {
+        d.shape_mismatch = true
+        return d
+    }
+    let nsec = a.sections.len()
+    for si in 0u64..nsec {
+        let sa = a.sections[si]
+        let sb = b.sections[si]
+        for ly in 0u64..16u64 {
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    let va = sa.get_block(lx, ly, lz)
+                    let vb = sb.get_block(lx, ly, lz)
+                    if va != vb {
+                        if d.block_diffs == 0u64 {
+                            d.first_blk_lx = lx
+                            d.first_blk_wy = a.min_y + (si * 16u64 + ly).to_i32()
+                            d.first_blk_lz = lz
+                            d.first_blk_a = va
+                            d.first_blk_b = vb
+                        }
+                        d.block_diffs += 1u64
+                    }
+                }
+            }
+        }
+        for qy in 0u64..4u64 {
+            for qz in 0u64..4u64 {
+                for qx in 0u64..4u64 {
+                    let ba = sa.get_biome(qx, qy, qz)
+                    let bb = sb.get_biome(qx, qy, qz)
+                    if ba != bb {
+                        if d.biome_diffs == 0u64 {
+                            d.first_bio_si = si
+                            d.first_bio_qx = qx
+                            d.first_bio_qy = qy
+                            d.first_bio_qz = qz
+                            d.first_bio_a = ba
+                            d.first_bio_b = bb
+                        }
+                        d.biome_diffs += 1u64
+                    }
+                }
+            }
+        }
+    }
+    for z in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            if a.world_surface.get_offset(x, z) != b.world_surface.get_offset(x, z) { d.hm_diffs += 1u64 }
+            if a.ocean_floor.get_offset(x, z) != b.ocean_floor.get_offset(x, z) { d.hm_diffs += 1u64 }
+            if a.motion_blocking.get_offset(x, z) != b.motion_blocking.get_offset(x, z) { d.hm_diffs += 1u64 }
+            if a.motion_blocking_no_leaves.get_offset(x, z) != b.motion_blocking_no_leaves.get_offset(x, z) { d.hm_diffs += 1u64 }
+        }
+    }
+    if a.post_processing.len() != b.post_processing.len() {
+        d.post_proc_diffs += 1u64
+    } else {
+        for si in 0u64..a.post_processing.len() {
+            let pa = a.post_processing[si]
+            let pb = b.post_processing[si]
+            if pa.len() != pb.len() {
+                d.post_proc_diffs += 1u64
+            } else {
+                for j in 0u64..pa.len() {
+                    if pa[j] != pb[j] { d.post_proc_diffs += 1u64 }
+                }
+            }
+        }
+    }
+    if a.block_ticks.len() != b.block_ticks.len() {
+        d.block_tick_diffs += 1u64
+    } else {
+        for i in 0u64..a.block_ticks.len() {
+            if a.block_ticks[i] != b.block_ticks[i] { d.block_tick_diffs += 1u64 }
+        }
+    }
+    if a.fluid_ticks.len() != b.fluid_ticks.len() {
+        d.fluid_tick_diffs += 1u64
+    } else {
+        for i in 0u64..a.fluid_ticks.len() {
+            if a.fluid_ticks[i] != b.fluid_ticks[i] { d.fluid_tick_diffs += 1u64 }
+        }
+    }
+    if a.generated_entities.len() != b.generated_entities.len() {
+        d.gen_ent_diffs += 1u64
+    } else {
+        for i in 0u64..a.generated_entities.len() {
+            if a.generated_entities[i].pos != b.generated_entities[i].pos {
+                d.gen_ent_diffs += 1u64
+            } else {
+                let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.generated_entities[i].tag)))
+                let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.generated_entities[i].tag)))
+                if sa != sb { d.gen_ent_diffs += 1u64 }
+            }
+        }
+    }
+    if a.pregen_entities.len() != b.pregen_entities.len() {
+        d.pregen_ent_diffs += 1u64
+    } else {
+        for i in 0u64..a.pregen_entities.len() {
+            let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.pregen_entities[i])))
+            let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.pregen_entities[i])))
+            if sa != sb { d.pregen_ent_diffs += 1u64 }
+        }
+    }
+    d
+}
+
+priv fn wsot_log_chunk_diff(label: str, cx: i32, cz: i32, d: WsotChunkDiff) {
+    let _ = dbg("[diag] $label chunk=($cx,$cz) shape=${d.shape_mismatch} blk=${d.block_diffs}@(${d.first_blk_lx},${d.first_blk_wy},${d.first_blk_lz}):${d.first_blk_a}!=${d.first_blk_b} bio=${d.biome_diffs}@(s${d.first_bio_si},${d.first_bio_qx},${d.first_bio_qy},${d.first_bio_qz}):${d.first_bio_a}!=${d.first_bio_b} hm=${d.hm_diffs} pp=${d.post_proc_diffs} btick=${d.block_tick_diffs} ftick=${d.fluid_tick_diffs} gEnt=${d.gen_ent_diffs} pEnt=${d.pregen_ent_diffs}")
+}
+
+priv fn wsot_diff_generated_meta(a: GeneratedChunk, b: GeneratedChunk) -> (bool, u64, bool, bool) {
+    let fp_diff = a.fingerprint != b.fingerprint || fingerprint_chunk(a.chunk) != fingerprint_chunk(b.chunk)
+    let sy_diffs: u64 = 0u64
+    for i in 0u64..256u64 {
+        if a.surface_y[i] != b.surface_y[i] { sy_diffs += 1u64 }
+    }
+    let st_diff = a.structures.len() != b.structures.len()
+    if !st_diff {
+        for i in 0u64..a.structures.len() {
+            if a.structures[i] != b.structures[i] { st_diff = true }
+        }
+    }
+    let ch_diff = a.chest_markers.len() != b.chest_markers.len()
+    if !ch_diff {
+        for i in 0u64..a.chest_markers.len() {
+            if a.chest_markers[i] != b.chest_markers[i] { ch_diff = true }
+        }
+    }
+    (fp_diff || a.primary_biome != b.primary_biome, sy_diffs, st_diff, ch_diff)
+}
+
+priv fn wsot_assert_generated_eq(label: str, cx: i32, cz: i32, a: GeneratedChunk, b: GeneratedChunk) {
+    let d = wsot_diff_chunks(a.chunk, b.chunk)
+    let (meta_diff, sy_diffs, st_diff, ch_diff) = wsot_diff_generated_meta(a, b)
+    if wsot_diff_any(d) || meta_diff || sy_diffs > 0u64 || st_diff || ch_diff {
+        wsot_log_chunk_diff(label, cx, cz, d)
+        let _ = dbg("[diag] $label chunk=($cx,$cz) fp=${a.fingerprint}!=${b.fingerprint} prim=${a.primary_biome}!=${b.primary_biome} sy_diffs=$sy_diffs st_diff=$st_diff(${a.structures.len()}vs${b.structures.len()}) chest_diff=$ch_diff(${a.chest_markers.len()}vs${b.chest_markers.len()})")
+        assert false
+    }
+}
+
+priv fn wsot_diff_snaps(a: ChunkBiomeSnapshot, b: ChunkBiomeSnapshot) -> u64 {
+    if a.cx != b.cx || a.cz != b.cz || a.min_y != b.min_y || a.section_count != b.section_count {
+        return std.u64.MAX
+    }
+    let diffs: u64 = 0u64
+    for si in 0u64..a.section_count {
+        for qy in 0u64..4u64 {
+            for qz in 0u64..4u64 {
+                for qx in 0u64..4u64 {
+                    if a.get_quart(si, qx, qy, qz) != b.get_quart(si, qx, qy, qz) {
+                        diffs += 1u64
+                    }
+                }
+            }
+        }
+    }
+    diffs
+}
+
+priv fn wsot_diff_wg_snap(a: [i32; 256], b: [i32; 256]) -> u64 {
+    let diffs: u64 = 0u64
+    for i in 0u64..256u64 {
+        if a[i] != b[i] { diffs += 1u64 }
+    }
+    diffs
+}
+
+priv fn wsot_make_synth_start(id: str, ox: i32, oz: i32, bb: BoundingBox) -> StructureStart264 {
+    let piece = StructurePiece.new_procedural(
+        StructurePieceKind.StrongholdRoom,
+        bb,
+        Rotation.None,
+        0,
+    )
+    let pieces: Vec<StructurePiece> = [piece]
+    StructureStart264 {
+        structure_id: id.clone(),
+        set_id: "minecraft:test",
+        structure_type: StructureType.Stronghold,
+        origin_cx: ox,
+        origin_cz: oz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.BeardThin,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+priv fn wsot_assert_starts_eq(label: str, a: [StructureStart264], b: [StructureStart264]) {
+    if a.len() != b.len() {
+        let _ = dbg("[diag] $label starts len ${a.len()} != ${b.len()}")
+        assert false
+        return
+    }
+    for i in 0u64..a.len() {
+        let sa = a[i]
+        let sb = b[i]
+        let bb_eq = sa.bbox.min_x == sb.bbox.min_x
+            && sa.bbox.min_y == sb.bbox.min_y
+            && sa.bbox.min_z == sb.bbox.min_z
+            && sa.bbox.max_x == sb.bbox.max_x
+            && sa.bbox.max_y == sb.bbox.max_y
+            && sa.bbox.max_z == sb.bbox.max_z
+        if sa.origin_cx != sb.origin_cx
+            || sa.origin_cz != sb.origin_cz
+            || sa.structure_id != sb.structure_id
+            || sa.set_id != sb.set_id
+            || sa.pieces.len() != sb.pieces.len()
+            || !bb_eq
+        {
+            let _ = dbg("[diag] $label start[$i] (${sa.origin_cx},${sa.origin_cz}) ${sa.structure_id} p=${sa.pieces.len()} vs (${sb.origin_cx},${sb.origin_cz}) ${sb.structure_id} p=${sb.pieces.len()}")
+            assert false
+        }
+        for pi in 0u64..sa.pieces.len() {
+            let pa = sa.pieces[pi]
+            let pb = sb.pieces[pi]
+            let pbb_eq = pa.bbox.min_x == pb.bbox.min_x
+                && pa.bbox.min_y == pb.bbox.min_y
+                && pa.bbox.min_z == pb.bbox.min_z
+                && pa.bbox.max_x == pb.bbox.max_x
+                && pa.bbox.max_y == pb.bbox.max_y
+                && pa.bbox.max_z == pb.bbox.max_z
+            if !pbb_eq || pa.template_id != pb.template_id || pa.extra_templates.len() != pb.extra_templates.len() {
+                let _ = dbg("[diag] $label start[$i].piece[$pi] mismatch tpl=${pa.template_id} vs ${pb.template_id}")
+                assert false
+            }
+        }
+    }
+}
+
+priv fn wsot_pregen_result_to_gc(move res: PregenChunkResult) -> GeneratedChunk {
+    let fp = fingerprint_chunk(res.chunk)
+    GeneratedChunk {
+        chunk: move res.chunk,
+        surface_y: res.surface_y,
+        primary_biome: res.primary_biome,
+        structures: move res.structures,
+        chest_markers: move res.chest_markers,
+        fingerprint: fp,
+    }
+}
+
+priv fn wsot_check_density_order(
+    label: str,
+    df: xb_worldgen_noise.CompiledDensity264,
+    xs: [i32],
+    ys: [i32],
+    zs: [i32],
+) {
+    let nx = xs.len()
+    let ny = ys.len()
+    let nz = zs.len()
+    let ref_bits: Vec<u32> = Vec.with_capacity(nx * ny * nz)
+    for zi in 0u64..nz {
+        for xi in 0u64..nx {
+            for yi in 0u64..ny {
+                ref_bits.push(std.f32.to_bits(df.compute(xs[xi], ys[yi], zs[zi])))
+            }
+        }
+    }
+
+    let cache_fwd = xb_worldgen_noise.DfEvalCache264.new(df.nodes.len())
+    let idx: u64 = 0u64
+    for zi in 0u64..nz {
+        for xi in 0u64..nx {
+            for yi in 0u64..ny {
+                let bx = xs[xi]
+                let by = ys[yi]
+                let bz = zs[zi]
+                let got = std.f32.to_bits(df.compute_cached(bx, by, bz, 0.0f32, mut cache_fwd))
+                if got != ref_bits[idx] {
+                    let _ = dbg("[diag] $label fwd mismatch at ($bx,$by,$bz): got=$got want=${ref_bits[idx]}")
+                    assert false
+                }
+                idx += 1u64
+            }
+        }
+    }
+
+    let cache_rev = xb_worldgen_noise.DfEvalCache264.new(df.nodes.len())
+    let total = nx * ny * nz
+    for rev_i in 0u64..total {
+        let k = total - 1u64 - rev_i
+        let yi = k % ny
+        let xi = (k / ny) % nx
+        let zi = k / (ny * nx)
+        let bx = xs[xi]
+        let by = ys[yi]
+        let bz = zs[zi]
+        let got = std.f32.to_bits(df.compute_cached(bx, by, bz, 0.0f32, mut cache_rev))
+        if got != ref_bits[k] {
+            let _ = dbg("[diag] $label rev mismatch at ($bx,$by,$bz): got=$got want=${ref_bits[k]}")
+            assert false
+        }
+    }
+
+    // Scrambled stride visits different (x, z) columns and Y positions back-to-back,
+    // exercising `begin_point` column invalidation and `dc_bump_pt_stamp` point memo resets.
+    let cache_mix = xb_worldgen_noise.DfEvalCache264.new(df.nodes.len())
+    // Coprime stride (gcd(17, 252) = gcd(17, 64) = gcd(17, 125) = 1) visits every sample once.
+    let stride: u64 = 17u64
+    for step in 0u64..total {
+        let k = (step * stride) % total
+        let yi = k % ny
+        let xi = (k / ny) % nx
+        let zi = k / (ny * nx)
+        let bx = xs[xi]
+        let by = ys[yi]
+        let bz = zs[zi]
+        let got = std.f32.to_bits(df.compute_cached(bx, by, bz, 0.0f32, mut cache_mix))
+        if got != ref_bits[k] {
+            let _ = dbg("[diag] $label mix mismatch at ($bx,$by,$bz): got=$got want=${ref_bits[k]}")
+            assert false
+        }
+    }
+}
+
+priv fn wsot_eval_one_terrain(
+    vgen: VanillaWorldGenerator,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    sec_count: u64,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mycelium: u32,
+    empty_beard: BeardifierGrid264,
+    mut sc: VanillaChunkScratch,
+    mut mask: CarvingMask,
+) -> (ChunkBiomeSnapshot, xb_world_core.ChunkColumn, xb_world_core.ChunkColumn, [i32; 256], [i32; 256]) {
+    let data = vgen.data
+    // Populate 3x3 neighbor biome snapshots explicitly (no cache) to isolate terrain from cache state.
+    let own = pg_compute_biome_snapshot(mut sc.biome_source, data.rs, cx, cz, min_y, sec_count, mut sc.noise_scratch.df_cache)
+    sc.surface_ctx.neighbors.begin(cx, cz, min_y, sec_count)
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            if !(dx == 0 && dz == 0) {
+                let nb_snap = pg_compute_biome_snapshot(mut sc.biome_source, data.rs, cx + dx, cz + dz, min_y, sec_count, mut sc.noise_scratch.df_cache)
+                sc.surface_ctx.neighbors.set_neighbor_snapshot(dx, dz, nb_snap)
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    let (pre_ch, _, _, _) = pg_generate_precarver_chunk_vanilla(
+        data.rs,
+        data.surface_sys,
+        data.default_block,
+        data.default_fluid,
+        data.blocks,
+        data.vein_blocks,
+        empty_beard,
+        own,
+        mut sc.noise_scratch,
+        mut sc.compiled_rule,
+        mut sc.surface_ctx,
+        cx,
+        cz,
+    )
+    let (base_ch, _) = pg_generate_base_chunk_vanilla(
+        data,
+        eff_seed,
+        dim,
+        empty_beard,
+        mycelium,
+        own,
+        mut sc.noise_scratch,
+        mut sc.compiled_rule,
+        mut sc.surface_ctx,
+        mut mask,
+        cx,
+        cz,
+    )
+    let (wg_ws, wg_of) = pg_snapshot_chunk_wg(base_ch, data.resolver)
+    (move own, move pre_ch, move base_ch, wg_ws, wg_of)
+}
+
+priv fn wsot_run_terrain_isolated_order(
+    vgen: VanillaWorldGenerator,
+    order: [(i32, i32)],
+    reuse_scratch: bool,
+) -> (Vec<ChunkBiomeSnapshot>, Vec<xb_world_core.ChunkColumn>, Vec<xb_world_core.ChunkColumn>, Vec<[i32; 256]>, Vec<[i32; 256]>) {
+    let data = vgen.data
+    let eff_seed = vgen.config.effective_seed(vgen.seed)
+    let dim = vgen.dim
+    let min_y = data.rs.min_y
+    let sec_count = (data.rs.height / 16).to_u64()
+    let mycelium = data.resolver.resolve("minecraft:mycelium")
+    let carv_max = min_y + (match dim {
+        .Overworld => 384,
+        .Nether => 128,
+        .TheEnd => 256,
+    }) - 8
+    let empty_beard = BeardifierGrid264.none()
+    let shared_sc = VanillaChunkScratch.new(data)
+    let shared_mask = CarvingMask.new(min_y + 1, carv_max)
+    let n = order.len()
+    let own_snaps: Vec<ChunkBiomeSnapshot> = Vec.with_capacity(n)
+    let precarvers: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(n)
+    let bases: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(n)
+    let wg_ws_list: Vec<[i32; 256]> = Vec.with_capacity(n)
+    let wg_of_list: Vec<[i32; 256]> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        let (cx, cz) = order[i]
+        let (own, pre_ch, base_ch, wg_ws, wg_of) = if reuse_scratch {
+            wsot_eval_one_terrain(
+                vgen, cx, cz, min_y, sec_count, eff_seed, dim, mycelium, empty_beard,
+                mut shared_sc, mut shared_mask,
+            )
+        } else {
+            let sc = VanillaChunkScratch.new(data)
+            let mask = CarvingMask.new(min_y + 1, carv_max)
+            wsot_eval_one_terrain(
+                vgen, cx, cz, min_y, sec_count, eff_seed, dim, mycelium, empty_beard,
+                mut sc, mut mask,
+            )
+        }
+        own_snaps.push(move own)
+        precarvers.push(move pre_ch)
+        bases.push(move base_ch)
+        wg_ws_list.push(wg_ws)
+        wg_of_list.push(wg_of)
+    }
+    (move own_snaps, move precarvers, move bases, move wg_ws_list, move wg_of_list)
+}
+
+// ---------------------------------------------------------------------------
+// Pure (no vanilla-data) targeted stream-order & cache tests
+// ---------------------------------------------------------------------------
+
+test "stream order deco phase and negative coords around (-32, 36)" {
+    assert VANILLA_DECO_PHASE_MOD == 4
+    assert LIVE_DECO_CONFLICT_RADIUS == 3
+    assert vanilla_deco_phase_of(-32, 36) == 0
+    assert vanilla_deco_phase_of(-32, 37) == 1
+    assert vanilla_deco_phase_of(-32, 34) == 2
+    assert vanilla_deco_phase_of(-32, 35) == 3
+    assert vanilla_deco_phase_of(-31, 36) == 4
+    assert vanilla_deco_phase_of(-31, 35) == 7
+    assert vanilla_deco_phase_of(-33, 36) == 12
+    assert vanilla_deco_phase_of(-33, 35) == 15
+
+    loop (cx: i32 = -34) {
+        if cx > -30 { break }
+        loop (cz: i32 = 33) {
+            if cz > 38 { break }
+            let want = rem_euclid_i32(cx, 4) * 4 + rem_euclid_i32(cz, 4)
+            assert vanilla_deco_phase_of(cx, cz) == want
+            continue(cz + 1)
+        }
+        continue(cx + 1)
+    }
+
+    let around_35 = lr_ordered_3x3_coords(-32, 35)
+    let around_36 = lr_ordered_3x3_coords(-32, 36)
+    for i in 1u64..9u64 {
+        assert vanilla_deco_phase_precedes(around_35[i - 1u64].0, around_35[i - 1u64].1, around_35[i].0, around_35[i].1)
+        assert vanilla_deco_phase_precedes(around_36[i - 1u64].0, around_36[i - 1u64].1, around_36[i].0, around_36[i].1)
+    }
+
+    // Pinned 1x2 rect around the (-32, 35)..(-32, 36) seam must order every
+    // lower-phase conflict predecessor strictly ahead of (-32, 35) (phase 3).
+    let rect = PregenRect.new(-32, -32, 35, 36)
+    let cache = LiveTerrainCache.default_for_rect(rect)
+    let passes = lr_collect_deco_passes(cache, -32, 35)
+    let saw_34 = false
+    let saw_36 = false
+    let saw_37 = false
+    for i in 0u64..passes.len() {
+        let (px, pz) = passes[i]
+        assert rect.grow(1).contains(px, pz)
+        if px == -32 && pz == 34 { saw_34 = true }
+        if px == -32 && pz == 36 { saw_36 = true }
+        if px == -32 && pz == 37 { saw_37 = true }
+        if i > 0u64 {
+            assert vanilla_deco_phase_precedes(passes[i - 1u64].0, passes[i - 1u64].1, px, pz)
+        }
+    }
+    assert saw_34 && saw_36 && saw_37
+
+    let plan = lr_build_deco_plan(cache, -32, 35)
+    assert plan.start_bounds.x0 <= -42 && plan.start_bounds.x1 >= -22
+    assert plan.start_bounds.z0 <= 25 && plan.start_bounds.z1 >= 46
+    for i in 1u64..plan.passes.len() {
+        assert vanilla_deco_phase_precedes(plan.passes[i - 1u64].0, plan.passes[i - 1u64].1, plan.passes[i].0, plan.passes[i].1)
+    }
+    // Every chunk in the target's ±2 window must be scheduled when cache is cold.
+    loop (dz: i32 = -2) {
+        if dz > 2 { break }
+        loop (dx: i32 = -2) {
+            if dx > 2 { break }
+            let want_x = -32 + dx
+            let want_z = 35 + dz
+            let found = false
+            for i in 0u64..plan.missing_chunks.len() {
+                if plan.missing_chunks[i].0 == want_x && plan.missing_chunks[i].1 == want_z {
+                    found = true
+                    break
+                }
+            }
+            assert found
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+}
+
+test "stream order density cache begin_point and bump stamp parity on negative coords" {
+    let .Some(rs) = wsot_make_synthetic_density_rs(424242i64) else {
+        assert false
+        return
+    }
+    let .Some(df) = rs.router_fields.get_view("final_density") else {
+        assert false
+        return
+    }
+    // Crosses cell boundaries (4x8x4) at negative X (-513..-496, chunk -32) and
+    // positive Z (575..592, chunk 36), plus mixed-sign coords near origin.
+    let xs_neg: [i32; 6] = [-513, -512, -509, -505, -497, -496]
+    let ys_neg: [i32; 7] = [-64, -16, -1, 0, 7, 8, 63]
+    let zs_neg: [i32; 6] = [575, 576, 579, 583, 591, 592]
+    wsot_check_density_order("synth_neg_32_36", df, xs_neg[0..6], ys_neg[0..7], zs_neg[0..6])
+
+    let xs_mix: [i32; 4] = [-5, -1, 0, 4]
+    let ys_mix: [i32; 4] = [-9, -1, 0, 9]
+    let zs_mix: [i32; 4] = [-5, -1, 0, 4]
+    wsot_check_density_order("synth_mixed_origin", df, xs_mix[0..4], ys_mix[0..4], zs_mix[0..4])
+}
+
+test "stream order synthetic starts and beardifier canonical ordering around (-32, 36)" {
+    let bb_a = BoundingBox.new(-506, 60, 567, -496, 70, 577)
+    let bb_b = BoundingBox.new(-515, 60, 572, -505, 70, 582)
+    let bb_c = BoundingBox.new(-510, 58, 560, -500, 68, 570)
+
+    let cache_fwd = LiveTerrainCache.new(16u64, 64u64)
+    lr_insert_starts_into_cache(mut cache_fwd, -31, 36, [wsot_make_synth_start("minecraft:village_plains", -31, 36, bb_a)])
+    lr_insert_starts_into_cache(mut cache_fwd, -32, 35, [wsot_make_synth_start("minecraft:village_plains", -32, 35, bb_c)])
+    lr_insert_starts_into_cache(mut cache_fwd, -32, 36, [wsot_make_synth_start("minecraft:mineshaft", -32, 36, bb_b)])
+    lr_insert_starts_into_cache(mut cache_fwd, 10, -10, [])
+    lr_evict_shells(mut cache_fwd, -32, 36, 4)
+
+    let cache_rev = LiveTerrainCache.new(16u64, 64u64)
+    lr_insert_starts_into_cache(mut cache_rev, -32, 36, [wsot_make_synth_start("minecraft:mineshaft", -32, 36, bb_b)])
+    lr_insert_starts_into_cache(mut cache_rev, -32, 35, [wsot_make_synth_start("minecraft:village_plains", -32, 35, bb_c)])
+    lr_insert_starts_into_cache(mut cache_rev, -31, 36, [wsot_make_synth_start("minecraft:village_plains", -31, 36, bb_a)])
+    lr_insert_starts_into_cache(mut cache_rev, 10, -10, [])
+    lr_evict_shells(mut cache_rev, -32, 36, 4)
+
+    let got_fwd = lr_collect_starts_from_cache(cache_fwd, -40, 28, -24, 44)
+    let got_rev = lr_collect_starts_from_cache(cache_rev, -40, 28, -24, 44)
+    wsot_assert_starts_eq("canon_starts_neg", got_fwd.view_of(), got_rev.view_of())
+    assert got_fwd.len() == 3u64
+    assert got_fwd[0].origin_cx == -32 && got_fwd[0].origin_cz == 35
+    assert got_fwd[1].origin_cx == -32 && got_fwd[1].origin_cz == 36
+    assert got_fwd[2].origin_cx == -31 && got_fwd[2].origin_cz == 36
+
+    let gf = build_beardifier_grid_for_chunk(-32, 36, -64, 384, got_fwd.view_of())
+    let gr = build_beardifier_grid_for_chunk(-32, 36, -64, 384, got_rev.view_of())
+    assert gf.active && gr.active
+    assert gf.offsets.len() == gr.offsets.len()
+    for i in 0u64..gf.offsets.len() {
+        assert std.f32.to_bits(gf.offsets[i]) == std.f32.to_bits(gr.offsets[i])
+    }
+}
+
+test "stream order lr_merge_sorted_starts sorts unsorted new_starts canonically" {
+    let bb1 = BoundingBox.new(-506, 60, 567, -496, 70, 577)
+    let bb2 = BoundingBox.new(-515, 60, 572, -505, 70, 582)
+    let bb3 = BoundingBox.new(-510, 58, 560, -500, 68, 570)
+    let bb4 = BoundingBox.new(-520, 60, 550, -510, 70, 560)
+
+    // `a` is already sorted by `(cz, cx)`.
+    let a: Vec<StructureStart264> = [
+        wsot_make_synth_start("minecraft:stronghold", -32, 35, bb3),
+        wsot_make_synth_start("minecraft:ocean_monument", -31, 36, bb1),
+    ]
+    // `b` is intentionally unsorted (mimicking `collect_starts_in_bounds` `(set_idx, gz, gx)` order),
+    // includes a duplicate across `a`/`b`, a duplicate within `b`, and a same-origin tie.
+    let b_unsorted: Vec<StructureStart264> = [
+        wsot_make_synth_start("minecraft:mineshaft", -31, 36, bb1),
+        wsot_make_synth_start("minecraft:stronghold", -32, 35, bb3),
+        wsot_make_synth_start("minecraft:mansion", -33, 34, bb4),
+        wsot_make_synth_start("minecraft:mansion", -33, 34, bb4),
+        wsot_make_synth_start("minecraft:mineshaft", -32, 36, bb2),
+        wsot_make_synth_start("minecraft:buried_treasure", -32, 35, bb3),
+    ]
+    let merged = lr_merge_sorted_starts(a.view_of(), b_unsorted.view_of())
+    assert merged.len() == 6u64
+    assert merged[0].origin_cx == -33 && merged[0].origin_cz == 34 && merged[0].structure_id == "minecraft:mansion"
+    assert merged[1].origin_cx == -32 && merged[1].origin_cz == 35 && merged[1].structure_id == "minecraft:stronghold"
+    assert merged[2].origin_cx == -32 && merged[2].origin_cz == 35 && merged[2].structure_id == "minecraft:buried_treasure"
+    assert merged[3].origin_cx == -32 && merged[3].origin_cz == 36 && merged[3].structure_id == "minecraft:mineshaft"
+    assert merged[4].origin_cx == -31 && merged[4].origin_cz == 36 && merged[4].structure_id == "minecraft:ocean_monument"
+    assert merged[5].origin_cx == -31 && merged[5].origin_cz == 36 && merged[5].structure_id == "minecraft:mineshaft"
+
+    // Cold-cache split (`a = []`, all starts in unsorted `b`) must match warm-cache split
+    // in both canonical start order and bit-exact `BeardifierGrid264` offsets.
+    let all_unsorted: Vec<StructureStart264> = [
+        wsot_make_synth_start("minecraft:mineshaft", -31, 36, bb1),
+        wsot_make_synth_start("minecraft:ocean_monument", -31, 36, bb1),
+        wsot_make_synth_start("minecraft:stronghold", -32, 35, bb3),
+        wsot_make_synth_start("minecraft:mansion", -33, 34, bb4),
+        wsot_make_synth_start("minecraft:mineshaft", -32, 36, bb2),
+        wsot_make_synth_start("minecraft:buried_treasure", -32, 35, bb3),
+    ]
+    let cold_empty: Vec<StructureStart264> = []
+    let cold_merged = lr_merge_sorted_starts(cold_empty.view_of(), all_unsorted.view_of())
+    assert cold_merged.len() == merged.len()
+    for i in 0u64..merged.len() {
+        assert cold_merged[i].origin_cx == merged[i].origin_cx
+        assert cold_merged[i].origin_cz == merged[i].origin_cz
+        // Note: same-origin ordering between `a` (`ocean_monument`) and `b` (`mineshaft`)
+        // differs only if their insertion positions differ across `a` vs `b`; check all distinct origins.
+        if merged[i].origin_cx != -31 || merged[i].origin_cz != 36 {
+            assert cold_merged[i].structure_id == merged[i].structure_id
+        }
+    }
+    let cold_same_order: Vec<StructureStart264> = [
+        wsot_make_synth_start("minecraft:ocean_monument", -31, 36, bb1),
+        wsot_make_synth_start("minecraft:mineshaft", -31, 36, bb1),
+        wsot_make_synth_start("minecraft:stronghold", -32, 35, bb3),
+        wsot_make_synth_start("minecraft:mansion", -33, 34, bb4),
+        wsot_make_synth_start("minecraft:mineshaft", -32, 36, bb2),
+        wsot_make_synth_start("minecraft:buried_treasure", -32, 35, bb3),
+    ]
+    let cold_canon = lr_merge_sorted_starts(cold_empty.view_of(), cold_same_order.view_of())
+    wsot_assert_starts_eq("merge_cold_vs_warm", merged.view_of(), cold_canon.view_of())
+    let bm = build_beardifier_grid_for_chunk(-32, 36, -64, 384, merged.view_of())
+    let bc = build_beardifier_grid_for_chunk(-32, 36, -64, 384, cold_canon.view_of())
+    assert bm.active && bc.active
+    assert bm.offsets.len() == bc.offsets.len()
+    for i in 0u64..bm.offsets.len() {
+        assert std.f32.to_bits(bm.offsets[i]) == std.f32.to_bits(bc.offsets[i])
+    }
+}
+
+test "stream order fallback generator determinism forward vs reverse at (-32, 36)" {
+    let gen_fwd = WorldGenerator.overworld(424242i64)
+    let gen_rev = WorldGenerator.overworld(424242i64)
+    let coords: [(i32, i32); 6] = [(-32, 35), (-32, 36), (-31, 36), (-33, 36), (-1, 0), (0, -1)]
+    let out_fwd: Vec<GeneratedChunk> = Vec.with_capacity(6)
+    for i in 0u64..6u64 {
+        let (cx, cz) = coords[i]
+        out_fwd.push(generate_chunk(gen_fwd, cx, cz))
+    }
+    let out_rev_slots: Vec<Option<GeneratedChunk>> = Vec.with_capacity(6u64)
+    for _ in 0u64..6u64 {
+        out_rev_slots.push(.None)
+    }
+    for rev_i in 0u64..6u64 {
+        let i = 5u64 - rev_i
+        let (cx, cz) = coords[i]
+        let s = out_rev_slots.items.slice_mut(i, i + 1u64)
+        s[0] = .Some(generate_chunk(gen_rev, cx, cz))
+    }
+    for i in 0u64..6u64 {
+        let (cx, cz) = coords[i]
+        let s = out_rev_slots.items.slice_mut(i, i + 1u64)
+        let .Some(rev_gc) = std.mem.replace(mut s[0], .None) else {
+            assert false
+            return
+        }
+        wsot_assert_generated_eq("fallback_fwd_vs_rev", cx, cz, out_fwd[i], rev_gc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla-data diagnostic probes & acceptance tests (seed 424242, chunk -32, 36)
+// ---------------------------------------------------------------------------
+
+@tag("vanilla")
+test "stream order vanilla density cache parity at seed 424242 chunk (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let rs = vgen.data.rs
+        let xs: [i32; 5] = [-512, -509, -505, -500, -497]
+        let ys: [i32; 5] = [-64, 0, 48, 63, 72]
+        let zs: [i32; 5] = [576, 579, 583, 588, 591]
+        if rs.router_fields.get_view("final_density") is .Some(df) {
+            wsot_check_density_order("vanilla_final_density", df, xs[0..5], ys[0..5], zs[0..5])
+        } else {
+            assert false
+        }
+        let fields: [str; 5] = ["continents", "erosion", "depth", "temperature", "vegetation"]
+        for fi in 0u64..5u64 {
+            if rs.router_fields.get_view(fields[fi]) is .Some(fdf) {
+                wsot_check_density_order("vanilla_${fields[fi]}", fdf, xs[0..5], ys[0..5], zs[0..5])
+            }
+        }
+        // Check preliminary surface level cache forward vs reverse vs uncached on seam corners.
+        let corners: [(i32, i32); 6] = [(-512, 560), (-496, 560), (-512, 576), (-496, 576), (-512, 592), (-496, 592)]
+        let prelim_ref: [i32; 6] = [0; 6]
+        for i in 0u64..6u64 {
+            prelim_ref[i] = rs.preliminary_surface_level(corners[i].0, corners[i].1)
+        }
+        let pcache_f = xb_worldgen_noise.DfEvalCache264.new(512)
+        for i in 0u64..6u64 {
+            let got = rs.preliminary_surface_level_cached(corners[i].0, corners[i].1, mut pcache_f)
+            if got != prelim_ref[i] {
+                let _ = dbg("[diag] prelim fwd mismatch at (${corners[i].0},${corners[i].1}): $got != ${prelim_ref[i]}")
+                assert false
+            }
+        }
+        let pcache_r = xb_worldgen_noise.DfEvalCache264.new(512)
+        for ri in 0u64..6u64 {
+            let i = 5u64 - ri
+            let got = rs.preliminary_surface_level_cached(corners[i].0, corners[i].1, mut pcache_r)
+            if got != prelim_ref[i] {
+                let _ = dbg("[diag] prelim rev mismatch at (${corners[i].0},${corners[i].1}): $got != ${prelim_ref[i]}")
+                assert false
+            }
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla terrain stages isolated forward vs reverse at (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let fwd: [(i32, i32); 4] = [(-32, 35), (-32, 36), (-31, 36), (-33, 36)]
+        let rev: [(i32, i32); 4] = [(-33, 36), (-31, 36), (-32, 36), (-32, 35)]
+        let (snaps_ref, pre_ref, base_ref, ws_ref, of_ref) = wsot_run_terrain_isolated_order(vgen, fwd[0..4], false)
+        let (snaps_f, pre_f, base_f, ws_f, of_f) = wsot_run_terrain_isolated_order(vgen, fwd[0..4], true)
+        let (snaps_r, pre_r, base_r, ws_r, of_r) = wsot_run_terrain_isolated_order(vgen, rev[0..4], true)
+
+        for i in 0u64..4u64 {
+            let (cx, cz) = fwd[i]
+            let ri = 3u64 - i
+            let bf = wsot_diff_snaps(snaps_ref[i], snaps_f[i])
+            let br = wsot_diff_snaps(snaps_ref[i], snaps_r[ri])
+            if bf > 0u64 || br > 0u64 {
+                let _ = dbg("[diag] terrain_biomes chunk=($cx,$cz) fwd_diff=$bf rev_diff=$br")
+                assert false
+            }
+            let d_pf = wsot_diff_chunks(pre_ref[i], pre_f[i])
+            let d_pr = wsot_diff_chunks(pre_ref[i], pre_r[ri])
+            if wsot_diff_any(d_pf) || wsot_diff_any(d_pr) {
+                if wsot_diff_any(d_pf) { wsot_log_chunk_diff("terrain_precarver_fwd", cx, cz, d_pf) }
+                if wsot_diff_any(d_pr) { wsot_log_chunk_diff("terrain_precarver_rev", cx, cz, d_pr) }
+                assert false
+            }
+            let d_bf = wsot_diff_chunks(base_ref[i], base_f[i])
+            let d_br = wsot_diff_chunks(base_ref[i], base_r[ri])
+            if wsot_diff_any(d_bf) || wsot_diff_any(d_br) {
+                if wsot_diff_any(d_bf) { wsot_log_chunk_diff("terrain_postcarver_fwd", cx, cz, d_bf) }
+                if wsot_diff_any(d_br) { wsot_log_chunk_diff("terrain_postcarver_rev", cx, cz, d_br) }
+                assert false
+            }
+            let wf = wsot_diff_wg_snap(ws_ref[i], ws_f[i]) + wsot_diff_wg_snap(of_ref[i], of_f[i])
+            let wr = wsot_diff_wg_snap(ws_ref[i], ws_r[ri]) + wsot_diff_wg_snap(of_ref[i], of_r[ri])
+            if wf > 0u64 || wr > 0u64 {
+                let _ = dbg("[diag] terrain_wg_snap chunk=($cx,$cz) fwd_diff=$wf rev_diff=$wr")
+                assert false
+            }
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla structure starts and placement determinism at (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let eff_seed = vgen.config.effective_seed(vgen.seed)
+        let coords: [(i32, i32); 3] = [(-31, 36), (-32, 35), (-32, 36)]
+
+        let bsrc_f = vgen.data.biome_source.clone()
+        let p_f = xb_worldgen_noise.DfEvalCache264.new(512)
+        let b_f = xb_worldgen_noise.DfEvalCache264.new(512)
+        let proc_f: Vec<Vec<StructureStart264>> = Vec.with_capacity(3)
+        let full_f: Vec<Vec<StructureStart264>> = Vec.with_capacity(3)
+        for i in 0u64..3u64 {
+            let (cx, cz) = coords[i]
+            proc_f.push(generate_procedural_chunk_structure_starts(
+                vgen.data.structure_pack, vgen.data.structure_state, vgen.data.rs,
+                mut bsrc_f, mut p_f, mut b_f, eff_seed, .Overworld, cx, cz,
+            ))
+            full_f.push(live_generate_full_structure_starts(
+                mut vgen.data.structure_pack, vgen.data.structure_state, vgen.data.resolver,
+                vgen.data.rs, mut bsrc_f, mut p_f, mut b_f, eff_seed, .Overworld, cx, cz,
+            ))
+        }
+
+        let bsrc_r = vgen.data.biome_source.clone()
+        let p_r = xb_worldgen_noise.DfEvalCache264.new(512)
+        let b_r = xb_worldgen_noise.DfEvalCache264.new(512)
+        let proc_r: Vec<Option<Vec<StructureStart264>>> = Vec.with_capacity(3u64)
+        let full_r: Vec<Option<Vec<StructureStart264>>> = Vec.with_capacity(3u64)
+        for _ in 0u64..3u64 {
+            proc_r.push(.None)
+            full_r.push(.None)
+        }
+        for ri in 0u64..3u64 {
+            let i = 2u64 - ri
+            let (cx, cz) = coords[i]
+            let ps = proc_r.items.slice_mut(i, i + 1u64)
+            ps[0] = .Some(generate_procedural_chunk_structure_starts(
+                vgen.data.structure_pack, vgen.data.structure_state, vgen.data.rs,
+                mut bsrc_r, mut p_r, mut b_r, eff_seed, .Overworld, cx, cz,
+            ))
+            let fs = full_r.items.slice_mut(i, i + 1u64)
+            fs[0] = .Some(live_generate_full_structure_starts(
+                mut vgen.data.structure_pack, vgen.data.structure_state, vgen.data.resolver,
+                vgen.data.rs, mut bsrc_r, mut p_r, mut b_r, eff_seed, .Overworld, cx, cz,
+            ))
+        }
+        for i in 0u64..3u64 {
+            let ps = proc_r.items.slice_mut(i, i + 1u64)
+            let .Some(pr) = std.mem.replace(mut ps[0], .None) else { assert false; return }
+            wsot_assert_starts_eq("proc_starts_${coords[i].0}_${coords[i].1}", proc_f[i].view_of(), pr.view_of())
+            let fs = full_r.items.slice_mut(i, i + 1u64)
+            let .Some(fr) = std.mem.replace(mut fs[0], .None) else { assert false; return }
+            wsot_assert_starts_eq("full_starts_${coords[i].0}_${coords[i].1}", full_f[i].view_of(), fr.view_of())
+        }
+
+        // Verify placing the (-31, 36) village starts onto identical blank (-32, 36)
+        // columns is deterministic across independent packs/runs.
+        let ch1 = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-32, 36), vgen.data.rs.min_y, (vgen.data.rs.height / 16).to_u64(), BIOME_PLAINS)
+        let ch2 = ch1.clone()
+        let (k1, c1) = live_place_full_chunk_structures(mut vgen.data.structure_pack, vgen.data.resolver.clone(), mut ch1, full_f[0].view_of(), eff_seed, vgen.data.blocks, true)
+        let (k2, c2) = live_place_full_chunk_structures(mut vgen.data.structure_pack, vgen.data.resolver.clone(), mut ch2, full_f[0].view_of(), eff_seed, vgen.data.blocks, true)
+        let d = wsot_diff_chunks(ch1, ch2)
+        if wsot_diff_any(d) || k1.len() != k2.len() || c1.len() != c2.len() {
+            wsot_log_chunk_diff("jigsaw_place_repeat", -32, 36, d)
+            assert false
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla pinned rect forward vs reverse matches pregen at (-32, 36)" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let rect = PregenRect.new(-32, -32, 35, 36)
+        let pcfg = PipelineConfig.new(vgen.seed, .Overworld, vgen.config, vgen.data.blocks, 1u64)
+        pcfg.run_spawns = true
+        let batch = pregen_rect_vanilla_core(pcfg, vgen.data, rect)
+        assert batch.generated_count == 2u64
+        let slots: Vec<Option<PregenChunkResult>> = Vec.with_capacity(2)
+        for item in move batch.chunks { slots.push(.Some(move item)) }
+        let s0 = slots.items.slice_mut(0u64, 1u64)
+        let .Some(ref_35_raw) = std.mem.replace(mut s0[0], .None) else { assert false; return }
+        let s1 = slots.items.slice_mut(1u64, 2u64)
+        let .Some(ref_36_raw) = std.mem.replace(mut s1[0], .None) else { assert false; return }
+        let ref_35 = wsot_pregen_result_to_gc(move ref_35_raw)
+        let ref_36 = wsot_pregen_result_to_gc(move ref_36_raw)
+
+        let cache_fwd = LiveTerrainCache.default_for_rect(rect)
+        let sc_fwd = VanillaChunkScratch.new(vgen.data)
+        let fwd_35 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_fwd, mut cache_fwd, -32, 35)
+        let fwd_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_fwd, mut cache_fwd, -32, 36)
+
+        let cache_rev = LiveTerrainCache.default_for_rect(rect)
+        let sc_rev = VanillaChunkScratch.new(vgen.data)
+        let rev_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut cache_rev, -32, 36)
+        let rev_35 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut cache_rev, -32, 35)
+
+        wsot_assert_generated_eq("pinned_fwd_vs_rev", -32, 35, fwd_35, rev_35)
+        wsot_assert_generated_eq("pinned_fwd_vs_rev", -32, 36, fwd_36, rev_36)
+        let single = LiveTerrainCache.default()
+        let scratch = VanillaChunkScratch.new(vgen.data)
+        let isolated = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut scratch, mut single, -32, 36)
+        wsot_assert_generated_eq("pinned_vs_unpinned_solo", -32, 36, fwd_36, isolated)
+        wsot_assert_generated_eq("pinned_fwd_vs_pregen", -32, 35, fwd_35, ref_35)
+        wsot_assert_generated_eq("pinned_fwd_vs_pregen", -32, 36, fwd_36, ref_36)
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla streaming none forward vs reverse at seed 424242 (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        // Unpinned streaming cache (`requested_rect: .None`) matching live server GenPool.
+        let cache_fwd = LiveTerrainCache.default()
+        let sc_fwd = VanillaChunkScratch.new(vgen.data)
+        let fwd_35 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_fwd, mut cache_fwd, -32, 35)
+        let fwd_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_fwd, mut cache_fwd, -32, 36)
+
+        let cache_rev = LiveTerrainCache.default()
+        let sc_rev = VanillaChunkScratch.new(vgen.data)
+        let rev_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut cache_rev, -32, 36)
+        let rev_35 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut cache_rev, -32, 35)
+
+        let cache_solo = LiveTerrainCache.default()
+        let sc_solo = VanillaChunkScratch.new(vgen.data)
+        let solo_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_solo, mut cache_solo, -32, 36)
+
+        wsot_assert_generated_eq("stream_none_fwd_vs_solo", -32, 36, fwd_36, solo_36)
+        wsot_assert_generated_eq("stream_none_rev_vs_solo", -32, 36, rev_36, solo_36)
+        wsot_assert_generated_eq("stream_none_fwd_vs_rev", -32, 36, fwd_36, rev_36)
+        wsot_assert_generated_eq("stream_none_fwd_vs_rev", -32, 35, fwd_35, rev_35)
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla cardinal approach directions to (-32, 36)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let cache_solo = LiveTerrainCache.default()
+        let sc_solo = VanillaChunkScratch.new(vgen.data)
+        let ref_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_solo, mut cache_solo, -32, 36)
+
+        // Minimal 1-hop cardinal neighbors: north, south, west, east.
+        let leads: [(i32, i32); 4] = [(-32, 35), (-32, 37), (-33, 36), (-31, 36)]
+        let labels: [str; 4] = ["north_lead", "south_lead", "west_lead", "east_lead"]
+        for i in 0u64..4u64 {
+            let (lx, lz) = leads[i]
+            let cache = LiveTerrainCache.default()
+            let sc = VanillaChunkScratch.new(vgen.data)
+            let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, lx, lz)
+            let got_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -32, 36)
+            wsot_assert_generated_eq(labels[i], -32, 36, got_36, ref_36)
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order vanilla mixed sign seam control (-1, 0) vs (0, -1)" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = wsot_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let cache_f = LiveTerrainCache.default()
+        let sc_f = VanillaChunkScratch.new(vgen.data)
+        let f_a = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_f, mut cache_f, -1, 0)
+        let f_b = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_f, mut cache_f, 0, -1)
+
+        let cache_r = LiveTerrainCache.default()
+        let sc_r = VanillaChunkScratch.new(vgen.data)
+        let r_b = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_r, mut cache_r, 0, -1)
+        let r_a = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_r, mut cache_r, -1, 0)
+
+        wsot_assert_generated_eq("mixed_sign_fwd_vs_rev", -1, 0, f_a, r_a)
+        wsot_assert_generated_eq("mixed_sign_fwd_vs_rev", 0, -1, f_b, r_b)
+    }
+}

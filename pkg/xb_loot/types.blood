@@ -123,6 +123,8 @@ pub enum LootCondition {
     OnFire
     ShearTool
     WeatherCheck { raining: Option<bool>, thundering: Option<bool> }
+    LocationCheck { dimension: Option<str> }
+    AttackerEntityType(str)
     /// Predicate or condition type not yet evaluated against world state.
     /// Evaluates to `false` directly; inside `Inverted`, `!false` passes conservatively.
     Unsupported
@@ -217,6 +219,13 @@ pub enum LootEntry {
         quality: i32,
         conditions: Vec<LootCondition>,
     }
+    Tag {
+        tag: str,
+        weight: i32,
+        quality: i32,
+        conditions: Vec<LootCondition>,
+        functions: Vec<LootFunction>,
+    }
 }
 
 @derive(Show)
@@ -255,6 +264,10 @@ pub struct LootContext {
     pub additional_cost_component_allowed: bool,
     /// Source block entity compound for `copy_components` (`source: block_entity`).
     pub block_entity: Option<xb_nbt.NbtCompound>,
+    /// Execution dimension registry key (e.g. `minecraft:overworld`) for `location_check`.
+    pub dimension: Option<str>,
+    /// Registry name of the attacking entity (`""` when absent or player/unknown).
+    pub attacker_type: str = "",
 }
 
 pub fn LootContext.default() -> LootContext {
@@ -270,6 +283,8 @@ pub fn LootContext.default() -> LootContext {
         block_props: [],
         additional_cost_component_allowed: false,
         block_entity: .None,
+        dimension: .None,
+        attacker_type: "",
     }
 }
 
@@ -278,6 +293,14 @@ pub struct LootTableRegistry {
     pub smelt_map: Map<str, str>,
     /// Shared enchantment registry (built once at server startup).
     pub enchantments: xb_menu.EnchantmentRegistry,
+    /// Resolved `minecraft:item` tag name -> item IDs.
+    pub item_tags: Map<str, Vec<str>>,
+    /// Resolved `minecraft:entity_type` tag name -> entity type IDs.
+    pub entity_tags: Map<str, Vec<str>>,
+    /// True once `item_tags` was loaded from registry data (overrides builtins).
+    pub item_tags_loaded: bool,
+    /// True once `entity_tags` was loaded from registry data (overrides builtins).
+    pub entity_tags_loaded: bool,
 }
 
 pub fn LootTableRegistry.new() -> LootTableRegistry {
@@ -285,6 +308,10 @@ pub fn LootTableRegistry.new() -> LootTableRegistry {
         tables: Map.new(),
         smelt_map: Map.new(),
         enchantments: xb_menu.EnchantmentRegistry.new(),
+        item_tags: Map.new(),
+        entity_tags: Map.new(),
+        item_tags_loaded: false,
+        entity_tags_loaded: false,
     }
 }
 
@@ -323,5 +350,100 @@ pub fn normalize_id(id: str) -> str {
         id.clone()
     } else {
         "minecraft:$id"
+    }
+}
+
+/// Strips an optional leading `#` and ensures a namespace prefix (default `minecraft:`).
+pub fn normalize_tag_id(tag: str) -> str {
+    let clean = if tag.starts_with("#") { tag[1..tag.len()].clone() } else { tag.clone() }
+    normalize_id(clean)
+}
+
+pub fn LootTableRegistry.item_tag_members(reg: LootTableRegistry, tag: str) -> Option<view Vec<str>> {
+    let key = normalize_tag_id(tag)
+    reg.item_tags.get_view(key)
+}
+
+pub fn LootTableRegistry.entity_tag_contains(reg: LootTableRegistry, tag: str, entity_type: str) -> bool {
+    if tag.is_empty() || entity_type.is_empty() {
+        return false
+    }
+    let key = normalize_tag_id(tag)
+    let .Some(members) = reg.entity_tags.get_view(key) else { return false }
+    let want = normalize_id(entity_type)
+    for i in 0..members.len() {
+        if members[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_item_tags(
+    tags: xb_data.TagRegistry,
+    items: xb_data.ItemRegistry,
+    mut dst: Map<str, Vec<str>>,
+) {
+    let tmap_opt: Option<view Map<str, xb_data.TagEntry>> = match tags.by_registry.get_view("minecraft:item") {
+        .Some(m) => .Some(m),
+        .None => tags.by_registry.get_view("item"),
+    }
+    let .Some(tmap) = tmap_opt else { return }
+    let keys = tmap.keys_view()
+    for i in 0..keys.len() {
+        let tname = keys[i]
+        let .Some(entry) = tmap.get_view(tname) else { continue }
+        let names: Vec<str> = Vec.with_capacity(entry.ids.len())
+        for j in 0..entry.ids.len() {
+            if items.by_id(entry.ids[j]) is .Some(rec) {
+                names.push(normalize_id(rec.name))
+            }
+        }
+        dst.insert(normalize_tag_id(tname), move names)
+    }
+}
+
+priv fn resolve_entity_tags(
+    tags: xb_data.TagRegistry,
+    entities: xb_data.EntityRegistry,
+    mut dst: Map<str, Vec<str>>,
+) {
+    let tmap_opt: Option<view Map<str, xb_data.TagEntry>> = match tags.by_registry.get_view("minecraft:entity_type") {
+        .Some(m) => .Some(m),
+        .None => tags.by_registry.get_view("entity_type"),
+    }
+    let .Some(tmap) = tmap_opt else { return }
+    let keys = tmap.keys_view()
+    for i in 0..keys.len() {
+        let tname = keys[i]
+        let .Some(entry) = tmap.get_view(tname) else { continue }
+        let names: Vec<str> = Vec.with_capacity(entry.ids.len())
+        for j in 0..entry.ids.len() {
+            if entities.by_id(entry.ids[j]) is .Some(rec) {
+                names.push(normalize_id(rec.name))
+            }
+        }
+        dst.insert(normalize_tag_id(tname), move names)
+    }
+}
+
+/// Replaces resolved item and/or entity tag maps from real `xb_data` registries.
+/// Passing a registry clears any prior builtin fixture for that tag domain so
+/// custom overrides (including emptied or removed tags) take full effect.
+pub fn LootTableRegistry.set_tags(
+    mut reg: LootTableRegistry,
+    tags: xb_data.TagRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    entities: Option<view xb_data.EntityRegistry>,
+) {
+    if items is .Some(ir) {
+        reg.item_tags.clear()
+        resolve_item_tags(tags, ir, mut reg.item_tags)
+        reg.item_tags_loaded = true
+    }
+    if entities is .Some(er) {
+        reg.entity_tags.clear()
+        resolve_entity_tags(tags, er, mut reg.entity_tags)
+        reg.entity_tags_loaded = true
     }
 }

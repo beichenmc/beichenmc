@@ -1,0 +1,537 @@
+/// Targeted, CPU-bounded acceptance tests and diagnostic probes for reverse
+/// streaming-order determinism at seed `424242`, chunk `(-32, 36)` in `xb_server`.
+///
+/// Isolates server staging layers:
+/// 1. Pure contiguous-rect detection / metadata helpers on negative/mixed-sign coords.
+/// 2. `GenPool` pinned 1x2 rect forward vs reverse submission.
+/// 3. `GenPool` streaming (`requested_rect: .None`) sequential forward vs reverse,
+///    plus direct `s9_run_vanilla_worker(..., lc_opt: .None)` and 3-layer separation
+///    (pre-Jigsaw `live_generate_chunk_vanilla_cached` vs post-Jigsaw
+///    `live_generate_vanilla_chunk_fs` vs `s9_prepare_generated_item_ex` + light seed).
+/// 4. `live_vanilla_generate_batch` (`max_workers = 1`) sparse forward vs reverse vs rect.
+namespace xb_server
+
+priv fn ssot_make_cfg(seed: i64, dim: xb_worldgen.DimensionKind) -> ServerConfig {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = seed
+    cfg.dimension = dim
+    cfg.view_distance = 1u8
+    cfg.vanilla_data_dir = .Some("vanilla-data")
+    cfg.world_dir = .None
+    cfg
+}
+
+priv fn ssot_setup_server(seed: i64, dim: xb_worldgen.DimensionKind) -> Option<ServerState> needs { std.sys.Fs } {
+    let reg_res: Result<xb_data.BlockRegistry, str> = try {
+        .Ok(xb_data.BlockRegistry.load("vanilla-data")?)
+    } catch {
+        _ => .Err("failed to load BlockRegistry"),
+    }
+    let .Ok(reg) = move reg_res else {
+        return .None
+    }
+    let srv = ServerState.minimal(ssot_make_cfg(seed, dim))
+    srv.block_registry = .Some(move reg)
+    srv.light = s9_seed_light_engine(srv)
+    s9_load_vanilla_generator(mut srv)
+    if srv.stage9.vanilla_gen.is_none() {
+        return .None
+    }
+    .Some(move srv)
+}
+
+priv fn ssot_clone_vgen(srv: ServerState) -> Option<xb_worldgen.VanillaWorldGenerator> {
+    match srv.stage9.vanilla_gen {
+        .Some(vg) => .Some(vg.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ssot_gc_diff_summary(
+    label: str,
+    pos: xb_math.ChunkPos,
+    a: xb_worldgen.GeneratedChunk,
+    b: xb_worldgen.GeneratedChunk,
+) -> bool {
+    let blk_diffs: u64 = 0u64
+    let first_lx: u64 = 0u64
+    let first_wy: i32 = 0
+    let first_lz: u64 = 0u64
+    let first_a: u32 = 0u32
+    let first_b: u32 = 0u32
+    let bio_diffs: u64 = 0u64
+    let hm_diffs: u64 = 0u64
+    let shape_diff = a.chunk.min_y != b.chunk.min_y || a.chunk.sections.len() != b.chunk.sections.len()
+    if !shape_diff {
+        let nsec = a.chunk.sections.len()
+        for si in 0u64..nsec {
+            let sa = a.chunk.sections[si]
+            let sb = b.chunk.sections[si]
+            for ly in 0u64..16u64 {
+                for lz in 0u64..16u64 {
+                    for lx in 0u64..16u64 {
+                        let va = sa.get_block(lx, ly, lz)
+                        let vb = sb.get_block(lx, ly, lz)
+                        if va != vb {
+                            if blk_diffs == 0u64 {
+                                first_lx = lx
+                                first_wy = a.chunk.min_y + (si * 16u64 + ly).to_i32()
+                                first_lz = lz
+                                first_a = va
+                                first_b = vb
+                            }
+                            blk_diffs += 1u64
+                        }
+                    }
+                }
+            }
+            for qy in 0u64..4u64 {
+                for qz in 0u64..4u64 {
+                    for qx in 0u64..4u64 {
+                        if sa.get_biome(qx, qy, qz) != sb.get_biome(qx, qy, qz) {
+                            bio_diffs += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        for z in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                if a.chunk.world_surface.get_offset(x, z) != b.chunk.world_surface.get_offset(x, z) { hm_diffs += 1u64 }
+                if a.chunk.ocean_floor.get_offset(x, z) != b.chunk.ocean_floor.get_offset(x, z) { hm_diffs += 1u64 }
+                if a.chunk.motion_blocking.get_offset(x, z) != b.chunk.motion_blocking.get_offset(x, z) { hm_diffs += 1u64 }
+                if a.chunk.motion_blocking_no_leaves.get_offset(x, z) != b.chunk.motion_blocking_no_leaves.get_offset(x, z) { hm_diffs += 1u64 }
+            }
+        }
+    }
+    let sy_diffs: u64 = 0u64
+    for i in 0u64..256u64 {
+        if a.surface_y[i] != b.surface_y[i] { sy_diffs += 1u64 }
+    }
+    let st_diff = a.structures.len() != b.structures.len()
+    if !st_diff {
+        for i in 0u64..a.structures.len() {
+            if a.structures[i] != b.structures[i] { st_diff = true }
+        }
+    }
+    let ch_diff = a.chest_markers.len() != b.chest_markers.len()
+    if !ch_diff {
+        for i in 0u64..a.chest_markers.len() {
+            if a.chest_markers[i] != b.chest_markers[i] { ch_diff = true }
+        }
+    }
+    let tick_diff = a.chunk.block_ticks.len() != b.chunk.block_ticks.len()
+        || a.chunk.fluid_ticks.len() != b.chunk.fluid_ticks.len()
+    if !tick_diff {
+        for i in 0u64..a.chunk.block_ticks.len() {
+            if a.chunk.block_ticks[i] != b.chunk.block_ticks[i] { tick_diff = true }
+        }
+        for i in 0u64..a.chunk.fluid_ticks.len() {
+            if a.chunk.fluid_ticks[i] != b.chunk.fluid_ticks[i] { tick_diff = true }
+        }
+    }
+    let ent_diff = a.chunk.generated_entities.len() != b.chunk.generated_entities.len()
+        || a.chunk.pregen_entities.len() != b.chunk.pregen_entities.len()
+    if !ent_diff {
+        for i in 0u64..a.chunk.generated_entities.len() {
+            if a.chunk.generated_entities[i].pos != b.chunk.generated_entities[i].pos {
+                ent_diff = true
+            } else {
+                let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.chunk.generated_entities[i].tag)))
+                let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.chunk.generated_entities[i].tag)))
+                if sa != sb { ent_diff = true }
+            }
+        }
+        for i in 0u64..a.chunk.pregen_entities.len() {
+            let sa = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(a.chunk.pregen_entities[i])))
+            let sb = xb_nbt.to_snbt_sorted(.Compound(xb_nbt.clone_compound(b.chunk.pregen_entities[i])))
+            if sa != sb { ent_diff = true }
+        }
+    }
+    let pp_diff = a.chunk.post_processing.len() != b.chunk.post_processing.len()
+    if !pp_diff {
+        for si in 0u64..a.chunk.post_processing.len() {
+            let pa = a.chunk.post_processing[si]
+            let pb = b.chunk.post_processing[si]
+            if pa.len() != pb.len() {
+                pp_diff = true
+            } else {
+                for j in 0u64..pa.len() {
+                    if pa[j] != pb[j] { pp_diff = true }
+                }
+            }
+        }
+    }
+    let fp_diff = a.fingerprint != b.fingerprint || xb_worldgen.fingerprint_chunk(a.chunk) != xb_worldgen.fingerprint_chunk(b.chunk)
+    let any = shape_diff || blk_diffs > 0u64 || bio_diffs > 0u64 || hm_diffs > 0u64
+        || sy_diffs > 0u64 || st_diff || ch_diff || tick_diff || ent_diff || pp_diff
+        || fp_diff || a.primary_biome != b.primary_biome
+    if any {
+        let _ = dbg("[diag] $label chunk=(${pos.x},${pos.z}) shape=$shape_diff fp=${a.fingerprint}!=${b.fingerprint} prim=${a.primary_biome}!=${b.primary_biome} blk=$blk_diffs@($first_lx,$first_wy,$first_lz):$first_a!=$first_b bio=$bio_diffs hm=$hm_diffs sy=$sy_diffs st=$st_diff(${a.structures.len()}vs${b.structures.len()}) chest=$ch_diff(${a.chest_markers.len()}vs${b.chest_markers.len()}) tick=$tick_diff ent=$ent_diff pp=$pp_diff")
+    }
+    any
+}
+
+priv fn ssot_assert_prep_eq_with_light(
+    srv: ServerState,
+    label: str,
+    move a: S9PreparedChunk,
+    move b: S9PreparedChunk,
+) {
+    let pos = a.pos
+    let gc_diff = ssot_gc_diff_summary(label, pos, a.gc, b.gc)
+    let meta_diff = a.pos != b.pos
+        || a.biomes_remapped != b.biomes_remapped
+        || a.meta != b.meta
+    if meta_diff {
+        let _ = dbg("[diag] $label chunk=(${pos.x},${pos.z}) prep_meta_diff remap=${a.biomes_remapped}vs${b.biomes_remapped} meta_eq=${a.meta == b.meta}")
+    }
+    let light_diffs: u64 = 0u64
+    let a_gc = move a.gc
+    let b_gc = move b.gc
+    let a_seed = move a.light_seed
+    let b_seed = move b.light_seed
+    let a_col = move a_gc.chunk
+    let b_col = move b_gc.chunk
+    let min_y = a_col.min_y
+    let nsec = a_col.sections.len()
+    let w_a = xb_world_core.WorldMap.new()
+    let w_b = xb_world_core.WorldMap.new()
+    w_a.insert_chunk(move a_col)
+    w_b.insert_chunk(move b_col)
+    let l_a = s9_seed_light_engine(srv)
+    let l_b = s9_seed_light_engine(srv)
+    l_a.commit_seed(w_a, pos, move a_seed)
+    l_b.commit_seed(w_b, pos, move b_seed)
+    for si in 0u64..nsec {
+        for ly in 0u64..16u64 {
+            let wy = min_y + (si * 16u64 + ly).to_i32()
+            for lz in 0u64..16u64 {
+                let wz = (pos.z << 4) + lz.to_i32()
+                for lx in 0u64..16u64 {
+                    let bp = xb_math.BlockPos.new((pos.x << 4) + lx.to_i32(), wy, wz)
+                    if l_a.sky_light_at(bp) != l_b.sky_light_at(bp)
+                        || l_a.block_light_at(bp) != l_b.block_light_at(bp)
+                    {
+                        light_diffs += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if light_diffs > 0u64 {
+        let _ = dbg("[diag] $label chunk=(${pos.x},${pos.z}) light_diffs=$light_diffs")
+    }
+    assert !gc_diff && !meta_diff && light_diffs == 0u64
+}
+
+priv fn ssot_recv_opt(ch: std.sync.Channel<GenPoolResult>) -> Option<GenPoolResult> {
+    try {
+        .Some(ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None,
+    }
+}
+
+priv fn ssot_run_genpool_seq(
+    srv: ServerState,
+    positions: [xb_math.ChunkPos],
+    rect: Option<xb_worldgen.PregenRect>,
+) -> Map<i64, S9PreparedChunk> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Map<i64, S9PreparedChunk> = Map.new()
+    let gen_pool = GenPool.new(srv)
+    if rect is .Some(bounds) {
+        if gen_pool.live_cache is .Some(shared) {
+            std.sync.Shared.with_mutex(shared) { mut cache =>
+                let _ = std.mem.replace(mut cache, xb_worldgen.LiveTerrainCache.default_for_rect(bounds))
+            }
+        } else {
+            assert false
+        }
+    }
+    scope {
+        let t_gen = fork { gen_pool.run() }
+        // Submit one job at a time and await its result so arrival order is strictly deterministic.
+        for i in 0u64..positions.len() {
+            let sent = match gen_pool.jobs.try_send(.Overworld { incarnation: 1u64, pos: positions[i] }) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            assert sent
+            match ssot_recv_opt(gen_pool.results) {
+                .Some(res) => match move res {
+                    .Overworld { incarnation, prep } => {
+                        assert incarnation == 1u64
+                        assert prep.pos == positions[i]
+                        out.insert(prep.pos.pack_long(), move prep)
+                    },
+                    _ => {
+                        assert false
+                    },
+                },
+                .None => {
+                    assert false
+                },
+            }
+        }
+        gen_pool.close()
+        std.tasks.Task.join_ok(move t_gen)
+    }
+    GenPool.release(move gen_pool)
+    move out
+}
+
+priv fn ssot_run_worker_none_seq(
+    srv: ServerState,
+    positions: [xb_math.ChunkPos],
+) -> Map<i64, S9PreparedChunk> needs { std.sys.Fs } {
+    let out: Map<i64, S9PreparedChunk> = Map.new()
+    let .Some(vgen) = ssot_clone_vgen(srv) else {
+        assert false
+        return move out
+    }
+    let vg_arc = std.sync.Shared.new(move vgen)
+    let none_lc: Option<std.sync.Shared<std.sync.Mutex<xb_worldgen.LiveTerrainCache>>> = .None
+    let jobs: std.sync.Channel<GenPoolJob> = std.sync.Channel.new(positions.len() + 1u64)
+    let results: std.sync.Channel<GenPoolResult> = std.sync.Channel.new(positions.len() + 1u64)
+    let light = s9_seed_light_engine(srv)
+    let dim_cfg = DimWorkerConfig.from_server(srv)
+    let biome_ids = srv.gen_biome_ids.view_of()
+    for i in 0u64..positions.len() {
+        let sent = match jobs.try_send(.Overworld { incarnation: 1u64, pos: positions[i] }) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        assert sent
+    }
+    std.sync.Channel.close(jobs)
+    s9_run_vanilla_worker(jobs, results, vg_arc, none_lc, light, biome_ids, dim_cfg)
+    for i in 0u64..positions.len() {
+        match ssot_recv_opt(results) {
+            .Some(res) => match move res {
+                .Overworld { incarnation, prep } => {
+                    assert incarnation == 1u64
+                    assert prep.pos == positions[i]
+                    out.insert(prep.pos.pack_long(), move prep)
+                },
+                _ => {
+                    assert false
+                },
+            },
+            .None => {
+                assert false
+            },
+        }
+    }
+    std.sync.Channel.close(results)
+    match move none_lc {
+        .Some(m) => std.sync.Shared.release_mutex(move m),
+        .None => (),
+    }
+    std.sync.Shared.release(move vg_arc)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Pure (no vanilla-data) ordering tests
+// ---------------------------------------------------------------------------
+
+test "stream order server rect detection and metadata are order independent on negative coords" {
+    let fwd2: [xb_math.ChunkPos; 2] = [xb_math.ChunkPos.new(-32, 35), xb_math.ChunkPos.new(-32, 36)]
+    let rev2: [xb_math.ChunkPos; 2] = [xb_math.ChunkPos.new(-32, 36), xb_math.ChunkPos.new(-32, 35)]
+    let .Some(r_f2) = live_detect_contiguous_rect(fwd2[0..2]) else { assert false; return }
+    let .Some(r_r2) = live_detect_contiguous_rect(rev2[0..2]) else { assert false; return }
+    assert r_f2.x0 == -32 && r_f2.x1 == -32 && r_f2.z0 == 35 && r_f2.z1 == 36
+    assert r_r2.x0 == r_f2.x0 && r_r2.x1 == r_f2.x1 && r_r2.z0 == r_f2.z0 && r_r2.z1 == r_f2.z1
+
+    let fwd4: [xb_math.ChunkPos; 4] = [
+        xb_math.ChunkPos.new(-32, 35),
+        xb_math.ChunkPos.new(-31, 35),
+        xb_math.ChunkPos.new(-32, 36),
+        xb_math.ChunkPos.new(-31, 36),
+    ]
+    let rev4: [xb_math.ChunkPos; 4] = [
+        xb_math.ChunkPos.new(-31, 36),
+        xb_math.ChunkPos.new(-32, 36),
+        xb_math.ChunkPos.new(-31, 35),
+        xb_math.ChunkPos.new(-32, 35),
+    ]
+    let .Some(r_f4) = live_detect_contiguous_rect(fwd4[0..4]) else { assert false; return }
+    let .Some(r_r4) = live_detect_contiguous_rect(rev4[0..4]) else { assert false; return }
+    assert r_f4.x0 == -32 && r_f4.x1 == -31 && r_f4.z0 == 35 && r_f4.z1 == 36
+    assert r_r4.x0 == r_f4.x0 && r_r4.x1 == r_f4.x1 && r_r4.z0 == r_f4.z0 && r_r4.z1 == r_f4.z1
+
+    let sparse_f: [xb_math.ChunkPos; 3] = [
+        xb_math.ChunkPos.new(-32, 35),
+        xb_math.ChunkPos.new(-32, 36),
+        xb_math.ChunkPos.new(-30, 36),
+    ]
+    let sparse_r: [xb_math.ChunkPos; 3] = [
+        xb_math.ChunkPos.new(-30, 36),
+        xb_math.ChunkPos.new(-32, 36),
+        xb_math.ChunkPos.new(-32, 35),
+    ]
+    assert live_detect_contiguous_rect(sparse_f[0..3]).is_none()
+    assert live_detect_contiguous_rect(sparse_r[0..3]).is_none()
+
+    // Fallback generator metadata symmetry through `s9_compute_meta_from_generated`.
+    let gen_a = xb_worldgen.WorldGenerator.overworld(424242i64)
+    let gen_b = xb_worldgen.WorldGenerator.overworld(424242i64)
+    let gc_a = xb_worldgen.generate_chunk(gen_a, -32, 36)
+    let _ = xb_worldgen.generate_chunk(gen_b, -32, 35)
+    let gc_b = xb_worldgen.generate_chunk(gen_b, -32, 36)
+    assert s9_compute_meta_from_generated(gc_a) == s9_compute_meta_from_generated(gc_b)
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla-data server GenPool / staging tests (seed 424242, chunk -32, 36)
+// ---------------------------------------------------------------------------
+
+@tag("vanilla")
+test "stream order server genpool pinned rect forward vs reverse at seed 424242 (-32, 36)" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+        let fwd: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
+        let rev: [xb_math.ChunkPos; 2] = [pos_b, pos_a]
+        let rect = xb_worldgen.PregenRect.new(-32, -32, 35, 36)
+
+        let out_fwd = ssot_run_genpool_seq(srv, fwd[0..2], .Some(rect))
+        let out_rev = ssot_run_genpool_seq(srv, rev[0..2], .Some(rect))
+
+        for i in 0u64..2u64 {
+            let pos = fwd[i]
+            let .Some(pf) = out_fwd.remove(pos.pack_long()) else { assert false; return }
+            let .Some(pr) = out_rev.remove(pos.pack_long()) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "server_genpool_pinned_fwd_vs_rev", move pf, move pr)
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order server genpool streaming none forward vs reverse and layer probe at (-32, 36)" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+        let fwd: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
+        let rev: [xb_math.ChunkPos; 2] = [pos_b, pos_a]
+
+        // Layer 1 (pre-Jigsaw worldgen cached) & Layer 2 (post-Jigsaw fs overlay) diagnostic split.
+        let .Some(vg_pre_f) = ssot_clone_vgen(srv) else { assert false; return }
+        let c_pre_f = xb_worldgen.LiveTerrainCache.default()
+        let s_pre_f = xb_worldgen.VanillaChunkScratch.new(vg_pre_f.data)
+        let pre_f35 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_f.data, vg_pre_f.seed, vg_pre_f.dim, vg_pre_f.config, mut s_pre_f, mut c_pre_f, -32, 35)
+        let pre_f36 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_f.data, vg_pre_f.seed, vg_pre_f.dim, vg_pre_f.config, mut s_pre_f, mut c_pre_f, -32, 36)
+
+        let .Some(vg_pre_r) = ssot_clone_vgen(srv) else { assert false; return }
+        let c_pre_r = xb_worldgen.LiveTerrainCache.default()
+        let s_pre_r = xb_worldgen.VanillaChunkScratch.new(vg_pre_r.data)
+        let pre_r36 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_r.data, vg_pre_r.seed, vg_pre_r.dim, vg_pre_r.config, mut s_pre_r, mut c_pre_r, -32, 36)
+        let pre_r35 = xb_worldgen.live_generate_chunk_vanilla_cached(vg_pre_r.data, vg_pre_r.seed, vg_pre_r.dim, vg_pre_r.config, mut s_pre_r, mut c_pre_r, -32, 35)
+        let pre_diff_35 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_a, pre_f35, pre_r35)
+        let pre_diff_36 = ssot_gc_diff_summary("layer1_pre_jigsaw_fwd_vs_rev", pos_b, pre_f36, pre_r36)
+
+        let .Some(vg_fs_f) = ssot_clone_vgen(srv) else { assert false; return }
+        let c_fs_f = xb_worldgen.LiveTerrainCache.default()
+        let s_fs_f = xb_worldgen.VanillaChunkScratch.new(vg_fs_f.data)
+        let fs_f35 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_a)
+        let fs_f36 = live_generate_vanilla_chunk_fs(mut vg_fs_f, mut c_fs_f, mut s_fs_f, pos_b)
+
+        let .Some(vg_fs_r) = ssot_clone_vgen(srv) else { assert false; return }
+        let c_fs_r = xb_worldgen.LiveTerrainCache.default()
+        let s_fs_r = xb_worldgen.VanillaChunkScratch.new(vg_fs_r.data)
+        let fs_r36 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_b)
+        let fs_r35 = live_generate_vanilla_chunk_fs(mut vg_fs_r, mut c_fs_r, mut s_fs_r, pos_a)
+        let fs_diff_35 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_a, fs_f35, fs_r35)
+        let fs_diff_36 = ssot_gc_diff_summary("layer2_post_jigsaw_fwd_vs_rev", pos_b, fs_f36, fs_r36)
+        if pre_diff_35 || pre_diff_36 || fs_diff_35 || fs_diff_36 {
+            let _ = dbg("[diag] layer_split (-32,35): pre=$pre_diff_35 post=$fs_diff_35; (-32,36): pre=$pre_diff_36 post=$fs_diff_36")
+        }
+
+        // Layer 3: Full GenPool streaming (`requested_rect: .None`) + direct `lc_opt: .None` worker.
+        let out_fwd = ssot_run_genpool_seq(srv, fwd[0..2], .None)
+        let out_rev = ssot_run_genpool_seq(srv, rev[0..2], .None)
+        for i in 0u64..2u64 {
+            let pos = fwd[i]
+            let .Some(pf) = out_fwd.remove(pos.pack_long()) else { assert false; return }
+            let .Some(pr) = out_rev.remove(pos.pack_long()) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "layer3_genpool_none_fwd_vs_rev", move pf, move pr)
+        }
+
+        let none_fwd = ssot_run_worker_none_seq(srv, fwd[0..2])
+        let none_rev = ssot_run_worker_none_seq(srv, rev[0..2])
+        for i in 0u64..2u64 {
+            let pos = fwd[i]
+            let .Some(nf) = none_fwd.remove(pos.pack_long()) else { assert false; return }
+            let .Some(nr) = none_rev.remove(pos.pack_long()) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "layer3_worker_lc_none_fwd_vs_rev", move nf, move nr)
+        }
+    }
+}
+
+@tag("vanilla")
+test "stream order server live_vanilla_generate_batch sparse forward vs reverse at (-32, 36)" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let .Some(vg_src) = ssot_clone_vgen(srv) else { assert false; return }
+        let vg_arc = std.sync.Shared.new(move vg_src)
+        let light = s9_seed_light_engine(srv)
+        let biome_ids = srv.gen_biome_ids.view_of()
+
+        let pos_a = xb_math.ChunkPos.new(-32, 35)
+        let pos_b = xb_math.ChunkPos.new(-32, 36)
+        let pos_far = xb_math.ChunkPos.new(-30, 36)
+        let sparse_fwd: [xb_math.ChunkPos; 3] = [pos_a, pos_b, pos_far]
+        let sparse_rev: [xb_math.ChunkPos; 3] = [pos_far, pos_b, pos_a]
+        let rect_pair: [xb_math.ChunkPos; 2] = [pos_a, pos_b]
+        assert live_detect_contiguous_rect(sparse_fwd[0..3]).is_none()
+        assert live_detect_contiguous_rect(rect_pair[0..2]).is_some()
+
+        let got_f = live_vanilla_generate_batch(vg_arc, light, biome_ids, sparse_fwd[0..3], 1u64)
+        let got_r = live_vanilla_generate_batch(vg_arc, light, biome_ids, sparse_rev[0..3], 1u64)
+        std.sync.Shared.release(move vg_arc)
+
+        let map_f: Map<i64, S9PreparedChunk> = Map.new()
+        for item in move got_f { map_f.insert(item.pos.pack_long(), move item) }
+        let map_r: Map<i64, S9PreparedChunk> = Map.new()
+        for item in move got_r { map_r.insert(item.pos.pack_long(), move item) }
+
+        for i in 0u64..2u64 {
+            let pos = rect_pair[i]
+            let .Some(pf) = map_f.remove(pos.pack_long()) else { assert false; return }
+            let .Some(pr) = map_r.remove(pos.pack_long()) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "batch_sparse_fwd_vs_rev", move pf, move pr)
+        }
+
+        // Compare sparse forward vs contiguous 1x2 rect (which routes to pregen_rect_vanilla_core).
+        let .Some(vg_src2) = ssot_clone_vgen(srv) else { assert false; return }
+        let vg_arc2 = std.sync.Shared.new(move vg_src2)
+        let got_f2 = live_vanilla_generate_batch(vg_arc2, light, biome_ids, sparse_fwd[0..3], 1u64)
+        let got_rect2 = live_vanilla_generate_batch(vg_arc2, light, biome_ids, rect_pair[0..2], 1u64)
+        std.sync.Shared.release(move vg_arc2)
+        let map_f2: Map<i64, S9PreparedChunk> = Map.new()
+        for item in move got_f2 { map_f2.insert(item.pos.pack_long(), move item) }
+        let map_rect2: Map<i64, S9PreparedChunk> = Map.new()
+        for item in move got_rect2 { map_rect2.insert(item.pos.pack_long(), move item) }
+        for i in 0u64..2u64 {
+            let pos = rect_pair[i]
+            let .Some(pf2) = map_f2.remove(pos.pack_long()) else { assert false; return }
+            let .Some(pt2) = map_rect2.remove(pos.pack_long()) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "batch_sparse_fwd_vs_rect", move pf2, move pt2)
+        }
+    }
+}

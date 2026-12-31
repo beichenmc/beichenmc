@@ -1,0 +1,529 @@
+/// Consumer-visible tests for vehicle, mob, extra, orb, item, and player
+/// portal cooldown refresh, outside decay, and post-transfer behavior.
+namespace xb_server
+
+priv fn vpc_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","collision"],"shapes":[[[0.0,0.0,0.0,1.0,1.0,1.0]],[]],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:obsidian","id":2,"item":"minecraft:obsidian","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},{"name":"minecraft:nether_portal","id":3,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":["axis"],"property_values":[["x","z"]],"state_min":3,"state_max":4,"default_state":3,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,1],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,0],[[],50.0,1200.0,0,15,true,true,true,false,false,false,false,0],[["x"],-1.0,0.0,11,0,false,false,false,true,false,false,false,1],[["z"],-1.0,0.0,11,0,false,false,false,true,false,false,false,1]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:obsidian","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:oak_boat","class":"BoatItem","max_stack_size":1,"components":"{}"},{"id":4,"name":"minecraft:minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:vpc_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:vpc_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8 = Stage8State.new(0i64, breg_view, .None)
+    srv.stage10.nether_portal_state_id = 3u32
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn vpc_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, state_id: u32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    let _ = srv.world.set_block(pos, state_id)
+}
+
+priv fn vpc_portal_state(srv: ServerState, axis: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("axis", axis.clone())
+    match srv.block_registry {
+        .Some(reg) => reg.state_from_name_and_props("minecraft:nether_portal", props) ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn vpc_set_cooldown(mut srv: ServerState, eid: u32, ticks: u32) {
+    srv.stage10.portal_tracker.apply_cooldown(eid)
+    let steps = if ticks >= xb_survival.PORTAL_COOLDOWN_TICKS {
+        0u32
+    } else {
+        xb_survival.PORTAL_COOLDOWN_TICKS - ticks
+    }
+    for _ in 0..steps {
+        let _ = srv.stage10.portal_tracker.tick_entity(eid, .Outside)
+    }
+}
+
+priv fn vpc_spawn_mob(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    eid
+}
+
+priv fn vpc_spawn_vehicle(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    vname: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let eid = vpc_spawn_mob(mut srv, kind, x, y, z)
+    srv.stage8.vehicle_kinds.insert(eid, vname.clone())
+    srv.stage8.vehicle_state.insert(eid, s8_veh_default_state(kind))
+    let plist: Vec<i32> = []
+    srv.stage8.vehicle_passengers.insert(eid, move plist)
+    eid
+}
+
+priv fn vpc_make_extra(eid: i32, x: f64, y: f64, z: f64) -> S8ExtraEntity {
+    S8ExtraEntity {
+        entity_id: eid,
+        kind: S8_EXTRA_ITEM_FRAME,
+        dim: 0u8,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 1u32,
+        fuse: 0,
+        size: 1,
+        no_ai: true,
+        in_ground: false,
+        alive: true,
+    }
+}
+
+priv fn vpc_make_orb(eid: i32, x: f64, y: f64, z: f64) -> S8XpOrb {
+    S8XpOrb {
+        entity_id: eid,
+        dim: 0u8,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        value: 5,
+        count: 1,
+        age: 1u32,
+        on_ground: true,
+        following: 0,
+        alive: true,
+    }
+}
+
+priv fn vpc_assert_cd(srv: ServerState, label: str, eid: u32, expected: u32) {
+    let raw = srv.stage10.portal_tracker.cooldown_remaining(eid)
+    let api = dt_entity_portal_cooldown_i32(srv, eid.cast_signed())
+    let nbt = s7_data_entity_compound(srv, eid.cast_signed()).get_int("PortalCooldown")
+    if raw != expected || api != expected.cast_signed() || nbt != .Some(expected.cast_signed()) {
+        dbg("$label eid=$eid expected=$expected raw=$raw api=$api nbt=${nbt ?? -999i32}")
+    }
+    assert raw == expected
+    assert api == expected.cast_signed()
+    assert nbt == .Some(expected.cast_signed())
+}
+
+test "vehicle_portal_cooldown_refreshes_to_10_on_both_axes_and_decays_outside" {
+    let (ok, srv) = vpc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let px = vpc_portal_state(srv, "x")
+        let pz = vpc_portal_state(srv, "z")
+        assert px == 3u32
+        assert pz == 4u32
+        vpc_set_block(mut srv, 4, 64, 3, px)
+        vpc_set_block(mut srv, 10, 64, 7, pz)
+
+        // Minecart and boat inside portals on both axes decrement first then refresh to 10 (not 9 or 300).
+        let mc_x = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 4.5, 64.0, 3.5)
+        let mc_z = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 10.5, 64.0, 7.5)
+        let boat_x = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 4.5, 64.0, 3.5)
+        let boat_z = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 10.5, 64.0, 7.5)
+        let chest_cart = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:chest_minecart", 4.5, 64.0, 3.5)
+        let hopper_cart = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:hopper_minecart", 10.5, 64.0, 7.5)
+        let chest_boat = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_chest_boat", 4.5, 64.0, 3.5)
+        let raft = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:bamboo_raft", 10.5, 64.0, 7.5)
+        let chest_raft = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:bamboo_chest_raft", 4.5, 64.0, 3.5)
+
+        // Vehicle with a passenger still refreshes to 10 inside a portal.
+        let ridden_cart = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 4.5, 64.0, 3.5)
+        let rider = vpc_spawn_mob(mut srv, .Cow, 4.5, 64.0, 3.5)
+        let rlist: Vec<i32> = [rider.cast_signed()]
+        srv.stage8.vehicle_passengers.insert(ridden_cart, move rlist)
+        srv.stage8.rider_vehicle.insert(rider.cast_signed(), ridden_cart)
+
+        // Vehicles outside portals decrement by 1 per tick.
+        let mc_out = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 25.5, 64.0, 1.5)
+        let boat_out = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 27.5, 64.0, 1.5)
+
+        vpc_set_cooldown(mut srv, mc_x, 4u32)
+        vpc_set_cooldown(mut srv, mc_z, 4u32)
+        vpc_set_cooldown(mut srv, boat_x, 4u32)
+        vpc_set_cooldown(mut srv, boat_z, 4u32)
+        vpc_set_cooldown(mut srv, chest_cart, 4u32)
+        vpc_set_cooldown(mut srv, hopper_cart, 4u32)
+        vpc_set_cooldown(mut srv, chest_boat, 4u32)
+        vpc_set_cooldown(mut srv, raft, 4u32)
+        vpc_set_cooldown(mut srv, chest_raft, 4u32)
+        vpc_set_cooldown(mut srv, ridden_cart, 4u32)
+        vpc_set_cooldown(mut srv, rider, 4u32)
+        vpc_set_cooldown(mut srv, mc_out, 4u32)
+        vpc_set_cooldown(mut srv, boat_out, 4u32)
+
+        s8_tick_entity_portals(mut srv)
+        vpc_assert_cd(srv, "mc_x_t1", mc_x, 10u32)
+        vpc_assert_cd(srv, "mc_z_t1", mc_z, 10u32)
+        vpc_assert_cd(srv, "boat_x_t1", boat_x, 10u32)
+        vpc_assert_cd(srv, "boat_z_t1", boat_z, 10u32)
+        vpc_assert_cd(srv, "chest_cart_t1", chest_cart, 10u32)
+        vpc_assert_cd(srv, "hopper_cart_t1", hopper_cart, 10u32)
+        vpc_assert_cd(srv, "chest_boat_t1", chest_boat, 10u32)
+        vpc_assert_cd(srv, "raft_t1", raft, 10u32)
+        vpc_assert_cd(srv, "chest_raft_t1", chest_raft, 10u32)
+        vpc_assert_cd(srv, "ridden_cart_t1", ridden_cart, 10u32)
+        vpc_assert_cd(srv, "rider_t1", rider, 300u32)
+        vpc_assert_cd(srv, "mc_out_t1", mc_out, 3u32)
+        vpc_assert_cd(srv, "boat_out_t1", boat_out, 3u32)
+
+        // Second tick: inside stays at 10 (not 9, not 300); outside decrements 3 -> 2.
+        s8_tick_entity_portals(mut srv)
+        vpc_assert_cd(srv, "mc_x_t2", mc_x, 10u32)
+        vpc_assert_cd(srv, "mc_z_t2", mc_z, 10u32)
+        vpc_assert_cd(srv, "boat_x_t2", boat_x, 10u32)
+        vpc_assert_cd(srv, "boat_z_t2", boat_z, 10u32)
+        vpc_assert_cd(srv, "mc_out_t2", mc_out, 2u32)
+        vpc_assert_cd(srv, "boat_out_t2", boat_out, 2u32)
+
+        // Remaining inside beyond 10 ticks never expires or transfers vehicles.
+        for _ in 0..15 {
+            s8_tick_entity_portals(mut srv)
+        }
+        vpc_assert_cd(srv, "mc_x_t17", mc_x, 10u32)
+        vpc_assert_cd(srv, "boat_z_t17", boat_z, 10u32)
+        assert (srv.stage8.entity_dims.lookup(mc_x.cast_signed()) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(boat_z.cast_signed()) ?? 0u8) == 0u8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "vehicle_portal_cooldown_one_expires_transfers_and_rearms_10" {
+    let (ok, srv) = vpc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        vpc_set_block(mut srv, 4, 64, 3, vpc_portal_state(srv, "x"))
+        vpc_set_block(mut srv, 10, 64, 7, vpc_portal_state(srv, "z"))
+
+        let mc_one = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 4.5, 64.0, 3.5)
+        let boat_one = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 10.5, 64.0, 7.5)
+        let mc_fresh = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 4.5, 64.0, 3.5)
+        let boat_fresh = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 10.5, 64.0, 7.5)
+        let mob_one = vpc_spawn_mob(mut srv, .Cow, 4.5, 64.0, 3.5)
+        let no_ai_one = vpc_spawn_mob(mut srv, .Cow, 10.5, 64.0, 7.5)
+        let _ = srv.stage7.entity_no_ai.insert(no_ai_one.cast_signed())
+
+        vpc_set_cooldown(mut srv, mc_one, 1u32)
+        vpc_set_cooldown(mut srv, boat_one, 1u32)
+        vpc_set_cooldown(mut srv, mob_one, 1u32)
+        vpc_set_cooldown(mut srv, no_ai_one, 1u32)
+
+        // Tick 1: cooldown 1 -> 0 with no refresh; fresh vehicles (cooldown 0) transfer and arm 10.
+        s8_tick_entity_portals(mut srv)
+        vpc_assert_cd(srv, "mc_one_t1", mc_one, 0u32)
+        vpc_assert_cd(srv, "boat_one_t1", boat_one, 0u32)
+        vpc_assert_cd(srv, "mob_one_t1", mob_one, 0u32)
+        vpc_assert_cd(srv, "no_ai_one_t1", no_ai_one, 0u32)
+        assert (srv.stage8.entity_dims.lookup(mc_one.cast_signed()) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(boat_one.cast_signed()) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(mob_one.cast_signed()) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(no_ai_one.cast_signed()) ?? 0u8) == 0u8
+
+        assert (srv.stage8.entity_dims.lookup(mc_fresh.cast_signed()) ?? 0u8) == 1u8
+        assert (srv.stage8.entity_dims.lookup(boat_fresh.cast_signed()) ?? 0u8) == 1u8
+        vpc_assert_cd(srv, "mc_fresh_t1", mc_fresh, 10u32)
+        vpc_assert_cd(srv, "boat_fresh_t1", boat_fresh, 10u32)
+
+        // Tick 2: eligible vehicles transfer and arm 10; regular and NoAI mobs transfer and arm 300.
+        s8_tick_entity_portals(mut srv)
+        assert (srv.stage8.entity_dims.lookup(mc_one.cast_signed()) ?? 0u8) == 1u8
+        assert (srv.stage8.entity_dims.lookup(boat_one.cast_signed()) ?? 0u8) == 1u8
+        assert (srv.stage8.entity_dims.lookup(mob_one.cast_signed()) ?? 0u8) == 1u8
+        assert (srv.stage8.entity_dims.lookup(no_ai_one.cast_signed()) ?? 0u8) == 1u8
+        vpc_assert_cd(srv, "mc_one_t2", mc_one, 10u32)
+        vpc_assert_cd(srv, "boat_one_t2", boat_one, 10u32)
+        vpc_assert_cd(srv, "mob_one_t2", mob_one, 300u32)
+        vpc_assert_cd(srv, "no_ai_one_t2", no_ai_one, 300u32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "no_ai_mob_extra_orb_item_and_player_portal_cooldown_controls" {
+    let (ok, srv) = vpc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        vpc_set_block(mut srv, 4, 64, 3, vpc_portal_state(srv, "x"))
+        vpc_set_block(mut srv, 10, 64, 7, vpc_portal_state(srv, "z"))
+
+        let cow_in_x = vpc_spawn_mob(mut srv, .Cow, 4.5, 64.0, 3.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_in_x.cast_signed())
+        vpc_set_cooldown(mut srv, cow_in_x, 4u32)
+
+        let cow_in_z = vpc_spawn_mob(mut srv, .Cow, 10.5, 64.0, 7.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_in_z.cast_signed())
+        vpc_set_cooldown(mut srv, cow_in_z, 4u32)
+
+        let cow_out = vpc_spawn_mob(mut srv, .Cow, 25.5, 64.0, 1.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_out.cast_signed())
+        vpc_set_cooldown(mut srv, cow_out, 20u32)
+
+        let extra_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        srv.stage8.extras.push(vpc_make_extra(extra_eid, 4.5, 64.0, 3.5))
+        vpc_set_cooldown(mut srv, extra_eid.cast_unsigned(), 4u32)
+
+        let orb_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        srv.stage8.xp_orbs.push(vpc_make_orb(orb_eid, 4.5, 64.0, 3.5))
+        vpc_set_cooldown(mut srv, orb_eid.cast_unsigned(), 4u32)
+
+        let .Some(in_stack) = new_item_stack_by_name(srv, "minecraft:stone", 1u8) else { assert false; return }
+        let item_in = spawn_ground_item(mut srv, 4.5, 64.0, 3.5, 0.0, 0.0, 0.0, move in_stack, 0u16)
+        s8_arm_item_portal(mut srv, item_in, 0u8, 4.5, 64.0, 3.5)
+        vpc_set_cooldown(mut srv, item_in.cast_unsigned(), 4u32)
+
+        let .Some(out_stack) = new_item_stack_by_name(srv, "minecraft:stone", 1u8) else { assert false; return }
+        let item_out = spawn_ground_item(mut srv, 25.5, 64.0, 1.5, 0.0, 0.0, 0.0, move out_stack, 0u16)
+        s8_arm_item_portal(mut srv, item_out, 0u8, 25.5, 64.0, 1.5)
+        vpc_set_cooldown(mut srv, item_out.cast_unsigned(), 4u32)
+
+        s8_tick_entity_portals(mut srv)
+        vpc_assert_cd(srv, "cow_in_x_t1", cow_in_x, 300u32)
+        vpc_assert_cd(srv, "cow_in_z_t1", cow_in_z, 300u32)
+        vpc_assert_cd(srv, "cow_out_t1", cow_out, 19u32)
+        assert srv.stage10.portal_tracker.cooldown_remaining(extra_eid.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(orb_eid.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(item_in.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(item_out.cast_unsigned()) == 3u32
+
+        s8_tick_entity_portals(mut srv)
+        vpc_assert_cd(srv, "cow_out_t2", cow_out, 18u32)
+        assert srv.stage10.portal_tracker.cooldown_remaining(item_out.cast_unsigned()) == 2u32
+
+        // Player control: refreshes to 10 inside and decrements once per tick outside.
+        let p = join_offline_player(mut srv, hub, "PortalCtrl")
+        let peid = match srv.sessions.remove(p.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 4.5
+                s.y = 64.0
+                s.z = 3.5
+                srv.sessions.insert(p.raw, move s)
+                eid
+            },
+            .None => 0i32,
+        }
+        assert peid > 0i32
+        let puid = peid.cast_unsigned()
+        dt_set_player_portal_cooldown(mut srv, puid)
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 10u32
+        assert s7_data_entity_compound(srv, peid).get_int("PortalCooldown") == .Some(10i32)
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.x = 25.5
+            srv.sessions.insert(p.raw, move s)
+        }
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 9u32
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 8u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "step_stage8_tick_vehicle_portal_cooldown_over_two_ticks" {
+    let (ok, srv) = vpc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        for x in 0..32 {
+            for z in 0..16 {
+                vpc_set_block(mut srv, x.to_i32(), 63, z.to_i32(), 2u32)
+            }
+        }
+        vpc_set_block(mut srv, 4, 64, 3, vpc_portal_state(srv, "x"))
+        vpc_set_block(mut srv, 10, 64, 7, vpc_portal_state(srv, "z"))
+
+        let mc_in = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 4.5, 64.0, 3.5)
+        let boat_in = vpc_spawn_vehicle(mut srv, .Boat, "minecraft:oak_boat", 10.5, 64.0, 7.5)
+        let cow_in = vpc_spawn_mob(mut srv, .Cow, 4.5, 64.0, 3.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_in.cast_signed())
+
+        let mc_out = vpc_spawn_vehicle(mut srv, .Minecart, "minecraft:minecart", 25.5, 64.0, 1.5)
+        let cow_out = vpc_spawn_mob(mut srv, .Cow, 27.5, 64.0, 1.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_out.cast_signed())
+
+        vpc_set_cooldown(mut srv, mc_in, 4u32)
+        vpc_set_cooldown(mut srv, boat_in, 4u32)
+        vpc_set_cooldown(mut srv, cow_in, 4u32)
+        vpc_set_cooldown(mut srv, mc_out, 20u32)
+        vpc_set_cooldown(mut srv, cow_out, 20u32)
+
+        step_stage8_tick(mut srv)
+        step_stage8_tick(mut srv)
+
+        vpc_assert_cd(srv, "step_mc_in", mc_in, 10u32)
+        vpc_assert_cd(srv, "step_boat_in", boat_in, 10u32)
+        vpc_assert_cd(srv, "step_cow_in", cow_in, 300u32)
+        vpc_assert_cd(srv, "step_mc_out", mc_out, 18u32)
+        vpc_assert_cd(srv, "step_cow_out", cow_out, 18u32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn vpc_assert_rcon_cd(
+    mut srv: ServerState,
+    label: str,
+    target: str,
+    expected: i32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (msg, _) = handle_rcon_command(mut srv, "data get entity $target PortalCooldown")
+    let suffix = "has the following entity data: $expected"
+    if !msg.ends_with(suffix) {
+        dbg("$label target=$target expected=$expected msg=$msg")
+    }
+    assert msg.ends_with(suffix)
+}
+
+test "rcon_summon_and_data_merge_portal_cooldown_flow" {
+    let (ok, srv) = vpc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        for x in 0..16 {
+            for z in 0..16 {
+                vpc_set_block(mut srv, x.to_i32(), 119, z.to_i32(), 2u32)
+            }
+        }
+        vpc_set_block(mut srv, 4, 120, 3, vpc_portal_state(srv, "x"))
+        vpc_set_block(mut srv, 5, 120, 3, vpc_portal_state(srv, "x"))
+        vpc_set_block(mut srv, 10, 120, 7, vpc_portal_state(srv, "z"))
+
+        let (_, _) = handle_rcon_command(mut srv, "summon minecart 4.5 120 3.5 {NoGravity:1b,PortalCooldown:4,Tags:[\"mc\"]}")
+        let mc_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon oak_boat 10.5 120 7.5 {NoGravity:1b,PortalCooldown:4,Tags:[\"boat\"]}")
+        let boat_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon cow 5.5 120 3.5 {NoAI:1b,NoGravity:1b,PortalCooldown:4,Tags:[\"mob\"]}")
+        let mob_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon minecart 8.5 120 1.5 {NoGravity:1b,PortalCooldown:4,Tags:[\"out\"]}")
+        let out_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon minecart 12.5 120 1.5 {NoGravity:1b,PortalCooldown:20,Tags:[\"cart20\"]}")
+        let cart20_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon cow 14.5 120 1.5 {NoAI:1b,NoGravity:1b,PortalCooldown:20,Tags:[\"cow20\"]}")
+        let cow20_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon experience_orb 2.5 120 1.5 {Value:5,PortalCooldown:4,Tags:[\"orb4\"]}")
+        let orb_eid = srv.stage8.last_summon_eid
+        let (_, _) = handle_rcon_command(mut srv, "summon item 1.5 120 1.5 {Item:{id:\"minecraft:stone\",count:1},PortalCooldown:4,Tags:[\"item4\"]}")
+        let item_eid = srv.stage8.last_summon_eid
+
+        // Summon NBT initializes live cooldowns for all entity kinds (including save NBT).
+        vpc_assert_rcon_cd(mut srv, "init_mc", "@e[tag=mc,limit=1]", 4i32)
+        vpc_assert_rcon_cd(mut srv, "init_boat", "@e[tag=boat,limit=1]", 4i32)
+        vpc_assert_rcon_cd(mut srv, "init_mob", "@e[tag=mob,limit=1]", 4i32)
+        vpc_assert_rcon_cd(mut srv, "init_out", "@e[tag=out,limit=1]", 4i32)
+        vpc_assert_rcon_cd(mut srv, "init_cart20", "@e[tag=cart20,limit=1]", 20i32)
+        vpc_assert_rcon_cd(mut srv, "init_cow20", "@e[tag=cow20,limit=1]", 20i32)
+        vpc_assert_rcon_cd(mut srv, "init_orb4", "@e[tag=orb4,limit=1]", 4i32)
+        vpc_assert_rcon_cd(mut srv, "init_item4", "@e[tag=item4,limit=1]", 4i32)
+        let mc_save_init: Option<i32> = match pb_live_entity_nbt(srv, mc_eid) {
+            .Some(c) => c.get_int("PortalCooldown"),
+            .None => .None,
+        }
+        assert mc_save_init == .Some(4i32)
+
+        // Two server ticks match live 26.4.1 gametime +2 observations.
+        step_stage8_tick(mut srv)
+        step_stage8_tick(mut srv)
+
+        vpc_assert_rcon_cd(mut srv, "t2_mc", "@e[tag=mc,limit=1]", 10i32)
+        vpc_assert_rcon_cd(mut srv, "t2_boat", "@e[tag=boat,limit=1]", 10i32)
+        vpc_assert_rcon_cd(mut srv, "t2_mob", "@e[tag=mob,limit=1]", 300i32)
+        vpc_assert_rcon_cd(mut srv, "t2_out", "@e[tag=out,limit=1]", 2i32)
+        vpc_assert_rcon_cd(mut srv, "t2_cart20", "@e[tag=cart20,limit=1]", 18i32)
+        vpc_assert_rcon_cd(mut srv, "t2_cow20", "@e[tag=cow20,limit=1]", 18i32)
+        vpc_assert_rcon_cd(mut srv, "t2_orb4", "@e[tag=orb4,limit=1]", 2i32)
+        vpc_assert_rcon_cd(mut srv, "t2_item4", "@e[tag=item4,limit=1]", 2i32)
+        assert (srv.stage8.entity_dims.lookup(mc_eid) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(boat_eid) ?? 0u8) == 0u8
+        assert (srv.stage8.entity_dims.lookup(mob_eid) ?? 0u8) == 0u8
+        assert out_eid > 0i32 && cart20_eid > 0i32 && cow20_eid > 0i32 && orb_eid > 0i32 && item_eid > 0i32
+
+        let mc_save_t2: Option<i32> = match pb_live_entity_nbt(srv, mc_eid) {
+            .Some(c) => c.get_int("PortalCooldown"),
+            .None => .None,
+        }
+        let mob_save_t2: Option<i32> = match pb_live_entity_nbt(srv, mob_eid) {
+            .Some(c) => c.get_int("PortalCooldown"),
+            .None => .None,
+        }
+        let out_save_t2: Option<i32> = match pb_live_entity_nbt(srv, out_eid) {
+            .Some(c) => c.get_int("PortalCooldown"),
+            .None => .None,
+        }
+        assert mc_save_t2 == .Some(10i32)
+        assert mob_save_t2 == .Some(300i32)
+        assert out_save_t2 == .Some(2i32)
+
+        // data merge entity updates live PortalCooldown without leaving a stale copy.
+        let (_, _) = handle_rcon_command(mut srv, "data merge entity @e[tag=out,limit=1] {PortalCooldown:4}")
+        vpc_assert_rcon_cd(mut srv, "merge_set4", "@e[tag=out,limit=1]", 4i32)
+        step_stage8_tick(mut srv)
+        vpc_assert_rcon_cd(mut srv, "merge_t1", "@e[tag=out,limit=1]", 3i32)
+        let (_, _) = handle_rcon_command(mut srv, "data merge entity @e[tag=out,limit=1] {Tags:[\"out\",\"merged\"]}")
+        vpc_assert_rcon_cd(mut srv, "merge_preserve3", "@e[tag=out,limit=1]", 3i32)
+        step_stage8_tick(mut srv)
+        vpc_assert_rcon_cd(mut srv, "merge_t2", "@e[tag=out,limit=1]", 2i32)
+
+        // Zero and negative PortalCooldown clear to 0.
+        let (_, _) = handle_rcon_command(mut srv, "data merge entity @e[tag=out,limit=1] {PortalCooldown:0}")
+        vpc_assert_rcon_cd(mut srv, "merge_zero", "@e[tag=out,limit=1]", 0i32)
+        let (_, _) = handle_rcon_command(mut srv, "data merge entity @e[tag=cart20,limit=1] {PortalCooldown:-5}")
+        vpc_assert_rcon_cd(mut srv, "merge_neg", "@e[tag=cart20,limit=1]", 0i32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

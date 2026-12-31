@@ -1,0 +1,333 @@
+/// Regression tests for mob `sleeping_pos` saved NBT canonicalization,
+/// legacy `SleepingX`/`SleepingY`/`SleepingZ` rejection, and wire metadata sync.
+namespace xb_server
+
+priv struct MspSleepMeta {
+    saw_pose: bool,
+    pose: i32,
+    saw_sleeping_pos: bool,
+    has_sleeping_pos: bool,
+    sleeping_pos: xb_math.BlockPos,
+}
+
+priv fn msp_decode_meta(
+    frames: [Vec<u8>],
+    want_eid: i32,
+    kind: xb_mobs.MobKind,
+) -> Option<MspSleepMeta> fails { xb_proto.ProtoError } {
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            continue
+        }
+        let md = xb_proto.SetEntityData.decode(mut r)?
+        if md.entity_id != want_eid {
+            continue
+        }
+        let out = MspSleepMeta {
+            saw_pose: false,
+            pose: -1i32,
+            saw_sleeping_pos: false,
+            has_sleeping_pos: false,
+            sleeping_pos: xb_math.BlockPos.new(0, 0, 0),
+        }
+        let mr = xb_proto.PacketReader.new(md.raw_entries.view_of())
+        while !mr.is_empty() {
+            let idx = mr.read_u8()?
+            let ser = mr.read_varint()?
+            if idx == xb_proto.META_POSE && ser == 20i32 {
+                out.saw_pose = true
+                out.pose = mr.read_varint()?
+            } else if idx == 14u8 && ser == 11i32 {
+                out.saw_sleeping_pos = true
+                let present = mr.read_bool()?
+                out.has_sleeping_pos = present
+                if present {
+                    out.sleeping_pos = mr.read_position()?
+                }
+            } else {
+                let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut mr)?
+                assert cont
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn msp_has_int_array3(comp: xb_nbt.NbtCompound, key: str, x: i32, y: i32, z: i32) -> bool {
+    match comp.get_view(key) {
+        .Some(xb_nbt.NbtTag.IntArray(v)) => {
+            v.len() == 3u64 && v[0] == x && v[1] == y && v[2] == z
+        },
+        _ => false,
+    }
+}
+
+priv fn msp_all_nbt_have_sleeping_pos(srv: ServerState, eid: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some(saved) = pb_live_entity_nbt(srv, eid) else { return false }
+    let data = s7_data_entity_compound(srv, eid)
+    let built = s7_build_entity_compound(srv, eid)
+    msp_has_int_array3(saved, "sleeping_pos", x, y, z)
+        && msp_has_int_array3(data, "sleeping_pos", x, y, z)
+        && msp_has_int_array3(built, "sleeping_pos", x, y, z)
+        && !saved.contains("SleepingX")
+        && !saved.contains("SleepingY")
+        && !saved.contains("SleepingZ")
+}
+
+priv fn msp_all_nbt_omit_sleep_keys(srv: ServerState, eid: i32) -> bool {
+    let .Some(saved) = pb_live_entity_nbt(srv, eid) else { return false }
+    let data = s7_data_entity_compound(srv, eid)
+    let built = s7_build_entity_compound(srv, eid)
+    !saved.contains("sleeping_pos")
+        && !data.contains("sleeping_pos")
+        && !built.contains("sleeping_pos")
+        && !saved.contains("SleepingX")
+        && !saved.contains("SleepingY")
+        && !saved.contains("SleepingZ")
+        && !data.contains("SleepingX")
+        && !data.contains("SleepingY")
+        && !data.contains("SleepingZ")
+        && !built.contains("SleepingX")
+        && !built.contains("SleepingY")
+        && !built.contains("SleepingZ")
+}
+
+test "sleeping villager preserves sleeping_pos nbt and syncs metadata pose" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let watcher = join_offline_player(mut srv, hub, "Watcher")
+            tv_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+            let _ = drain_s2c(hub, watcher)
+
+            let vid = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+            let eid = vid.cast_signed()
+            let nbt = xb_nbt.NbtCompound.new()
+            nbt.put_bool("NoAI", true)
+            nbt.put_int_array("sleeping_pos", [2i32, 65i32, 3i32])
+            s7_apply_summon_nbt(mut srv, vid, nbt)
+
+            assert msp_all_nbt_have_sleeping_pos(srv, eid, 2i32, 65i32, 3i32)
+
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let pair_frames = drain_s2c(hub, watcher)
+            let .Some(pm) = msp_decode_meta(pair_frames.view_of(), eid, .Villager)? else {
+                assert false
+                return
+            }
+            assert pm.saw_pose && pm.pose == xb_proto.POSE_SLEEPING
+            assert pm.saw_sleeping_pos && pm.has_sleeping_pos
+            assert pm.sleeping_pos == xb_math.BlockPos.new(2, 65, 3)
+
+            s8_sync_mob_metadata(mut srv, vid)
+            let sync_frames = drain_s2c(hub, watcher)
+            let .Some(sm) = msp_decode_meta(sync_frames.view_of(), eid, .Villager)? else {
+                assert false
+                return
+            }
+            assert sm.saw_pose && sm.pose == xb_proto.POSE_SLEEPING
+            assert sm.saw_sleeping_pos && sm.has_sleeping_pos
+            assert sm.sleeping_pos == xb_math.BlockPos.new(2, 65, 3)
+
+            let neg = s7_data_entity_compound(srv, eid)
+            neg.put_int_array("sleeping_pos", [-12i32, 64i32, -34i32])
+            assert s7_set_data_entity(mut srv, eid, neg)
+            assert msp_all_nbt_have_sleeping_pos(srv, eid, -12i32, 64i32, -34i32)
+
+            let neg_frames = drain_s2c(hub, watcher)
+            let .Some(nm) = msp_decode_meta(neg_frames.view_of(), eid, .Villager)? else {
+                assert false
+                return
+            }
+            assert nm.saw_pose && nm.pose == xb_proto.POSE_SLEEPING
+            assert nm.saw_sleeping_pos && nm.has_sleeping_pos
+            assert nm.sleeping_pos == xb_math.BlockPos.new(-12, 64, -34)
+        } catch {
+            err => {
+                let _ = err
+                err_seen = true
+            },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "clearing villager sleeping_pos removes saved nbt and clears metadata pose" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let watcher = join_offline_player(mut srv, hub, "Watcher")
+            tv_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+            let _ = drain_s2c(hub, watcher)
+
+            let vid = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+            let eid = vid.cast_signed()
+            let nbt = xb_nbt.NbtCompound.new()
+            nbt.put_bool("NoAI", true)
+            nbt.put_int_array("sleeping_pos", [2i32, 65i32, 3i32])
+            s7_apply_summon_nbt(mut srv, vid, nbt)
+
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let _ = drain_s2c(hub, watcher)
+
+            let awake = s7_data_entity_compound(srv, eid)
+            let _ = awake.remove("sleeping_pos")
+            assert s7_set_data_entity(mut srv, eid, awake)
+            assert msp_all_nbt_omit_sleep_keys(srv, eid)
+
+            let clear_frames = drain_s2c(hub, watcher)
+            let .Some(cm) = msp_decode_meta(clear_frames.view_of(), eid, .Villager)? else {
+                assert false
+                return
+            }
+            assert cm.saw_pose && cm.pose == xb_proto.POSE_STANDING
+            assert cm.saw_sleeping_pos && !cm.has_sleeping_pos
+
+            tv_set_pos(mut srv, watcher.raw, 500.5, 64.0, 0.5)
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let _ = drain_s2c(hub, watcher)
+            tv_set_pos(mut srv, watcher.raw, 0.5, 64.0, 0.5)
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let repair_frames = drain_s2c(hub, watcher)
+            if msp_decode_meta(repair_frames.view_of(), eid, .Villager)? is .Some(rm) {
+                assert !rm.saw_sleeping_pos
+                assert !rm.saw_pose || rm.pose == xb_proto.POSE_STANDING
+            }
+        } catch {
+            err => {
+                let _ = err
+                err_seen = true
+            },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "awake villager and legacy SleepingX tags omit sleeping_pos and sleep pose" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let watcher = join_offline_player(mut srv, hub, "Watcher")
+            tv_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+            let _ = drain_s2c(hub, watcher)
+
+            let awake = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+            let awake_nbt = xb_nbt.NbtCompound.new()
+            awake_nbt.put_bool("NoAI", true)
+            s7_apply_summon_nbt(mut srv, awake, awake_nbt)
+            assert msp_all_nbt_omit_sleep_keys(srv, awake.cast_signed())
+
+            let legacy = srv.stage8.mobs.spawn_mob(.Villager, 1.5, 64.0, 0.5)
+            let legacy_nbt = xb_nbt.NbtCompound.new()
+            legacy_nbt.put_bool("NoAI", true)
+            legacy_nbt.put_int("SleepingX", 2i32)
+            legacy_nbt.put_int("SleepingY", 65i32)
+            legacy_nbt.put_int("SleepingZ", 3i32)
+            s7_apply_summon_nbt(mut srv, legacy, legacy_nbt)
+            assert msp_all_nbt_omit_sleep_keys(srv, legacy.cast_signed())
+
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let frames = drain_s2c(hub, watcher)
+            if msp_decode_meta(frames.view_of(), awake.cast_signed(), .Villager)? is .Some(am) {
+                assert !am.saw_sleeping_pos
+                assert !am.saw_pose || am.pose == xb_proto.POSE_STANDING
+            }
+            if msp_decode_meta(frames.view_of(), legacy.cast_signed(), .Villager)? is .Some(lm) {
+                assert !lm.saw_sleeping_pos
+                assert !lm.saw_pose || lm.pose == xb_proto.POSE_STANDING
+            }
+        } catch {
+            err => {
+                let _ = err
+                err_seen = true
+            },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "sleeping_pos canonicalizes 3-int list and rejects malformed values" {
+    let srv = mw_test_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        try {
+            let watcher = join_offline_player(mut srv, hub, "Watcher")
+            tv_mark_chunk_sent(mut srv, watcher.raw, 0, 0)
+            let _ = drain_s2c(hub, watcher)
+
+            let from_list = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+            let list_tag = xb_nbt.NbtList.new()
+            list_tag.push(.Int(2i32))
+            list_tag.push(.Int(65i32))
+            list_tag.push(.Int(3i32))
+            let lnbt = xb_nbt.NbtCompound.new()
+            lnbt.put_bool("NoAI", true)
+            lnbt.put_list("sleeping_pos", move list_tag)
+            s7_apply_summon_nbt(mut srv, from_list, lnbt)
+            assert msp_all_nbt_have_sleeping_pos(srv, from_list.cast_signed(), 2i32, 65i32, 3i32)
+
+            let bad2 = srv.stage8.mobs.spawn_mob(.Villager, 1.5, 64.0, 0.5)
+            let b2 = xb_nbt.NbtCompound.new()
+            b2.put_bool("NoAI", true)
+            b2.put_int_array("sleeping_pos", [2i32, 65i32])
+            s7_apply_summon_nbt(mut srv, bad2, b2)
+            assert msp_all_nbt_omit_sleep_keys(srv, bad2.cast_signed())
+
+            let bad4 = srv.stage8.mobs.spawn_mob(.Villager, 2.5, 64.0, 0.5)
+            let b4 = xb_nbt.NbtCompound.new()
+            b4.put_bool("NoAI", true)
+            b4.put_int_array("sleeping_pos", [2i32, 65i32, 3i32, 4i32])
+            s7_apply_summon_nbt(mut srv, bad4, b4)
+            assert msp_all_nbt_omit_sleep_keys(srv, bad4.cast_signed())
+
+            let bad_str = srv.stage8.mobs.spawn_mob(.Villager, 3.5, 64.0, 0.5)
+            let bs = xb_nbt.NbtCompound.new()
+            bs.put_bool("NoAI", true)
+            bs.put_str("sleeping_pos", "2,65,3")
+            s7_apply_summon_nbt(mut srv, bad_str, bs)
+            assert msp_all_nbt_omit_sleep_keys(srv, bad_str.cast_signed())
+
+            tr_reconcile_conn_now(mut srv, watcher.raw)
+            let frames = drain_s2c(hub, watcher)
+            let .Some(lm) = msp_decode_meta(frames.view_of(), from_list.cast_signed(), .Villager)? else {
+                assert false
+                return
+            }
+            assert lm.saw_pose && lm.pose == xb_proto.POSE_SLEEPING
+            assert lm.saw_sleeping_pos && lm.has_sleeping_pos
+            assert lm.sleeping_pos == xb_math.BlockPos.new(2, 65, 3)
+
+            if msp_decode_meta(frames.view_of(), bad2.cast_signed(), .Villager)? is .Some(m2) {
+                assert !m2.saw_sleeping_pos
+                assert !m2.saw_pose || m2.pose == xb_proto.POSE_STANDING
+            }
+        } catch {
+            err => {
+                let _ = err
+                err_seen = true
+            },
+        }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

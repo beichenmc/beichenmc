@@ -1,0 +1,634 @@
+/// Shared leash NBT serialization, knot lifecycle, deferred UUID resolution,
+/// shearing, and bare-hand untie helpers.
+namespace xb_server
+
+priv fn leash_find_knot(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> i32 {
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == dim
+            && xb_math.floor_f64(ex.x) == x
+            && xb_math.floor_f64(ex.y) == y
+            && xb_math.floor_f64(ex.z) == z
+        {
+            return ex.entity_id
+        }
+    }
+    0i32
+}
+
+priv fn leash_is_knot_eid(srv: ServerState, eid: i32) -> bool {
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.entity_id == eid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn leash_entity_has_leashees(srv: ServerState, holder: u32) -> bool {
+    let ks = srv.stage8.mobs.leashed_to.keys_view()
+    for i in 0..ks.len() {
+        if srv.stage8.mobs.leashed_to.lookup(ks[i]) == .Some(holder) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn leash_discard_knot_if_empty(mut srv: ServerState, holder: u32) needs { xb_net.NetTransport } {
+    let hid = holder.cast_signed()
+    if !leash_is_knot_eid(srv, hid) {
+        return
+    }
+    if leash_entity_has_leashees(srv, holder) {
+        return
+    }
+    decor_remove_extra(mut srv, hid)
+}
+
+priv fn leash_discard_knot_if_empty_no_net(mut srv: ServerState, holder: u32) {
+    let hid = holder.cast_signed()
+    if !leash_is_knot_eid(srv, hid) {
+        return
+    }
+    if leash_entity_has_leashees(srv, holder) {
+        return
+    }
+    let .Some(idx) = decor_find_index(srv, hid) else { return }
+    srv.stage8.extras[idx].alive = false
+    let _ = srv.stage8.sent_extra_add.remove(hid)
+    let _ = srv.stage8.last_sent_extra_pos.remove(hid)
+    let _ = srv.stage8.extra_meta.remove(hid)
+    let _ = srv.stage7.extra_summon_nbt.remove(hid.cast_unsigned())
+}
+
+priv const LEASH_UUID_FIX_DATA_VERSION: i32 = 2514i32
+priv const LEASH_BLOCK_POS_FIX_DATA_VERSION: i32 = 3813i32
+
+priv fn leash_nbt_as_i32(tag_opt: Option<xb_nbt.NbtTag>) -> Option<i32> {
+    let .Some(tag) = tag_opt else { return .None }
+    match tag {
+        .Byte(v) => .Some(v.to_i32()),
+        .Short(v) => .Some(v.to_i32()),
+        .Int(v) => .Some(v),
+        .Long(v) => .Some((v.cast_unsigned() & 0xFFFFFFFFu64).to_u32().cast_signed()),
+        .Float(v) => {
+            let f = v.to_f64()
+            if f != f {
+                .Some(0i32)
+            } else if f >= 2147483647.0 {
+                .Some(2147483647i32)
+            } else if f <= -2147483648.0 {
+                .Some(-2147483648i32)
+            } else {
+                .Some(f.to_i32())
+            }
+        },
+        .Double(f) => {
+            if f != f {
+                .Some(0i32)
+            } else if f >= 2147483647.0 {
+                .Some(2147483647i32)
+            } else if f <= -2147483648.0 {
+                .Some(-2147483648i32)
+            } else {
+                .Some(f.to_i32())
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn leash_nbt_as_i64(tag_opt: Option<xb_nbt.NbtTag>) -> i64 {
+    let .Some(tag) = tag_opt else { return 0i64 }
+    match tag {
+        .Byte(v) => v.to_i64(),
+        .Short(v) => v.to_i64(),
+        .Int(v) => v.to_i64(),
+        .Long(v) => v,
+        .Float(v) => {
+            let f = v.to_f64()
+            if f != f {
+                0i64
+            } else if f >= 9223372036854775808.0 {
+                std.i64.MAX
+            } else if f <= -9223372036854775808.0 {
+                std.i64.MIN
+            } else {
+                f.to_i64()
+            }
+        },
+        .Double(f) => {
+            if f != f {
+                0i64
+            } else if f >= 9223372036854775808.0 {
+                std.i64.MAX
+            } else if f <= -9223372036854775808.0 {
+                std.i64.MIN
+            } else {
+                f.to_i64()
+            }
+        },
+        _ => 0i64,
+    }
+}
+
+/// Migrates legacy uppercase `Leash` NBT on saved entities (schema 2514
+/// `UUIDMost`/`UUIDLeast` -> `UUID:[I;...]`, schema 3813 `Leash` -> `leash`
+/// and numeric `{X,Y,Z}` -> `[I;x,y,z]`) recursively through `Passengers`.
+priv fn leash_migrate_entity_nbt(mut comp: xb_nbt.NbtCompound, data_version: i32) {
+    leash_migrate_entity_nbt_depth(mut comp, data_version, 0u32)
+}
+
+priv fn leash_migrate_entity_nbt_depth(mut comp: xb_nbt.NbtCompound, data_version: i32, depth: u32) {
+    if data_version >= LEASH_BLOCK_POS_FIX_DATA_VERSION || depth > 64u32 {
+        return
+    }
+    let is_mob = match comp.get_str("id") {
+        .Some(raw_id) => {
+            let norm = if raw_id.contains(":") { raw_id.clone() } else { "minecraft:$raw_id" }
+            xb_mobs.mob_kind_from_name(norm).is_some()
+        },
+        .None => false,
+    }
+    if comp.remove("Leash") is .Some(raw_leash) {
+        match raw_leash {
+            .Compound(lc) => {
+                if data_version < LEASH_UUID_FIX_DATA_VERSION && is_mob {
+                    let most = leash_nbt_as_i64(lc.get_cloned("UUIDMost"))
+                    let least = leash_nbt_as_i64(lc.get_cloned("UUIDLeast"))
+                    if most != 0i64 && least != 0i64 {
+                        let _ = lc.remove("UUIDMost")
+                        let _ = lc.remove("UUIDLeast")
+                        pb_put_uuid_named(
+                            mut lc,
+                            "UUID",
+                            xb_proto.Uuid { hi: most.cast_unsigned(), lo: least.cast_unsigned() },
+                        )
+                    }
+                }
+                let ox = leash_nbt_as_i32(lc.get_cloned("X"))
+                let oy = leash_nbt_as_i32(lc.get_cloned("Y"))
+                let oz = leash_nbt_as_i32(lc.get_cloned("Z"))
+                if ox is .Some(x) && oy is .Some(y) && oz is .Some(z) {
+                    let arr: Vec<i32> = Vec.with_capacity(3)
+                    arr.push(x)
+                    arr.push(y)
+                    arr.push(z)
+                    comp.put_int_array("leash", move arr)
+                } else {
+                    comp.put_compound("leash", move lc)
+                }
+            },
+            other => {
+                comp.insert("leash", move other)
+            },
+        }
+    }
+    if comp.get_list("Passengers") is .Some(passengers) {
+        for i in 0..passengers.len() {
+            if passengers.get_compound(i) is .Some(child) {
+                leash_migrate_entity_nbt_depth(mut child, data_version, depth + 1u32)
+                passengers.items[i] = .Compound(move child)
+            }
+        }
+        comp.put_list("Passengers", move passengers)
+    }
+}
+
+priv fn leash_entity_dim(srv: ServerState, eid: i32) -> u8 {
+    srv.stage8.entity_dims.lookup(eid) ?? 0u8
+}
+
+priv fn leash_unregister_pending(mut srv: ServerState, ueid: u32) {
+    let .Some(key) = srv.stage8.pending_leash_holder_of.remove(ueid) else { return }
+    let .Some(waiters) = srv.stage8.pending_leash_by_holder.remove(key) else { return }
+    let kept: Vec<u32> = Vec.with_capacity(waiters.len())
+    for i in 0..waiters.len() {
+        if waiters[i] != ueid {
+            kept.push(waiters[i])
+        }
+    }
+    if !kept.is_empty() {
+        srv.stage8.pending_leash_by_holder.insert(key, move kept)
+    }
+}
+
+priv fn leash_register_pending(mut srv: ServerState, ueid: u32, dim: u8, holder_uuid: xb_proto.Uuid) {
+    leash_unregister_pending(mut srv, ueid)
+    let key = LeashHolderKey { dim, uuid: holder_uuid }
+    let waiters: Vec<u32> = match srv.stage8.pending_leash_by_holder.remove(key) {
+        .Some(w) => move w,
+        .None => [],
+    }
+    waiters.push(ueid)
+    srv.stage8.pending_leash_by_holder.insert(key, move waiters)
+    srv.stage8.pending_leash_holder_of.insert(ueid, key)
+}
+
+priv fn leash_pending_uuid_matches(srv: ServerState, ueid: u32, want_uuid: xb_proto.Uuid) -> bool {
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(ueid) else { return false }
+    let .Some(lc) = extra.get_compound("leash") else { return false }
+    pb_uuid_from_ints(lc.get_int_array("UUID")) == .Some(want_uuid)
+}
+
+priv fn leash_resolve_waiters_for_holder(
+    mut srv: ServerState,
+    dim: u8,
+    holder_u: u32,
+    holder_uuid: xb_proto.Uuid,
+) {
+    let key = LeashHolderKey { dim, uuid: holder_uuid }
+    let .Some(waiters) = srv.stage8.pending_leash_by_holder.remove(key) else { return }
+    for i in 0..waiters.len() {
+        let w = waiters[i]
+        let _ = srv.stage8.pending_leash_holder_of.remove(w)
+        if w == holder_u || srv.stage8.mobs.leashed_to.contains(w) {
+            continue
+        }
+        let alive = match srv.stage8.mobs.row_of(w) {
+            .Some(row) => row < srv.stage8.mobs.hot.len() && srv.stage8.mobs.hot.view_of().alive[row],
+            .None => false,
+        }
+        if !alive || leash_entity_dim(srv, w.cast_signed()) != dim {
+            continue
+        }
+        if !leash_pending_uuid_matches(srv, w, holder_uuid) {
+            continue
+        }
+        srv.stage8.mobs.leashed_to.insert(w, holder_u)
+        if srv.stage8.mob_nbt_extra.remove(w) is .Some(extra) {
+            let _ = extra.remove("leash")
+            srv.stage8.mob_nbt_extra.insert(w, move extra)
+        }
+    }
+}
+
+priv fn leash_find_holder_by_uuid_in_dim(srv: ServerState, dim: u8, u: xb_proto.Uuid) -> Option<u32> {
+    if pe_find_non_player_by_uuid(srv, u) is .Some(eid) && eid > 0i32 {
+        if leash_entity_dim(srv, eid) == dim {
+            return .Some(eid.cast_unsigned())
+        }
+    }
+    let conns = srv.play_conns.items_view()
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            if pe_uuid_eq(s.uuid, u) && s.entity_id > 0i32
+                && s8_dim_to_u8(stage10_player_dim(srv.stage10, conns[i])) == dim
+            {
+                return .Some(s.entity_id.cast_unsigned())
+            }
+        }
+    }
+    let vkeys = srv.virtual_players.entries.keys_view()
+    for i in 0..vkeys.len() {
+        if srv.virtual_players.entries.get_view(vkeys[i]) is .Some(vp) {
+            if pe_uuid_eq(vp.uuid, u) && vkeys[i] > 0i32 && vp.dim == dim {
+                return .Some(vkeys[i].cast_unsigned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn leash_holder_uuid(srv: ServerState, holder: u32) -> Option<xb_proto.Uuid> {
+    let hid = holder.cast_signed()
+    if find_conn_by_entity_id(srv, hid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return .Some(s.uuid)
+        }
+    }
+    if srv.virtual_players.entries.get_view(hid) is .Some(vp) {
+        return .Some(vp.uuid)
+    }
+    if srv.stage8.mobs.row_of(holder) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < srv.stage8.mobs.hot.len() && v.alive[row] {
+            return .Some(entity_uuid(srv, holder))
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.entity_id == hid {
+            return .Some(entity_uuid(srv, holder))
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.alive && o.entity_id == hid {
+            return .Some(entity_uuid(srv, holder))
+        }
+    }
+    if srv.ground_stacks.contains(hid) {
+        return .Some(entity_uuid(srv, holder))
+    }
+    .None
+}
+
+/// Validates and applies the `leash` NBT tag on `eid` (mob or boat).
+/// Returns an unresolved `{UUID:[I;...]}` compound to retain in `mob_nbt_extra`
+/// when a referenced entity holder is not loaded yet.
+priv fn leash_apply_nbt(
+    mut srv: ServerState,
+    eid: u32,
+    comp: xb_nbt.NbtCompound,
+) -> Option<xb_nbt.NbtCompound> {
+    leash_unregister_pending(mut srv, eid)
+    let old_holder = srv.stage8.mobs.leashed_to.remove(eid)
+    let deferred: Option<xb_nbt.NbtCompound> = .None
+    let want_dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? srv.stage8.pending_dim
+    if comp.get_cloned("leash") is .Some(raw) {
+        match raw {
+            .IntArray(larr) => {
+                if larr.len() == 3u64 {
+                    let lx = larr[0]
+                    let ly = larr[1]
+                    let lz = larr[2]
+                    let knot_id = leash_find_knot(srv, want_dim, lx, ly, lz)
+                    if knot_id == 0i32 {
+                        let ktag = xb_nbt.NbtCompound.new()
+                        let bp: Vec<i32> = Vec.with_capacity(3)
+                        bp.push(lx)
+                        bp.push(ly)
+                        bp.push(lz)
+                        ktag.put_int_array("block_pos", move bp)
+                        let prev_dim = srv.stage8.pending_dim
+                        let prev_last = srv.stage8.last_summon_eid
+                        srv.stage8.pending_dim = want_dim
+                        let kres = s8_load_extra_nbt(
+                            mut srv,
+                            "minecraft:leash_knot",
+                            lx.to_f64() + 0.5,
+                            ly.to_f64() + 0.5,
+                            lz.to_f64() + 0.5,
+                            .Some(move ktag),
+                        )
+                        srv.stage8.pending_dim = prev_dim
+                        srv.stage8.last_summon_eid = prev_last
+                        if kres is .Ok(k) {
+                            knot_id = k
+                        }
+                    }
+                    if knot_id > 0i32 {
+                        srv.stage8.mobs.leashed_to.insert(eid, knot_id.cast_unsigned())
+                    }
+                }
+            },
+            .Compound(lc) => {
+                if pb_uuid_from_ints(lc.get_int_array("UUID")) is .Some(u) {
+                    if leash_find_holder_by_uuid_in_dim(srv, want_dim, u) is .Some(hid) {
+                        if hid != eid {
+                            srv.stage8.mobs.leashed_to.insert(eid, hid)
+                        }
+                    } else if pb_comp_uuid(comp) != .Some(u) {
+                        leash_register_pending(mut srv, eid, want_dim, u)
+                        let keep = xb_nbt.NbtCompound.new()
+                        pb_put_uuid_named(mut keep, "UUID", u)
+                        deferred = .Some(move keep)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if old_holder is .Some(oh) {
+        if srv.stage8.mobs.leashed_to.lookup(eid) != .Some(oh) {
+            leash_discard_knot_if_empty_no_net(mut srv, oh)
+        }
+    }
+    deferred
+}
+
+/// Writes the current `leash` NBT tag (`[I;x,y,z]` for knots, `{UUID:[I;...]}`
+/// for entity holders, or an unresolved deferred UUID compound) into `comp`.
+priv fn leash_write_nbt(srv: ServerState, ueid: u32, mut comp: xb_nbt.NbtCompound) {
+    if srv.stage8.mobs.leashed_to.lookup(ueid) is .Some(holder) {
+        let hid = holder.cast_signed()
+        let arr: Vec<i32> = Vec.with_capacity(3)
+        let is_knot = for i in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[i]
+            if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.entity_id == hid {
+                arr.push(xb_math.floor_f64(ex.x))
+                arr.push(xb_math.floor_f64(ex.y))
+                arr.push(xb_math.floor_f64(ex.z))
+                break true
+            }
+        } else {
+            false
+        }
+        if is_knot {
+            comp.put_int_array("leash", move arr)
+            return
+        }
+        if leash_holder_uuid(srv, holder) is .Some(u) {
+            let lc = xb_nbt.NbtCompound.new()
+            pb_put_uuid_named(mut lc, "UUID", u)
+            comp.put_compound("leash", move lc)
+            return
+        }
+    }
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_compound("leash") is .Some(lc) {
+            if pb_uuid_from_ints(lc.get_int_array("UUID")) is .Some(u) {
+                let keep = xb_nbt.NbtCompound.new()
+                pb_put_uuid_named(mut keep, "UUID", u)
+                comp.put_compound("leash", move keep)
+            }
+        }
+    }
+}
+
+/// Resolves deferred `{UUID:[I;...]}` leash waiters in O(waiters) when
+/// newly loaded entities (including passengers) match a pending `(dim, uuid)`.
+priv fn leash_resolve_deferred_for(mut srv: ServerState, eids: [i32]) {
+    if srv.stage8.pending_leash_by_holder.is_empty() {
+        return
+    }
+    for i in 0..eids.len() {
+        let eid_i = eids[i]
+        if eid_i <= 0i32 {
+            continue
+        }
+        let ueid = eid_i.cast_unsigned()
+        let dim = leash_entity_dim(srv, eid_i)
+        let u = entity_uuid(srv, ueid)
+        leash_resolve_waiters_for_holder(mut srv, dim, ueid, u)
+        if srv.stage8.pending_leash_by_holder.is_empty() {
+            return
+        }
+    }
+}
+
+priv fn leash_clear_pending_tag(mut srv: ServerState, ueid: u32) {
+    leash_unregister_pending(mut srv, ueid)
+    let has = match srv.stage8.mob_nbt_extra.get_view(ueid) {
+        .Some(extra) => extra.contains("leash"),
+        .None => false,
+    }
+    if has {
+        if srv.stage8.mob_nbt_extra.remove(ueid) is .Some(mut_extra) {
+            let _ = mut_extra.remove("leash")
+            srv.stage8.mob_nbt_extra.insert(ueid, move mut_extra)
+        }
+    }
+}
+
+priv fn leash_target_pos_dim(srv: ServerState, target_eid: i32) -> Option<(f64, f64, f64, u8, bool)> {
+    let ueid = target_eid.cast_unsigned()
+    if srv.stage8.mobs.pos_of(ueid) is .Some((x, y, z)) {
+        let dim = ir_mob_dim_u8(srv, target_eid)
+        return .Some((x, y, z, dim, false))
+    }
+    if decor_find_index(srv, target_eid) is .Some(idx) {
+        let ex = srv.stage8.extras[idx]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT {
+            return .Some((ex.x, ex.y, ex.z, ex.dim, true))
+        }
+    }
+    .None
+}
+
+priv fn leash_drop_lead_at(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    if new_item_stack_by_name(srv, "minecraft:lead", 1u8) is .Some(st) {
+        let prev_dim = srv.stage8.pending_dim
+        srv.stage8.pending_dim = dim
+        let _ = drop_at(mut srv, x, y, z, move st)
+        srv.stage8.pending_dim = prev_dim
+    }
+}
+
+/// Shears all leash connections on `target_eid` (its own leash and any entities
+/// tethered to it). Drops leads unconditionally (including in Creative), plays
+/// `item.shears.snip`, dispatches `GE_SHEAR`, and damages shears outside Creative.
+pub fn leash_shear_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    target_eid: i32,
+    hand: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if target_eid <= 0i32 {
+        return false
+    }
+    let .Some((tx, ty, tz, dim, is_knot)) = leash_target_pos_dim(srv, target_eid) else {
+        return false
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let slot = slot_for_hand(s, hand)
+    if slot >= s.inventory.slots.len() || xb_menu.is_empty(s.inventory.slots[slot]) {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let held_name = s8_item_name_for_stack(srv, s.inventory.slots[slot])
+    if held_name != "minecraft:shears" {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let target_u = target_eid.cast_unsigned()
+    let attached: Vec<u32> = []
+    let ks = srv.stage8.mobs.leashed_to.keys_view()
+    for i in 0..ks.len() {
+        if ks[i] != target_u && srv.stage8.mobs.leashed_to.lookup(ks[i]) == .Some(target_u) {
+            attached.push(ks[i])
+        }
+    }
+    let own_holder = srv.stage8.mobs.leashed_to.lookup(target_u)
+    if own_holder.is_none() && attached.is_empty() {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let actor_eid = s.entity_id
+    if own_holder is .Some(oh) {
+        let _ = srv.stage8.mobs.leashed_to.remove(target_u)
+        leash_clear_pending_tag(mut srv, target_u)
+        update_leash(mut srv, target_u, 0u32, 0u64)
+        leash_drop_lead_at(mut srv, dim, tx, ty + 0.5, tz)
+        leash_discard_knot_if_empty(mut srv, oh)
+    }
+    for i in 0..attached.len() {
+        let le = attached[i]
+        let _ = srv.stage8.mobs.leashed_to.remove(le)
+        leash_clear_pending_tag(mut srv, le)
+        update_leash(mut srv, le, 0u32, 0u64)
+        let (lx, ly, lz) = match srv.stage8.mobs.pos_of(le) {
+            .Some(p) => p,
+            .None => (tx, ty, tz),
+        }
+        let ldim = ir_mob_dim_u8(srv, le.cast_signed())
+        leash_drop_lead_at(mut srv, ldim, lx, ly + 0.5, lz)
+    }
+    if is_knot && !attached.is_empty() {
+        decor_remove_extra(mut srv, target_eid)
+    }
+    game_event_dispatch(mut srv, dim, GE_SHEAR, tx, ty, tz, actor_eid)
+    broadcast_sound_in_dim(
+        mut srv,
+        "minecraft:item.shears.snip",
+        xb_proto.SOUND_SRC_PLAYERS,
+        dim,
+        tx,
+        ty,
+        tz,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+    let _ = damage_held_tool(mut srv, mut s, slot, 1u16)
+    srv.sessions.insert(conn_raw, move s)
+    true
+}
+
+/// Bare-hand untie of a player-held leash: drops a lead in non-Creative modes,
+/// plays `item.lead.untied`, and leaves knot-held or mob-held leashes alone.
+pub fn leash_untie_by_hand(
+    mut srv: ServerState,
+    conn_raw: u64,
+    target_eid: i32,
+    hand: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if target_eid <= 0i32 {
+        return false
+    }
+    let target_u = target_eid.cast_unsigned()
+    let .Some((tx, ty, tz)) = srv.stage8.mobs.pos_of(target_u) else { return false }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let slot = slot_for_hand(s, hand)
+    if slot >= s.inventory.slots.len() || !xb_menu.is_empty(s.inventory.slots[slot]) {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    if srv.stage8.mobs.leashed_to.lookup(target_u) != .Some(s.entity_id.cast_unsigned()) {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let dim = ir_mob_dim_u8(srv, target_eid)
+    let creative = s.vitals.gamemode == .Creative
+    let _ = srv.stage8.mobs.leashed_to.remove(target_u)
+    leash_clear_pending_tag(mut srv, target_u)
+    update_leash(mut srv, target_u, 0u32, 0u64)
+    if !creative {
+        leash_drop_lead_at(mut srv, dim, tx, ty + 0.5, tz)
+    }
+    broadcast_sound_in_dim(
+        mut srv,
+        "minecraft:item.lead.untied",
+        xb_proto.SOUND_SRC_NEUTRAL,
+        dim,
+        tx,
+        ty + 0.8,
+        tz,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+    srv.sessions.insert(conn_raw, move s)
+    true
+}

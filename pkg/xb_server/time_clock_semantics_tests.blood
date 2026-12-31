@@ -1,0 +1,224 @@
+namespace xb_server
+
+priv fn tcs_setup_scoreboard(mut srv: ServerState) {
+    let _ = srv.stage7.scoreboard.add_objective("rv", "dummy", "rv")
+    let _ = srv.stage7.scoreboard.set_score("rv", "Passed", -1)
+    let _ = srv.stage7.scoreboard.set_score("rv", "Result", -777)
+}
+
+priv fn tcs_parse_ok(cmd: str) -> bool {
+    try {
+        let _ = xb_commands.parse_command(cmd)?
+        true
+    } catch {
+        xb_commands.ParseError { .. } => false,
+    }
+}
+
+priv fn tcs_run(
+    mut srv: ServerState,
+    cmd: str,
+) -> (str, i32, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = srv.stage7.scoreboard.set_score("rv", "Passed", -1)
+    let _ = srv.stage7.scoreboard.set_score("rv", "Result", -777)
+    let wrapped = "execute store success score Passed rv run execute store result score Result rv run $cmd"
+    let reply = match handle_stage7_command(mut srv, wrapped, .None) {
+        .Some((r, stop)) => {
+            assert !stop
+            r
+        },
+        .None => {
+            assert false
+            ""
+        },
+    }
+    let ok = srv.stage7.scoreboard.get_score("rv", "Passed") ?? -999
+    let res = srv.stage7.scoreboard.get_score("rv", "Result") ?? -999
+    (reply, ok, res)
+}
+
+test "time query wraps result modulo signed i32 max while preserving full tick text" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = mw_test_server()
+        tcs_setup_scoreboard(mut srv)
+
+        let cases: [(i64, i32); 10] = [
+            (0i64, 0),
+            (24000i64, 24000),
+            (2147483646i64, 2147483646),
+            (2147483647i64, 0),
+            (2147483648i64, 1),
+            (2147483649i64, 2),
+            (4294967294i64, 0),
+            (4294967296i64, 2),
+            (-2147483647i64, 0),
+            (-2147483648i64, -1),
+        ]
+        for i in 0..cases.len() {
+            let (raw, want) = cases[i]
+            srv.stage7.world_time.day_time = raw
+            let (reply_t, ok_t, res_t) = tcs_run(mut srv, "time query time")
+            assert ok_t == 1
+            assert res_t == want
+            assert reply_t.contains("$raw tick(s)")
+
+            srv.stage7.world_time.world_age = raw
+            let (reply_g, ok_g, res_g) = tcs_run(mut srv, "time query gametime")
+            assert ok_g == 1
+            assert res_g == want
+            assert reply_g.contains("$raw tick(s)")
+        }
+
+        srv.stage7.world_time.day_time = -2147483649i64
+        let (_, ok_neg, res_neg) = tcs_run(mut srv, "time query time")
+        assert ok_neg == 1 && res_neg == -2
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "time set returns raw tick count and rejects unchanged values and out of range arguments" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = mw_test_server()
+        tcs_setup_scoreboard(mut srv)
+
+        // Setting directly to i32::MAX returns raw i32::MAX (not wrapped 0).
+        let (r1, ok1, res1) = tcs_run(mut srv, "time set 2147483647")
+        assert ok1 == 1
+        assert res1 == 2147483647
+        assert srv.stage7.world_time.day_time == 2147483647i64
+        assert r1.contains("2147483647 tick(s)")
+
+        // Repeating the exact same tick count fails with zero result.
+        let (_, ok2, res2) = tcs_run(mut srv, "time set 2147483647")
+        assert ok2 == 0
+        assert res2 == 0
+
+        // Setting via fractional tick rounds like TimeArgument.
+        let (_, ok3, res3) = tcs_run(mut srv, "time set 1.5t")
+        assert ok3 == 1
+        assert res3 == 2
+        assert srv.stage7.world_time.day_time == 2i64
+
+        // TimeArgument bounds for /time set are [0, 2147483647].
+        assert !tcs_parse_ok("time set -1")
+        assert !tcs_parse_ok("time set 2147483648")
+        assert !tcs_parse_ok("time set 4294967295")
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "time add wraps result modulo i32 max and clamps negative totals to zero" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = mw_test_server()
+        tcs_setup_scoreboard(mut srv)
+
+        srv.stage7.world_time.day_time = 2147483646i64
+        let (r1, ok1, res1) = tcs_run(mut srv, "time add 1")
+        assert ok1 == 1
+        assert res1 == 0
+        assert srv.stage7.world_time.day_time == 2147483647i64
+        assert r1.contains("2147483647 tick(s)")
+
+        let (r2, ok2, res2) = tcs_run(mut srv, "time add 1")
+        assert ok2 == 1
+        assert res2 == 1
+        assert srv.stage7.world_time.day_time == 2147483648i64
+        assert r2.contains("2147483648 tick(s)")
+
+        srv.stage7.world_time.day_time = 5i64
+        let (_, ok3, res3) = tcs_run(mut srv, "time add -10")
+        assert ok3 == 1
+        assert res3 == 0
+        assert srv.stage7.world_time.day_time == 0i64
+
+        srv.stage7.world_time.day_time = 10i64
+        let (_, ok4, res4) = tcs_run(mut srv, "time add -5")
+        assert ok4 == 1
+        assert res4 == 5
+        assert srv.stage7.world_time.day_time == 5i64
+
+        srv.stage7.world_time.day_time = 24000i64
+        let (_, ok5, res5) = tcs_run(mut srv, "time add 0")
+        assert ok5 == 1
+        assert res5 == 24000
+        assert srv.stage7.world_time.day_time == 24000i64
+
+        // TimeArgument.unboundedTime bounds are [-2147483648, 2147483647].
+        assert tcs_parse_ok("time add -2147483648")
+        assert !tcs_parse_ok("time add -2147483649")
+        assert !tcs_parse_ok("time add 2147483648")
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "time set marker advances forward by period rejects current phase and wraps result" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = mw_test_server()
+        tcs_setup_scoreboard(mut srv)
+
+        srv.stage7.world_time.day_time = 0i64
+        let (_, ok1, res1) = tcs_run(mut srv, "time set day")
+        assert ok1 == 1 && res1 == 1000 && srv.stage7.world_time.day_time == 1000i64
+
+        let (_, ok2, res2) = tcs_run(mut srv, "time set day")
+        assert ok2 == 0 && res2 == 0 && srv.stage7.world_time.day_time == 1000i64
+
+        srv.stage7.world_time.day_time = 25000i64
+        let (_, ok3, res3) = tcs_run(mut srv, "time set day")
+        assert ok3 == 0 && res3 == 0 && srv.stage7.world_time.day_time == 25000i64
+
+        srv.stage7.world_time.day_time = 2000i64
+        let (_, ok4, res4) = tcs_run(mut srv, "time set day")
+        assert ok4 == 1 && res4 == 25000 && srv.stage7.world_time.day_time == 25000i64
+
+        srv.stage7.world_time.day_time = 2147472000i64
+        let (_, ok5, res5) = tcs_run(mut srv, "time set night")
+        assert ok5 == 1 && res5 == 1353 && srv.stage7.world_time.day_time == 2147485000i64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "time query timeline and repetition wrap result modulo i32 max" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = mw_test_server()
+        tcs_setup_scoreboard(mut srv)
+
+        srv.stage7.world_time.day_time = 25000i64
+        let (_, ok_dt, res_dt) = tcs_run(mut srv, "time query minecraft:day")
+        assert ok_dt == 1 && res_dt == 1000
+        let (_, ok_dr, res_dr) = tcs_run(mut srv, "time query minecraft:day repetition")
+        assert ok_dr == 1 && res_dr == 1
+
+        srv.stage7.world_time.day_time = 389000i64
+        let (_, ok_mt, res_mt) = tcs_run(mut srv, "time query minecraft:moon")
+        assert ok_mt == 1 && res_mt == 5000
+        let (_, ok_mr, res_mr) = tcs_run(mut srv, "time query minecraft:moon repetition")
+        assert ok_mr == 1 && res_mr == 2
+
+        srv.stage7.world_time.day_time = 2147483647i64
+        let (_, ok_e1, res_e1) = tcs_run(mut srv, "time query minecraft:early_game")
+        assert ok_e1 == 1 && res_e1 == 0
+
+        srv.stage7.world_time.day_time = 2147483648i64
+        let (_, ok_e2, res_e2) = tcs_run(mut srv, "time query minecraft:early_game")
+        assert ok_e2 == 1 && res_e2 == 1
+        let (_, ok_er, res_er) = tcs_run(mut srv, "time query minecraft:early_game repetition")
+        assert ok_er == 1 && res_er == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

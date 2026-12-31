@@ -18,6 +18,7 @@ pub struct MobHit {
     pub direct: i32 = -1,
     pub from_x: f64,
     pub from_z: f64,
+    pub bypasses_cooldown: bool = false,
 }
 
 @derive(Copy)
@@ -41,6 +42,138 @@ priv fn mob_kill_credit(srv: ServerState, ueid: u32) -> Option<u64> {
 
 priv fn is_vehicle_kind(kind: xb_mobs.MobKind) -> bool {
     kind == .Boat || kind == .Minecart
+}
+
+priv fn is_zombie_villager_converter(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Zombie | .Husk | .Drowned | .ZombieVillager | .Frostbite => true,
+        _ => false,
+    }
+}
+
+priv struct VillagerConvertSnap {
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    age_ticks: i32,
+    persistent: bool,
+    absorption: f32,
+    extra: xb_nbt.NbtCompound,
+}
+
+priv fn should_convert_villager(srv: ServerState, victim_kind: xb_mobs.MobKind, eff_attacker: i32) -> bool {
+    if victim_kind != .Villager || eff_attacker <= 0 {
+        return false
+    }
+    if srv.stage8.difficulty != 2u8 && srv.stage8.difficulty != 3u8 {
+        return false
+    }
+    match srv.stage8.mobs.kind_of(eff_attacker.cast_unsigned()) {
+        .Some(ak) => is_zombie_villager_converter(ak),
+        .None => false,
+    }
+}
+
+priv fn snapshot_villager_for_conversion(srv: ServerState, ueid: u32) -> VillagerConvertSnap {
+    let yaw: f32 = 0.0f32
+    let pitch: f32 = 0.0f32
+    let on_ground = false
+    let age_ticks: i32 = 0
+    let persistent = false
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of()
+            yaw = v.yaw[row]
+            pitch = v.pitch[row]
+            on_ground = v.on_ground[row]
+            age_ticks = v.age_ticks[row]
+            persistent = v.persistent[row]
+        }
+    }
+    let absorption = srv.stage8.mobs.absorption.lookup(ueid) ?? 0.0f32
+    let extra = match srv.stage8.mob_nbt_extra.get_cloned(ueid) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let _ = extra.remove("UUID")
+    let _ = extra.remove("ConversionTime")
+    let _ = extra.remove("InWaterTime")
+    let _ = extra.remove("DrownedConversionTime")
+    s7_write_villager_nbt(srv, ueid, mut extra)
+    extra.put_bool("VillagerDataFinalized", true)
+    VillagerConvertSnap { yaw, pitch, on_ground, age_ticks, persistent, absorption, extra }
+}
+
+priv fn finish_villager_conversion(
+    mut srv: ServerState,
+    old_ueid: u32,
+    at: (f64, f64, f64),
+    move snap: VillagerConvertSnap,
+) needs { xb_net.NetTransport } {
+    let (x, y, z) = at
+    let old_eid = old_ueid.cast_signed()
+    let dim = srv.stage8.entity_dims.lookup(old_eid) ?? 0u8
+    let no_ai = srv.stage7.entity_no_ai.contains(old_eid)
+    let invuln = srv.stage7.entity_invulnerable.contains(old_eid)
+    let silent = s8_mob_is_silent(srv, old_ueid)
+    let tags = srv.stage7.entity_tags.remove(old_eid)
+    let effects = srv.stage8.mob_effects.remove(old_ueid)
+
+    let _ = srv.stage8.last_sent_pos.remove(old_ueid)
+    let _ = srv.stage8.last_sent_on_fire.remove(old_ueid)
+    s8_cleanup_entity_state(mut srv, old_eid)
+    let _ = srv.stage7.entity_no_ai.remove(old_eid)
+    let _ = srv.stage7.entity_invulnerable.remove(old_eid)
+    tr_remove_entity(mut srv, old_eid)
+
+    s8_sync_next_id_in(mut srv)
+    let new_ueid = srv.stage8.mobs.spawn_mob(.ZombieVillager, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    let new_eid = new_ueid.cast_signed()
+    if srv.stage8.mobs.row_of(new_ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.yaw[row] = snap.yaw
+            v.pitch[row] = snap.pitch
+            v.on_ground[row] = snap.on_ground
+            v.age_ticks[row] = snap.age_ticks
+            v.persistent[row] = snap.persistent
+        }
+    }
+    if dim != 0u8 {
+        srv.stage8.entity_dims.insert(new_eid, dim)
+    }
+    if no_ai {
+        let _ = srv.stage7.entity_no_ai.insert(new_eid)
+    }
+    if invuln {
+        let _ = srv.stage7.entity_invulnerable.insert(new_eid)
+    }
+    if tags is .Some(t) {
+        srv.stage7.entity_tags.insert(new_eid, move t)
+    }
+    if effects is .Some(es) {
+        srv.stage8.mob_effects.insert(new_ueid, move es)
+    }
+    if snap.absorption > 0.0f32 {
+        srv.stage8.mobs.absorption.insert(new_ueid, snap.absorption)
+    }
+    srv.stage8.mob_nbt_extra.insert(new_ueid, move snap.extra)
+
+    let shown_dim = s8_use_entity_dim(mut srv, new_eid)
+    if !silent {
+        broadcast_level_event(
+            mut srv,
+            1026,
+            xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y), xb_math.floor_f64(z)),
+            0,
+            false,
+            .None,
+        )
+    }
+    s8_broadcast_mob_add(mut srv, new_ueid, .ZombieVillager, x, y, z, snap.yaw, snap.pitch)
+    srv.stage8.last_sent_pos.insert(new_ueid, (x, y, z))
+    srv.stage8.pending_dim = shown_dim
 }
 
 priv fn close_vehicle_menus(mut srv: ServerState, eid: i32) needs { xb_net.NetTransport } {
@@ -272,12 +405,32 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
             }
         }
     }
+    let convert_snap: Option<VillagerConvertSnap> = if should_convert_villager(srv, kind, eff_attacker) {
+        .Some(snapshot_villager_for_conversion(srv, ueid))
+    } else {
+        .None
+    }
     let attacker: u32 = if eff_attacker > 0 { eff_attacker.cast_unsigned() } else { 0u32 }
-    let outcome = xb_mobs.damage_mob(
+    let outcome = xb_mobs.damage_mob_options(
         mut srv.stage8.mobs, ueid, adj_amount, hit.kind, attacker, hit.from_x, hit.from_z,
-        srv.stage7.loot_reg, mut srv.stage8.loot_rng,
+        srv.stage7.loot_reg, mut srv.stage8.loot_rng, hit.bypasses_cooldown,
     )
+    let rem_hp = outcome.remaining_hp
     if outcome.applied && !outcome.died {
+        if srv.stage8.mobs.row_of(ueid) is .Some(hrow) {
+            let hp_clamped = false
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                if hrow < v.hp.len() && v.hp[hrow] > v.max_hp[hrow] {
+                    v.hp[hrow] = v.max_hp[hrow]
+                    rem_hp = v.max_hp[hrow]
+                    hp_clamped = true
+                }
+            }
+            if hp_clamped {
+                s8_sync_mob_metadata(mut srv, ueid)
+            }
+        }
         s8_damage_mob_armor(mut srv, ueid, kind, hit.kind, adj_amount)
     }
     if outcome.fresh {
@@ -323,6 +476,15 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     }
     let drops: u64 = 0u64
     if outcome.died {
+        let converted = false
+        if convert_snap is .Some(snap) {
+            let roll_ok = srv.stage8.difficulty == 3u8 || srv.stage8.rng.next_int_bounded(2) == 0
+            if roll_ok {
+                finish_villager_conversion(mut srv, ueid, (x, y, z), move snap)
+                converted = true
+            }
+        }
+        if !converted {
         drops = finish_mob_death(
             mut srv, ueid, kind, (x, y, z), hit.kind, eff_attacker, eff_direct, outcome.xp, outcome.drops.view_of(),
         )
@@ -341,12 +503,13 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
                 tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)
             }
         }
+        }
     } else if outcome.applied && kind == .Enderman {
         enderman_after_hurt(mut srv, ueid, eff_attacker > 0)
     } else if outcome.applied {
         s8_mob_parity_post_hurt(mut srv, ueid, kind, eff_attacker)
     }
-    MobHitResult { applied: outcome.applied, died: outcome.died, remaining_hp: outcome.remaining_hp, drops }
+    MobHitResult { applied: outcome.applied, died: outcome.died, remaining_hp: rem_hp, drops }
 }
 
 /// Everything that follows the death of a mob that has already left the mob table. Returns the

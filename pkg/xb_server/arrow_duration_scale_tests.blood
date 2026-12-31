@@ -1,0 +1,525 @@
+/// Offline behavioral tests for spectral arrow duration persistence/impact
+/// and tipped-arrow custom potion duration scaling and defaults.
+namespace xb_server
+
+priv fn ads_make_server(with_tipped_defaults: bool) -> ServerState {
+    let blocks = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+    {"name":"minecraft:dispenser","id":2,"item":"minecraft:dispenser","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":true}],
+    "states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[[],3.5,3.5,0,15,true,true,true,false,false,false,false,1]]}
+    """
+    let tipped_comps = if with_tipped_defaults {
+        "{\\\"minecraft:potion_contents\\\":{},\\\"minecraft:potion_duration_scale\\\":0.125f}"
+    } else {
+        "{}"
+    }
+    let items = """
+    {"items":[
+    {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+    {"id":1,"name":"minecraft:arrow","class":"ArrowItem","max_stack_size":64,"components":"{}"},
+    {"id":2,"name":"minecraft:spectral_arrow","class":"SpectralArrowItem","max_stack_size":64,"components":"{}"},
+    {"id":3,"name":"minecraft:tipped_arrow","class":"TippedArrowItem","max_stack_size":64,"components":"$tipped_comps"},
+    {"id":4,"name":"minecraft:potion","class":"PotionItem","max_stack_size":1,"components":"{}"},
+    {"id":5,"name":"minecraft:bow","class":"BowItem","max_stack_size":1,"components":"{}"},
+    {"id":6,"name":"minecraft:crossbow","class":"CrossbowItem","max_stack_size":1,"components":"{}"},
+    {"id":7,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},
+    {"id":8,"name":"minecraft:dispenser","class":"BlockItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let srv = ServerState.minimal(ServerConfig.default())
+    let breg = xb_data.BlockRegistry.parse(std.bytes.of_str(blocks).view_of(), "mem:blocks.json") catch {
+        err => { let _ = err; assert false; return srv },
+    }
+    let ireg = xb_data.ItemRegistry.parse(std.bytes.of_str(items).view_of(), "mem:items.json") catch {
+        err => { let _ = err; assert false; return srv },
+    }
+    let view_reg: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(view_reg, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv
+}
+
+priv fn ads_clear_extras(mut srv: ServerState) {
+    srv.stage8.extras.clear()
+    srv.stage8.extra_meta.clear()
+    srv.stage8.sent_extra_add.clear()
+    srv.stage8.last_sent_extra_pos.clear()
+    srv.stage7.extra_summon_nbt.clear()
+    srv.projectiles.clear()
+}
+
+priv fn ads_find_extra(srv: ServerState, eid: i32) -> Option<S8ExtraEntity> {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ads_motion_nbt(vx: f64, vy: f64, vz: f64) -> xb_nbt.NbtCompound {
+    let nbt = xb_nbt.NbtCompound.new()
+    let motion = xb_nbt.NbtList.new()
+    motion.push(.Double(vx))
+    motion.push(.Double(vy))
+    motion.push(.Double(vz))
+    nbt.put_list("Motion", move motion)
+    nbt
+}
+
+priv fn ads_effect_compound(id: str, duration: i32, amplifier: i32) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    c.put_int("duration", duration)
+    c.put_int("amplifier", amplifier)
+    c
+}
+
+priv fn ads_make_potion_item(srv: ServerState, item_name: str, base_potion: str, custom: Vec<(str, i32, i32)>) -> xb_menu.ItemStack {
+    let .Some(st) = new_item_stack_by_name(srv, item_name, 1u8) else {
+        assert false
+        return xb_menu.ItemStack.empty()
+    }
+    let pc = xb_nbt.NbtCompound.new()
+    if !base_potion.is_empty() {
+        pc.put_str("potion", base_potion.clone())
+    }
+    if !custom.is_empty() {
+        let list = xb_nbt.NbtList.new()
+        for i in 0..custom.len() {
+            let (ename, dur, amp) = custom[i]
+            list.push(.Compound(ads_effect_compound(ename, dur, amp)))
+        }
+        pc.insert("custom_effects", .List(move list))
+    }
+    st.components.put_compound("minecraft:potion_contents", move pc)
+    xb_menu.extract_typed_item_components(mut st)
+    st
+}
+
+priv fn ads_reset_player(mut srv: ServerState, conn: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn) is .Some(s) {
+        s.x = x
+        s.y = y
+        s.z = z
+        s.vitals.health = 20.0f32
+        s.vitals.dead = false
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.vitals.effects = xb_player.EffectSet.new()
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn, move s)
+    }
+}
+
+priv fn ads_player_effect_dur(srv: ServerState, conn: u64, kind: xb_player.EffectKind) -> Option<i32> {
+    match srv.sessions.get_view(conn) {
+        .Some(s) => match xb_player.get_effect(s.vitals.effects, kind) {
+            .Some(inst) => .Some(inst.duration_ticks),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ads_mob_effect_dur(srv: ServerState, ueid: u32, kind: xb_player.EffectKind) -> Option<i32> {
+    match srv.stage8.mob_effects.get_view(ueid) {
+        .Some(es) => match xb_player.get_effect(es, kind) {
+            .Some(inst) => .Some(inst.duration_ticks),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ads_shoot_bow(
+    mut srv: ServerState,
+    shooter: u64,
+    ammo: xb_menu.ItemStack,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(bow) = new_item_stack_by_name(srv, "minecraft:bow", 1u8) else { assert false; return }
+    if srv.sessions.remove(shooter) is .Some(s) {
+        s.inventory.slots[36] = move bow
+        s.inventory.slots[37] = xb_menu.clone_stack(ammo)
+        s.yaw = 0.0f32
+        s.pitch = 0.0f32
+        srv.sessions.insert(shooter, move s)
+    }
+    handle_use_item_pkt(mut srv, shooter, 0, 0.0f32, 0.0f32)
+    if srv.sessions.remove(shooter) is .Some(s) {
+        s.use_item_elapsed = 20i32
+        srv.sessions.insert(shooter, move s)
+    }
+    handle_player_action_pkt(mut srv, shooter, xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM)
+    for _ in 0..4 {
+        step_projectiles_tick(mut srv)
+    }
+}
+
+test "spectral arrow defaults Duration to 200 and preserves custom Duration through save and reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(true)
+        assert s8_summon_extra(mut srv, "minecraft:spectral_arrow", 0.5, 65.0, 0.5, .None) is .Ok(_)
+        let eid_def = srv.stage8.last_summon_eid
+        let .Some(e_def) = ads_find_extra(srv, eid_def) else { assert false; return }
+        let saved_def = pe_extra_nbt(srv, e_def)
+        assert saved_def.get_str("id") == .Some("minecraft:spectral_arrow")
+        assert saved_def.get_int("Duration") == .Some(200)
+
+        let nbt_custom = xb_nbt.NbtCompound.new()
+        nbt_custom.put_int("Duration", 50)
+        assert s8_summon_extra(mut srv, "minecraft:spectral_arrow", 2.5, 65.0, 0.5, .Some(move nbt_custom)) is .Ok(_)
+        let eid_custom = srv.stage8.last_summon_eid
+        let .Some(e_custom) = ads_find_extra(srv, eid_custom) else { assert false; return }
+        let saved_custom = pe_extra_nbt(srv, e_custom)
+        assert saved_custom.get_str("id") == .Some("minecraft:spectral_arrow")
+        assert saved_custom.get_int("Duration") == .Some(50)
+
+        ads_clear_extras(mut srv)
+        let .Some(reloaded_eid) = pe_load_entity_compound(mut srv, "minecraft:spectral_arrow", xb_nbt.clone_compound(saved_custom), 0u8) else {
+            assert false
+            return
+        }
+        let .Some(e_reloaded) = ads_find_extra(srv, reloaded_eid) else { assert false; return }
+        let saved_after = pe_extra_nbt(srv, e_reloaded)
+        assert saved_after.get_str("id") == .Some("minecraft:spectral_arrow")
+        assert saved_after.get_int("Duration") == .Some(50)
+
+        // Negative control: plain arrow has no Duration tag and stays minecraft:arrow.
+        assert s8_summon_extra(mut srv, "minecraft:arrow", 4.5, 65.0, 0.5, .None) is .Ok(_)
+        let eid_plain = srv.stage8.last_summon_eid
+        let .Some(e_plain) = ads_find_extra(srv, eid_plain) else { assert false; return }
+        let saved_plain = pe_extra_nbt(srv, e_plain)
+        assert saved_plain.get_str("id") == .Some("minecraft:arrow")
+        assert saved_plain.get_int("Duration").is_none()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn ads_pos_motion_nbt(px: f64, py: f64, pz: f64, vx: f64, vy: f64, vz: f64) -> xb_nbt.NbtCompound {
+    let nbt = ads_motion_nbt(vx, vy, vz)
+    let pos = xb_nbt.NbtList.new()
+    pos.push(.Double(px))
+    pos.push(.Double(py))
+    pos.push(.Double(pz))
+    nbt.put_list("Pos", move pos)
+    nbt
+}
+
+test "spectral arrow Duration controls glowing on player and mob impact after reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(true)
+        let target = xb_net.client_connect(hub, "127.0.0.1:46001")
+        ir_test_attach_player(mut srv, target, "Target", 20, 2.5, 64.0, 0.5, .Survival)
+        srv.next_entity_id = 30
+
+        // Reloaded Duration: 50 applies 50 ticks of Glowing to a player.
+        let nbt50 = ads_pos_motion_nbt(0.5, 65.0, 0.5, 1.5, 0.0, 0.0)
+        nbt50.put_int("Duration", 50)
+        assert pe_load_entity_compound(mut srv, "minecraft:spectral_arrow", nbt50, 0u8) is .Some(_)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_player_effect_dur(srv, target.raw, .Glowing) == .Some(50)
+
+        // Duration: -1 applies infinite Glowing (-1).
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 2.5, 64.0, 0.5)
+        let nbt_inf = ads_motion_nbt(1.5, 0.0, 0.0)
+        nbt_inf.put_int("Duration", -1)
+        assert s8_load_extra_nbt(mut srv, "minecraft:spectral_arrow", 0.5, 65.0, 0.5, .Some(move nbt_inf)) is .Ok(_)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_player_effect_dur(srv, target.raw, .Glowing) == .Some(-1)
+
+        // Duration: 0 and Duration: -5 leave no Glowing active.
+        for non_active in [0i32, -5i32] {
+            ads_clear_extras(mut srv)
+            ads_reset_player(mut srv, target.raw, 2.5, 64.0, 0.5)
+            let nb = ads_motion_nbt(1.5, 0.0, 0.0)
+            nb.put_int("Duration", non_active)
+            assert s8_load_extra_nbt(mut srv, "minecraft:spectral_arrow", 0.5, 65.0, 0.5, .Some(move nb)) is .Ok(_)
+            for _ in 0..3 { s8_tick_extras(mut srv) }
+            assert ads_player_effect_dur(srv, target.raw, .Glowing).is_none()
+        }
+
+        // Negative control: plain arrow applies no Glowing.
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 2.5, 64.0, 0.5)
+        let nb_plain = ads_motion_nbt(1.5, 0.0, 0.0)
+        assert s8_load_extra_nbt(mut srv, "minecraft:arrow", 0.5, 65.0, 0.5, .Some(move nb_plain)) is .Ok(_)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_player_effect_dur(srv, target.raw, .Glowing).is_none()
+
+        // Reloaded Duration: 50 applies 50 ticks of Glowing to a mob.
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 30.5, 64.0, 30.5)
+        let .Ok(zpair) = summon_mob_raw(mut srv, "minecraft:zombie", 2.5, 64.0, 0.5) else { assert false; return }
+        let z_eid = zpair.1
+        let nb_mob = ads_pos_motion_nbt(0.5, 65.0, 0.5, 1.5, 0.0, 0.0)
+        nb_mob.put_int("Duration", 50)
+        assert pe_load_entity_compound(mut srv, "minecraft:spectral_arrow", nb_mob, 0u8) is .Some(_)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_mob_effect_dur(srv, z_eid, .Glowing) == .Some(50)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stuck player-shot spectral arrow keeps spectral_arrow identity and Duration 200" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(true)
+        srv.world.set_block(xb_math.BlockPos.new(0, 65, 2), 1u32)
+        let shooter = xb_net.client_connect(hub, "127.0.0.1:46002")
+        ir_test_attach_player(mut srv, shooter, "Archer", 21, 0.5, 64.0, 0.5, .Survival)
+        srv.next_entity_id = 30
+        let .Some(spec_arrow) = new_item_stack_by_name(srv, "minecraft:spectral_arrow", 1u8) else { assert false; return }
+        ads_shoot_bow(mut srv, shooter.raw, spec_arrow)
+        let found = false
+        for i in 0..srv.stage8.extras.len() {
+            let e = srv.stage8.extras[i]
+            if e.alive && e.kind == S8_EXTRA_ARROW {
+                let saved = pe_extra_nbt(srv, e)
+                assert saved.get_str("id") == .Some("minecraft:spectral_arrow")
+                assert saved.get_int("Duration") == .Some(200)
+                found = true
+            }
+        }
+        assert found
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tipped arrow scales base and custom effects with explicit and removed scale" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(true)
+        let p = xb_net.client_connect(hub, "127.0.0.1:46010")
+        ir_test_attach_player(mut srv, p, "Victim", 22, 0.5, 64.0, 0.5, .Survival)
+
+        let custom: Vec<(str, i32, i32)> = [
+            ("minecraft:poison", 400, 0),
+            ("minecraft:slowness", 5, 0),
+            ("minecraft:glowing", -1, 0),
+        ]
+        let ta_def = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_def, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(450)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(50)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(1)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Explicit scale 0.5f overrides default.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let ta_half = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        ta_half.components.insert("minecraft:potion_duration_scale", .Float(0.5f32))
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_half, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(1800)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(200)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(2)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Explicit scale 0.0f yields minimum duration 1 (not 1.0f fallback), keeping -1 infinite.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let ta_zero = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        ta_zero.components.insert("minecraft:potion_duration_scale", .Float(0.0f32))
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_zero, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(1)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(1)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(1)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Explicitly removed !minecraft:potion_duration_scale falls back to 1.0f.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let ta_rm = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        ta_rm.components.put_compound("!minecraft:potion_duration_scale", xb_nbt.NbtCompound.new())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_rm, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(3600)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(400)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(5)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Negative control: plain arrow with potion_contents scales at 1.0f.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let plain_arrow = ads_make_potion_item(srv, "minecraft:arrow", "minecraft:swiftness", custom.clone())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, plain_arrow, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(3600)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(400)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(5)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "tipped arrow defaults duration scale to 0.125 when item defaults are absent" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(false)
+        let p = xb_net.client_connect(hub, "127.0.0.1:46011")
+        ir_test_attach_player(mut srv, p, "Victim", 22, 0.5, 64.0, 0.5, .Survival)
+
+        let custom: Vec<(str, i32, i32)> = [
+            ("minecraft:poison", 400, 0),
+            ("minecraft:slowness", 5, 0),
+            ("minecraft:glowing", -1, 0),
+        ]
+        let ta_def = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_def, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(450)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(50)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(1)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Explicitly removed !minecraft:potion_duration_scale still falls back to 1.0f.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let ta_rm = ads_make_potion_item(srv, "minecraft:tipped_arrow", "minecraft:swiftness", custom.clone())
+        ta_rm.components.put_compound("!minecraft:potion_duration_scale", xb_nbt.NbtCompound.new())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, ta_rm, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(3600)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(400)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(5)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+
+        // Negative control: plain arrow with potion_contents scales at 1.0f.
+        ads_reset_player(mut srv, p.raw, 0.5, 64.0, 0.5)
+        let plain_arrow = ads_make_potion_item(srv, "minecraft:arrow", "minecraft:swiftness", custom.clone())
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_potion_contents_to_session(mut srv, mut s, plain_arrow, 1.0f32, false)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert ads_player_effect_dur(srv, p.raw, .Speed) == .Some(3600)
+        assert ads_player_effect_dur(srv, p.raw, .Poison) == .Some(400)
+        assert ads_player_effect_dur(srv, p.raw, .Slowness) == .Some(5)
+        assert ads_player_effect_dur(srv, p.raw, .Glowing) == .Some(-1)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player-shot tipped arrow preserves custom effects and duration scale on players and mobs" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(true)
+        let shooter = xb_net.client_connect(hub, "127.0.0.1:46020")
+        let target = xb_net.client_connect(hub, "127.0.0.1:46021")
+        ir_test_attach_player(mut srv, shooter, "Archer", 23, 0.5, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, target, "Target", 24, 0.5, 64.0, 2.2, .Survival)
+        srv.next_entity_id = 30
+
+        // Base + custom effect with default 0.125f scale against a player.
+        let ta_def = ads_make_potion_item(
+            srv,
+            "minecraft:tipped_arrow",
+            "minecraft:swiftness",
+            [("minecraft:regeneration", 800, 0)],
+        )
+        ads_shoot_bow(mut srv, shooter.raw, ta_def)
+        assert ads_player_effect_dur(srv, target.raw, .Speed) == .Some(450)
+        assert ads_player_effect_dur(srv, target.raw, .Regeneration) == .Some(100)
+
+        // Custom-only tipped arrow with explicit 0.5f scale against a player.
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 0.5, 64.0, 2.2)
+        let ta_custom = ads_make_potion_item(
+            srv,
+            "minecraft:tipped_arrow",
+            "",
+            [("minecraft:strength", 400, 0)],
+        )
+        ta_custom.components.insert("minecraft:potion_duration_scale", .Float(0.5f32))
+        ads_shoot_bow(mut srv, shooter.raw, ta_custom)
+        assert ads_player_effect_dur(srv, target.raw, .Strength) == .Some(200)
+
+        // Custom scale 0.5f + custom effect against a mob.
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 30.5, 64.0, 30.5)
+        let .Ok(zpair) = summon_mob_raw(mut srv, "minecraft:zombie", 0.5, 64.0, 2.2) else { assert false; return }
+        let z_eid = zpair.1
+        let ta_mob = ads_make_potion_item(
+            srv,
+            "minecraft:tipped_arrow",
+            "minecraft:swiftness",
+            [("minecraft:regeneration", 800, 0)],
+        )
+        ta_mob.components.insert("minecraft:potion_duration_scale", .Float(0.5f32))
+        ads_shoot_bow(mut srv, shooter.raw, ta_mob)
+        assert ads_mob_effect_dur(srv, z_eid, .Speed) == .Some(1800)
+        assert ads_mob_effect_dur(srv, z_eid, .Regeneration) == .Some(400)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "dispensed tipped arrow and spectral arrow apply scaled effects on impact" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ads_make_server(false)
+        let target = xb_net.client_connect(hub, "127.0.0.1:46030")
+        ir_test_attach_player(mut srv, target, "Target", 25, 2.5, 64.0, 0.5, .Survival)
+        srv.next_entity_id = 30
+
+        let dpos = xb_math.BlockPos.new(0, 64, 0)
+        let ta = ads_make_potion_item(
+            srv,
+            "minecraft:tipped_arrow",
+            "minecraft:swiftness",
+            [("minecraft:poison", 400, 0)],
+        )
+        let slots: Vec<xb_menu.ItemStack> = [xb_menu.clone_stack(ta)]
+        assert s6_dispense_behaviour(mut srv, dpos, .East, mut slots, 0u64, ta)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_player_effect_dur(srv, target.raw, .Speed) == .Some(450)
+        assert ads_player_effect_dur(srv, target.raw, .Poison) == .Some(50)
+
+        ads_clear_extras(mut srv)
+        ads_reset_player(mut srv, target.raw, 2.5, 64.0, 0.5)
+        let .Some(spec) = new_item_stack_by_name(srv, "minecraft:spectral_arrow", 1u8) else { assert false; return }
+        let slots2: Vec<xb_menu.ItemStack> = [xb_menu.clone_stack(spec)]
+        assert s6_dispense_behaviour(mut srv, dpos, .East, mut slots2, 0u64, spec)
+        let sp_eid = srv.stage8.last_summon_eid
+        let .Some(sp_ent) = ads_find_extra(srv, sp_eid) else { assert false; return }
+        let sp_nbt = pe_extra_nbt(srv, sp_ent)
+        assert sp_nbt.get_str("id") == .Some("minecraft:spectral_arrow")
+        assert sp_nbt.get_int("Duration") == .Some(200)
+        for _ in 0..3 { s8_tick_extras(mut srv) }
+        assert ads_player_effect_dur(srv, target.raw, .Glowing) == .Some(200)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

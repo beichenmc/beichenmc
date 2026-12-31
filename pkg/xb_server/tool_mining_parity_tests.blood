@@ -1,0 +1,523 @@
+/// Consumer-visible tests for debug-stick block-breaking refusal and
+/// item-used statistics during block mining.
+namespace xb_server
+
+priv fn tm_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+      {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+      {"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+      {"name":"minecraft:dirt","id":2,"item":"minecraft:dirt","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false},
+      {"name":"minecraft:short_grass","id":3,"item":"minecraft:short_grass","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":3,"state_max":3,"default_state":3,"has_block_entity":false},
+      {"name":"minecraft:fire","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":4,"state_max":4,"default_state":4,"has_block_entity":false}
+    ],"states":[
+      [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+      [[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],
+      [[],0.5,0.5,0,15,true,true,true,false,false,false,false,2],
+      [[],0.0,0.0,0,0,false,false,false,false,false,true,false,3],
+      [[],0.0,0.0,15,0,false,false,false,false,false,true,false,4]
+    ]}
+    """
+    let items_json = """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"net.minecraft.world.item.AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:stone","class":"net.minecraft.world.item.BlockItem","max_stack_size":64,"components":"{}"},
+      {"id":2,"name":"minecraft:dirt","class":"net.minecraft.world.item.BlockItem","max_stack_size":64,"components":"{}"},
+      {"id":3,"name":"minecraft:debug_stick","class":"net.minecraft.world.item.DebugStickItem","max_stack_size":1,"components":"{\\"minecraft:debug_stick_state\\":{},\\"minecraft:enchantment_glint_override\\":1b,\\"minecraft:max_stack_size\\":1,\\"minecraft:rarity\\":\\"epic\\"}"},
+      {"id":4,"name":"minecraft:diamond_pickaxe","class":"net.minecraft.world.item.Item","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":1561,\\"minecraft:tool\\":{\\"rules\\":[{\\"blocks\\":\\"#minecraft:incorrect_for_diamond_tool\\",\\"correct_for_drops\\":0b},{\\"blocks\\":\\"#minecraft:mineable/pickaxe\\",\\"correct_for_drops\\":1b,\\"speed\\":8.0f}]}}"},
+      {"id":5,"name":"minecraft:diamond_sword","class":"net.minecraft.world.item.Item","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":1561,\\"minecraft:tool\\":{\\"can_destroy_blocks_in_creative\\":0b,\\"damage_per_block\\":2,\\"rules\\":[]}}"},
+      {"id":6,"name":"minecraft:shears","class":"net.minecraft.world.item.ShearsItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":238,\\"minecraft:tool\\":{\\"rules\\":[]}}"},
+      {"id":7,"name":"minecraft:stick","class":"net.minecraft.world.item.Item","max_stack_size":64,"components":"{}"},
+      {"id":8,"name":"minecraft:flint_and_steel","class":"net.minecraft.world.item.FlintAndSteelItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":64}"}
+    ]}
+    """
+    let tags_json = """
+    {"minecraft:block":{"minecraft:mineable/pickaxe":[1]}}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let tags_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:tags.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let .Some(tags) = move tags_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_registry = .Some(move ireg)
+    srv.tags = .Some(move tags)
+    (true, move srv)
+}
+
+priv fn tm_stat(srv: ServerState, holder: str, key: str) -> i32 {
+    if srv.stage7.player_stats.get_view(holder) is .Some(ps) {
+        return ps.values.lookup(key) ?? 0i32
+    }
+    0i32
+}
+
+priv fn tm_packet_ids(frames: [Vec<u8>]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..frames.len() {
+        let pid_opt: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if pid_opt is .Some(pid) {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+priv fn tm_index_of(ids: [i32], want: i32) -> i64 {
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn tm_set_held(mut srv: ServerState, conn_raw: u64, move stack: xb_menu.ItemStack) {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        let sel = xb_menu.selected_slot_index(s.inventory)
+        s.inventory.slots[sel] = move stack
+        srv.sessions.insert(conn_raw, move s)
+    }
+}
+
+priv fn tm_held_stack(srv: ServerState, conn_raw: u64) -> xb_menu.ItemStack {
+    if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        let sel = xb_menu.selected_slot_index(sv.inventory)
+        return xb_menu.clone_stack(sv.inventory.slots[sel])
+    }
+    xb_menu.ItemStack.empty()
+}
+
+priv fn tm_break_stone_with_ticks(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    start_tick: u64,
+    stop_tick: u64,
+    seq: i32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.tick = start_tick
+    handle_player_dig_action(mut srv, conn_raw, xb_proto.PlayerAction {
+        action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+        pos,
+        direction: 1u8,
+        sequence: seq,
+    })
+    srv.tick = stop_tick
+    handle_player_dig_action(mut srv, conn_raw, xb_proto.PlayerAction {
+        action: xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK,
+        pos,
+        direction: 1u8,
+        sequence: seq + 1,
+    })
+}
+
+test "creative_debug_stick_cannot_break_blocks_and_pickaxe_skips_stats" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let stone = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, stone.chunk_pos())
+        let _ = srv.world.set_block(stone, 1u32)
+        let dbg_id = resolve_item_id(srv, "minecraft:debug_stick") ?? 0u32
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        let stick_id = resolve_item_id(srv, "minecraft:stick") ?? 0u32
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Plain debug stick (no minecraft:tool default) cannot break blocks in creative.
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new(dbg_id, 1u8, 1u8))
+        let _ = drain_s2c(hub, alice)
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: stone,
+            direction: 1u8,
+            sequence: 1,
+        })
+        assert srv.world.get_block(stone) == 1u32
+        let ids = tm_packet_ids(drain_s2c(hub, alice).view_of())
+        let bu_idx = tm_index_of(ids.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+        let ack_idx = tm_index_of(ids.view_of(), xb_proto.PLAY_CB_BLOCK_CHANGED_ACK)
+        assert bu_idx >= 0i64 && ack_idx > bu_idx
+
+        // Debug stick still cannot break even when patched with minecraft:tool allowing creative destroy.
+        let patched = xb_menu.ItemStack.new(dbg_id, 1u8, 1u8)
+        let tc = xb_nbt.NbtCompound.new()
+        tc.put_byte("can_destroy_blocks_in_creative", 1i8)
+        patched.components.put_compound("minecraft:tool", move tc)
+        tm_set_held(mut srv, alice.raw, move patched)
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: stone,
+            direction: 1u8,
+            sequence: 2,
+        })
+        assert srv.world.get_block(stone) == 1u32
+
+        // Fallback without loaded item components also denies debug stick.
+        let saved_comps = std.mem.replace(mut srv.item_components, [])
+        let empty_dbg = xb_menu.ItemStack.new(dbg_id, 1u8, 1u8)
+        assert !dp_can_destroy_in_creative(srv, empty_dbg, "minecraft:debug_stick")
+        srv.item_components = move saved_comps
+
+        // Positive control: creative stick breaks stone.
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new(stick_id, 1u8, 64u8))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: stone,
+            direction: 1u8,
+            sequence: 3,
+        })
+        assert srv.world.get_block(stone) == 0u32
+
+        // Positive control: creative pickaxe breaks stone without awarding mined or used stats.
+        let _ = srv.world.set_block(stone, 1u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new_tool(pick_id, 1561u16))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: stone,
+            direction: 1u8,
+            sequence: 4,
+        })
+        assert srv.world.get_block(stone) == 0u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:stone") == 0
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "survival_debug_stick_cannot_break_zero_hardness_block" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let grass = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, grass.chunk_pos())
+        let _ = srv.world.set_block(grass, 3u32)
+        let dbg_id = resolve_item_id(srv, "minecraft:debug_stick") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new(dbg_id, 1u8, 1u8))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 1,
+        })
+        assert srv.world.get_block(grass) == 3u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:short_grass") == 0
+        assert tm_stat(srv, "Alice", "used:minecraft:debug_stick") == 0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "survival_tool_mining_awards_used_stat_alongside_mined_and_scoreboard" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let stone = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, stone.chunk_pos())
+        let _ = srv.world.set_block(stone, 1u32)
+        let _ = srv.stage7.scoreboard.add_objective("mined_stone", "minecraft.mined:minecraft.stone", "Mined")
+        let _ = srv.stage7.scoreboard.add_objective("used_pick", "minecraft.used:minecraft.diamond_pickaxe", "Used")
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new_tool(pick_id, 1561u16))
+        tm_break_stone_with_ticks(mut srv, alice.raw, stone, 100u64, 110u64, 1)
+        assert srv.world.get_block(stone) == 0u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:stone") == 1
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 1
+        assert srv.stage7.scoreboard.get_score("mined_stone", "Alice") == .Some(1)
+        assert srv.stage7.scoreboard.get_score("used_pick", "Alice") == .Some(1)
+        assert tm_held_stack(srv, alice.raw).damage == 1u16
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "survival_tool_mining_zero_hardness_shears_and_zero_damage_award_used" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let grass = xb_math.BlockPos.new(2, -60, 0)
+        let fire = xb_math.BlockPos.new(2, -60, 1)
+        let stone = xb_math.BlockPos.new(2, -60, 2)
+        ensure_chunk_loaded(mut srv, grass.chunk_pos())
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        let shears_id = resolve_item_id(srv, "minecraft:shears") ?? 0u32
+        let stick_id = resolve_item_id(srv, "minecraft:stick") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Pickaxe on zero-hardness block: awards used without taking durability damage.
+        let _ = srv.world.set_block(grass, 3u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new_tool(pick_id, 1561u16))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 1,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:short_grass") == 1
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 1
+        assert tm_held_stack(srv, alice.raw).damage == 0u16
+
+        // Shears on zero-hardness short_grass: awards used and takes 1 durability damage.
+        let _ = srv.world.set_block(grass, 3u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new_tool(shears_id, 238u16))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 2,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:shears") == 1
+        assert tm_held_stack(srv, alice.raw).damage == 1u16
+
+        // Shears on fire: awards used without taking durability damage.
+        let _ = srv.world.set_block(fire, 4u32)
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: fire,
+            direction: 1u8,
+            sequence: 3,
+        })
+        assert srv.world.get_block(fire) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:shears") == 2
+        assert tm_held_stack(srv, alice.raw).damage == 1u16
+
+        // Tool with damage_per_block=0 still awards used.
+        let _ = srv.world.set_block(stone, 1u32)
+        let free_pick = xb_menu.ItemStack.new_tool(pick_id, 1561u16)
+        let tc0 = xb_nbt.NbtCompound.new()
+        tc0.put_int("damage_per_block", 0)
+        free_pick.components.put_compound("minecraft:tool", move tc0)
+        tm_set_held(mut srv, alice.raw, move free_pick)
+        tm_break_stone_with_ticks(mut srv, alice.raw, stone, 100u64, 150u64, 4)
+        assert srv.world.get_block(stone) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 2
+        assert tm_held_stack(srv, alice.raw).damage == 0u16
+
+        // Non-damageable item patched with minecraft:tool still awards used.
+        let _ = srv.world.set_block(grass, 3u32)
+        let tool_stick = xb_menu.ItemStack.new(stick_id, 1u8, 64u8)
+        let tcs = xb_nbt.NbtCompound.new()
+        tool_stick.components.put_compound("minecraft:tool", move tcs)
+        tm_set_held(mut srv, alice.raw, move tool_stick)
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 6,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:stick") == 1
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "survival_tool_mining_last_durability_awards_used_broken_and_mined" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let stone = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, stone.chunk_pos())
+        let _ = srv.world.set_block(stone, 1u32)
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let worn = xb_menu.ItemStack.new_tool(pick_id, 1561u16)
+        worn.damage = 1560u16
+        tm_set_held(mut srv, alice.raw, move worn)
+        tm_break_stone_with_ticks(mut srv, alice.raw, stone, 100u64, 110u64, 1)
+        assert srv.world.get_block(stone) == 0u32
+        assert xb_menu.is_empty(tm_held_stack(srv, alice.raw))
+        assert tm_stat(srv, "Alice", "mined:minecraft:stone") == 1
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 1
+        assert tm_stat(srv, "Alice", "broken:minecraft:diamond_pickaxe") == 1
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "survival_non_tool_and_removed_tool_component_skip_used_stat" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let grass = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, grass.chunk_pos())
+        let stick_id = resolve_item_id(srv, "minecraft:stick") ?? 0u32
+        let flint_id = resolve_item_id(srv, "minecraft:flint_and_steel") ?? 0u32
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Empty hand.
+        let _ = srv.world.set_block(grass, 3u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.empty())
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 1,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:short_grass") == 1
+        assert tm_stat(srv, "Alice", "used:minecraft:air") == 0
+
+        // Plain stick.
+        let _ = srv.world.set_block(grass, 3u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new(stick_id, 1u8, 64u8))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 2,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:stick") == 0
+
+        // Damageable non-tool item (flint and steel).
+        let _ = srv.world.set_block(grass, 3u32)
+        tm_set_held(mut srv, alice.raw, xb_menu.ItemStack.new_tool(flint_id, 64u16))
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 3,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:flint_and_steel") == 0
+
+        // Pickaxe with !minecraft:tool removal patch.
+        let _ = srv.world.set_block(grass, 3u32)
+        let stripped = xb_menu.ItemStack.new_tool(pick_id, 1561u16)
+        stripped.components.put_byte("!minecraft:tool", 1i8)
+        tm_set_held(mut srv, alice.raw, move stripped)
+        handle_player_dig_action(mut srv, alice.raw, xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: grass,
+            direction: 1u8,
+            sequence: 4,
+        })
+        assert srv.world.get_block(grass) == 0u32
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "adventure_can_break_tool_mining_awards_used_and_mined_stats" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = tm_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let stone = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, stone.chunk_pos())
+        let _ = srv.world.set_block(stone, 1u32)
+        let pick_id = resolve_item_id(srv, "minecraft:diamond_pickaxe") ?? 0u32
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.on_ground = true
+            s.vitals.gamemode = .Adventure
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let adv_pick = xb_menu.ItemStack.new_tool(pick_id, 1561u16)
+        let cb = xb_nbt.NbtCompound.new()
+        cb.put_str("blocks", "minecraft:stone")
+        adv_pick.components.put_compound("minecraft:can_break", move cb)
+        tm_set_held(mut srv, alice.raw, move adv_pick)
+        tm_break_stone_with_ticks(mut srv, alice.raw, stone, 100u64, 110u64, 1)
+        assert srv.world.get_block(stone) == 0u32
+        assert tm_stat(srv, "Alice", "mined:minecraft:stone") == 1
+        assert tm_stat(srv, "Alice", "used:minecraft:diamond_pickaxe") == 1
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

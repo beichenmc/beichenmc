@@ -1,0 +1,107 @@
+/// Tests that unknown enchantment identifiers in `enchant_randomly` are filtered
+/// out even when compatibility checks are disabled or the target is a plain book.
+namespace xb_loot
+
+priv fn lef_data() -> Option<OlpData> {
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0]]}
+    """
+    let entities_json = """
+    {"entities":[]}
+    """
+    let items_json = """
+    {"items":[
+      {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+      {"id":1,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"},
+      {"id":2,"name":"minecraft:enchanted_book","class":"Item","max_stack_size":1,"components":"{}"},
+      {"id":3,"name":"minecraft:diamond_sword","class":"SwordItem","max_stack_size":1,"components":"{}"}
+    ]}
+    """
+    let tags_json = """
+    {"registries":{}}
+    """
+    try {
+        let b = xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:b.json")?
+        let e = xb_data.EntityRegistry.parse(std.bytes.of_str(entities_json).view_of(), "mem:e.json")?
+        let it = xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:i.json")?
+        let tg = xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:t.json")?
+        .Some(olp_data_from_regs(move b, move e, move it, move tg))
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn lef_meta(data: OlpData) -> Option<OlpLootMeta> {
+    let sr_json = """
+    {"registries":[{"name":"minecraft:enchantment","entries":[{"name":"minecraft:sharpness","data":"{supported_items:\\"minecraft:diamond_sword\\",primary_items:\\"minecraft:diamond_sword\\",weight:10,max_level:5,min_cost:{base:1,per_level_above_first:11},max_cost:{base:21,per_level_above_first:11}}"}]}]}
+    """
+    let b_json = """
+    {"blocks":[]}
+    """
+    match olp_load_loot_meta_from_json(sr_json, b_json, data) {
+        .Ok(m) => .Some(m),
+        .Err(err) => {
+            dbg("lef_meta err: $err")
+            .None
+        },
+    }
+}
+
+test "loot_eval_tables enchant_randomly ignores unknown enchantment ids when compat disabled" {
+    let .Some(data) = lef_data() else { assert false; return }
+    let .Some(meta) = lef_meta(data) else { assert false; return }
+    let unk_book = """
+    {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:book","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:does_not_exist"],"only_compatible":false}]}]}]}
+    """
+    let unk_sword = """
+    {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:does_not_exist"],"only_compatible":false}]}]}]}
+    """
+    let mixed_book = """
+    {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:book","functions":[{"function":"minecraft:enchant_randomly","options":["minecraft:does_not_exist","minecraft:sharpness"],"only_compatible":false}]}]}]}
+    """
+    let raw: Map<str, str> = Map.new()
+    raw.insert("test:unk_book", unk_book)
+    raw.insert("test:unk_sword", unk_sword)
+    raw.insert("test:mixed_book", mixed_book)
+    let reg = olp_loot_reg_from_texts(move raw)
+    let cases = """
+    {"group":"table","table":"test:unk_book","level_seed":7}
+    {"group":"table","table":"test:unk_sword","level_seed":7}
+    {"group":"table","table":"test:mixed_book","level_seed":7}
+    """
+    let out = olp_run_loot_jsonl(cases, data, meta, reg)
+    let lines = out.lines()
+    let c0 = ""
+    let c1 = ""
+    let c2 = ""
+    let cur = -1i32
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln == "case 0" { cur = 0i32 }
+        else if ln == "case 1" { cur = 1i32 }
+        else if ln == "case 2" { cur = 2i32 }
+        else if ln.starts_with("drop ") {
+            if cur == 0i32 { c0 = ln.clone() }
+            else if cur == 1i32 { c1 = ln.clone() }
+            else if cur == 2i32 { c2 = ln.clone() }
+        }
+    }
+    let ok0 = c0.contains("minecraft:book") && !c0.contains("enchanted_book") && !c0.contains("does_not_exist")
+    if !ok0 {
+        dbg("case 0 unk_book got='$c0'")
+    }
+    assert ok0
+    let ok1 = !c1.contains("does_not_exist") && (!c1.contains("ench=[") || c1.contains("ench=[]"))
+    if !ok1 {
+        dbg("case 1 unk_sword got='$c1'")
+    }
+    assert ok1
+    let ok2 = c2.contains("minecraft:enchanted_book") && c2.contains("minecraft:sharpness")
+    if !ok2 {
+        dbg("case 2 mixed_book got='$c2'")
+    }
+    assert ok2
+}

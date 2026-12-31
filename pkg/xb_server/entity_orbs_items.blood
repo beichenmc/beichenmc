@@ -906,6 +906,12 @@ pub fn s8_tick_ground_items(mut srv: ServerState) needs { xb_net.NetTransport } 
         if !is_item {
             continue
         }
+        if srv.ground_stacks.get_view(eid) is .Some(gs) {
+            if xb_menu.is_empty(gs) {
+                s8_drop_absorbed_item(mut srv, eid)
+                continue
+            }
+        }
         if srv.stage8.rider_vehicle.contains(eid) {
             continue
         }
@@ -1312,8 +1318,8 @@ pub fn move_step(at: (f64, f64, f64), old: (f64, f64, f64)) -> Option<(i16, i16,
     .Some((sx.to_i16(), sy.to_i16(), sz.to_i16()))
 }
 
-priv fn s8_encode_absolute_move(
-    mut writer: xb_proto.PacketWriter, eid: i32, at: (f64, f64, f64), yaw: f32, pitch: f32, on_ground: bool,
+priv fn s8_encode_absolute_move_head(
+    mut writer: xb_proto.PacketWriter, eid: i32, at: (f64, f64, f64), yaw: f32, head_yaw: f32, pitch: f32, on_ground: bool,
 ) {
     let (x, y, z) = at
     xb_proto.EntityPositionSync {
@@ -1321,9 +1327,15 @@ priv fn s8_encode_absolute_move(
         position: xb_proto.PositionPath.Linear { x, y, z },
         y_rot: yaw,
         x_rot: pitch,
-        y_head_rot: yaw,
+        y_head_rot: head_yaw,
         on_ground,
     }.encode(mut writer)
+}
+
+priv fn s8_encode_absolute_move(
+    mut writer: xb_proto.PacketWriter, eid: i32, at: (f64, f64, f64), yaw: f32, pitch: f32, on_ground: bool,
+) {
+    s8_encode_absolute_move_head(mut writer, eid, at, yaw, yaw, pitch, on_ground)
 }
 
 /// Tells viewers about a movement: a small step when they know the last position and the entity did
@@ -1340,25 +1352,50 @@ priv fn s8_send_move(
     old_pos: Option<(f64, f64, f64)>,
     old_ang: Option<(u8, u8, bool)>,
 ) needs { xb_net.NetTransport } {
+    s8_send_move_head(mut srv, eid, type_id, dim, at, yaw, yaw, pitch, on_ground, old_pos, old_ang, .None)
+}
+
+priv fn s8_send_move_head(
+    mut srv: ServerState,
+    eid: i32,
+    type_id: i32,
+    dim: u8,
+    at: (f64, f64, f64),
+    yaw: f32,
+    head_yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    old_pos: Option<(f64, f64, f64)>,
+    old_ang: Option<(u8, u8, bool)>,
+    old_head_ang: Option<u8>,
+) needs { xb_net.NetTransport } {
     let y_rot = xb_proto.pack_angle_byte(yaw)
+    let h_rot = xb_proto.pack_angle_byte(head_yaw)
     let x_rot = xb_proto.pack_angle_byte(pitch)
     let step: Option<(i16, i16, i16)> = .None
     let turned = true
+    let head_turned = true
     if old_pos is .Some(from) && old_ang is .Some((old_yaw, old_pitch, was_on_ground)) {
         turned = y_rot != old_yaw || x_rot != old_pitch
+        head_turned = match old_head_ang {
+            .Some(oh) => h_rot != oh,
+            .None => h_rot != old_yaw,
+        }
         if was_on_ground == on_ground {
             step = move_step(at, from)
         }
     }
     srv.writer.clear()
     let .Some((xa, ya, za)) = step else {
-        s8_encode_absolute_move(mut srv.writer, eid, at, yaw, pitch, on_ground)
+        s8_encode_absolute_move_head(mut srv.writer, eid, at, yaw, head_yaw, pitch, on_ground)
         tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
         return
     }
     if xa == 0i16 && ya == 0i16 && za == 0i16 {
-        xb_proto.MoveEntityRot { entity_id: eid, on_ground, y_rot, x_rot }.encode(mut srv.writer)
-        tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_MOVE_ENTITY_ROT)
+        if turned {
+            xb_proto.MoveEntityRot { entity_id: eid, on_ground, y_rot, x_rot }.encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_MOVE_ENTITY_ROT)
+        }
     } else if turned {
         xb_proto.MoveEntityPosRot {
             entity_id: eid,
@@ -1376,9 +1413,9 @@ priv fn s8_send_move(
         }.encode(mut srv.writer)
         tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_MOVE_ENTITY_POS)
     }
-    if turned {
+    if turned || head_turned {
         srv.writer.clear()
-        xb_proto.RotateHead { entity_id: eid, y_head_rot: y_rot }.encode(mut srv.writer)
+        xb_proto.RotateHead { entity_id: eid, y_head_rot: h_rot }.encode(mut srv.writer)
         tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ROTATE_HEAD)
     }
 }

@@ -253,7 +253,8 @@ priv fn dp_held_main_name(srv: ServerState, stack: xb_menu.ItemStack) -> str {
     }
 }
 
-/// `Tool.canDestroyBlocksInCreative` from `minecraft:tool` (default `true`).
+/// `DebugStickItem.canDestroyBlock` always returns `false`; for all other items,
+/// `Tool.canDestroyBlocksInCreative` comes from `minecraft:tool` (default `true`).
 /// Falls back to MC 26.4 creative-no-break weapons when `item_components` is unloaded.
 pub fn dp_can_destroy_in_creative(
     srv: ServerState,
@@ -262,6 +263,9 @@ pub fn dp_can_destroy_in_creative(
 ) -> bool {
     if xb_menu.is_empty(stack) {
         return true
+    }
+    if strip_mc_prefix(item_name) == "debug_stick" {
+        return false
     }
     if item_component_tag(srv, stack, "minecraft:tool") is .Some(tag) {
         if tag is xb_nbt.NbtTag.Compound(tc) {
@@ -887,6 +891,49 @@ priv fn dp_abort_destroy(
 // Break execution (shared by Creative, initial instant-break, STOP, delayed tick)
 // ---------------------------------------------------------------------------
 
+/// Awards `minecraft.mined` (and `minecraft.used` when holding a `minecraft:tool` item)
+/// before applying survival block-break tool durability wear.
+pub fn dp_mined_stats_and_wear(
+    mut srv: ServerState,
+    mut s: Session,
+    mined_name: str,
+    meta: xb_blocks.BlockMeta,
+    tool: xb_blocks.ToolSpec,
+) needs { xb_net.NetTransport } {
+    award_block_mined_holder(mut srv, s.name, mined_name)
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    if sel < s.inventory.slots.len() && !xb_menu.is_empty(s.inventory.slots[sel]) {
+        if item_component_tag(srv, s.inventory.slots[sel], "minecraft:tool") is .Some(xb_nbt.NbtTag.Compound(_)) {
+            let used_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
+            award_item_used_holder(mut srv, s.name, used_name)
+        }
+    }
+    let wear_block = meta.hardness != 0.0f32
+        || (tool.kind == xb_blocks.ToolKind.Shears && dp_is_shears_zero_hardness_block(mined_name))
+    if s.vitals.gamemode == .Survival && wear_block {
+        if sel < s.inventory.slots.len() && s.inventory.slots[sel].max_damage > 0u16 {
+            let dmg_amt = dp_tool_damage_per_block(srv, s.inventory.slots[sel])
+            if dmg_amt > 0u16 {
+                let tool_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
+                let broke = cf_damage_item_slot_session(mut srv, mut s, sel, dmg_amt)
+                if broke {
+                    award_item_broken_holder(mut srv, s.name, tool_name)
+                }
+                let _ = xb_menu.next_state_id(mut s.inventory)
+                let rem = xb_menu.clone_stack(s.inventory.slots[sel])
+                let _ = send_container_slot(
+                    mut srv,
+                    s.conn_id,
+                    s.inventory.state_id,
+                    sel.to_i16(),
+                    rem,
+                )
+                broadcast_player_equipment(mut srv, s, false)
+            }
+        }
+    }
+}
+
 priv fn dp_finish_break_world(
     mut srv: ServerState,
     mut s: Session,
@@ -910,7 +957,7 @@ priv fn dp_finish_break_world(
         )
         wi_broadcast_break_event(mut srv, pos, old_state, block_name, s.conn_id.raw)
         menu_block_disappeared(mut srv, pos, block_name)
-        if !creative { wi_mined_stats_and_wear(mut srv, mut s, block_name, meta, tool) }
+        if !creative { dp_mined_stats_and_wear(mut srv, mut s, block_name, meta, tool) }
         dp_send_block_update_to(mut srv, s.conn_id, pos)
         return
     }
@@ -1018,6 +1065,10 @@ priv fn dp_break_block_with_hooks(
     creative: bool,
 ) -> Option<Session> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if !dp_world_border_contains_block(srv, pos) {
+        dp_send_block_update_to(mut srv, s.conn_id, pos)
+        return .Some(move s)
+    }
+    if !xb_menu.is_empty(held_stack) && strip_mc_prefix(held_name) == "debug_stick" {
         dp_send_block_update_to(mut srv, s.conn_id, pos)
         return .Some(move s)
     }
@@ -1137,6 +1188,11 @@ pub fn dp_tick_dig(mut srv: ServerState, mut s: Session) needs { xb_net.NetTrans
         }
         let progress = per_tick * (elapsed + 1i64).to_f32()
         if progress >= 1.0f32 {
+            if !xb_menu.is_empty(held_stack) && strip_mc_prefix(held_name) == "debug_stick" {
+                dp_clear_all_dig(mut srv, mut s)
+                dp_send_block_update_to(mut srv, s.conn_id, dpos)
+                return
+            }
             if dp_has_block_break_hook(srv) {
                 s.dig_expected_ticks = DP_DELAYED_READY_HOOKS
                 return

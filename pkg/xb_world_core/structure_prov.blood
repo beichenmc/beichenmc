@@ -1,0 +1,323 @@
+/// Per-chunk generated structure-piece provenance and post-generation cell taint tracking.
+///
+/// Tracks only chunks that actually received worldgen-placed structure pieces.
+/// Chunks without provenance remain empty and unarmed (fail closed).
+namespace xb_world_core
+
+pub const MAX_PROVENANCE_PIECES: u64 = 256u64
+pub const MAX_MODIFIED_STRUCTURE_CELLS: u64 = 65536u64
+pub const MAX_PROVENANCE_CHUNK_COORD: i32 = 1875000
+pub const STRUCTURE_PROV_SOURCE_WORLDGEN: str = "worldgen"
+
+/// One inclusive world-space structure piece AABB recorded during chunk generation.
+pub struct GeneratedStructurePiece {
+    pub structure_id: str,
+    pub piece_kind: str,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+    pub source: str,
+}
+
+pub fn GeneratedStructurePiece.clone_piece(p: GeneratedStructurePiece) -> GeneratedStructurePiece {
+    GeneratedStructurePiece {
+        structure_id: p.structure_id.clone(),
+        piece_kind: p.piece_kind.clone(),
+        min_x: p.min_x,
+        min_y: p.min_y,
+        min_z: p.min_z,
+        max_x: p.max_x,
+        max_y: p.max_y,
+        max_z: p.max_z,
+        source: p.source.clone(),
+    }
+}
+
+@inline
+pub fn GeneratedStructurePiece.contains(p: GeneratedStructurePiece, x: i32, y: i32, z: i32) -> bool {
+    x >= p.min_x && x <= p.max_x
+        && y >= p.min_y && y <= p.max_y
+        && z >= p.min_z && z <= p.max_z
+}
+
+@inline
+pub fn GeneratedStructurePiece.intersects_xz(
+    p: GeneratedStructurePiece,
+    min_x: i32,
+    min_z: i32,
+    max_x: i32,
+    max_z: i32,
+) -> bool {
+    p.max_x >= min_x && p.min_x <= max_x && p.max_z >= min_z && p.min_z <= max_z
+}
+
+@inline
+pub fn GeneratedStructurePiece.eq_piece(a: GeneratedStructurePiece, b: GeneratedStructurePiece) -> bool {
+    a.min_x == b.min_x
+        && a.min_y == b.min_y
+        && a.min_z == b.min_z
+        && a.max_x == b.max_x
+        && a.max_y == b.max_y
+        && a.max_z == b.max_z
+        && a.structure_id == b.structure_id
+        && a.piece_kind == b.piece_kind
+        && a.source == b.source
+}
+
+/// Packs chunk-local `(local_x, rel_y, local_z)` into a `u32` key.
+/// Returns `.None` if `local_x >= 16`, `local_z >= 16`, or `rel_y >= (1 << 24)`.
+@inline
+pub fn structure_cell_key(local_x: u64, rel_y: u64, local_z: u64) -> Option<u32> {
+    if local_x >= 16u64 || local_z >= 16u64 || rel_y >= (1u64 << 24u64) {
+        return .None
+    }
+    .Some(((rel_y << 8u64) | (local_z << 4u64) | local_x).to_u32())
+}
+
+/// Returns a 16-bit row mask covering inclusive section-local X range `[lx0, lx1]`.
+@inline
+pub fn structure_row_mask(lx0: u64, lx1: u64) -> u16 {
+    if lx0 > lx1 || lx0 >= 16u64 {
+        return 0u16
+    }
+    let hi = if lx1 >= 16u64 { 15u64 } else { lx1 }
+    let width = (hi - lx0) + 1u64
+    let bits = if width >= 16u64 { 0xFFFFu64 } else { (1u64 << width) - 1u64 }
+    ((bits << lx0) & 0xFFFFu64).to_u16()
+}
+
+/// Records one verified worldgen structure piece intersecting `c`.
+/// Deduplicates identical entries and fails closed (`provenance_tainted_all = true`)
+/// instead of silently dropping entries beyond `MAX_PROVENANCE_PIECES`.
+pub fn ChunkColumn.record_generated_structure_piece(
+    mut c: ChunkColumn,
+    move piece: GeneratedStructurePiece,
+) {
+    if c.pos.x < -MAX_PROVENANCE_CHUNK_COORD || c.pos.x > MAX_PROVENANCE_CHUNK_COORD
+        || c.pos.z < -MAX_PROVENANCE_CHUNK_COORD || c.pos.z > MAX_PROVENANCE_CHUNK_COORD
+    {
+        return
+    }
+    if piece.structure_id.is_empty()
+        || piece.piece_kind.is_empty()
+        || piece.source != STRUCTURE_PROV_SOURCE_WORLDGEN
+        || piece.min_x > piece.max_x
+        || piece.min_y > piece.max_y
+        || piece.min_z > piece.max_z
+    {
+        return
+    }
+    let chunk_min_x = c.pos.x << 4
+    let chunk_min_z = c.pos.z << 4
+    if !piece.intersects_xz(chunk_min_x, chunk_min_z, chunk_min_x + 15, chunk_min_z + 15) {
+        return
+    }
+    for i in 0u64..c.generated_structure_pieces.len() {
+        if GeneratedStructurePiece.eq_piece(c.generated_structure_pieces[i], piece) {
+            return
+        }
+    }
+    if c.generated_structure_pieces.len() >= MAX_PROVENANCE_PIECES {
+        c.provenance_tainted_all = true
+        c.modified_structure_cells.clear()
+        return
+    }
+    c.generated_structure_pieces.push(move piece)
+}
+
+/// Returns `true` iff `(local_x, rel_y, local_z)` is tainted (or chunk provenance overflowed).
+pub fn ChunkColumn.is_structure_cell_modified(
+    c: ChunkColumn,
+    local_x: u64,
+    rel_y: u64,
+    local_z: u64,
+) -> bool {
+    if c.provenance_tainted_all {
+        return true
+    }
+    let .Some(key) = structure_cell_key(local_x, rel_y, local_z) else {
+        return true
+    }
+    c.modified_structure_cells.contains(key)
+}
+
+priv fn cc_pos_in_any_structure_piece(
+    pieces: [GeneratedStructurePiece],
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    for i in 0u64..pieces.len() {
+        if pieces[i].contains(wx, wy, wz) {
+            return true
+        }
+    }
+    false
+}
+
+/// Marks `(wx, world_y, wz)` as modified if it lies inside any recorded structure piece.
+/// Fails closed (`provenance_tainted_all = true`) if the key overflows or the cap is reached.
+pub fn ChunkColumn.mark_structure_cell_modified(
+    mut c: ChunkColumn,
+    wx: i32,
+    world_y: i32,
+    wz: i32,
+    lx: u64,
+    rel_y: u64,
+    lz: u64,
+) {
+    if c.provenance_tainted_all || c.generated_structure_pieces.is_empty() {
+        return
+    }
+    if !cc_pos_in_any_structure_piece(c.generated_structure_pieces.view_of(), wx, world_y, wz) {
+        return
+    }
+    let .Some(key) = structure_cell_key(lx, rel_y, lz) else {
+        c.provenance_tainted_all = true
+        c.modified_structure_cells.clear()
+        return
+    }
+    if c.modified_structure_cells.contains(key) {
+        return
+    }
+    if c.modified_structure_cells.len() >= MAX_MODIFIED_STRUCTURE_CELLS {
+        c.provenance_tainted_all = true
+        c.modified_structure_cells.clear()
+        return
+    }
+    let _ = c.modified_structure_cells.insert(key)
+}
+
+/// Marks every block within `[sec_min_y, sec_min_y + 15]` intersecting a recorded structure
+/// piece as modified (used by uniform-section fast fills that bypass `ChunkColumn.set_block`).
+pub fn ChunkColumn.taint_structure_section(mut c: ChunkColumn, sec_min_y: i32) {
+    if !c.provenance_armed || c.provenance_tainted_all || c.generated_structure_pieces.is_empty() {
+        return
+    }
+    if c.pos.x < -MAX_PROVENANCE_CHUNK_COORD || c.pos.x > MAX_PROVENANCE_CHUNK_COORD
+        || c.pos.z < -MAX_PROVENANCE_CHUNK_COORD || c.pos.z > MAX_PROVENANCE_CHUNK_COORD
+    {
+        c.provenance_tainted_all = true
+        c.modified_structure_cells.clear()
+        return
+    }
+    let col_max_y = c.max_y() - 1
+    let sec_max_y = sec_min_y + 15
+    let y_lo = if sec_min_y > c.min_y { sec_min_y } else { c.min_y }
+    let y_hi = if sec_max_y < col_max_y { sec_max_y } else { col_max_y }
+    if y_lo > y_hi {
+        return
+    }
+    let base_x = c.pos.x << 4
+    let base_z = c.pos.z << 4
+    let max_x = base_x + 15
+    let max_z = base_z + 15
+    let rows: Vec<u16> = []
+    let any_piece = false
+    for i in 0u64..c.generated_structure_pieces.len() {
+        let p = c.generated_structure_pieces[i]
+        if p.max_y < y_lo || p.min_y > y_hi
+            || !p.intersects_xz(base_x, base_z, max_x, max_z)
+        {
+            continue
+        }
+        if !any_piece {
+            rows = Vec.with_capacity(256u64)
+            for _ in 0u64..256u64 {
+                rows.push(0u16)
+            }
+            any_piece = true
+        }
+        let px0 = if p.min_x > base_x { p.min_x } else { base_x }
+        let px1 = if p.max_x < max_x { p.max_x } else { max_x }
+        let py0 = if p.min_y > y_lo { p.min_y } else { y_lo }
+        let py1 = if p.max_y < y_hi { p.max_y } else { y_hi }
+        let pz0 = if p.min_z > base_z { p.min_z } else { base_z }
+        let pz1 = if p.max_z < max_z { p.max_z } else { max_z }
+        let xmask = structure_row_mask((px0 - base_x).to_u64(), (px1 - base_x).to_u64())
+        let ly0 = (py0 - sec_min_y).to_u64()
+        let ly1 = (py1 - sec_min_y).to_u64()
+        let lz0 = (pz0 - base_z).to_u64()
+        let lz1 = (pz1 - base_z).to_u64()
+        for ly in ly0..=ly1 {
+            let row_base = ly * 16u64
+            for lz in lz0..=lz1 {
+                rows[row_base + lz] = rows[row_base + lz] | xmask
+            }
+        }
+    }
+    if !any_piece {
+        return
+    }
+    for ly in 0u64..16u64 {
+        let wy = sec_min_y + ly.to_i32()
+        if !c.contains_y(wy) {
+            continue
+        }
+        let rel_y = (wy - c.min_y).to_u64()
+        let row_base = ly * 16u64
+        for lz in 0u64..16u64 {
+            let mask = rows[row_base + lz]
+            if mask == 0u16 {
+                continue
+            }
+            for lx in 0u64..16u64 {
+                if (mask & (1u16 << lx.to_u16())) == 0u16 {
+                    continue
+                }
+                let .Some(key) = structure_cell_key(lx, rel_y, lz) else {
+                    c.provenance_tainted_all = true
+                    c.modified_structure_cells.clear()
+                    return
+                }
+                if c.modified_structure_cells.contains(key) {
+                    continue
+                }
+                if c.modified_structure_cells.len() >= MAX_MODIFIED_STRUCTURE_CELLS {
+                    c.provenance_tainted_all = true
+                    c.modified_structure_cells.clear()
+                    return
+                }
+                let _ = c.modified_structure_cells.insert(key)
+            }
+        }
+    }
+}
+
+/// Arms modification tracking once generation completes, only when pieces exist
+/// or the chunk already overflowed into `provenance_tainted_all`.
+pub fn ChunkColumn.arm_structure_provenance(mut c: ChunkColumn) {
+    if !c.generated_structure_pieces.is_empty() || c.provenance_tainted_all {
+        c.provenance_armed = true
+    }
+}
+
+/// Clears all recorded structure-piece provenance and modification tracking on `c`.
+pub fn ChunkColumn.clear_structure_provenance(mut c: ChunkColumn) {
+    c.generated_structure_pieces.clear()
+    c.modified_structure_cells.clear()
+    c.provenance_armed = false
+    c.provenance_tainted_all = false
+}
+
+/// Deep-copies `c.generated_structure_pieces`.
+pub fn ChunkColumn.clone_structure_provenance_pieces(c: ChunkColumn) -> Vec<GeneratedStructurePiece> {
+    let out: Vec<GeneratedStructurePiece> = Vec.with_capacity(c.generated_structure_pieces.len())
+    for i in 0u64..c.generated_structure_pieces.len() {
+        out.push(GeneratedStructurePiece.clone_piece(c.generated_structure_pieces[i]))
+    }
+    out
+}
+
+/// Deep-copies `c.modified_structure_cells`.
+pub fn ChunkColumn.clone_modified_structure_cells(c: ChunkColumn) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let items = c.modified_structure_cells.items_view()
+    for i in 0u64..items.len() {
+        let _ = out.insert(items[i])
+    }
+    out
+}

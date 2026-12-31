@@ -180,6 +180,22 @@ priv fn loot_replace_entities(mut srv: ServerState, ents: [i32], start: u64, end
     writes
 }
 
+priv fn loot_context_for_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> xb_loot.LootContext {
+    let lctx = xb_loot.LootContext.default()
+    lctx.dimension = exec_dim_key(srv, dim)
+    lctx
+}
+
+priv fn loot_context_for_active_dim(srv: ServerState) -> xb_loot.LootContext {
+    let dim: xb_survival.SurvivalDim = match srv.active_dim {
+        0u8 => .Overworld,
+        1u8 => .Nether,
+        2u8 => .TheEnd,
+        c => .Custom(c),
+    }
+    loot_context_for_dim(srv, dim)
+}
+
 // Command-driven unpack has no opening player, luck or advancement trigger.
 priv fn loot_unpack(mut srv: ServerState, mut extra: xb_nbt.NbtCompound, mut slots: Vec<xb_menu.ItemStack>) -> bool {
     let .Some(raw) = extra.get_str("LootTable") else { return false }
@@ -192,12 +208,13 @@ priv fn loot_unpack(mut srv: ServerState, mut extra: xb_nbt.NbtCompound, mut slo
         .Some(reg) => .Some(reg),
         .None => .None,
     }
+    let lctx = loot_context_for_active_dim(srv)
     let rolled: Vec<xb_menu.ItemStack> = []
     if seed != 0 {
         let rng = xb_loot.LootRandom.new(seed, srv.level_dat.seed)
-        xb_loot.roll_loot(srv.stage7.loot_reg, table, xb_loot.LootContext.default(), registry, mut rng, mut rolled)
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, lctx, registry, mut rng, mut rolled)
     } else {
-        xb_loot.roll_loot(srv.stage7.loot_reg, table, xb_loot.LootContext.default(), registry, mut srv.stage8.loot_rng, mut rolled)
+        xb_loot.roll_loot(srv.stage7.loot_reg, table, lctx, registry, mut srv.stage8.loot_rng, mut rolled)
     }
     let idx = 0u64
     for st in rolled.view_of() {
@@ -236,6 +253,7 @@ priv fn loot_roll_table_or_inline(
     } else {
         srv.stage7.weather.thundering
     }
+    let lctx = loot_context_for_dim(srv, ctx.dim)
     let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
         .Some(reg) => .Some(reg),
         .None => .None,
@@ -254,7 +272,7 @@ priv fn loot_roll_table_or_inline(
         xb_loot.roll_inline_loot_with_weather(
             srv.stage7.loot_reg,
             table,
-            xb_loot.LootContext.default(),
+            lctx,
             w.raining,
             is_thundering,
             items_view,
@@ -273,7 +291,7 @@ priv fn loot_roll_table_or_inline(
     xb_loot.roll_loot_with_weather(
         srv.stage7.loot_reg,
         table_id,
-        xb_loot.LootContext.default(),
+        lctx,
         w.raining,
         is_thundering,
         items_view,
@@ -282,4 +300,106 @@ priv fn loot_roll_table_or_inline(
     )
     srv.stage8.loot_rng = rng
     (out, "", table_label.clone())
+}
+
+/// Executes `/loot` and returns `(reply, succeeded, tracked_write_count)`.
+/// Zero accepted drops succeed with result `0`, matching vanilla `CommandResponseTracker`.
+priv fn handle_loot_command_result(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    ctx: CmdExecCtx,
+    action: str,
+    move targets: Option<xb_commands.EntitySelector>,
+    pos: Option<xb_commands.Coord3>,
+    slot: str,
+    count: Option<u64>,
+    move source: xb_commands.LootSource,
+) -> (str, bool, i32) needs { xb_net.NetTransport } {
+    if extra_op_level(srv, conn_id.raw) < 2u8 {
+        return ("You do not have permission to use this command", false, 0i32)
+    }
+    let start = if action == "replace" {
+        let .Some(id) = loot_slot_id(slot) else { return ("Unknown slot '$slot'", false, 0i32) }
+        id
+    } else { 0u64 }
+    let (drops, err, table_label) = extra_roll_loot_source(mut srv, ctx, move source)
+    if !err.is_empty() {
+        return (err, false, 0i32)
+    }
+    if action == "give" {
+        let .Some(sel) = targets else { return ("No player was found", false, 0i32) }
+        let conns = extra_resolve_targets(mut srv, sel, ctx)
+        if conns.is_empty() {
+            return ("No player was found", false, 0i32)
+        }
+        let accepted: Vec<xb_menu.ItemStack> = Vec.new()
+        for ci in 0..conns.len() {
+            let .Some(s) = srv.sessions.remove(conns[ci]) else { continue }
+            for di in 0..drops.len() {
+                let st = xb_menu.clone_stack(drops[di])
+                if xb_menu.is_empty(st) {
+                    continue
+                }
+                accepted.push(xb_menu.clone_stack(st))
+                let ov = xb_menu.give_item(mut s.inventory, move st)
+                if !xb_menu.is_empty(ov) {
+                    let _ = throw_item(mut srv, s, move ov)
+                }
+            }
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            srv.sessions.insert(conns[ci], move s)
+        }
+        let reply = extra_loot_reply(srv, accepted.view_of(), table_label)
+        return (reply, true, exec_u64_to_i32_sat(accepted.len()))
+    } else if action == "spawn" {
+        let .Some(c3) = pos else { return ("Unknown or incomplete command. See below for error", false, 0i32) }
+        let v = c3.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+        let spawned: u64 = 0u64
+        for di in 0..drops.len() {
+            let st = xb_menu.clone_stack(drops[di])
+            if xb_menu.is_empty(st) {
+                continue
+            }
+            let _ = drop_at(mut srv, v.x, v.y, v.z, move st)
+            spawned += 1u64
+        }
+        let reply = extra_loot_reply(srv, drops.view_of(), table_label)
+        return (reply, true, exec_u64_to_i32_sat(spawned))
+    }
+    let end = start + (count ?? drops.len())
+    let is_block_target = targets.is_none()
+    if is_block_target {
+        let .Some(c3) = pos else { return ("Unknown or incomplete command. See below for error", false, 0i32) }
+        let v = c3.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+        let bx = xb_math.floor_f64(v.x)
+        let by = xb_math.floor_f64(v.y)
+        let bz = xb_math.floor_f64(v.z)
+        let bname = block_name_at(srv, v.x, v.y, v.z)
+        let is_container = bname == "minecraft:chest" || bname == "minecraft:trapped_chest"
+            || bname == "minecraft:barrel" || bname == "minecraft:hopper"
+            || bname == "minecraft:furnace" || bname == "minecraft:blast_furnace"
+            || bname == "minecraft:smoker" || bname == "minecraft:brewing_stand"
+            || bname == "minecraft:dispenser" || bname == "minecraft:dropper"
+            || bname == "minecraft:crafter" || bname.contains("shulker_box")
+        if !is_container {
+            return ("Target position $bx, $by, $bz is not a container", false, 0i32)
+        }
+        let bpos = xb_math.BlockPos.new(bx, by, bz)
+        if action == "insert" {
+            let used = extra_container_insert(mut srv, bpos, bname, drops.view_of())
+            let reply = extra_loot_reply(srv, used.view_of(), table_label)
+            return (reply, true, exec_u64_to_i32_sat(used.len()))
+        }
+        let .Some(writes) = extra_container_replace(mut srv, bpos, bname, start, end, drops.view_of()) else {
+            return ("The target does not have slot $start", false, 0i32)
+        }
+        return (loot_write_reply(srv, writes, drops.view_of(), table_label), true, exec_u64_to_i32_sat(writes.count))
+    }
+    let .Some(sel) = targets else { return ("No entity was found", false, 0i32) }
+    let ents = extra_resolve_entities(mut srv, sel, ctx)
+    if ents.is_empty() {
+        return ("No entity was found", false, 0i32)
+    }
+    let writes = loot_replace_entities(mut srv, ents.view_of(), start, end, drops.view_of())
+    (loot_write_reply(srv, writes, drops.view_of(), table_label), true, exec_u64_to_i32_sat(writes.count))
 }

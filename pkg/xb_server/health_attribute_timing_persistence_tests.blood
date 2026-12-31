@@ -1,0 +1,458 @@
+/// Behavioral tests for deferred max health clamping on tick, same-tick damage
+/// clamping, immediate NBT Health clamping, and persistence/restore-to-default
+/// of mob max health attributes and modifiers without affecting other attributes.
+namespace xb_server
+
+priv fn hatp_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-5
+}
+
+priv fn hatp_near_f32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-4f32
+}
+
+priv fn hatp_mob_hp(srv: ServerState, eid_i: i32) -> (f32, f32) {
+    let row_opt = srv.stage8.mobs.row_of(eid_i.cast_unsigned())
+    assert row_opt is .Some(_)
+    let row = match row_opt {
+        .Some(r) => r,
+        .None => 0u64,
+    }
+    let hot = srv.stage8.mobs.hot.view_of()
+    (hot.hp[row], hot.max_hp[row])
+}
+
+priv fn hatp_set_mob_hp(mut srv: ServerState, eid_i: i32, hp: f32) {
+    if srv.stage8.mobs.row_of(eid_i.cast_unsigned()) is .Some(row) {
+        let hot = srv.stage8.mobs.hot.view_of_mut()
+        hot.hp[row] = hp
+    }
+}
+
+priv fn hatp_eff_prop(prop: xb_proto.AttributeSnapshot) -> f64 {
+    let add_sum = 0.0
+    let mult_base = 0.0
+    let mult_total = 1.0
+    for m in 0..prop.modifiers.len() {
+        let md = prop.modifiers[m]
+        if md.op == 0i32 {
+            add_sum += md.amount
+        } else if md.op == 1i32 {
+            mult_base += md.amount
+        } else if md.op == 2i32 {
+            mult_total *= 1.0 + md.amount
+        }
+    }
+    (prop.base + add_sum) * (1.0 + mult_base) * mult_total
+}
+
+priv fn hatp_saw_attr(
+    frames: [Vec<u8>],
+    eid: i32,
+    attr_id: i32,
+    want_eff: f64,
+) -> bool {
+    let (ok, pkts) = cat_attr_pkts(frames)
+    assert ok
+    for i in 0..pkts.len() {
+        if pkts[i].entity_id == eid {
+            for j in 0..pkts[i].properties.len() {
+                if pkts[i].properties[j].attr_id == attr_id
+                    && hatp_near(hatp_eff_prop(pkts[i].properties[j]), want_eff)
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn hatp_saw_entity_health(
+    frames: [Vec<u8>],
+    kind: xb_mobs.MobKind,
+    eid: i32,
+    want_hp: f32,
+) -> bool {
+    let saw = false
+    let err_seen = false
+    try {
+        for i in 0..frames.len() {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                continue
+            }
+            let pkt = xb_proto.SetEntityData.decode(mut r)?
+            if pkt.entity_id != eid {
+                continue
+            }
+            let cr = xb_proto.PacketReader.new(pkt.raw_entries.view_of())
+            while !cr.is_empty() {
+                let idx = cr.read_u8()?
+                let ser = cr.read_varint()?
+                if idx == xb_proto.META_LIVING_HEALTH && ser == xb_proto.META_SER_FLOAT {
+                    let h = cr.read_f32_be()?
+                    if hatp_near_f32(h, want_hp) {
+                        saw = true
+                    }
+                } else {
+                    let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut cr)?
+                    if !cont {
+                        break
+                    }
+                }
+            }
+        }
+    } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+    }
+    assert !err_seen
+    saw
+}
+
+priv fn hatp_saw_any_entity_health(
+    frames: [Vec<u8>],
+    kind: xb_mobs.MobKind,
+    eid: i32,
+) -> bool {
+    let saw = false
+    let err_seen = false
+    try {
+        for i in 0..frames.len() {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                continue
+            }
+            let pkt = xb_proto.SetEntityData.decode(mut r)?
+            if pkt.entity_id != eid {
+                continue
+            }
+            let cr = xb_proto.PacketReader.new(pkt.raw_entries.view_of())
+            while !cr.is_empty() {
+                let idx = cr.read_u8()?
+                let ser = cr.read_varint()?
+                if idx == xb_proto.META_LIVING_HEALTH && ser == xb_proto.META_SER_FLOAT {
+                    let _ = cr.read_f32_be()?
+                    saw = true
+                } else {
+                    let (cont, _, _) = s8_meta_skip_and_is_default(kind, idx, ser, mut cr)?
+                    if !cont {
+                        break
+                    }
+                }
+            }
+        }
+    } catch {
+        err => {
+            let _ = err
+            err_seen = true
+        },
+    }
+    assert !err_seen
+    saw
+}
+
+test "mob_max_health_reduction_defers_health_clamp_until_tick" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let viewer = join_offline_player(mut srv, hub, "Watcher")
+        cat_move_player(mut srv, viewer.raw, 0.5, 64.0, 0.5)
+
+        // Normal mob (no NoAI) and NoAI mob both keep old Health on the same tick.
+        let (sp1, _) = handle_rcon_command(mut srv, "summon minecraft:pig 2.5 64 0.5 {NoGravity:1b}")
+        assert sp1 == "Summoned new Pig"
+        let p1 = srv.stage8.last_summon_eid
+        let up1 = entity_uuid(srv, p1.cast_unsigned()).to_dashed_str()
+
+        let (sp2, _) = handle_rcon_command(mut srv, "summon minecraft:pig 4.5 64 0.5 {NoAI:1b,NoGravity:1b}")
+        assert sp2 == "Summoned new Pig"
+        let p2 = srv.stage8.last_summon_eid
+        let up2 = entity_uuid(srv, p2.cast_unsigned()).to_dashed_str()
+
+        let (sz1, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 6.5 64 0.5 {NoAI:1b,NoGravity:1b}")
+        assert sz1 == "Summoned new Zombie"
+        let z1 = srv.stage8.last_summon_eid
+        let uz1 = entity_uuid(srv, z1.cast_unsigned()).to_dashed_str()
+
+        let (sz2, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 8.5 64 0.5 {NoAI:1b,NoGravity:1b}")
+        assert sz2 == "Summoned new Zombie"
+        let z2 = srv.stage8.last_summon_eid
+        let uz2 = entity_uuid(srv, z2.cast_unsigned()).to_dashed_str()
+
+        let (sz3, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 10.5 64 0.5 {NoAI:1b,NoGravity:1b}")
+        assert sz3 == "Summoned new Zombie"
+        let z3 = srv.stage8.last_summon_eid
+        let uz3 = entity_uuid(srv, z3.cast_unsigned()).to_dashed_str()
+
+        let (sz_ok, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 12.5 64 0.5 {NoAI:1b,NoGravity:1b}")
+        assert sz_ok == "Summoned new Zombie"
+        let z_ok = srv.stage8.last_summon_eid
+
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+
+        // 1. base set on normal pig and NoAI pig.
+        let _ = handle_rcon_command(mut srv, "attribute $up1 minecraft:max_health base set 5")
+        let _ = handle_rcon_command(mut srv, "attribute $up2 minecraft:max_health base set 5")
+        let (p1_hp0, p1_max0) = hatp_mob_hp(srv, p1)
+        let (p2_hp0, p2_max0) = hatp_mob_hp(srv, p2)
+        assert hatp_near_f32(p1_max0, 5.0f32) && hatp_near_f32(p1_hp0, 10.0f32)
+        assert hatp_near_f32(p2_max0, 5.0f32) && hatp_near_f32(p2_hp0, 10.0f32)
+        let (dp1_same, _) = handle_rcon_command(mut srv, "data get entity $up1 Health")
+        let (dp2_same, _) = handle_rcon_command(mut srv, "data get entity $up2 Health")
+        assert dp1_same.ends_with("has the following entity data: 10.0f")
+        assert dp2_same.ends_with("has the following entity data: 10.0f")
+
+        // 2. modifier add reducing max_health on zombie: UpdateAttributes sent, Health unchanged same tick.
+        let _ = handle_rcon_command(mut srv, "attribute $uz1 minecraft:max_health modifier add test:cut -12 add_value")
+        let (z1_hp0, z1_max0) = hatp_mob_hp(srv, z1)
+        assert hatp_near_f32(z1_max0, 8.0f32) && hatp_near_f32(z1_hp0, 20.0f32)
+        let (dz1_same, _) = handle_rcon_command(mut srv, "data get entity $uz1 Health")
+        assert dz1_same.ends_with("has the following entity data: 20.0f")
+        let same_frames = drain_s2c(hub, viewer)
+        assert hatp_saw_attr(same_frames.view_of(), z1, 23i32, 8.0)
+        assert !hatp_saw_any_entity_health(same_frames.view_of(), .Zombie, z1)
+        assert !hatp_saw_any_entity_health(same_frames.view_of(), .Pig, p1)
+        assert !hatp_saw_any_entity_health(same_frames.view_of(), .Pig, p2)
+
+        // 3. Lower then restore on the same tick leaves Health untouched after tick.
+        let _ = handle_rcon_command(mut srv, "attribute $uz2 minecraft:max_health base set 5")
+        let _ = handle_rcon_command(mut srv, "attribute $uz2 minecraft:max_health base set 20")
+
+        // 4. Entity removed after dirtying and before tick causes no error or cross-entity change.
+        let _ = handle_rcon_command(mut srv, "attribute $uz3 minecraft:max_health base set 4")
+        s8_remove_live_mob(mut srv, z3.cast_unsigned(), 10.5, 0.5)
+        assert srv.stage8.mobs.row_of(z3.cast_unsigned()).is_none()
+
+        // Next tick clamps p1, p2 (NoAI), and z1, emitting SetEntityData health updates.
+        step_stage8_tick(mut srv)
+        let (p1_hp1, _) = hatp_mob_hp(srv, p1)
+        let (p2_hp1, _) = hatp_mob_hp(srv, p2)
+        let (z1_hp1, _) = hatp_mob_hp(srv, z1)
+        let (z2_hp1, z2_max1) = hatp_mob_hp(srv, z2)
+        let (zok_hp, zok_max) = hatp_mob_hp(srv, z_ok)
+        assert hatp_near_f32(p1_hp1, 5.0f32)
+        assert hatp_near_f32(p2_hp1, 5.0f32)
+        assert hatp_near_f32(z1_hp1, 8.0f32)
+        assert hatp_near_f32(z2_max1, 20.0f32) && hatp_near_f32(z2_hp1, 20.0f32)
+        assert hatp_near_f32(zok_max, 20.0f32) && hatp_near_f32(zok_hp, 20.0f32)
+        let next_frames = drain_s2c(hub, viewer)
+        assert hatp_saw_entity_health(next_frames.view_of(), .Pig, p1, 5.0f32)
+        assert hatp_saw_entity_health(next_frames.view_of(), .Pig, p2, 5.0f32)
+        assert hatp_saw_entity_health(next_frames.view_of(), .Zombie, z1, 8.0f32)
+
+        // 5. Removing a boosting modifier defers clamp until tick; raising never heals upward.
+        let _ = handle_rcon_command(mut srv, "attribute $uz1 minecraft:max_health modifier remove test:cut")
+        let (z1_hp_up, z1_max_up) = hatp_mob_hp(srv, z1)
+        assert hatp_near_f32(z1_max_up, 20.0f32) && hatp_near_f32(z1_hp_up, 8.0f32)
+        let _ = handle_rcon_command(mut srv, "attribute $uz1 minecraft:max_health modifier add test:boost 10 add_value")
+        hatp_set_mob_hp(mut srv, z1, 28.0f32)
+        let _ = handle_rcon_command(mut srv, "attribute $uz1 minecraft:max_health modifier remove test:boost")
+        let (z1_hp_rm0, z1_max_rm0) = hatp_mob_hp(srv, z1)
+        assert hatp_near_f32(z1_max_rm0, 20.0f32) && hatp_near_f32(z1_hp_rm0, 28.0f32)
+        step_stage8_tick(mut srv)
+        let (z1_hp_rm1, _) = hatp_mob_hp(srv, z1)
+        assert hatp_near_f32(z1_hp_rm1, 20.0f32)
+
+        // 6. Same-tick damage after max_health reduction clamps resulting health to new effective max.
+        let (sp3, _) = handle_rcon_command(mut srv, "summon minecraft:pig 14.5 64 0.5 {NoAI:1b,NoGravity:1b,Health:200.0f}")
+        assert sp3 == "Summoned new Pig"
+        let p3 = srv.stage8.last_summon_eid
+        let up3 = entity_uuid(srv, p3.cast_unsigned()).to_dashed_str()
+        let (p3_hp_init, p3_max_init) = hatp_mob_hp(srv, p3)
+        assert hatp_near_f32(p3_max_init, 10.0f32) && hatp_near_f32(p3_hp_init, 10.0f32)
+        let _ = handle_rcon_command(mut srv, "attribute $up3 minecraft:max_health base set 5")
+        let (p3_hp_pre, _) = hatp_mob_hp(srv, p3)
+        assert hatp_near_f32(p3_hp_pre, 10.0f32)
+        let (dmg_rep, _) = handle_rcon_command(mut srv, "damage $up3 1 minecraft:generic")
+        assert dmg_rep.starts_with("Applied ")
+        let (p3_hp_dmg, _) = hatp_mob_hp(srv, p3)
+        assert hatp_near_f32(p3_hp_dmg, 5.0f32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_max_health_reduction_defers_health_clamp_including_frozen_world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let viewer = join_offline_player(mut srv, hub, "Runner")
+        let _ = drain_s2c(hub, viewer)
+
+        let _ = handle_rcon_command(mut srv, "attribute Runner minecraft:max_health modifier add test:pcut -8 add_value")
+        if srv.sessions.get_view(viewer.raw) is .Some(ps) {
+            assert hatp_near_f32(ps.vitals.max_health, 12.0f32)
+            assert hatp_near_f32(ps.vitals.health, 20.0f32)
+        } else {
+            assert false
+        }
+        step_stage8_tick(mut srv)
+        if srv.sessions.get_view(viewer.raw) is .Some(ps) {
+            assert hatp_near_f32(ps.vitals.max_health, 12.0f32)
+            assert hatp_near_f32(ps.vitals.health, 12.0f32)
+        } else {
+            assert false
+        }
+
+        // Restoring max_health does not heal upward.
+        let _ = handle_rcon_command(mut srv, "attribute Runner minecraft:max_health modifier remove test:pcut")
+        if srv.sessions.remove(viewer.raw) is .Some(ps) {
+            assert hatp_near_f32(ps.vitals.max_health, 20.0f32)
+            assert hatp_near_f32(ps.vitals.health, 12.0f32)
+            ps.vitals.health = 20.0f32
+            srv.sessions.insert(viewer.raw, move ps)
+        } else {
+            assert false
+        }
+
+        // Frozen world still ticks players and clamps dirty player max_health.
+        srv.stage7.tick_ctrl.frozen = true
+        let _ = handle_rcon_command(mut srv, "attribute Runner minecraft:max_health modifier add test:pcut2 -6 add_value")
+        if srv.sessions.get_view(viewer.raw) is .Some(ps) {
+            assert hatp_near_f32(ps.vitals.max_health, 14.0f32)
+            assert hatp_near_f32(ps.vitals.health, 20.0f32)
+        } else {
+            assert false
+        }
+        step_tick(mut srv, .None)
+        if srv.sessions.get_view(viewer.raw) is .Some(ps) {
+            assert hatp_near_f32(ps.vitals.max_health, 14.0f32)
+            assert hatp_near_f32(ps.vitals.health, 14.0f32)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_max_health_restore_default_and_modifiers_roundtrip_preserve_other_attrs" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let viewer = join_offline_player(mut srv, hub, "AttrCheck")
+        cat_move_player(mut srv, viewer.raw, 0.5, 64.0, 0.5)
+
+        // A. Lowered max_health in summon NBT, restored back to default 20.0, with unrelated movement_speed.
+        let (s1, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 2.5 64 0.5 {NoAI:1b,attributes:[{id:\"minecraft:max_health\",base:10.0d},{id:\"minecraft:movement_speed\",base:0.5d}],Health:10.0f}")
+        assert s1 == "Summoned new Zombie"
+        let z1 = srv.stage8.last_summon_eid
+        let u1 = entity_uuid(srv, z1.cast_unsigned()).to_dashed_str()
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, viewer)
+
+        let _ = handle_rcon_command(mut srv, "attribute $u1 minecraft:max_health base set 20")
+        let frames1 = drain_s2c(hub, viewer)
+        assert hatp_saw_attr(frames1.view_of(), z1, 23i32, 20.0)
+        hatp_set_mob_hp(mut srv, z1, 20.0f32)
+        let saved1 = s7_build_entity_compound(srv, z1)
+        let r1 = pe_spawn_loaded_mob(mut srv, .Zombie, saved1, 0u8)
+        let ur1 = entity_uuid(srv, r1.cast_unsigned()).to_dashed_str()
+        let (rhp1, rmax1) = hatp_mob_hp(srv, r1)
+        assert hatp_near_f32(rmax1, 20.0f32) && hatp_near_f32(rhp1, 20.0f32)
+        let (rattrs1, _) = handle_rcon_command(mut srv, "data get entity $ur1 attributes")
+        assert rattrs1.contains("movement_speed") && rattrs1.contains("0.5d")
+
+        // B. Summon NBT with base + modifier survives save/reload without double-applying modifier.
+        let (s2, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 4.5 64 0.5 {NoAI:1b,attributes:[{id:\"minecraft:max_health\",base:10.0d,modifiers:[{id:\"test:bonus\",amount:0.5d,operation:\"add_multiplied_total\"}]},{id:\"minecraft:movement_speed\",base:0.4d}],Health:15.0f}")
+        assert s2 == "Summoned new Zombie"
+        let z2 = srv.stage8.last_summon_eid
+        let saved2 = s7_build_entity_compound(srv, z2)
+        let r2 = pe_spawn_loaded_mob(mut srv, .Zombie, saved2, 0u8)
+        let ur2 = entity_uuid(srv, r2.cast_unsigned()).to_dashed_str()
+        let (rhp2, rmax2) = hatp_mob_hp(srv, r2)
+        assert hatp_near_f32(rmax2, 15.0f32) && hatp_near_f32(rhp2, 15.0f32)
+        let (g2, _) = handle_rcon_command(mut srv, "attribute $ur2 minecraft:max_health get")
+        let (bg2, _) = handle_rcon_command(mut srv, "attribute $ur2 minecraft:max_health base get")
+        assert (g2.ends_with("is 15") || g2.ends_with("is 15.0")) && (bg2.ends_with("is 10") || bg2.ends_with("is 10.0"))
+        let (rattrs2, _) = handle_rcon_command(mut srv, "data get entity $ur2 attributes")
+        assert rattrs2.contains("movement_speed") && rattrs2.contains("0.4d")
+
+        // C. Command base + modifier round-trip via save/load, then remove and restore to default.
+        let (s3, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 6.5 64 0.5 {NoAI:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.4d}]}")
+        assert s3 == "Summoned new Zombie"
+        let z3 = srv.stage8.last_summon_eid
+        let u3 = entity_uuid(srv, z3.cast_unsigned()).to_dashed_str()
+        let _ = handle_rcon_command(mut srv, "attribute $u3 minecraft:max_health base set 12")
+        let _ = handle_rcon_command(mut srv, "attribute $u3 minecraft:max_health modifier add test:cut -5 add_value")
+        let saved3 = s7_build_entity_compound(srv, z3)
+        let r3 = pe_spawn_loaded_mob(mut srv, .Zombie, saved3, 0u8)
+        let ur3 = entity_uuid(srv, r3.cast_unsigned()).to_dashed_str()
+        let (rhp3, rmax3) = hatp_mob_hp(srv, r3)
+        assert hatp_near_f32(rmax3, 7.0f32) && hatp_near_f32(rhp3, 7.0f32)
+        let (bg3, _) = handle_rcon_command(mut srv, "attribute $ur3 minecraft:max_health base get")
+        let (mg3, _) = handle_rcon_command(mut srv, "attribute $ur3 minecraft:max_health modifier value get test:cut")
+        assert (bg3.ends_with("is 12") || bg3.ends_with("is 12.0")) && (mg3.ends_with("is -5") || mg3.ends_with("is -5.0"))
+        let (rattrs3, _) = handle_rcon_command(mut srv, "data get entity $ur3 attributes")
+        assert rattrs3.contains("movement_speed") && rattrs3.contains("0.4d")
+
+        let _ = handle_rcon_command(mut srv, "attribute $ur3 minecraft:max_health modifier remove test:cut")
+        let _ = handle_rcon_command(mut srv, "attribute $ur3 minecraft:max_health base set 20")
+        let saved3b = s7_build_entity_compound(srv, r3)
+        let r3b = pe_spawn_loaded_mob(mut srv, .Zombie, saved3b, 0u8)
+        let ur3b = entity_uuid(srv, r3b.cast_unsigned()).to_dashed_str()
+        let (_, rmax3b) = hatp_mob_hp(srv, r3b)
+        assert hatp_near_f32(rmax3b, 20.0f32)
+        let (_, mod_ok) = handle_rcon_command(mut srv, "attribute $ur3b minecraft:max_health modifier value get test:cut")
+        assert !mod_ok
+        let (rattrs3b, _) = handle_rcon_command(mut srv, "data get entity $ur3b attributes")
+        assert rattrs3b.contains("movement_speed") && rattrs3b.contains("0.4d")
+
+        // D. Data merge overwriting attributes clears stale command max_health base/modifiers.
+        let (s4, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 8.5 64 0.5 {NoAI:1b}")
+        assert s4 == "Summoned new Zombie"
+        let z4 = srv.stage8.last_summon_eid
+        let u4 = entity_uuid(srv, z4.cast_unsigned()).to_dashed_str()
+        let _ = handle_rcon_command(mut srv, "attribute $u4 minecraft:max_health base set 30")
+        let _ = handle_rcon_command(mut srv, "attribute $u4 minecraft:max_health modifier add test:cut -10 add_value")
+        let _ = handle_rcon_command(mut srv, "data merge entity $u4 {attributes:[{id:\"minecraft:max_health\",base:12.0d},{id:\"minecraft:movement_speed\",base:0.35d}],Health:18.0f}")
+        let (hp4, max4) = hatp_mob_hp(srv, z4)
+        assert hatp_near_f32(max4, 12.0f32) && hatp_near_f32(hp4, 12.0f32)
+        let (g4, _) = handle_rcon_command(mut srv, "attribute $u4 minecraft:max_health get")
+        let (bg4, _) = handle_rcon_command(mut srv, "attribute $u4 minecraft:max_health base get")
+        assert (g4.ends_with("is 12") || g4.ends_with("is 12.0")) && (bg4.ends_with("is 12") || bg4.ends_with("is 12.0"))
+        let (attrs4, _) = handle_rcon_command(mut srv, "data get entity $u4 attributes")
+        assert attrs4.contains("movement_speed") && attrs4.contains("0.35d")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob_nbt_health_clamps_immediately_on_summon_and_load" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let _ = handle_rcon_command(mut srv, "summon minecraft:pig 0 64 0 {NoAI:1b,Health:200.0f}")
+        let (hp1, max1) = hatp_mob_hp(srv, srv.stage8.last_summon_eid)
+        assert hatp_near_f32(max1, 10.0f32) && hatp_near_f32(hp1, 10.0f32)
+
+        let comp = xb_nbt.NbtCompound.new()
+        let attrs = xb_nbt.NbtList.new()
+        let mh = xb_nbt.NbtCompound.new()
+        mh.put_str("id", "minecraft:max_health")
+        mh.put_double("base", 8.0)
+        attrs.push(.Compound(move mh))
+        comp.put_list("attributes", move attrs)
+        comp.put_float("Health", 40.0f32)
+        let loaded = pe_spawn_loaded_mob(mut srv, .Zombie, comp, 0u8)
+        let (hp2, max2) = hatp_mob_hp(srv, loaded)
+        assert hatp_near_f32(max2, 8.0f32) && hatp_near_f32(hp2, 8.0f32)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

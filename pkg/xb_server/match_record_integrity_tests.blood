@@ -1,0 +1,539 @@
+/// Focused consumer-visible integrity tests covering shadow-section cap overflow,
+/// scoreboard team invalidation, multi-tick delta-cap draining in exact order,
+/// chunk instance ID assignment, short packed palette safety, bystander ordering,
+/// and block-edit epoch visibility.
+namespace xb_server
+
+priv fn mri_test_server(seed: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.max_players = 32u32
+    cfg.view_distance = 1u8
+    cfg.generator_mode = .Flat
+    cfg.worldgen_profile = "flat"
+    cfg.world_seed = seed
+    cfg.replay_dir = "/mri_test/replays"
+    let srv = ServerState.minimal(move cfg)
+    srv.level_dat.seed = seed
+    srv.ops_state.replay_dir = "/mri_test/replays"
+    srv.world = xb_world_core.WorldMap.new()
+    srv
+}
+
+priv fn mri_seed_non_uniform_section(mut col: xb_world_core.ChunkColumn, sec_y: i32) {
+    let _ = col.set_block(0u64, sec_y, 0u64, DEFAULT_STONE_STATE_ID)
+    let _ = col.set_block(1u64, sec_y, 0u64, DEFAULT_DIRT_STATE_ID)
+}
+
+priv fn mri_assert_strict_voxel_order(deltas: [xb_replay.BcBlockDelta], start: u64, end: u64) {
+    if end <= start + 1u64 {
+        return
+    }
+    let prev = deltas[start]
+    let i = start + 1u64
+    while i < end {
+        let cur = deltas[i]
+        let ok = cur.y > prev.y
+            || (cur.y == prev.y && cur.z > prev.z)
+            || (cur.y == prev.y && cur.z == prev.z && cur.x > prev.x)
+        assert ok
+        prev = cur
+        i += 1u64
+    }
+}
+
+test "uniform non-empty section becoming non-uniform under shadow cap emits zero phantom air placements" {
+    let srv = mri_test_server(1101i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        // Fill exactly MR_MAX_SHADOW_SECTIONS (256) buffered sections:
+        // 21 chunks * 12 buffered sections (252) + 1 chunk * 4 buffered sections (4) = 256.
+        for ci in 0i32..21i32 {
+            let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(ci, 0), -64, 24u64, 0u32)
+            for k in 0i32..12i32 {
+                mri_seed_non_uniform_section(mut col, k * 16 - 64)
+            }
+            srv.world.insert_chunk(move col)
+        }
+        let extra = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(21, 0), -64, 24u64, 0u32)
+        for k in 0i32..4i32 {
+            mri_seed_non_uniform_section(mut extra, k * 16 - 64)
+        }
+        // Keep one uncapped positive-control uniform section? Add a capped uniform stone section on chunk 22.
+        srv.world.insert_chunk(move extra)
+
+        let target_cx = 22i32
+        let target_col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(target_cx, 0), -64, 24u64, 0u32)
+        target_col.sections[4u64] = xb_world_core.ChunkSection.uniform(DEFAULT_STONE_STATE_ID, 0u32)
+        target_col.block_rev += 1u64
+        srv.world.insert_chunk(move target_col)
+
+        let walker = join_offline_player(mut srv, hub, "Walker")
+        let _ = test_drain_packets(hub, walker)
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "cap-b1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 1024u16, meta_json: "{}" },
+        )
+        // Walk across all 23 chunks so player-chunk baselining shadows all 256 buffered sections + target stone chunk.
+        for ci in 0i32..23i32 {
+            if srv.sessions.remove(walker.raw) is .Some(s) {
+                s.x = (ci * 16 + 2).to_f64()
+                s.y = 2.0
+                s.z = 2.0
+                srv.sessions.insert(walker.raw, move s)
+            }
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].shadow_list.len() == 23u64
+        assert srv.match_recorder.active[0u64].shadow_section_count == MR_MAX_SHADOW_SECTIONS
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+
+        // First edit turns the uniform stone section (y=0..15) non-uniform while capped.
+        let bx = target_cx * 16
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + 2, 0, 2), DEFAULT_DIRT_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..12u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].deltas.len() == 1u64
+        let d0 = srv.match_recorder.active[0u64].deltas[0u64]
+        assert d0.x == bx + 2 && d0.y == 0i16 && d0.z == 2
+        assert d0.old_state == DEFAULT_STONE_STATE_ID.to_u16()
+        assert d0.new_state == DEFAULT_DIRT_STATE_ID.to_u16()
+
+        // Second edit in that same section while still capped must emit zero phantom 0->stone placements.
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(bx + 3, 0, 2), DEFAULT_DIRT_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..12u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        let deltas = srv.match_recorder.active[0u64].deltas.view_of()
+        for i in 0u64..deltas.len() {
+            assert deltas[i].old_state != 0u16
+        }
+        assert deltas.len() == 1u64
+
+        match_record_action(mut srv, "mri", .Discard { id: "cap-b1" })
+        xb_net.client_close(hub, walker)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "uniform non-empty section below shadow cap tracks sequential edits cleanly" {
+    let srv = mri_test_server(1102i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        col.sections[4u64] = xb_world_core.ChunkSection.uniform(DEFAULT_STONE_STATE_ID, 0u32)
+        col.block_rev += 1u64
+        srv.world.insert_chunk(move col)
+
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "cap-pos", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadow_section_count == 0u64
+
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(2, 0, 2), DEFAULT_DIRT_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].shadow_section_count == 1u64
+
+        assert srv.world.set_block_checked(xb_math.BlockPos.new(3, 0, 2), DEFAULT_DIRT_STATE_ID)
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 2u64
+
+        match_record_action(mut srv, "mri", .Discard { id: "cap-pos" })
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "team color updates during spectator and unrecorded dimension windows refresh on return" {
+    let srv = mri_test_server(1103i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = test_drain_packets(hub, bob)
+
+        assert srv.stage7.scoreboard.add_team("red")
+        if srv.stage7.scoreboard.teams.remove("red") is .Some(t) {
+            t.color = "red"
+            srv.stage7.scoreboard.teams.insert("red", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        assert srv.stage7.scoreboard.add_team("blue")
+        if srv.stage7.scoreboard.teams.remove("blue") is .Some(t) {
+            t.color = "blue"
+            srv.stage7.scoreboard.teams.insert("blue", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        assert srv.stage7.scoreboard.add_team_member("red", "Alice")
+        assert srv.stage7.scoreboard.add_team_member("blue", "Bob")
+
+        // Sidebar score churn must bump revision without bumping teams_revision.
+        assert srv.stage7.scoreboard.add_objective("hp", "dummy", "HP")
+        let prev_rev = srv.stage7.scoreboard.revision
+        let prev_trev = srv.stage7.scoreboard.teams_revision
+        assert srv.stage7.scoreboard.set_score("hp", "Alice", 20)
+        assert srv.stage7.scoreboard.revision == prev_rev + 1u64
+        assert srv.stage7.scoreboard.teams_revision == prev_trev
+
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "team-n1", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        let a_slot = srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64].slot.to_u64()
+        assert srv.match_recorder.active[0u64].roster[a_slot].team_color_rgb == 0xff5555u32
+
+        // Move Alice to Spectator while team color changes to green and Bob ticks.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.stage7.scoreboard.teams.remove("red") is .Some(t) {
+            t.color = "green"
+            srv.stage7.scoreboard.teams.insert("red", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster[a_slot].team_color_rgb == 0x55ff55u32
+
+        // Clear teams while Alice is in unrecorded Nether, then restore on return.
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        assert srv.stage7.scoreboard.remove_team("red")
+        assert srv.stage7.scoreboard.remove_team("blue")
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        srv.stage10.player_dims.insert(alice.raw, .Overworld)
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster[a_slot].team_color_rgb == 0x38bdf8u32
+
+        // Rename Alice to a player already on a gold team while teams_revision stays fixed.
+        assert srv.stage7.scoreboard.add_team("gold")
+        if srv.stage7.scoreboard.teams.remove("gold") is .Some(t) {
+            t.color = "gold"
+            srv.stage7.scoreboard.teams.insert("gold", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        assert srv.stage7.scoreboard.add_team_member("gold", "AliceRenamed")
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.name = "AliceRenamed"
+            srv.sessions.insert(alice.raw, move s)
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster[a_slot].name == "AliceRenamed"
+        assert srv.match_recorder.active[0u64].roster[a_slot].team_color_rgb == 0xffaa00u32
+
+        // Verify team removal/re-add and touch() all bump teams_revision while sidebar scores do not.
+        assert srv.stage7.scoreboard.teams_revision > prev_trev
+        let mid_trev = srv.stage7.scoreboard.teams_revision
+        assert srv.stage7.scoreboard.set_score("hp", "Alice", 25)
+        assert srv.stage7.scoreboard.teams_revision == mid_trev
+        if srv.stage7.scoreboard.teams.remove("gold") is .Some(t) {
+            t.color = "aqua"
+            srv.stage7.scoreboard.teams.insert("gold", move t)
+            srv.stage7.scoreboard.touch()
+        }
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].roster[a_slot].team_color_rgb == 0x55ffffu32
+
+        match_record_action(mut srv, "mri", .Discard { id: "team-n1" })
+        xb_net.client_close(hub, alice)
+        xb_net.client_close(hub, bob)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "over-cap block delta bursts resume in exact ascending order across ticks" {
+    let srv = mri_test_server(1104i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        // Seed section sy=0 (y=0..15) as 4-bit Indirect with 2 states.
+        let _ = col.set_block(0u64, 0, 0u64, 1u32)
+        let _ = col.set_block(1u64, 0, 0u64, 2u32)
+        srv.world.insert_chunk(move col)
+
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "burst-n2", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+
+        // 1) 4-bit fast path: change 600 voxels (y=1..2, full 256 each + 88 in y=3).
+        let changed: u64 = 0u64
+        for y in 1i32..=3i32 {
+            for z in 0i32..16i32 {
+                for x in 0i32..16i32 {
+                    if changed < 600u64 {
+                        assert srv.world.set_block_checked(xb_math.BlockPos.new(x, y, z), 3u32)
+                        changed += 1u64
+                    }
+                }
+            }
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 600u64
+        mri_assert_strict_voxel_order(srv.match_recorder.active[0u64].deltas.view_of(), 0u64, 600u64)
+
+        // 2) Empty -> full SingleValue section (4096 voxels) drains over 8 ticks.
+        let s1_start = srv.match_recorder.active[0u64].deltas.len()
+        if srv.world.chunks.remove(xb_math.ChunkPos.new(0, 0).pack_long()) is .Some(c) {
+            let prev_rev = c.sections[5u64].block_rev
+            c.sections[5u64] = xb_world_core.ChunkSection.uniform(DEFAULT_STONE_STATE_ID, 0u32)
+            c.sections[5u64].block_rev = prev_rev + 1u64
+            c.block_rev += 1u64
+            srv.world.chunks.insert(xb_math.ChunkPos.new(0, 0).pack_long(), move c)
+        }
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..8u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].deltas.len() == s1_start + 4096u64
+        mri_assert_strict_voxel_order(srv.match_recorder.active[0u64].deltas.view_of(), s1_start, s1_start + 4096u64)
+
+        // 3) Full SingleValue -> empty air (4096 voxels) drains over 8 ticks.
+        let s2_start = srv.match_recorder.active[0u64].deltas.len()
+        if srv.world.chunks.remove(xb_math.ChunkPos.new(0, 0).pack_long()) is .Some(c) {
+            let prev_rev = c.sections[5u64].block_rev
+            c.sections[5u64] = xb_world_core.ChunkSection.empty(0u32)
+            c.sections[5u64].block_rev = prev_rev + 1u64
+            c.block_rev += 1u64
+            srv.world.chunks.insert(xb_math.ChunkPos.new(0, 0).pack_long(), move c)
+        }
+        srv.block_mutation_epoch += 1u64
+        for _ in 0u64..8u64 {
+            srv.tick += 1u64
+            match_record_tick(mut srv)
+        }
+        assert srv.match_recorder.active[0u64].deltas.len() == s2_start + 4096u64
+        mri_assert_strict_voxel_order(srv.match_recorder.active[0u64].deltas.view_of(), s2_start, s2_start + 4096u64)
+
+        // 4) General fallback (5-bit Indirect): promote section sy=0 and change 600 voxels.
+        let s3_start = srv.match_recorder.active[0u64].deltas.len()
+        for k in 0i32..18i32 {
+            assert srv.world.set_block_checked(xb_math.BlockPos.new(k % 16, 4 + k / 16, 0), (10 + k).to_u32())
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == s3_start + 18u64
+
+        let s4_start = srv.match_recorder.active[0u64].deltas.len()
+        let ch5: u64 = 0u64
+        for y in 6i32..=8i32 {
+            for z in 0i32..16i32 {
+                for x in 0i32..16i32 {
+                    if ch5 < 600u64 {
+                        assert srv.world.set_block_checked(xb_math.BlockPos.new(x, y, z), 5u32)
+                        ch5 += 1u64
+                    }
+                }
+            }
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == s4_start + 512u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == s4_start + 600u64
+        mri_assert_strict_voxel_order(srv.match_recorder.active[0u64].deltas.view_of(), s4_start, s4_start + 600u64)
+
+        match_record_action(mut srv, "mri", .Discard { id: "burst-n2" })
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "over-cap burst inside a player chunk drains without prematurely advancing mutation epoch" {
+    let srv = mri_test_server(1105i64)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        let _ = col.set_block(0u64, 0, 0u64, 1u32)
+        let _ = col.set_block(1u64, 0, 0u64, 2u32)
+        srv.world.insert_chunk(move col)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.0
+            s.y = 4.0
+            s.z = 2.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "burst-pchunk", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.is_empty()
+
+        let changed: u64 = 0u64
+        for y in 1i32..=3i32 {
+            for z in 0i32..16i32 {
+                for x in 0i32..16i32 {
+                    if changed < 600u64 {
+                        assert srv.world.set_block_checked(xb_math.BlockPos.new(x, y, z), 3u32)
+                        changed += 1u64
+                    }
+                }
+            }
+        }
+        srv.block_mutation_epoch += 1u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 512u64
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 600u64
+        mri_assert_strict_voxel_order(srv.match_recorder.active[0u64].deltas.view_of(), 0u64, 600u64)
+
+        match_record_action(mut srv, "mri", .Discard { id: "burst-pchunk" })
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk generation helpers assign unique nonzero instance ids and short palettes stay safe" {
+    let wm = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(85u32, 10u32, 9u32, 41u32)
+    assert wm.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+    assert wm.get_or_generate_flat(xb_math.ChunkPos.new(1, 0), spec)
+    assert wm.get_or_generate_void(xb_math.ChunkPos.new(2, 0), -64, 24u64, 0u32)
+    wm.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(3, 0), -64, 24u64, 0u32))
+
+    let ids: Vec<u64> = []
+    for cx in 0i32..4i32 {
+        let .Some(col) = wm.get_chunk_view(xb_math.ChunkPos.new(cx, 0)) else {
+            assert false
+            return
+        }
+        assert col.instance_id != 0u64
+        for j in 0u64..ids.len() {
+            assert ids[j] != col.instance_id
+        }
+        ids.push(col.instance_id)
+    }
+
+    let short_ind = xb_world_core.BlockPalette.Indirect { bits: 5u8, palette: [0u32, 7u32], data: [0u64] }
+    let short_dir = xb_world_core.BlockPalette.Direct { bits: 8u8, data: [0u64] }
+    assert mr_new_pal_get_at(short_ind, 4095u64) == 0u16
+    assert mr_new_pal_get_at(short_dir, 4095u64) == 0u16
+    let sh_ind = MrShadowSection { sy: 0i8, block_rev: 0u64, uniform_state: 0u16, bits: 5u8, is_direct: false, palette: [0u16, 7u16], data: [0u64] }
+    let sh_dir = MrShadowSection { sy: 0i8, block_rev: 0u64, uniform_state: 0u16, bits: 8u8, is_direct: true, palette: [], data: [0u64] }
+    assert mr_shadow_sec_get_at(sh_ind, 4095u64) == 0u16
+    assert mr_shadow_sec_get_at(sh_dir, 4095u64) == 0u16
+}
+
+test "promoted bystander preserves play_conns order and we_apply_fill bumps mutation epoch" {
+    let (ok_srv, srv) = wet_setup_server()
+    assert ok_srv
+    srv.ops_state.replay_dir = "/mri_test/replays"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, HotLoader.MatchRecMock, xb_net.NetTransport.Loopback(hub_lay) } {
+        let carol = join_offline_player(mut srv, hub, "Carol")
+        let _ = test_drain_packets(hub, carol)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = test_drain_packets(hub, alice)
+        if srv.sessions.remove(carol.raw) is .Some(s) {
+            s.x = 4.0
+            s.z = 0.0
+            srv.sessions.insert(carol.raw, move s)
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.0
+            s.z = 0.0
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32)
+        srv.world.insert_chunk(move col)
+
+        match_record_action(
+            mut srv,
+            "mri",
+            .Begin { id: "ord-n5", worlds: ["world"], mode: "arena", origin_x: 0, origin_z: 0, half_size: 256u16, meta_json: "{}" },
+        )
+        let carol_slot = srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(carol.raw) ?? 0u64].slot
+        let alice_slot = srv.match_recorder.active[0u64].shadows[srv.match_recorder.active[0u64].shadow_idx_by_cid.lookup(alice.raw) ?? 0u64].slot
+
+        // Tick 1: Carol is calm-skipped before Alice emits via direct damage; Carol must precede Alice in poses!
+        srv.tick += 1u64
+        match_record_damage(mut srv, alice.raw, 0u64, 2.0f32, false, false)
+        match_record_tick(mut srv)
+
+        let carol_pos: u64 = 99999u64
+        let alice_pos: u64 = 99999u64
+        for i in 0u64..srv.match_recorder.active[0u64].poses.len() {
+            let p = srv.match_recorder.active[0u64].poses[i]
+            if p.tick == 1u32 && p.slot == carol_slot { carol_pos = i }
+            if p.tick == 1u32 && p.slot == alice_slot { alice_pos = i }
+        }
+        assert carol_pos < alice_pos && alice_pos < 99999u64
+
+        // Fill blocks without manually bumping srv.block_mutation_epoch; recorder must still observe the delta!
+        let ep_before = srv.block_mutation_epoch
+        let fill_res = we_apply_fill(mut srv, .Overworld, 2, 10, 2, 2, 10, 2, "minecraft:stone")
+        assert fill_res.is_ok()
+        assert srv.block_mutation_epoch > ep_before
+        srv.tick += 1u64
+        match_record_tick(mut srv)
+        assert srv.match_recorder.active[0u64].deltas.len() == 1u64
+
+        match_record_action(mut srv, "mri", .Discard { id: "ord-n5" })
+        xb_net.client_close(hub, carol)
+        xb_net.client_close(hub, alice)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

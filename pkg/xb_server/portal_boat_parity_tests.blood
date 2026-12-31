@@ -1,0 +1,415 @@
+/// Consumer-visible parity tests for portal cooldown ordering across entity
+/// types and boat fluid/dismount behavior around open and waterlogged trapdoors.
+namespace xb_server
+
+priv fn pbp_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","collision"],"shapes":[[[0.0,0.0,0.8125,1.0,1.0,1.0]],[[0.0,0.0,0.0,1.0,0.1875,1.0]],[[0.0,0.0,0.0,1.0,1.0,1.0]],[]],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:water","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":["level"],"property_values":[["0","1","2","3","4","5","6","7"]],"state_min":2,"state_max":9,"default_state":2,"has_block_entity":false},{"name":"minecraft:oak_trapdoor","id":3,"item":"minecraft:oak_trapdoor","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":3.0,"bounce_restitution":0.0,"property_keys":["facing","half","open","powered","waterlogged"],"property_values":[["north"],["bottom"],["true","false"],["false"],["true","false"]],"state_min":10,"state_max":13,"default_state":13,"has_block_entity":false},{"name":"minecraft:nether_portal","id":4,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":["axis"],"property_values":[["x","z"]],"state_min":14,"state_max":15,"default_state":14,"has_block_entity":false},{"name":"minecraft:obsidian","id":5,"item":"minecraft:obsidian","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":1200.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":16,"state_max":16,"default_state":16,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,3],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,2],[["0"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["1"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["2"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["3"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["4"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["5"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["6"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["7"],100.0,100.0,0,1,false,false,false,true,false,true,true,3],[["north","bottom","true","false","true"],3.0,3.0,0,1,false,true,true,false,false,false,false,0],[["north","bottom","true","false","false"],3.0,3.0,0,0,false,true,true,false,false,false,false,0],[["north","bottom","false","false","true"],3.0,3.0,0,1,false,true,true,false,false,false,false,1],[["north","bottom","false","false","false"],3.0,3.0,0,0,false,true,true,false,false,false,false,1],[["x"],-1.0,0.0,11,0,false,false,false,true,false,false,false,3],[["z"],-1.0,0.0,11,0,false,false,false,true,false,false,false,3],[[],50.0,1200.0,0,15,true,true,true,false,false,false,false,2]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:oak_boat","class":"BoatItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pbp_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:pbp_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8 = Stage8State.new(0i64, breg_view, .None)
+    srv.stage10.nether_portal_state_id = 14u32
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn pbp_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, state_id: u32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    let _ = srv.world.set_block(pos, state_id)
+}
+
+priv fn pbp_trapdoor_state(srv: ServerState, open: bool, waterlogged: bool) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", "north")
+    props.insert("half", "bottom")
+    props.insert("open", if open { "true" } else { "false" })
+    props.insert("powered", "false")
+    props.insert("waterlogged", if waterlogged { "true" } else { "false" })
+    match srv.block_registry {
+        .Some(reg) => reg.state_from_name_and_props("minecraft:oak_trapdoor", props) ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn pbp_portal_state(srv: ServerState, axis: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("axis", axis.clone())
+    match srv.block_registry {
+        .Some(reg) => reg.state_from_name_and_props("minecraft:nether_portal", props) ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn pbp_make_extra(eid: i32, x: f64, y: f64, z: f64) -> S8ExtraEntity {
+    S8ExtraEntity {
+        entity_id: eid,
+        kind: S8_EXTRA_ITEM_FRAME,
+        dim: 0u8,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        age: 1u32,
+        fuse: 0,
+        size: 1,
+        no_ai: true,
+        in_ground: false,
+        alive: true,
+    }
+}
+
+priv fn pbp_make_orb(eid: i32, x: f64, y: f64, z: f64) -> S8XpOrb {
+    S8XpOrb {
+        entity_id: eid,
+        dim: 0u8,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        value: 5,
+        count: 1,
+        age: 1u32,
+        on_ground: true,
+        following: 0,
+        alive: true,
+    }
+}
+
+test "non_player_mob_portal_cooldown_refreshes_inside_both_axes_and_decays_outside" {
+    let (ok, srv) = pbp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let px = pbp_portal_state(srv, "x")
+        let pz = pbp_portal_state(srv, "z")
+        assert px == 14u32
+        assert pz == 15u32
+        pbp_set_block(mut srv, 0, 64, 0, px)
+        pbp_set_block(mut srv, 10, 64, 0, pz)
+        pbp_set_block(mut srv, 20, 64, 0, pz)
+
+        // Mob inside axis=x portal at cooldown 300 decrements then refreshes back to 300.
+        let mob_x = srv.stage8.mobs.spawn_mob(.Pig, 0.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(mob_x.cast_signed(), 0u8)
+        srv.stage10.portal_tracker.apply_cooldown(mob_x)
+        s8_tick_entity_portals(mut srv)
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_x) == 300u32
+        assert dt_entity_portal_cooldown_i32(srv, mob_x.cast_signed()) == 300i32
+        assert s7_data_entity_compound(srv, mob_x.cast_signed()).get_int("PortalCooldown") == .Some(300i32)
+
+        // Staying inside for more than 300 ticks never expires cooldown or transfers the mob.
+        for _ in 0..305 {
+            s8_tick_entity_portals(mut srv)
+        }
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_x) == 300u32
+        assert (srv.stage8.entity_dims.lookup(mob_x.cast_signed()) ?? 0u8) == 0u8
+
+        // Mob inside axis=z portal at cooldown 300 also refreshes back to 300.
+        let mob_z = srv.stage8.mobs.spawn_mob(.Pig, 10.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(mob_z.cast_signed(), 0u8)
+        srv.stage10.portal_tracker.apply_cooldown(mob_z)
+        s8_tick_entity_portals(mut srv)
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_z) == 300u32
+
+        // Mob inside axis=z portal with no cooldown transfers to Nether and enters cooldown 300.
+        let mob_z_go = srv.stage8.mobs.spawn_mob(.Pig, 20.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(mob_z_go.cast_signed(), 0u8)
+        s8_tick_entity_portals(mut srv)
+        assert (srv.stage8.entity_dims.lookup(mob_z_go.cast_signed()) ?? 0u8) == 1u8
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_z_go) == 300u32
+
+        // Mob inside portal with cooldown 1 decrements to 0 without refreshing, then transfers next tick.
+        let mob_one = srv.stage8.mobs.spawn_mob(.Pig, 0.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(mob_one.cast_signed(), 0u8)
+        srv.stage10.portal_tracker.apply_cooldown(mob_one)
+        for _ in 0..299 {
+            let _ = srv.stage10.portal_tracker.tick_entity(mob_one, .Outside)
+        }
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_one) == 1u32
+        s8_tick_entity_portals(mut srv)
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_one) == 0u32
+        assert (srv.stage8.entity_dims.lookup(mob_one.cast_signed()) ?? 0u8) == 0u8
+        s8_tick_entity_portals(mut srv)
+        assert (srv.stage8.entity_dims.lookup(mob_one.cast_signed()) ?? 0u8) == 1u8
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_one) == 300u32
+
+        // Negative control: mob outside portal decrements by 1 each tick.
+        let mob_out = srv.stage8.mobs.spawn_mob(.Pig, 40.5, 64.0, 0.5)
+        srv.stage8.entity_dims.insert(mob_out.cast_signed(), 0u8)
+        srv.stage10.portal_tracker.apply_cooldown(mob_out)
+        s8_tick_entity_portals(mut srv)
+        assert srv.stage10.portal_tracker.cooldown_remaining(mob_out) == 299u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "non_player_extra_orb_and_item_portal_cooldown_refreshes_inside" {
+    let (ok, srv) = pbp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        pbp_set_block(mut srv, 0, 64, 0, pbp_portal_state(srv, "x"))
+
+        let extra_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        srv.stage8.extras.push(pbp_make_extra(extra_eid, 0.5, 64.0, 0.5))
+        srv.stage10.portal_tracker.apply_cooldown(extra_eid.cast_unsigned())
+
+        let orb_eid = srv.next_entity_id
+        srv.next_entity_id += 1
+        srv.stage8.xp_orbs.push(pbp_make_orb(orb_eid, 0.5, 64.0, 0.5))
+        srv.stage10.portal_tracker.apply_cooldown(orb_eid.cast_unsigned())
+
+        let .Some(in_stack) = new_item_stack_by_name(srv, "minecraft:stone", 1u8) else { assert false; return }
+        let item_in = spawn_ground_item(mut srv, 0.5, 64.0, 0.5, 0.0, 0.0, 0.0, move in_stack, 0u16)
+        s8_arm_item_portal(mut srv, item_in, 0u8, 0.5, 64.0, 0.5)
+        srv.stage10.portal_tracker.apply_cooldown(item_in.cast_unsigned())
+
+        let .Some(out_stack) = new_item_stack_by_name(srv, "minecraft:stone", 1u8) else { assert false; return }
+        let item_out = spawn_ground_item(mut srv, 30.5, 64.0, 0.5, 0.0, 0.0, 0.0, move out_stack, 0u16)
+        s8_arm_item_portal(mut srv, item_out, 0u8, 30.5, 64.0, 0.5)
+        srv.stage10.portal_tracker.apply_cooldown(item_out.cast_unsigned())
+
+        s8_tick_entity_portals(mut srv)
+        assert srv.stage10.portal_tracker.cooldown_remaining(extra_eid.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(orb_eid.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(item_in.cast_unsigned()) == 300u32
+        assert srv.stage10.portal_tracker.cooldown_remaining(item_out.cast_unsigned()) == 299u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player_portal_cooldown_refreshes_inside_and_decays_once_per_tick_outside" {
+    let (ok, srv) = pbp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        pbp_set_block(mut srv, 0, 64, 0, pbp_portal_state(srv, "x"))
+        let p = join_offline_player(mut srv, hub, "PortalWalker")
+        let peid = match srv.sessions.remove(p.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 0.5
+                s.y = 64.0
+                s.z = 0.5
+                srv.sessions.insert(p.raw, move s)
+                eid
+            },
+            .None => 0i32,
+        }
+        assert peid > 0i32
+        let puid = peid.cast_unsigned()
+        dt_set_player_portal_cooldown(mut srv, puid)
+        assert dt_player_portal_cooldown(srv, puid) == 10u32
+
+        // Standing inside the portal refreshes cooldown back to 10 on the same tick.
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 10u32
+        assert s7_data_entity_compound(srv, peid).get_int("PortalCooldown") == .Some(10i32)
+
+        // Stepping outside decays strictly by 1 tick per server tick (not 2).
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.x = 40.5
+            srv.sessions.insert(p.raw, move s)
+        }
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 9u32
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 8u32
+        for _ in 0..3 {
+            s10_tick_portals(mut srv)
+        }
+        assert dt_player_portal_cooldown(srv, puid) == 5u32
+        for _ in 0..4 {
+            s10_tick_portals(mut srv)
+        }
+        assert dt_player_portal_cooldown(srv, puid) == 1u32
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 0u32
+
+        // Disallowed player (riding) inside portal still decrements only once per tick.
+        dt_set_player_portal_cooldown(mut srv, puid)
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            s.x = 0.5
+            s.vitals.dead = true
+            srv.sessions.insert(p.raw, move s)
+        }
+        s10_tick_portals(mut srv)
+        assert dt_player_portal_cooldown(srv, puid) == 9u32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "boat_classification_on_waterlogged_and_dry_open_trapdoors" {
+    let (ok, srv) = pbp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let wet_open = pbp_trapdoor_state(srv, true, true)
+        let dry_open = pbp_trapdoor_state(srv, true, false)
+        let wet_closed = pbp_trapdoor_state(srv, false, true)
+        assert wet_open == 10u32
+        assert dry_open == 11u32
+        assert wet_closed == 12u32
+
+        pbp_set_block(mut srv, 0, 63, 0, wet_open)
+        pbp_set_block(mut srv, 10, 63, 0, wet_closed)
+        pbp_set_block(mut srv, 20, 63, 0, 2u32) // plain water source
+        pbp_set_block(mut srv, 30, 63, 0, dry_open)
+        pbp_set_block(mut srv, 40, 63, 0, dry_open)
+
+        // Waterlogged open trapdoor matches plain water and waterlogged closed trapdoor:
+        // submerged -> UNDER_WATER (3), surface -> IN_WATER (2), resting above -> ON_LAND (1).
+        let b_wet_sub = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 63.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_wet_sub, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_wet_sub, s8_veh_default_state(.Boat))
+        let b_wet_surf = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 63.4, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_wet_surf, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_wet_surf, s8_veh_default_state(.Boat))
+        let b_wet_top = srv.stage8.mobs.spawn_mob(.Boat, 0.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_wet_top, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_wet_top, s8_veh_default_state(.Boat))
+
+        let b_closed_sub = srv.stage8.mobs.spawn_mob(.Boat, 10.5, 63.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_closed_sub, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_closed_sub, s8_veh_default_state(.Boat))
+        let b_closed_surf = srv.stage8.mobs.spawn_mob(.Boat, 10.5, 63.4, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_closed_surf, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_closed_surf, s8_veh_default_state(.Boat))
+
+        let b_water_sub = srv.stage8.mobs.spawn_mob(.Boat, 20.5, 63.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_water_sub, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_water_sub, s8_veh_default_state(.Boat))
+        let b_water_surf = srv.stage8.mobs.spawn_mob(.Boat, 20.5, 63.4, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_water_surf, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_water_surf, s8_veh_default_state(.Boat))
+
+        // Dry open trapdoor: overlapping vertical panel -> ON_LAND (1), clear of panel -> IN_AIR (0).
+        let b_dry_panel = srv.stage8.mobs.spawn_mob(.Boat, 30.5, 63.4, 0.5)
+        srv.stage8.vehicle_kinds.insert(b_dry_panel, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_dry_panel, s8_veh_default_state(.Boat))
+        let b_dry_clear = srv.stage8.mobs.spawn_mob(.Boat, 40.5, 63.4, 0.0)
+        srv.stage8.vehicle_kinds.insert(b_dry_clear, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(b_dry_clear, s8_veh_default_state(.Boat))
+
+        s8_tick_vehicles(mut srv)
+
+        assert s8_veh_state(srv, b_wet_sub, .Boat).boat_status == 3i32
+        let wet_surf_st = s8_veh_state(srv, b_wet_surf, .Boat)
+        assert wet_surf_st.boat_status == 2i32
+        assert std.f64.abs(wet_surf_st.water_level - (63i32.to_f32() + 8.0f32 / 9.0f32).to_f64()) < 1.0e-6
+        let wet_top_st = s8_veh_state(srv, b_wet_top, .Boat)
+        assert wet_top_st.boat_status == 1i32
+        assert std.f32.abs(wet_top_st.land_friction - 0.6f32) < 1.0e-5
+
+        assert s8_veh_state(srv, b_closed_sub, .Boat).boat_status == 3i32
+        assert s8_veh_state(srv, b_closed_surf, .Boat).boat_status == 2i32
+        assert s8_veh_state(srv, b_water_sub, .Boat).boat_status == 3i32
+        assert s8_veh_state(srv, b_water_surf, .Boat).boat_status == 2i32
+
+        assert s8_veh_state(srv, b_dry_panel, .Boat).boat_status == 1i32
+        assert s8_veh_state(srv, b_dry_clear, .Boat).boat_status == 0i32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "boat_dismount_on_waterlogged_and_dry_open_trapdoors" {
+    let (ok, srv) = pbp_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let wet_open = pbp_trapdoor_state(srv, true, true)
+        let dry_open = pbp_trapdoor_state(srv, true, false)
+        let wet_closed = pbp_trapdoor_state(srv, false, true)
+        let stone = 1u32
+
+        let p = join_offline_player(mut srv, hub, "BoatRider")
+        let peid = match srv.sessions.get_view(p.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert peid > 0i32
+
+        // Boat at (8.5, 63.5, 8.5): maxY=64.0625 -> target_by=64, below_y=63.
+        // Player yaw=0.0 dismounts toward +Z (target cell (8, 63, 9)).
+        let boat = srv.stage8.mobs.spawn_mob(.Boat, 8.5, 63.5, 8.5)
+        srv.stage8.vehicle_kinds.insert(boat, "minecraft:oak_boat")
+        srv.stage8.vehicle_state.insert(boat, s8_veh_default_state(.Boat))
+        srv.stage8.entity_dims.insert(boat.cast_signed(), 0u8)
+
+        // Waterlogged open trapdoor below escape target: isWaterAt(below) is true, so dismount stays above boat.
+        pbp_set_block(mut srv, 8, 63, 9, wet_open)
+        let loc_wet_open = s8_dismount_location_for_passenger(srv, boat, .Some(.Boat), peid, 0.0f32, 0u8)
+        assert std.f64.abs(loc_wet_open.0 - 8.5) < 1.0e-6
+        assert std.f64.abs(loc_wet_open.1 - 64.0625) < 1.0e-6
+        assert std.f64.abs(loc_wet_open.2 - 8.5) < 1.0e-6
+
+        // Waterlogged closed trapdoor below escape target: also stays above boat.
+        pbp_set_block(mut srv, 8, 63, 9, wet_closed)
+        let loc_wet_closed = s8_dismount_location_for_passenger(srv, boat, .Some(.Boat), peid, 0.0f32, 0u8)
+        assert std.f64.abs(loc_wet_closed.0 - 8.5) < 1.0e-6
+        assert std.f64.abs(loc_wet_closed.1 - 64.0625) < 1.0e-6
+        assert std.f64.abs(loc_wet_closed.2 - 8.5) < 1.0e-6
+
+        // Plain water below escape target: also stays above boat.
+        pbp_set_block(mut srv, 8, 63, 9, 2u32)
+        let loc_water = s8_dismount_location_for_passenger(srv, boat, .Some(.Boat), peid, 0.0f32, 0u8)
+        assert std.f64.abs(loc_water.0 - 8.5) < 1.0e-6
+        assert std.f64.abs(loc_water.1 - 64.0625) < 1.0e-6
+        assert std.f64.abs(loc_water.2 - 8.5) < 1.0e-6
+
+        // Dry open trapdoor below escape target: BlockGetter.getBlockFloorHeight uses raw collision shape (maxY=1.0 -> floor 0.0),
+        // so passenger lands at (8.5, 64.0, 8.5 + escape_dist).
+        pbp_set_block(mut srv, 8, 63, 9, dry_open)
+        let loc_dry_open = s8_dismount_location_for_passenger(srv, boat, .Some(.Boat), peid, 0.0f32, 0u8)
+        assert std.f64.abs(loc_dry_open.0 - 8.5) < 1.0e-6
+        assert std.f64.abs(loc_dry_open.1 - 64.0) < 1.0e-6
+        assert loc_dry_open.2 > 9.5
+
+        // Positive control: solid stone below escape target lands at (8.5, 64.0, 8.5 + escape_dist).
+        pbp_set_block(mut srv, 8, 63, 9, stone)
+        let loc_stone = s8_dismount_location_for_passenger(srv, boat, .Some(.Boat), peid, 0.0f32, 0u8)
+        assert std.f64.abs(loc_stone.0 - 8.5) < 1.0e-6
+        assert std.f64.abs(loc_stone.1 - 64.0) < 1.0e-6
+        assert std.f64.abs(loc_stone.2 - loc_dry_open.2) < 1.0e-6
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

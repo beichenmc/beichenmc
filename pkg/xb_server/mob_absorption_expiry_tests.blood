@@ -1,0 +1,249 @@
+/// Consumer-visible tests for delayed mob Absorption expiry after damage depletion,
+/// including NoAI mobs, weaker-reapplication survival, hidden backup cleanup,
+/// coexisting effects, frozen/sprint tick commands, and high-population ticks.
+namespace xb_server
+
+priv fn maet_approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01f32
+}
+
+priv fn maet_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    let _ = srv.stage7.scoreboard.add_objective("proof", "dummy", "proof")
+    srv
+}
+
+priv fn maet_mob_effect(
+    srv: ServerState,
+    ueid: u32,
+    kind: xb_player.EffectKind,
+) -> Option<xb_player.EffectInstance> {
+    match srv.stage8.mob_effects.get_view(ueid) {
+        .Some(es) => xb_player.get_effect(es, kind),
+        .None => .None,
+    }
+}
+
+priv fn maet_find_tagged_mob(srv: ServerState, tag: str) -> Option<u32> {
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0u64..v.alive.len() {
+        if !v.alive[i] {
+            continue
+        }
+        let ueid = v.entity_id[i]
+        if srv.stage7.entity_tags.get_view(ueid.cast_signed()) is .Some(tags) {
+            if tags.contains(tag) {
+                return .Some(ueid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn maet_run_stored(
+    mut srv: ServerState,
+    cmd: str,
+) -> (str, i32, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = srv.stage7.scoreboard.set_score("proof", "success", 42)
+    let _ = srv.stage7.scoreboard.set_score("proof", "result", 42)
+    let wrapped = "execute store success score success proof store result score result proof run $cmd"
+    let (reply, _) = handle_rcon_command(mut srv, wrapped)
+    let succ = srv.stage7.scoreboard.get_score("proof", "success") ?? -1
+    let res = srv.stage7.scoreboard.get_score("proof", "result") ?? -1
+    (reply, succ, res)
+}
+
+priv fn maet_run_population_matrix(fillers: u64) {
+    let srv = maet_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "ExpiryObs")
+        for fi in 0u64..fillers {
+            let fx = 100.0 + fi.to_f64() * 2.0
+            let fid = srv.stage8.mobs.spawn_mob_persistent(.Cow, fx, 201.0, 100.0)
+            let _ = srv.stage7.entity_no_ai.insert(fid.cast_signed())
+        }
+
+        let cow_noai_dep = srv.stage8.mobs.spawn_mob_persistent(.Cow, 2.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_noai_dep.cast_signed())
+        let cow_ai_dep = srv.stage8.mobs.spawn_mob_persistent(.Cow, 4.5, 201.0, 2.5)
+        let cow_weak_refill = srv.stage8.mobs.spawn_mob_persistent(.Cow, 6.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_weak_refill.cast_signed())
+        let cow_partial = srv.stage8.mobs.spawn_mob_persistent(.Cow, 8.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_partial.cast_signed())
+        let cow_hidden_dep = srv.stage8.mobs.spawn_mob_persistent(.Cow, 10.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_hidden_dep.cast_signed())
+        let cow_with_speed = srv.stage8.mobs.spawn_mob_persistent(.Cow, 12.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_with_speed.cast_signed())
+        let cow_explicit_zero = srv.stage8.mobs.spawn_mob_persistent(.Cow, 14.5, 201.0, 2.5)
+        let _ = srv.stage7.entity_no_ai.insert(cow_explicit_zero.cast_signed())
+
+        // Apply Absorption II (8.0 HP, 1200t) to each scenario mob.
+        let targets: [u32; 5] = [cow_noai_dep, cow_ai_dep, cow_weak_refill, cow_partial, cow_with_speed]
+        for ti in 0u64..targets.len() {
+            smp_apply_effect_to_mob(mut srv, targets[ti].cast_signed(), .Absorption, 1u8, 1200)
+        }
+        smp_apply_effect_to_mob(mut srv, cow_with_speed.cast_signed(), .Speed, 0u8, 600)
+        smp_apply_effect_to_mob(mut srv, cow_hidden_dep.cast_signed(), .Absorption, 0u8, 2400)
+        smp_apply_effect_to_mob(mut srv, cow_hidden_dep.cast_signed(), .Absorption, 1u8, 1)
+        smp_apply_effect_to_mob(mut srv, cow_explicit_zero.cast_signed(), .Absorption, 1u8, 1200)
+
+        // Deplete shield on depleted cases; partially deplete negative control.
+        let _ = hurt_mob(mut srv, cow_noai_dep, MobHit { amount: 8.0f32, kind: .Generic, from_x: 2.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, cow_ai_dep, MobHit { amount: 8.0f32, kind: .Generic, from_x: 4.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, cow_weak_refill, MobHit { amount: 8.0f32, kind: .Generic, from_x: 6.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, cow_partial, MobHit { amount: 4.0f32, kind: .Generic, from_x: 8.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, cow_hidden_dep, MobHit { amount: 8.0f32, kind: .Generic, from_x: 10.5, from_z: 2.5 })
+        let _ = hurt_mob(mut srv, cow_with_speed, MobHit { amount: 8.0f32, kind: .Generic, from_x: 12.5, from_z: 2.5 })
+        srv.stage8.mobs.absorption.insert(cow_explicit_zero, 0.0f32)
+
+        // Reapply weaker short Absorption I (30s = 600t) on cow_weak_refill via command:
+        // must refill only 4.0 without immediate success (0/0) and survive the tick.
+        let weak_tags: Set<str> = Set.new()
+        let _ = weak_tags.insert("weakref")
+        srv.stage7.entity_tags.insert(cow_weak_refill.cast_signed(), move weak_tags)
+        let (r_weak, s_weak, v_weak) = maet_run_stored(mut srv, "effect give @e[tag=weakref,limit=1] minecraft:absorption 30 0")
+        assert r_weak == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_weak == 0 && v_weak == 0
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(cow_weak_refill) ?? 0.0f32, 4.0f32)
+
+        // Pre-tick: all depleted mobs still carry active Absorption.
+        assert srv.stage8.mobs.absorption.lookup(cow_noai_dep).is_none()
+        assert srv.stage8.mobs.absorption.lookup(cow_ai_dep).is_none()
+        assert srv.stage8.mobs.absorption.lookup(cow_hidden_dep).is_none()
+        assert srv.stage8.mobs.absorption.lookup(cow_with_speed).is_none()
+        assert maet_mob_effect(srv, cow_noai_dep, .Absorption).is_some()
+        assert maet_mob_effect(srv, cow_ai_dep, .Absorption).is_some()
+        assert maet_mob_effect(srv, cow_hidden_dep, .Absorption) is .Some(hd0) && hd0.amplifier == 1u8 && hd0.duration_ticks == 1
+        assert maet_mob_effect(srv, cow_with_speed, .Absorption).is_some()
+        assert maet_mob_effect(srv, cow_explicit_zero, .Absorption).is_some()
+
+        // Advance one normal world tick.
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+
+        // Still-depleted mobs (NoAI, AI, hidden-backup, coexisting Speed, explicit 0.0) lose Absorption.
+        assert maet_mob_effect(srv, cow_noai_dep, .Absorption).is_none()
+        assert !srv.stage8.mob_effects.contains(cow_noai_dep)
+        assert srv.stage8.mobs.absorption.lookup(cow_noai_dep).is_none()
+
+        assert maet_mob_effect(srv, cow_ai_dep, .Absorption).is_none()
+        assert !srv.stage8.mob_effects.contains(cow_ai_dep)
+        assert srv.stage8.mobs.absorption.lookup(cow_ai_dep).is_none()
+
+        assert maet_mob_effect(srv, cow_hidden_dep, .Absorption).is_none()
+        assert !srv.stage8.mob_effects.contains(cow_hidden_dep)
+        assert srv.stage8.mobs.absorption.lookup(cow_hidden_dep).is_none()
+
+        assert maet_mob_effect(srv, cow_with_speed, .Absorption).is_none()
+        assert maet_mob_effect(srv, cow_with_speed, .Speed) is .Some(sp) && sp.duration_ticks == 599
+        assert srv.stage8.mobs.absorption.lookup(cow_with_speed).is_none()
+
+        assert maet_mob_effect(srv, cow_explicit_zero, .Absorption).is_none()
+        assert !srv.stage8.mob_effects.contains(cow_explicit_zero)
+        assert srv.stage8.mobs.absorption.lookup(cow_explicit_zero).is_none()
+
+        // Negative controls: weaker refill (4.0) and partially depleted (4.0) both survive.
+        assert maet_mob_effect(srv, cow_weak_refill, .Absorption) is .Some(wr) && wr.amplifier == 1u8 && wr.duration_ticks == 1199
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(cow_weak_refill) ?? 0.0f32, 4.0f32)
+        assert maet_mob_effect(srv, cow_partial, .Absorption) is .Some(pt) && pt.amplifier == 1u8 && pt.duration_ticks == 1199
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(cow_partial) ?? 0.0f32, 4.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob delayed absorption expiry matches vanilla freeze reapply and sprint tick" {
+    let srv = maet_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "EdgeObs")
+        let (r_freeze, _) = handle_rcon_command(mut srv, "tick freeze")
+        assert r_freeze == "The game is frozen"
+
+        let (r_s1, _) = handle_rcon_command(mut srv, "summon cow 2.5 201 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"shield\",\"both\"]}")
+        let (r_s2, _) = handle_rcon_command(mut srv, "summon cow 4.5 201 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"both\"]}")
+        assert r_s1 == "Summoned new Cow"
+        assert r_s2 == "Summoned new Cow"
+        let .Some(shield_id) = maet_find_tagged_mob(srv, "shield") else { assert false; return }
+        let .Some(both_id) = maet_find_tagged_mob(srv, "both") else { assert false; return }
+        if both_id == shield_id {
+            let v = srv.stage8.mobs.hot.view_of()
+            let found = false
+            for i in 0u64..v.alive.len() {
+                if v.alive[i] && v.entity_id[i] != shield_id {
+                    if srv.stage7.entity_tags.get_view(v.entity_id[i].cast_signed()) is .Some(tags) {
+                        if tags.contains("both") {
+                            both_id = v.entity_id[i]
+                            found = true
+                        }
+                    }
+                }
+            }
+            assert found
+        }
+
+        // Apply 60s Absorption II to shield and deplete to 0 via damage command.
+        let (r_g1, _) = handle_rcon_command(mut srv, "effect give @e[tag=shield,limit=1] minecraft:absorption 60 1")
+        assert r_g1 == "Applied 1 effect(s) to Cow"
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(shield_id) ?? 0.0f32, 8.0f32)
+        let (r_d1, _) = handle_rcon_command(mut srv, "damage @e[tag=shield,limit=1] 8 minecraft:generic")
+        assert r_d1 == "Applied 8.0 damage to Cow"
+        assert srv.stage8.mobs.absorption.lookup(shield_id).is_none()
+
+        // 1. Depleted zero still has active_effects before tick (including across a frozen tick).
+        let (r_ae1, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] active_effects")
+        assert r_ae1.contains("minecraft:absorption") && r_ae1.contains("duration: 1200") && r_ae1.contains("amplifier: 1b")
+        step_tick(mut srv, .None)
+        let (r_ae1_frozen, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] active_effects")
+        assert r_ae1_frozen.contains("minecraft:absorption") && r_ae1_frozen.contains("duration: 1200")
+
+        // 2. Weaker short reapply refills only 4.0 without immediate success (0/0).
+        let (r_weak, s_weak, v_weak) = maet_run_stored(mut srv, "effect give @e[tag=shield,limit=1] minecraft:absorption 30 0")
+        assert r_weak == "Unable to apply 1 effect(s) (Cow is either immune to effects, or has something stronger)"
+        assert s_weak == 0 && v_weak == 0
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(shield_id) ?? 0.0f32, 4.0f32)
+        let (r_ae_weak, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] active_effects")
+        assert r_ae_weak.contains("minecraft:absorption") && r_ae_weak.contains("duration: 1200") && r_ae_weak.contains("amplifier: 1b")
+
+        // 3. Reapply 60s Absorption II to both: shield refills to 8.0 unchanged, second cow gets fresh (1/1).
+        let (r_both, s_both, v_both) = maet_run_stored(mut srv, "effect give @e[tag=both] minecraft:absorption 60 1")
+        assert r_both == "Applied 1 effect(s) to Cow"
+        assert s_both == 1 && v_both == 1
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(shield_id) ?? 0.0f32, 8.0f32)
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(both_id) ?? 0.0f32, 8.0f32)
+
+        // Deplete second cow and confirm active_effects remains present before sprint tick.
+        let (r_d2, _) = handle_rcon_command(mut srv, "damage @e[tag=both,tag=!shield,limit=1] 8 minecraft:generic")
+        assert r_d2 == "Applied 8.0 damage to Cow"
+        assert srv.stage8.mobs.absorption.lookup(both_id).is_none()
+        let (r_ae2_before, _) = handle_rcon_command(mut srv, "data get entity @e[tag=both,tag=!shield,limit=1] active_effects")
+        assert r_ae2_before.contains("minecraft:absorption") && r_ae2_before.contains("duration: 1200") && r_ae2_before.contains("amplifier: 1b")
+
+        // 4. Advance one ticking update via `tick sprint 1`: still-depleted cow loses Absorption,
+        // while reapplied shield cow survives.
+        let (r_sprint, _) = handle_rcon_command(mut srv, "tick sprint 1")
+        assert r_sprint == "The game is sprinting"
+        step_tick(mut srv, .None)
+
+        let (r_ae2_after, _) = handle_rcon_command(mut srv, "data get entity @e[tag=both,tag=!shield,limit=1] active_effects")
+        assert r_ae2_after == "Found no elements matching active_effects"
+        assert maet_mob_effect(srv, both_id, .Absorption).is_none()
+        assert srv.stage8.mobs.absorption.lookup(both_id).is_none()
+
+        let (r_ae1_after, _) = handle_rcon_command(mut srv, "data get entity @e[tag=shield,limit=1] active_effects")
+        assert r_ae1_after.contains("minecraft:absorption") && r_ae1_after.contains("duration: 1199") && r_ae1_after.contains("amplifier: 1b")
+        assert maet_approx(srv.stage8.mobs.absorption.lookup(shield_id) ?? 0.0f32, 8.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob delayed absorption expiry covers weaker refill, NoAI and AI, hidden backup, and high population" {
+    maet_run_population_matrix(0u64)
+    maet_run_population_matrix(64u64)
+}

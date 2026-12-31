@@ -104,6 +104,7 @@ priv struct MrBorderState {
 @derive(Copy)
 priv struct MrPlayerCandidate {
     cid: u64,
+    sidx: u64,
     slot: u16,
     uuid: xb_proto.Uuid,
     dim_code: u8,
@@ -134,7 +135,6 @@ priv struct MrPlayerCandidate {
     selected: u8,
     food: i32,
     xp_level: i32,
-    calm_skip: bool,
 }
 
 priv struct MrPlayerShadow {
@@ -142,6 +142,19 @@ priv struct MrPlayerShadow {
     has_uuid: bool,
     last_uuid: xb_proto.Uuid,
     spectating: bool,
+    skipped_this_tick: bool,
+    has_sb_rev: bool,
+    last_sb_rev: u64,
+    cached_team_rgb: u32,
+    cached_selected: u8,
+    cached_held_item: u16,
+    cached_off_hand: u16,
+    cached_armor: [u16; 4],
+    last_visited_key: u64,
+    last_dim_code: u8,
+    last_rdim_cur: u8,
+    last_bx: i32,
+    last_bz: i32,
     has_state: bool,
     last_hp: f32,
     last_abs: f32,
@@ -172,8 +185,13 @@ priv struct MrPlayerShadow {
 
 priv struct MrShadowSection {
     sy: i8,
+    block_rev: u64,
     uniform_state: u16,
-    voxels: Vec<u16>,
+    /// `0` denotes a uniform section backed by `uniform_state`; nonzero denotes packed `data`.
+    bits: u8,
+    is_direct: bool,
+    palette: Vec<u16>,
+    data: Vec<u64>,
 }
 
 priv struct MrShadowChunk {
@@ -181,9 +199,17 @@ priv struct MrShadowChunk {
     cx: i32,
     cz: i32,
     sections: Vec<MrShadowSection>,
+    sec_revs: Vec<u64>,
+    last_block_rev: u64,
+    last_instance_id: u64,
     last_scan_tick: u64,
     last_scan_epoch: u64,
     truncated_mask: u64,
+    resume_active: bool,
+    resume_si: u64,
+    resume_instance_id: u64,
+    resume_sec_rev: u64,
+    resume_voxel: u16,
 }
 
 priv struct MrCapturedArenaChunk {
@@ -272,7 +298,13 @@ priv struct MrActiveRecording {
     participant_cache: Map<str, bool>,
     roster: Vec<xb_replay.BcRosterEntry>,
     slot_by_uuid: Map<str, u16>,
-    player_shadows: Map<u64, MrPlayerShadow>,
+    shadows: Vec<MrPlayerShadow>,
+    shadow_idx_by_cid: Map<u64, u64>,
+    fast_cids: Vec<u64>,
+    fast_sidxs: Vec<u64>,
+    last_admitted_count: u64,
+    cached_near_valid: bool,
+    combat_cells_dirty: bool,
     last_tsa_by_slot: Vec<u32>,
     last_visited_key_by_slot: Vec<u64>,
     deltas: Vec<xb_replay.BcBlockDelta>,
@@ -298,8 +330,8 @@ priv struct MrActiveRecording {
     arena_incomplete: bool,
     arena_dropped_chunks: u64,
     arena_gap_recorded: bool,
-    shadow_chunks: Map<u64, MrShadowChunk>,
-    shadow_order: Vec<u64>,
+    shadow_list: Vec<MrShadowChunk>,
+    shadow_idx_by_key: Map<u64, u64>,
     shadow_section_count: u64,
     last_mutation_epoch: u64,
     scan_epoch_target: u64,
@@ -589,15 +621,6 @@ priv fn mr_participant_allowed_cached(mut rec: MrActiveRecording, name: str) -> 
     allowed
 }
 
-priv fn mr_shadow_keys_snapshot(rec: MrActiveRecording) -> Vec<u64> {
-    let ids: Vec<u64> = Vec.with_capacity(rec.player_shadows.len())
-    let keys = rec.player_shadows.keys_view()
-    for i in 0u64..keys.len() {
-        ids.push(keys[i])
-    }
-    ids
-}
-
 priv fn mr_set_participant_shadow_paused(mut rec: MrActiveRecording, key: str, paused: bool) {
     let slot_opt: Option<u16> = .None
     for i in 0u64..rec.roster.len() {
@@ -608,16 +631,12 @@ priv fn mr_set_participant_shadow_paused(mut rec: MrActiveRecording, key: str, p
         }
     }
     let .Some(slot) = slot_opt else { return }
-    let shadow_ids = mr_shadow_keys_snapshot(rec)
-    for i in 0u64..shadow_ids.len() {
-        let cid = shadow_ids[i]
-        if rec.player_shadows.remove(cid) is .Some(prev) {
-            if prev.slot == slot {
-                prev.spectating = paused
-            }
-            rec.player_shadows.insert(cid, move prev)
+    for si in 0u64..rec.shadows.len() {
+        if rec.shadows[si].slot == slot {
+            rec.shadows[si].spectating = paused
         }
     }
+    rec.cached_near_valid = false
 }
 
 priv fn mr_apply_participant_marker(mut rec: MrActiveRecording, kind: str, label: str) {
@@ -899,7 +918,13 @@ priv fn mr_new_active(
         participant_cache: Map.new(),
         roster: [],
         slot_by_uuid: Map.new(),
-        player_shadows: Map.new(),
+        shadows: [],
+        shadow_idx_by_cid: Map.new(),
+        fast_cids: [],
+        fast_sidxs: [],
+        last_admitted_count: 0u64,
+        cached_near_valid: false,
+        combat_cells_dirty: false,
         last_tsa_by_slot: [],
         last_visited_key_by_slot: [],
         deltas: [],
@@ -925,8 +950,8 @@ priv fn mr_new_active(
         arena_incomplete: false,
         arena_dropped_chunks: 0u64,
         arena_gap_recorded: false,
-        shadow_chunks: Map.new(),
-        shadow_order: [],
+        shadow_list: [],
+        shadow_idx_by_key: Map.new(),
         shadow_section_count: 0u64,
         last_mutation_epoch: 0u64,
         scan_epoch_target: srv.block_mutation_epoch,

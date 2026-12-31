@@ -99,17 +99,18 @@ priv fn parse_cond_str(s: str) -> LootCondition {
     .Unsupported
 }
 
-priv fn parse_entity_predicate_has_fire(mut p: std.json.Pull) -> (bool, bool, bool) fails { std.json.Bad } {
-    // Returns (saw_on_fire_true, has_other_constraint, is_empty_object)
+priv fn parse_entity_predicate_info(mut p: std.json.Pull) -> (bool, bool, bool, str) fails { std.json.Bad } {
+    // Returns (saw_on_fire_true, has_other_constraint, is_empty_object, entity_type)
     let k = p.peek_kind()?
     if !(k is .Object) {
         p.skip_value()?
-        return (false, true, false)
+        return (false, true, false, "")
     }
     p.enter_object()?
     let on_fire = false
     let other = false
     let saw_any = false
+    let entity_type = ""
     loop {
         let key_opt = p.next_field_key()?
         let .Some(key) = key_opt else { break }
@@ -137,12 +138,20 @@ priv fn parse_entity_predicate_has_fire(mut p: std.json.Pull) -> (bool, bool, bo
                 p.skip_value()?
                 other = true
             }
+        } else if xb_data.key_eq(key, "minecraft:entity_type") || xb_data.key_eq(key, "type") {
+            let tk = p.peek_kind()?
+            if tk is .Str {
+                entity_type = p.read_str()?
+            } else {
+                p.skip_value()?
+                other = true
+            }
         } else {
             p.skip_value()?
             other = true
         }
     }
-    (on_fire, other, !saw_any)
+    (on_fire, other, !saw_any, entity_type)
 }
 
 priv fn bytes_contains(hay: [u8], needle: str) -> bool {
@@ -209,6 +218,36 @@ priv fn parse_tool_predicate(mut p: std.json.Pull) -> (Option<str>, bool) fails 
     (item_name, silk_touch)
 }
 
+/// Parses a `LocationPredicate` JSON object. Only `dimension` (or empty `{}`) is
+/// evaluated today; any other field fails closed by returning `supported = false`.
+priv fn parse_location_dim_predicate(mut p: std.json.Pull) -> (Option<str>, bool) fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if !(k is .Object) {
+        p.skip_value()?
+        return (.None, false)
+    }
+    p.enter_object()?
+    let dim: Option<str> = .None
+    let supported = true
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "dimension") {
+            let dk = p.peek_kind()?
+            if dk is .Str {
+                dim = .Some(normalize_id(p.read_str()?))
+            } else {
+                p.skip_value()?
+                supported = false
+            }
+        } else {
+            p.skip_value()?
+            supported = false
+        }
+    }
+    (dim, supported)
+}
+
 priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { std.json.Bad } {
     let k = p.peek_kind()?
     if k is .Str {
@@ -233,8 +272,16 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
     let saw_on_fire = false
     let other_entity_pred = false
     let empty_entity_pred = false
+    let entity_target = ""
+    let entity_type_pred = ""
     let want_rain: Option<bool> = .None
     let want_thunder: Option<bool> = .None
+    let loc_dim: Option<str> = .None
+    let loc_supported = true
+    let saw_entity_pred = false
+    let saw_tool_pred = false
+    let saw_loc_pred = false
+    let raw_predicate: Option<std.bytes.Bytes> = .None
 
     loop {
         let key_opt = p.next_field_key()?
@@ -333,27 +380,43 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
             want_rain = .Some(p.read_bool()?)
         } else if xb_data.key_eq(key, "thundering") {
             want_thunder = .Some(p.read_bool()?)
-        } else if xb_data.key_eq(key, "predicate") {
-            let norm_ct = normalize_id(ctype)
-            if norm_ct == "minecraft:entity_properties" {
-                let (f, o, empty) = parse_entity_predicate_has_fire(mut p)?
-                saw_on_fire = f
-                other_entity_pred = o
-                empty_entity_pred = empty
-            } else if norm_ct == "minecraft:match_tool" {
-                let (iname, silk) = parse_tool_predicate(mut p)?
-                tool_item = iname
-                tool_silk = silk
+        } else if xb_data.key_eq(key, "entity") {
+            let ek = p.peek_kind()?
+            if ek is .Str {
+                entity_target = p.read_str()?
             } else {
-                // Unknown predicate field: inspect defensively for `is_on_fire` / `silk_touch`.
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "predicate") {
+            if ctype.is_empty() {
                 let raw = p.read_raw()?
-                if bytes_contains(raw, "is_on_fire") && bytes_contains(raw, "true") {
-                    saw_on_fire = true
+                let saved = std.bytes.Bytes.new()
+                saved.push_bytes(raw)
+                raw_predicate = .Some(move saved)
+            } else {
+                let norm_ct = normalize_id(ctype)
+                if norm_ct == "minecraft:entity_properties" {
+                    let (f, o, empty, et) = parse_entity_predicate_info(mut p)?
+                    saw_on_fire = f
+                    other_entity_pred = o
+                    empty_entity_pred = empty
+                    entity_type_pred = et
+                    saw_entity_pred = true
+                    raw_predicate = .None
+                } else if norm_ct == "minecraft:match_tool" {
+                    let (iname, silk) = parse_tool_predicate(mut p)?
+                    tool_item = iname
+                    tool_silk = silk
+                    saw_tool_pred = true
+                    raw_predicate = .None
+                } else if norm_ct == "minecraft:location_check" {
+                    let (ld, ok) = parse_location_dim_predicate(mut p)?
+                    loc_dim = ld
+                    loc_supported = ok
+                    saw_loc_pred = true
+                    raw_predicate = .None
                 } else {
-                    other_entity_pred = true
-                }
-                if bytes_contains(raw, "silk_touch") {
-                    tool_silk = true
+                    p.skip_value()?
                 }
             }
         } else {
@@ -375,6 +438,14 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
         return .RandomChanceWithEnchantedBonus { unenchanted, per_level }
     }
     if norm == "minecraft:match_tool" {
+        if !saw_tool_pred {
+            if raw_predicate is .Some(b) {
+                let pp = std.json.Pull.new(b.view_of())
+                let (iname, silk) = parse_tool_predicate(mut pp)?
+                tool_item = iname
+                tool_silk = silk
+            }
+        }
         return .MatchTool { item_name: tool_item, silk_touch: tool_silk }
     }
     if norm == "minecraft:match_block" || norm == "minecraft:block_state_property" {
@@ -405,8 +476,21 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
         return .TableBonus { chances }
     }
     if norm == "minecraft:entity_properties" {
+        if !saw_entity_pred {
+            if raw_predicate is .Some(b) {
+                let pp = std.json.Pull.new(b.view_of())
+                let (f, o, empty, et) = parse_entity_predicate_info(mut pp)?
+                saw_on_fire = f
+                other_entity_pred = o
+                empty_entity_pred = empty
+                entity_type_pred = et
+            }
+        }
         if empty_entity_pred {
             return .AlwaysTrue
+        }
+        if entity_target == "attacker" && !entity_type_pred.is_empty() && !other_entity_pred && !saw_on_fire {
+            return .AttackerEntityType(entity_type_pred)
         }
         if saw_on_fire && !other_entity_pred {
             return .OnFire
@@ -415,6 +499,20 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
     }
     if norm == "minecraft:weather_check" {
         return .WeatherCheck { raining: want_rain, thundering: want_thunder }
+    }
+    if norm == "minecraft:location_check" {
+        if !saw_loc_pred {
+            if raw_predicate is .Some(b) {
+                let pp = std.json.Pull.new(b.view_of())
+                let (ld, ok) = parse_location_dim_predicate(mut pp)?
+                loc_dim = ld
+                loc_supported = ok
+            }
+        }
+        if !loc_supported {
+            return .Unsupported
+        }
+        return .LocationCheck { dimension: loc_dim }
     }
     .Unsupported
 }
@@ -660,6 +758,8 @@ priv fn parse_entry(mut p: std.json.Pull) -> Option<LootEntry> fails { std.json.
     let etype = ""
     let name = ""
     let value = ""
+    let items_tag = ""
+    let expand_flag = false
     let weight = 1
     let quality = 0
     let conds: Vec<LootCondition> = []
@@ -677,6 +777,20 @@ priv fn parse_entry(mut p: std.json.Pull) -> Option<LootEntry> fails { std.json.
             let vk = p.peek_kind()?
             if vk is .Str {
                 value = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "items") {
+            let ik = p.peek_kind()?
+            if ik is .Str {
+                items_tag = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "expand") {
+            let xk = p.peek_kind()?
+            if xk is .Bool {
+                expand_flag = p.read_bool()?
             } else {
                 p.skip_value()?
             }
@@ -729,6 +843,18 @@ priv fn parse_entry(mut p: std.json.Pull) -> Option<LootEntry> fails { std.json.
             return .None
         }
         return .Some(.LootTableRef { table_id: normalize_id(tid), weight, quality, conditions: conds })
+    }
+    if norm == "minecraft:tag" && expand_flag {
+        let tag_ref = if !items_tag.is_empty() { items_tag } else { name }
+        if !tag_ref.is_empty() {
+            return .Some(.Tag {
+                tag: tag_ref,
+                weight,
+                quality,
+                conditions: conds,
+                functions: funcs,
+            })
+        }
     }
     .None
 }
@@ -955,6 +1081,28 @@ priv fn nbt_parse_condition(
             .Err(e) => return .Err(e),
         }
         return .Ok(.WeatherCheck { raining, thundering })
+    }
+    if norm == "minecraft:location_check" {
+        match c.get_view("predicate") {
+            .None => return .Ok(.LocationCheck { dimension: .None }),
+            .Some(.Compound(pc)) => {
+                let dim: Option<str> = .None
+                let keys = pc.keys_view()
+                for i in 0..keys.len() {
+                    if keys[i] == "dimension" {
+                        let .Some(.String(_)) = pc.get_view("dimension") else {
+                            return .Err("Invalid location predicate dimension")
+                        }
+                        let raw_dim = pc.get_str("dimension") ?? ""
+                        dim = .Some(if raw_dim.contains(":") { raw_dim } else { "minecraft:$raw_dim" })
+                    } else {
+                        return .Ok(.Unsupported)
+                    }
+                }
+                return .Ok(.LocationCheck { dimension: dim })
+            },
+            .Some(_) => return .Err("Expected location predicate compound"),
+        }
     }
     if norm == "minecraft:survives_explosion" { return .Ok(.SurvivesExplosion) }
     if norm == "minecraft:killed_by_player" { return .Ok(.KilledByPlayer) }
@@ -1390,10 +1538,37 @@ priv fn load_loot_subdir(
     }
 }
 
-/// Loads MC 26.4 loot tables from `<root_dir>/loot/{blocks,entities,chests,gameplay,shearing,spawners}` plus `smelting.json`.
+/// Loads MC 26.4 loot tables from `<root_dir>/loot/{blocks,entities,chests,gameplay,shearing,spawners,till}` plus `smelting.json`
+/// and resolves `minecraft:item` / `minecraft:entity_type` tags from `<root_dir>/data/{tags,items,entities}.json` when present.
 pub fn LootTableRegistry.load_from_vanilla_data(root_dir: str) -> LootTableRegistry needs { std.sys.Fs } {
     let reg = LootTableRegistry.new()
     populate_builtin_smelting(mut reg)
+    let tags_opt: Option<xb_data.TagRegistry> = try {
+        .Some(xb_data.TagRegistry.load(root_dir)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    if tags_opt is .Some(treg) {
+        let items_opt: Option<xb_data.ItemRegistry> = try {
+            .Some(xb_data.ItemRegistry.load(root_dir)?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let entities_opt: Option<xb_data.EntityRegistry> = try {
+            .Some(xb_data.EntityRegistry.load(root_dir)?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let iv: Option<view xb_data.ItemRegistry> = match items_opt {
+            .Some(ir) => .Some(ir),
+            .None => .None,
+        }
+        let ev: Option<view xb_data.EntityRegistry> = match entities_opt {
+            .Some(er) => .Some(er),
+            .None => .None,
+        }
+        reg.set_tags(treg, iv, ev)
+    }
     let loot_root = xb_data.join_path(root_dir, "loot")
     load_smelting_json(xb_data.join_path(loot_root, "smelting.json"), mut reg)
     load_loot_subdir(xb_data.join_path(loot_root, "blocks"), "blocks", mut reg, 0u32)
@@ -1402,7 +1577,35 @@ pub fn LootTableRegistry.load_from_vanilla_data(root_dir: str) -> LootTableRegis
     load_loot_subdir(xb_data.join_path(loot_root, "gameplay"), "gameplay", mut reg, 0u32)
     load_loot_subdir(xb_data.join_path(loot_root, "shearing"), "shearing", mut reg, 0u32)
     load_loot_subdir(xb_data.join_path(loot_root, "spawners"), "spawners", mut reg, 0u32)
+    load_loot_subdir(xb_data.join_path(loot_root, "till"), "till", mut reg, 0u32)
     reg
+}
+
+priv fn populate_builtin_tags(mut reg: LootTableRegistry) {
+    let discs: Vec<str> = [
+        "minecraft:music_disc_13",
+        "minecraft:music_disc_cat",
+        "minecraft:music_disc_blocks",
+        "minecraft:music_disc_chirp",
+        "minecraft:music_disc_far",
+        "minecraft:music_disc_mall",
+        "minecraft:music_disc_mellohi",
+        "minecraft:music_disc_stal",
+        "minecraft:music_disc_strad",
+        "minecraft:music_disc_ward",
+        "minecraft:music_disc_11",
+        "minecraft:music_disc_wait",
+    ]
+    let skels: Vec<str> = [
+        "minecraft:skeleton",
+        "minecraft:stray",
+        "minecraft:wither_skeleton",
+        "minecraft:skeleton_horse",
+        "minecraft:bogged",
+        "minecraft:parched",
+    ]
+    reg.item_tags.insert("minecraft:creeper_drop_music_discs", move discs)
+    reg.entity_tags.insert("minecraft:skeletons", move skels)
 }
 
 priv fn populate_builtin_smelting(mut reg: LootTableRegistry) {
@@ -1465,6 +1668,7 @@ priv fn item_entry(
 pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
     let reg = LootTableRegistry.new()
     populate_builtin_smelting(mut reg)
+    populate_builtin_tags(mut reg)
 
     // minecraft:blocks/stone
     let stone_alts: Vec<LootEntry> = [
@@ -1583,9 +1787,8 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
     reg.insert(LootTable { random_sequence: "", id: "minecraft:entities/skeleton", pools: skel_pools, functions: [] })
 
     // minecraft:entities/creeper
-    reg.insert(move single_pool_table(
-        "minecraft:entities/creeper",
-        move make_pool(
+    let creeper_pools: Vec<LootPool> = [
+        make_pool(
             .Constant(1.0f32),
             [item_entry(
                 "minecraft:gunpowder",
@@ -1599,7 +1802,13 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             )],
             [],
         ),
-    ))
+        make_pool(
+            .Constant(1.0f32),
+            [.Tag { tag: "#minecraft:creeper_drop_music_discs", weight: 1, quality: 0, conditions: [], functions: [] }],
+            [.AttackerEntityType("#minecraft:skeletons")],
+        ),
+    ]
+    reg.insert(LootTable { random_sequence: "", id: "minecraft:entities/creeper", pools: creeper_pools, functions: [] })
 
     // minecraft:entities/cow
     let cow_pools: Vec<LootPool> = [

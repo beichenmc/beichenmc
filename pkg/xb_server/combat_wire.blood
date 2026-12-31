@@ -58,6 +58,7 @@ pub fn combat_send_damage_event(
     // DamageKind groups sources by mitigation, not by registry identity.
     let specific = match cause {
         "generic_kill" => "minecraft:generic_kill",
+        "indirect_magic" => "minecraft:indirect_magic",
         "mob_attack" => "minecraft:mob_attack",
         "sonic_boom" => "minecraft:sonic_boom",
         "bad_respawn_point" => "minecraft:bad_respawn_point",
@@ -105,4 +106,131 @@ pub fn combat_send_victim_hurt_animation(
     srv.writer.clear()
     xb_proto.HurtAnimation { entity_id: victim_eid, yaw }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, victim_conn, xb_proto.PLAY_CB_HURT_ANIMATION)
+}
+
+/// Applies instant harm damage to a player session. When `source_eid >= 0`,
+/// uses `minecraft:indirect_magic` attribution and vanilla non-positional
+/// knockback fallback (with resistance scaling).
+pub fn apply_instant_harm_to_session(
+    mut srv: ServerState,
+    mut s: Session,
+    dmg: f32,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    if dmg <= 0.0f32 || !std.f32.is_finite(dmg) {
+        return
+    }
+    let has_source = source_eid >= 0i32
+    let hurt = session_hurt_state(srv, s)
+    let armor = armor_profile_for_damage(srv, s, .Magic)
+    let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Magic, armor, .None)
+    let pname = s.name.clone()
+    let cause = if has_source { "indirect_magic" } else { "magic" }
+    let death_msg = if source_eid == s.entity_id {
+        "$pname was killed by $pname using magic"
+    } else {
+        "$pname was killed by magic"
+    }
+    apply_hurt_resolution_with_commit(
+        mut srv,
+        mut s,
+        res,
+        .Magic,
+        source_eid,
+        source_eid,
+        .None,
+        0.0f32,
+        death_msg,
+        cause,
+        false,
+    )
+    if has_source && res.applied && res.knockback_allowed && !res.died {
+        let kb_res: f64 = xb_math.clamp_finite_f32(armor.knockback_resistance, 0.0f32, 1.0f32).to_f64()
+        let power: f64 = 0.4000000059604645 * (1.0 - kb_res)
+        if power > 0.0 {
+            let min_dist_sq: f64 = 9.999999747378752e-6
+            let xd: f64 = 0.0
+            let zd: f64 = 0.0
+            let tries: u8 = 0u8
+            while xd * xd + zd * zd < min_dist_sq && tries < 8u8 {
+                xd = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * 0.01
+                zd = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * 0.01
+                tries += 1u8
+            }
+            if xd * xd + zd * zd < min_dist_sq {
+                xd = 0.01
+                zd = 0.0
+            }
+            let len: f64 = (xd * xd + zd * zd).sqrt()
+            let kb_x: f64 = (xd / len) * power
+            let kb_z: f64 = (zd / len) * power
+            s.vel_x = s.vel_x * 0.5 - kb_x
+            s.vel_y = if s.on_ground { std.f64.min(0.4, s.vel_y * 0.5 + power) } else { s.vel_y }
+            s.vel_z = s.vel_z * 0.5 - kb_z
+            send_entity_motion_all(mut srv, s.entity_id, s.vel_x, s.vel_y, s.vel_z)
+        }
+    }
+}
+
+/// Builds the localized death message component, including self-attribution
+/// when the victim session is temporarily removed from `srv.sessions`.
+priv fn combat_death_component(
+    srv: ServerState, s: Session, cause: str, causing: i32, direct: i32,
+) -> xb_proto.TextComponent {
+    let source = if causing >= 0 { causing } else { direct }
+    let player = srv.entity_to_conn.lookup(source)
+    let key = match cause {
+        "player_attack" | "mob_attack" | "mob_attack_no_aggro" => if player.is_some() { "player" } else { "mob" },
+        "generic_kill" => "genericKill",
+        "out_of_world" | "void" => "outOfWorld",
+        "in_fire" => "inFire",
+        "on_fire" => "onFire",
+        "hot_floor" => "hotFloor",
+        "fly_into_wall" => "flyIntoWall",
+        "in_wall" => "inWall",
+        "sweet_berry_bush" => "sweetBerryBush",
+        "player_explosion" => "explosion.player",
+        "indirect_magic" => "indirectMagic",
+        "sonic_boom" => "sonic_boom",
+        "poison" => "magic",
+        _ => cause,
+    }
+    let args: Vec<xb_proto.TextComponent> = [xb_proto.TextComponent.plain(s.name)]
+    let suffix = ""
+    let killer_opt: Option<(str, Option<str>)> = if player is .Some(cid) {
+        if cid == s.conn_id.raw {
+            let slot = slot_for_hand(s, 0)
+            let item_name = s.inventory.slots[slot].components.get_str("minecraft:custom_name")
+            .Some((s.name.clone(), item_name))
+        } else if srv.sessions.get_view(cid) is .Some(killer) {
+            let slot = slot_for_hand(killer, 0)
+            let item_name = killer.inventory.slots[slot].components.get_str("minecraft:custom_name")
+            .Some((killer.name.clone(), item_name))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if killer_opt is .Some((kname, kitem)) {
+        args.push(xb_proto.TextComponent.plain(kname))
+        if kitem is .Some(name) && !name.is_empty() {
+            suffix = ".item"
+            args.push(xb_proto.TextComponent.translatable("chat.square_brackets", [xb_proto.TextComponent.plain(name)]))
+        }
+    } else if source >= 0 {
+        let id = entity_type_name_for_stat(srv, source)
+        if id.starts_with("minecraft:") {
+            let path = id[10..id.len()]
+            args.push(xb_proto.TextComponent.translatable("entity.minecraft.$path", []))
+        }
+    } else if srv.extra.combat_windows.lookup(s.conn_id.raw) is .Some(window)
+        && window.last_player >= 0 && srv.tick <= window.last_player_tick + 100u64 {
+        let name = player_name_for_entity(srv, window.last_player)
+        if !name.is_empty() {
+            args.push(xb_proto.TextComponent.plain(name))
+            suffix = ".player"
+        }
+    }
+    xb_proto.TextComponent.translatable("death.attack.${key}${suffix}", args)
 }

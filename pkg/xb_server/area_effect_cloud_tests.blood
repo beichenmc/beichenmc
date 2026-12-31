@@ -1,0 +1,480 @@
+/// Behavioral tests for area-effect cloud persistence, owner resolution, and
+/// potion duration scaling on application.
+namespace xb_server
+
+priv fn aec_uuid_ints(u: xb_proto.Uuid) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(4)
+    out.push(((u.hi >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.hi & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push(((u.lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out.push((u.lo & 0xFFFFFFFFu64).to_u32().cast_signed())
+    out
+}
+
+priv fn aec_same_uuid_ints(opt: Option<Vec<i32>>, want: xb_proto.Uuid) -> bool {
+    let .Some(got) = opt else { return false }
+    if got.len() != 4u64 {
+        return false
+    }
+    let w = aec_uuid_ints(want)
+    got[0] == w[0] && got[1] == w[1] && got[2] == w[2] && got[3] == w[3]
+}
+
+priv fn aec_float_close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001f32
+}
+
+priv fn aec_poison_base_duration() -> i32 {
+    let fx = named_potion_effects("minecraft:poison")
+    for i in 0..fx.len() {
+        if fx[i].0 == .Poison {
+            return fx[i].2
+        }
+    }
+    0
+}
+
+priv fn aec_make_mixed_potion() -> xb_nbt.NbtCompound {
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("potion", "minecraft:poison")
+    pc.put_int("custom_color", 123456)
+    let list = xb_nbt.NbtList.new()
+
+    let speed = xb_nbt.NbtCompound.new()
+    speed.put_str("id", "minecraft:speed")
+    speed.put_int("duration", 100)
+    speed.put_byte("amplifier", 1i8)
+    speed.put_bool("ambient", true)
+    speed.put_bool("show_particles", false)
+    speed.put_bool("show_icon", true)
+    list.push(.Compound(move speed))
+
+    let inf = xb_nbt.NbtCompound.new()
+    inf.put_str("id", "minecraft:night_vision")
+    inf.put_int("duration", -1)
+    inf.put_bool("show_icon", true)
+    list.push(.Compound(move inf))
+
+    let zero = xb_nbt.NbtCompound.new()
+    zero.put_str("id", "minecraft:slowness")
+    zero.put_int("duration", 0)
+    zero.put_bool("show_icon", true)
+    list.push(.Compound(move zero))
+
+    pc.put_list("custom_effects", move list)
+    pc
+}
+
+priv fn aec_make_custom_effect_potion(move id: str, duration: i32) -> xb_nbt.NbtCompound {
+    let pc = xb_nbt.NbtCompound.new()
+    let list = xb_nbt.NbtList.new()
+    let inst = xb_nbt.NbtCompound.new()
+    inst.put_str("id", id)
+    inst.put_int("duration", duration)
+    inst.put_bool("show_icon", true)
+    list.push(.Compound(move inst))
+    pc.put_list("custom_effects", move list)
+    pc
+}
+
+priv fn aec_summon_cloud_with_scale(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    move pc: xb_nbt.NbtCompound,
+    scale_opt: Option<f32>,
+) -> i32 {
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_float("Radius", 3.0f32)
+    nbt.put_int("Duration", 200)
+    nbt.put_int("WaitTime", 0)
+    nbt.put_int("ReapplicationDelay", 100)
+    nbt.put_compound("potion_contents", move pc)
+    if scale_opt is .Some(sc) {
+        nbt.put_float("potion_duration_scale", sc)
+    }
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = 0u8
+    let res = s8_load_extra_nbt(mut srv, "minecraft:area_effect_cloud", x, y, z, .Some(move nbt))
+    srv.stage8.pending_dim = prev_dim
+    match res {
+        .Ok(eid) => eid,
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn aec_clear_live_extras(mut srv: ServerState) {
+    srv.stage8.extras.clear()
+    srv.stage8.extra_meta.clear()
+    srv.stage8.cloud_victims.clear()
+    srv.stage7.extra_summon_nbt.clear()
+    srv.stage8.dirty_entity_chunks.clear()
+}
+
+priv fn aec_find_reloaded_cloud(srv: ServerState) -> i32 {
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && e.kind == S8_EXTRA_AREA_EFFECT_CLOUD {
+            return e.entity_id
+        }
+    }
+    -1i32
+}
+
+priv fn aec_tick_cloud_times(mut srv: ServerState, n: u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    for _ in 0..n {
+        s8_tick_extras(mut srv)
+    }
+}
+
+priv fn aec_effect_duration_player(srv: ServerState, conn: u64, kind: xb_player.EffectKind) -> Option<i32> {
+    let .Some(ps) = srv.sessions.get_view(conn) else { return .None }
+    match xb_player.get_effect(ps.vitals.effects, kind) {
+        .Some(inst) => .Some(inst.duration_ticks),
+        .None => .None,
+    }
+}
+
+priv fn aec_effect_duration_mob(srv: ServerState, ueid: u32, kind: xb_player.EffectKind) -> Option<i32> {
+    let .Some(es) = srv.stage8.mob_effects.get_view(ueid) else { return .None }
+    match xb_player.get_effect(es, kind) {
+        .Some(inst) => .Some(inst.duration_ticks),
+        .None => .None,
+    }
+}
+
+priv fn aec_opt_str(v: Option<i32>) -> str {
+    match v {
+        .Some(x) => "Some($x)",
+        .None => "None",
+    }
+}
+
+priv fn aec_clear_mob_effects(mut srv: ServerState, ueid: u32) {
+    let _ = srv.stage8.mob_effects.remove(ueid)
+}
+
+priv fn aec_clear_player_effects(mut srv: ServerState, conn: u64) {
+    if srv.sessions.remove(conn) is .Some(ps) {
+        ps.vitals.effects = xb_player.EffectSet.new()
+        srv.sessions.insert(conn, move ps)
+    }
+}
+
+test "area_effect_cloud_state_round_trips_save_reload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "aec_state_roundtrip"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+
+        let explicit_uuid = xb_proto.Uuid { hi: 0x1122334455667788u64, lo: 0x99AABBCCDDEEFF00u64 }
+        let nbt = xb_nbt.NbtCompound.new()
+        nbt.put_int_array("UUID", aec_uuid_ints(explicit_uuid))
+        nbt.put_int("Age", 7)
+        nbt.put_int("Duration", 400)
+        nbt.put_int("WaitTime", 0)
+        nbt.put_int("ReapplicationDelay", 15)
+        nbt.put_int("DurationOnUse", -20)
+        nbt.put_float("RadiusOnUse", -0.25f32)
+        nbt.put_float("RadiusPerTick", -0.01f32)
+        nbt.put_float("Radius", 4.5f32)
+        nbt.put_float("potion_duration_scale", 0.5f32)
+        let cp = xb_nbt.NbtCompound.new()
+        cp.put_str("type", "minecraft:dragon_breath")
+        cp.put_float("power", 1.0f32)
+        nbt.put_compound("custom_particle", move cp)
+        nbt.put_compound("potion_contents", aec_make_custom_effect_potion("minecraft:speed", 100))
+
+        let res = s8_load_extra_nbt(mut srv, "minecraft:area_effect_cloud", 4.5, 64.0, 4.5, .Some(move nbt))
+        let .Ok(cid) = res else { assert(false); return }
+
+        let before = s7_build_entity_compound(srv, cid)
+        assert before.get_int("Age") == .Some(7)
+        assert before.get_int("Duration") == .Some(400)
+        assert before.get_int("WaitTime") == .Some(0)
+        assert before.get_int("ReapplicationDelay") == .Some(15)
+        assert before.get_int("DurationOnUse") == .Some(-20)
+        assert aec_float_close(before.get_float("RadiusOnUse") ?? 0.0f32, -0.25f32)
+        assert aec_float_close(before.get_float("RadiusPerTick") ?? 0.0f32, -0.01f32)
+        assert aec_float_close(before.get_float("Radius") ?? 0.0f32, 4.5f32)
+        assert aec_float_close(before.get_float("potion_duration_scale") ?? 1.0f32, 0.5f32)
+        assert before.get_compound("custom_particle").is_some()
+        assert before.get_compound("potion_contents").is_some()
+
+        let save_res = pe_save_entities(mut srv)
+        assert save_res.is_ok()
+        aec_clear_live_extras(mut srv)
+        srv.next_entity_id += 50
+
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        persistence_on_chunk_loaded(mut srv, .Overworld, c0)
+        let rid = aec_find_reloaded_cloud(srv)
+        assert rid > 0
+        assert rid != cid
+
+        let after = s7_build_entity_compound(srv, rid)
+        assert aec_same_uuid_ints(after.get_int_array("UUID"), explicit_uuid)
+        assert after.get_int("Age") == .Some(7)
+        assert after.get_int("Duration") == .Some(400)
+        assert after.get_int("WaitTime") == .Some(0)
+        assert after.get_int("ReapplicationDelay") == .Some(15)
+        assert after.get_int("DurationOnUse") == .Some(-20)
+        assert aec_float_close(after.get_float("RadiusOnUse") ?? 0.0f32, -0.25f32)
+        assert aec_float_close(after.get_float("RadiusPerTick") ?? 0.0f32, -0.01f32)
+        assert aec_float_close(after.get_float("Radius") ?? 0.0f32, 4.5f32)
+        assert aec_float_close(after.get_float("potion_duration_scale") ?? 1.0f32, 0.5f32)
+        assert after.get_compound("custom_particle").is_some()
+        assert after.get_compound("potion_contents").is_some()
+
+        let m_after = s8_extra_meta_of(srv, rid, S8_EXTRA_AREA_EFFECT_CLOUD)
+        assert m_after.cloud_dragon_particle
+
+        // The reloaded cloud applies its persisted duration scale (100 * 0.5 = 50).
+        let sheep = srv.stage8.mobs.spawn_mob(.Sheep, 4.5, 64.0, 4.5)
+        aec_tick_cloud_times(mut srv, 3u64)
+        assert aec_effect_duration_mob(srv, sheep, .Speed) == .Some(50)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "area_effect_cloud_default_state_omits_optional_nbt_and_owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "aec_default_omits"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+
+        let cid = aec_summon_cloud_with_scale(
+            mut srv, 2.5, 64.0, 2.5, aec_make_custom_effect_potion("minecraft:speed", 100), .None,
+        )
+        assert cid > 0
+        let before = s7_build_entity_compound(srv, cid)
+        assert !before.contains("Owner")
+        assert !before.contains("potion_duration_scale")
+        assert !before.contains("custom_particle")
+
+        assert pe_save_entities(mut srv).is_ok()
+        aec_clear_live_extras(mut srv)
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let rid = aec_find_reloaded_cloud(srv)
+        assert rid > 0
+        let after = s7_build_entity_compound(srv, rid)
+        assert !after.contains("Owner")
+        assert !after.contains("potion_duration_scale")
+        assert !after.contains("custom_particle")
+
+        let m = s8_extra_meta_of(srv, rid, S8_EXTRA_AREA_EFFECT_CLOUD)
+        assert m.owner_eid == 0 && m.owner_hi == 0u64 && m.owner_lo == 0u64
+
+        let sheep = srv.stage8.mobs.spawn_mob(.Sheep, 2.5, 64.0, 2.5)
+        aec_tick_cloud_times(mut srv, 5u64)
+        assert aec_effect_duration_mob(srv, sheep, .Speed) == .Some(100)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "area_effect_cloud_owner_survives_save_reload_for_player_and_mob" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let dir = "aec_owner_roundtrip"
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some(dir.clone())
+        let srv = ServerState.minimal(cfg)
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open(dir) catch { _ => { assert(false); return } })
+
+        // Player-owned cloud created through the shared spawn helper.
+        let alice = join_offline_player(mut srv, hub, "CloudOwner")
+        let (alice_eid, alice_uuid) = match srv.sessions.get_view(alice.raw) {
+            .Some(ps) => (ps.entity_id, ps.uuid),
+            .None => { assert(false); return },
+        }
+        let pc_p = aec_make_custom_effect_potion("minecraft:speed", 100)
+        let player_cloud = et_spawn_cloud(
+            mut srv, 0u8, 4.5, 64.0, 4.5, move pc_p, 3.0f32, 300, 0, 20, 0.0f32, 0.0f32, 0.5f32, alice_eid,
+        )
+        assert player_cloud > 0
+        let player_before = s7_build_entity_compound(srv, player_cloud)
+        assert aec_same_uuid_ints(player_before.get_int_array("Owner"), alice_uuid)
+
+        assert pe_save_entities(mut srv).is_ok()
+        aec_clear_live_extras(mut srv)
+        srv.next_entity_id += 25
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let player_reloaded = aec_find_reloaded_cloud(srv)
+        assert player_reloaded > 0
+        let player_after = s7_build_entity_compound(srv, player_reloaded)
+        assert aec_same_uuid_ints(player_after.get_int_array("Owner"), alice_uuid)
+        assert aec_float_close(player_after.get_float("potion_duration_scale") ?? 1.0f32, 0.5f32)
+        let pm = s8_extra_meta_of(srv, player_reloaded, S8_EXTRA_AREA_EFFECT_CLOUD)
+        assert pm.owner_eid == alice_eid
+
+        // Disconnecting the player keeps the persisted Owner UUID without assigning another entity.
+        remove_session(mut srv, alice.raw)
+        aec_clear_live_extras(mut srv)
+        persistence_on_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+        let disc_reloaded = aec_find_reloaded_cloud(srv)
+        assert disc_reloaded > 0
+        let disc_after = s7_build_entity_compound(srv, disc_reloaded)
+        assert aec_same_uuid_ints(disc_after.get_int_array("Owner"), alice_uuid)
+        assert s8_extra_meta_of(srv, disc_reloaded, S8_EXTRA_AREA_EFFECT_CLOUD).owner_eid == 0
+
+        // Mob-owned cloud survives save/reload with its mob owner's UUID and new entity id.
+        aec_clear_live_extras(mut srv)
+        let mob_uuid = xb_proto.Uuid { hi: 0x0102030405060708u64, lo: 0x1112131415161718u64 }
+        let mob_nbt = xb_nbt.NbtCompound.new()
+        mob_nbt.put_int_array("UUID", aec_uuid_ints(mob_uuid))
+        let witch_eid = pe_spawn_loaded_mob(mut srv, .Witch, mob_nbt, 0u8)
+        assert witch_eid > 0
+        let pc_m = aec_make_custom_effect_potion("minecraft:speed", 100)
+        let mob_cloud = et_spawn_cloud(
+            mut srv, 0u8, 6.5, 64.0, 6.5, move pc_m, 3.0f32, 300, 0, 20, 0.0f32, 0.0f32, 0.25f32, witch_eid,
+        )
+        assert mob_cloud > 0
+        let saved_mob_cloud = s7_build_entity_compound(srv, mob_cloud)
+        assert aec_same_uuid_ints(saved_mob_cloud.get_int_array("Owner"), mob_uuid)
+
+        // Load cloud before the mob is present, then spawn the mob with a fresh entity id.
+        let reloaded_nbt = xb_nbt.clone_compound(saved_mob_cloud)
+        aec_clear_live_extras(mut srv)
+        let _ = srv.stage8.mobs.despawn_mob(witch_eid.cast_unsigned())
+        let .Ok(early_cloud) = s8_load_extra_nbt(mut srv, "minecraft:area_effect_cloud", 6.5, 64.0, 6.5, .Some(move reloaded_nbt)) else {
+            assert(false)
+            return
+        }
+        assert s8_extra_meta_of(srv, early_cloud, S8_EXTRA_AREA_EFFECT_CLOUD).owner_eid == 0
+        let mob_nbt2 = xb_nbt.NbtCompound.new()
+        mob_nbt2.put_int_array("UUID", aec_uuid_ints(mob_uuid))
+        let witch_reloaded = pe_spawn_loaded_mob(mut srv, .Witch, mob_nbt2, 0u8)
+        assert witch_reloaded > 0 && witch_reloaded != witch_eid
+        aec_tick_cloud_times(mut srv, 1u64)
+        assert s8_extra_meta_of(srv, early_cloud, S8_EXTRA_AREA_EFFECT_CLOUD).owner_eid == witch_reloaded
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "area_effect_cloud_scales_potion_and_custom_effect_durations" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let poison_base = aec_poison_base_duration()
+        assert poison_base > 0
+
+        let player = join_offline_player(mut srv, hub, "CloudTarget")
+        tv_set_mode_and_op(mut srv, player.raw, .Survival, 0u8)
+        tv_set_pos(mut srv, player.raw, 0.5, 64.0, 0.5)
+        let sheep = srv.stage8.mobs.spawn_mob(.Sheep, 0.5, 64.0, 0.5)
+
+        let cases: [(Option<f32>, i32, i32)] = [
+            (.None, 100, poison_base),
+            (.Some(0.25f32), 25, xb_math.floor_f32(poison_base.to_f32() * 0.25f32)),
+            (.Some(0.5f32), 50, xb_math.floor_f32(poison_base.to_f32() * 0.5f32)),
+            (.Some(2.0f32), 200, xb_math.floor_f32(poison_base.to_f32() * 2.0f32)),
+            (.Some(0.0f32), 1, 1),
+            (.Some(-0.5f32), 1, 1),
+        ]
+        for i in 0..cases.len() {
+            let (scale_opt, want_speed, want_poison) = cases[i]
+            aec_clear_live_extras(mut srv)
+            aec_clear_player_effects(mut srv, player.raw)
+            aec_clear_mob_effects(mut srv, sheep)
+
+            let cid = aec_summon_cloud_with_scale(
+                mut srv, 0.5, 64.0, 0.5, aec_make_mixed_potion(), scale_opt,
+            )
+            assert cid > 0
+            aec_tick_cloud_times(mut srv, 5u64)
+
+            let p_sp = aec_effect_duration_player(srv, player.raw, .Speed)
+            let p_po = aec_effect_duration_player(srv, player.raw, .Poison)
+            let p_nv = aec_effect_duration_player(srv, player.raw, .NightVision)
+            let p_sl = aec_effect_duration_player(srv, player.raw, .Slowness)
+            let m_sp = aec_effect_duration_mob(srv, sheep, .Speed)
+            let m_po = aec_effect_duration_mob(srv, sheep, .Poison)
+            let m_sl = aec_effect_duration_mob(srv, sheep, .Slowness)
+            if p_sp != .Some(want_speed) || p_po != .Some(want_poison) || p_nv != .Some(-1)
+                || p_sl.is_some() || m_sp != .Some(want_speed) || m_po != .Some(want_poison) || m_sl.is_some()
+            {
+                let _ = dbg("case=$i want_sp=$want_speed want_po=$want_poison p_sp=${aec_opt_str(p_sp)} p_po=${aec_opt_str(p_po)} p_nv=${aec_opt_str(p_nv)} p_sl=${aec_opt_str(p_sl)} m_sp=${aec_opt_str(m_sp)} m_po=${aec_opt_str(m_po)} m_sl=${aec_opt_str(m_sl)}")
+            }
+            assert p_sp == .Some(want_speed)
+            assert p_po == .Some(want_poison)
+            assert p_nv == .Some(-1)
+            assert p_sl.is_none()
+
+            assert m_sp == .Some(want_speed)
+            assert m_po == .Some(want_poison)
+            assert m_sl.is_none()
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "area_effect_cloud_spawners_use_quarter_duration_scale" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let poison_base = aec_poison_base_duration()
+        assert poison_base > 0
+
+        // Lingering potion cloud (potion_id 21 = poison).
+        let linger_eid = et_spawn_lingering(mut srv, 0u8, 0.5, 64.0, 0.5, 21u8, 0)
+        assert linger_eid > 0
+        let linger_nbt = s7_build_entity_compound(srv, linger_eid)
+        assert aec_float_close(linger_nbt.get_float("potion_duration_scale") ?? 1.0f32, 0.25f32)
+        let sheep1 = srv.stage8.mobs.spawn_mob(.Sheep, 0.5, 64.0, 0.5)
+        aec_tick_cloud_times(mut srv, 15u64)
+        let want_poison = xb_math.floor_f32(poison_base.to_f32() * 0.25f32)
+        assert aec_effect_duration_mob(srv, sheep1, .Poison) == .Some(want_poison)
+
+        // Creeper lingering cloud applies 0.25x duration scale.
+        aec_clear_live_extras(mut srv)
+        let es = xb_player.EffectSet.new()
+        xb_player.apply(mut es, xb_player.EffectInstance.new(.Speed, 0u8, 100))
+        let creeper_cloud = et_spawn_creeper_cloud(mut srv, 0u8, 10.5, 64.0, 10.5, es, 0)
+        assert creeper_cloud > 0
+        let creeper_nbt = s7_build_entity_compound(srv, creeper_cloud)
+        assert aec_float_close(creeper_nbt.get_float("potion_duration_scale") ?? 1.0f32, 0.25f32)
+        let sheep2 = srv.stage8.mobs.spawn_mob(.Sheep, 10.5, 64.0, 10.5)
+        aec_tick_cloud_times(mut srv, 15u64)
+        assert aec_effect_duration_mob(srv, sheep2, .Speed) == .Some(25)
+
+        // Dragon fireball breath cloud preserves the fireball's owner and 0.25x scale.
+        aec_clear_live_extras(mut srv)
+        let dragon_uuid = xb_proto.Uuid { hi: 0x2223242526272829u64, lo: 0x3132333435363738u64 }
+        let dnbt = xb_nbt.NbtCompound.new()
+        dnbt.put_int_array("UUID", aec_uuid_ints(dragon_uuid))
+        let dragon_eid = pe_spawn_loaded_mob(mut srv, .EnderDragon, dnbt, 0u8)
+        assert dragon_eid > 0
+        let fb_eid = et_load_extra(mut srv, "minecraft:dragon_fireball", 0u8, 20.5, 64.0, 20.5, .None)
+        assert fb_eid > 0
+        let fb_meta = s8_extra_meta_of(srv, fb_eid, S8_EXTRA_DRAGON_FIREBALL)
+        fb_meta.owner_eid = dragon_eid
+        s8_extra_meta_put(mut srv, fb_eid, fb_meta)
+        let fb_ent = srv.stage8.extras[0]
+        et_spawn_breath_cloud(mut srv, fb_ent)
+        let breath_eid = aec_find_reloaded_cloud(srv)
+        assert breath_eid > 0
+        let breath_nbt = s7_build_entity_compound(srv, breath_eid)
+        assert aec_same_uuid_ints(breath_nbt.get_int_array("Owner"), dragon_uuid)
+        assert aec_float_close(breath_nbt.get_float("potion_duration_scale") ?? 1.0f32, 0.25f32)
+        assert breath_nbt.get_compound("custom_particle").is_some()
+        assert s8_extra_meta_of(srv, breath_eid, S8_EXTRA_AREA_EFFECT_CLOUD).owner_eid == dragon_eid
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

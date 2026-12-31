@@ -1,0 +1,376 @@
+/// Focused offline tests for mob contact with lit and unlit regular and soul
+/// campfires across serial and high-population server ticks.
+namespace xb_server
+
+priv const CMC_AIR: u32 = 0u32
+priv const CMC_STONE: u32 = 1u32
+priv const CMC_CAMPFIRE_UNLIT: u32 = 2u32
+priv const CMC_CAMPFIRE_LIT: u32 = 3u32
+priv const CMC_SOUL_CAMPFIRE_UNLIT: u32 = 4u32
+priv const CMC_SOUL_CAMPFIRE_LIT: u32 = 5u32
+
+priv const CMC_DMG_GENERIC: i32 = 0
+priv const CMC_DMG_IN_FIRE: i32 = 1
+priv const CMC_DMG_CAMPFIRE: i32 = 2
+
+priv fn cmc_setup_server() -> (bool, ServerState) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+    {"name":"minecraft:campfire","id":2,"item":"minecraft:campfire","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.0,"bounce_restitution":0.0,"property_keys":["lit"],"property_values":[["false","true"]],"state_min":2,"state_max":3,"default_state":3,"has_block_entity":true},
+    {"name":"minecraft:soul_campfire","id":3,"item":"minecraft:soul_campfire","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.0,"bounce_restitution":0.0,"property_keys":["lit"],"property_values":[["false","true"]],"state_min":4,"state_max":5,"default_state":5,"has_block_entity":true}],
+    "states":[
+    [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+    [[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],
+    [["false"],2.0,2.0,0,0,false,true,true,false,false,false,false,2],
+    [["true"],2.0,2.0,15,0,false,true,true,false,false,false,false,2],
+    [["false"],2.0,2.0,0,0,false,true,true,false,false,false,false,3],
+    [["true"],2.0,2.0,10,0,false,true,true,false,false,false,false,3]]}
+    """
+    let items_json = """
+    {"items":[
+    {"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},
+    {"id":1,"name":"minecraft:iron_boots","class":"ArmorItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":195,\\"minecraft:damage\\":0,\\"minecraft:enchantments\\":{}}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:cmc_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:cmc_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let bview: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(bview, 0i64)
+    srv.stage8.node_table = xb_ai.PathNodeTable.from_registry(breg)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.synced_registries = xb_synced_reg.SyncedRegistries {
+        registries: [
+            xb_synced_reg.SyncedRegistry {
+                registry_id: "minecraft:damage_type",
+                entries: [
+                    xb_synced_reg.SyncedEntry { id: "minecraft:generic", nbt_bytes: .None },
+                    xb_synced_reg.SyncedEntry { id: "minecraft:in_fire", nbt_bytes: .None },
+                    xb_synced_reg.SyncedEntry { id: "minecraft:campfire", nbt_bytes: .None },
+                ],
+            },
+        ],
+    }
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.do_fire_tick = false
+    srv.stage7.gamerules.fire_damage = true
+    srv.stage7.gamerules.natural_regeneration = false
+    srv.stage7.world_time.day_time = 18000i64
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+
+    let cx: i32 = -3
+    while cx <= 3 {
+        let cz: i32 = -3
+        while cz <= 3 {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24u64, CMC_AIR))
+            let lx: i32 = 0
+            while lx < 16 {
+                let lz: i32 = 0
+                while lz < 16 {
+                    let _ = srv.world.set_block(xb_math.BlockPos.new(cx * 16 + lx, 200, cz * 16 + lz), CMC_STONE)
+                    lz += 1
+                }
+                lx += 1
+            }
+            cz += 1
+        }
+        cx += 1
+    }
+    (true, move srv)
+}
+
+priv fn cmc_spawn_no_ai(
+    mut srv: ServerState,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let next_u = srv.next_entity_id.cast_unsigned()
+    if srv.stage8.mobs.next_entity_id < next_u {
+        srv.stage8.mobs.next_entity_id = next_u
+    }
+    let ueid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    let after = srv.stage8.mobs.next_entity_id.cast_signed()
+    if after > srv.next_entity_id {
+        srv.next_entity_id = after
+    }
+    let _ = srv.stage7.entity_no_ai.insert(ueid.cast_signed())
+    ueid
+}
+
+priv fn cmc_set_hp(mut srv: ServerState, eid: u32, hp: f32, max_hp: f32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.hp[row] = hp
+            v.max_hp[row] = max_hp
+        }
+    }
+}
+
+priv fn cmc_hp_of(srv: ServerState, eid: u32) -> f32 {
+    srv.stage8.mobs.hp_of(eid) ?? -1.0f32
+}
+
+priv fn cmc_equip_frost_walker_boots(mut srv: ServerState, eid: u32) -> bool {
+    let .Some(boots) = new_item_stack_by_name(srv, "minecraft:iron_boots", 1u8) else { return false }
+    xb_menu.set_enchant_named(mut boots, "minecraft:frost_walker", 1u8)
+    let _ = s8_set_mob_equipment_stack(mut srv, eid, "feet", boots, -1.0f32)
+    true
+}
+
+priv fn cmc_collect_damage_events(frames: [Vec<u8>]) -> Vec<xb_proto.DamageEvent> {
+    let out: Vec<xb_proto.DamageEvent> = []
+    for i in 0..frames.len() {
+        let res: Option<xb_proto.DamageEvent> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_DAMAGE_EVENT {
+                .Some(xb_proto.DamageEvent.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+priv fn cmc_count_damage(evs: [xb_proto.DamageEvent], eid: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..evs.len() {
+        if evs[i].entity_id == eid {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn cmc_first_damage_type(evs: [xb_proto.DamageEvent], eid: i32) -> Option<i32> {
+    for i in 0..evs.len() {
+        if evs[i].entity_id == eid {
+            return .Some(evs[i].source_type)
+        }
+    }
+    .None
+}
+
+priv fn cmc_check_case(
+    label: str,
+    fillers: u64,
+    srv: ServerState,
+    evs: [xb_proto.DamageEvent],
+    eid: u32,
+    want_hp: f32,
+    want_fire_ticks: i32,
+    want_ev_count: u64,
+    require_fire_type: bool,
+) -> u64 {
+    let fails: u64 = 0u64
+    let got_hp = cmc_hp_of(srv, eid)
+    if (got_hp - want_hp).abs() >= 0.001f32 {
+        dbg(label.clone())
+        dbg(fillers)
+        dbg("hp_got_want")
+        dbg(got_hp)
+        dbg(want_hp)
+        fails += 1u64
+    }
+    let got_ft = srv.stage8.mobs.fire_ticks_of(eid)
+    if got_ft != want_fire_ticks {
+        dbg(label.clone())
+        dbg(fillers)
+        dbg("fire_ticks_got_want")
+        dbg(got_ft)
+        dbg(want_fire_ticks)
+        fails += 1u64
+    }
+    let got_cnt = cmc_count_damage(evs, eid.cast_signed())
+    if got_cnt != want_ev_count {
+        dbg(label.clone())
+        dbg(fillers)
+        dbg("dmg_events_got_want")
+        dbg(got_cnt)
+        dbg(want_ev_count)
+        fails += 1u64
+    }
+    if require_fire_type {
+        let st_opt = cmc_first_damage_type(evs, eid.cast_signed())
+        let ok_type = match st_opt {
+            .Some(tid) => tid == CMC_DMG_IN_FIRE || tid == CMC_DMG_CAMPFIRE,
+            .None => false,
+        }
+        if !ok_type {
+            dbg(label.clone())
+            dbg(fillers)
+            dbg("dmg_type_got")
+            dbg(st_opt ?? -1)
+            fails += 1u64
+        }
+    }
+    fails
+}
+
+priv fn cmc_run_campfire_matrix(fillers: u64) -> u64 {
+    let (ok, srv) = cmc_setup_server()
+    assert ok
+    let fails: u64 = 0u64
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let observer = join_offline_player(mut srv, hub, "Observer")
+        if srv.sessions.remove(observer.raw) is .Some(s) {
+            s.vitals.gamemode = .Creative
+            s.x = 0.5
+            s.y = 208.0
+            s.z = 0.5
+            srv.sessions.insert(observer.raw, move s)
+        }
+        for i in 0u64..fillers {
+            let fx = -24.5 + (i % 10u64).to_f64() * 2.0
+            let fz = -28.5 + (i / 10u64).to_f64() * 2.0
+            let _ = cmc_spawn_no_ai(mut srv, .Sheep, fx, 201.0, fz)
+        }
+
+        // Row z = 0: regular campfire (lit and unlit)
+        let pos_lit_reg = xb_math.BlockPos.new(-16, 201, 0)
+        let pos_unlit_reg = xb_math.BlockPos.new(-12, 201, 0)
+        let pos_blaze_reg = xb_math.BlockPos.new(-8, 201, 0)
+        let pos_fres_reg = xb_math.BlockPos.new(-4, 201, 0)
+        let pos_fw_reg = xb_math.BlockPos.new(0, 201, 0)
+        let pos_burning_reg = xb_math.BlockPos.new(4, 201, 0)
+        let pos_above_reg = xb_math.BlockPos.new(8, 201, 0)
+        let _ = srv.world.set_block(pos_lit_reg, CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_unlit_reg, CMC_CAMPFIRE_UNLIT)
+        let _ = srv.world.set_block(pos_blaze_reg, CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_fres_reg, CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_fw_reg, CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_burning_reg, CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_above_reg, CMC_CAMPFIRE_LIT)
+
+        // Row z = 6: soul campfire (lit and unlit) + overlap chamber
+        let pos_lit_soul = xb_math.BlockPos.new(-16, 201, 6)
+        let pos_unlit_soul = xb_math.BlockPos.new(-12, 201, 6)
+        let pos_blaze_soul = xb_math.BlockPos.new(-8, 201, 6)
+        let pos_fres_soul = xb_math.BlockPos.new(-4, 201, 6)
+        let pos_fw_soul = xb_math.BlockPos.new(0, 201, 6)
+        let pos_magma_soul = xb_math.BlockPos.new(4, 201, 6)
+        let pos_strider_soul = xb_math.BlockPos.new(8, 201, 6)
+        let pos_zpig_soul = xb_math.BlockPos.new(12, 201, 6)
+        let _ = srv.world.set_block(pos_lit_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_unlit_soul, CMC_SOUL_CAMPFIRE_UNLIT)
+        let _ = srv.world.set_block(pos_blaze_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_fres_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_fw_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_magma_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_strider_soul, CMC_SOUL_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(pos_zpig_soul, CMC_SOUL_CAMPFIRE_LIT)
+
+        // Overlapping lit regular + lit soul campfire across x = 16..17, z = 0
+        let _ = srv.world.set_block(xb_math.BlockPos.new(16, 201, 0), CMC_CAMPFIRE_LIT)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(17, 201, 0), CMC_SOUL_CAMPFIRE_LIT)
+
+        let pig_lit_reg = cmc_spawn_no_ai(mut srv, .Pig, -15.5, 201.4375, 0.5)
+        let pig_unlit_reg = cmc_spawn_no_ai(mut srv, .Pig, -11.5, 201.4375, 0.5)
+        let blaze_reg = cmc_spawn_no_ai(mut srv, .Blaze, -7.5, 201.4375, 0.5)
+        let pig_fres_reg = cmc_spawn_no_ai(mut srv, .Pig, -3.5, 201.4375, 0.5)
+        let zom_fw_reg = cmc_spawn_no_ai(mut srv, .Zombie, 0.5, 201.4375, 0.5)
+        let pig_burning_reg = cmc_spawn_no_ai(mut srv, .Pig, 4.5, 201.4375, 0.5)
+        let pig_above_reg = cmc_spawn_no_ai(mut srv, .Pig, 8.5, 202.0, 0.5)
+
+        let pig_lit_soul = cmc_spawn_no_ai(mut srv, .Pig, -15.5, 201.4375, 6.5)
+        let pig_unlit_soul = cmc_spawn_no_ai(mut srv, .Pig, -11.5, 201.4375, 6.5)
+        let blaze_soul = cmc_spawn_no_ai(mut srv, .Blaze, -7.5, 201.4375, 6.5)
+        let pig_fres_soul = cmc_spawn_no_ai(mut srv, .Pig, -3.5, 201.4375, 6.5)
+        let zom_fw_soul = cmc_spawn_no_ai(mut srv, .Zombie, 0.5, 201.4375, 6.5)
+        let magma_soul = cmc_spawn_no_ai(mut srv, .MagmaCube, 4.5, 201.4375, 6.5)
+        let strider_soul = cmc_spawn_no_ai(mut srv, .Strider, 8.5, 201.4375, 6.5)
+        let zpig_soul = cmc_spawn_no_ai(mut srv, .ZombifiedPiglin, 12.5, 201.4375, 6.5)
+        let pig_overlap = cmc_spawn_no_ai(mut srv, .Pig, 17.0, 201.4375, 0.5)
+
+        cmc_set_hp(mut srv, pig_lit_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_unlit_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, blaze_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_fres_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, zom_fw_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_burning_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_above_reg, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_lit_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_unlit_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, blaze_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_fres_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, zom_fw_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, magma_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, strider_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, zpig_soul, 20.0f32, 20.0f32)
+        cmc_set_hp(mut srv, pig_overlap, 20.0f32, 20.0f32)
+
+        smp_apply_effect_to_mob(mut srv, pig_fres_reg.cast_signed(), .FireResistance, 0u8, 400)
+        smp_apply_effect_to_mob(mut srv, pig_fres_soul.cast_signed(), .FireResistance, 0u8, 400)
+        assert cmc_equip_frost_walker_boots(mut srv, zom_fw_reg)
+        assert cmc_equip_frost_walker_boots(mut srv, zom_fw_soul)
+        let _ = srv.stage8.mobs.set_fire_ticks(pig_burning_reg, 50)
+
+        tr_reconcile_all_now(mut srv)
+        let _ = drain_s2c(hub, observer)
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+
+        let frames = drain_s2c(hub, observer)
+        let evs = cmc_collect_damage_events(frames.view_of())
+
+        fails += cmc_check_case("lit_regular_pig", fillers, srv, evs.view_of(), pig_lit_reg, 19.0f32, 0, 1u64, true)
+        fails += cmc_check_case("unlit_regular_pig", fillers, srv, evs.view_of(), pig_unlit_reg, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_regular_blaze", fillers, srv, evs.view_of(), blaze_reg, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_regular_fire_res", fillers, srv, evs.view_of(), pig_fres_reg, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_regular_frost_walker", fillers, srv, evs.view_of(), zom_fw_reg, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_regular_pre_burning", fillers, srv, evs.view_of(), pig_burning_reg, 19.0f32, 49, 1u64, true)
+        fails += cmc_check_case("above_regular_pig", fillers, srv, evs.view_of(), pig_above_reg, 20.0f32, 0, 0u64, false)
+
+        fails += cmc_check_case("lit_soul_pig", fillers, srv, evs.view_of(), pig_lit_soul, 18.0f32, 0, 1u64, true)
+        fails += cmc_check_case("unlit_soul_pig", fillers, srv, evs.view_of(), pig_unlit_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_blaze", fillers, srv, evs.view_of(), blaze_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_fire_res", fillers, srv, evs.view_of(), pig_fres_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_frost_walker", fillers, srv, evs.view_of(), zom_fw_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_magma_cube", fillers, srv, evs.view_of(), magma_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_strider", fillers, srv, evs.view_of(), strider_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_soul_zombified_piglin", fillers, srv, evs.view_of(), zpig_soul, 20.0f32, 0, 0u64, false)
+        fails += cmc_check_case("lit_overlap_pig", fillers, srv, evs.view_of(), pig_overlap, 18.0f32, 0, 1u64, true)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+    fails
+}
+
+test "mob campfire contact matches vanilla rules in serial and high population modes" {
+    let fails: u64 = 0u64
+    fails += cmc_run_campfire_matrix(0u64)
+    fails += cmc_run_campfire_matrix(64u64)
+    assert fails == 0u64
+}

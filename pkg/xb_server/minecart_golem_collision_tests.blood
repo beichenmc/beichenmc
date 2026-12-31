@@ -1,0 +1,155 @@
+/// Deterministic physics tests for moving minecart collision with iron golems
+/// versus ordinary mobs, slow carts, non-rideable carts, and occupied carts.
+namespace xb_server
+
+priv fn mgc_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:rail","id":2,"item":"minecraft:rail","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.7,"bounce_restitution":0.0,"property_keys":["shape"],"property_values":[["north_south","east_west"]],"state_min":2,"state_max":3,"default_state":2,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],[["north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,2],[["east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,2]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"},{"id":2,"name":"minecraft:chest_minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:mgc_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:mgc_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8 = Stage8State.new(0i64, breg_view, .None)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn mgc_place_rail(mut srv: ServerState, x0: i32, x1: i32, z: i32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let bx = x0
+    while bx <= x1 {
+        let floor_pos = xb_math.BlockPos.new(bx, 63, z)
+        ensure_chunk_loaded(mut srv, floor_pos.chunk_pos())
+        let _ = srv.world.set_block(floor_pos, 1u32)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(bx, 64, z), 3u32) // east_west rail
+        bx += 1
+    }
+}
+
+priv fn mgc_spawn_cart(mut srv: ServerState, name: str, x: f64, z: f64, vx: f64) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(.Minecart, x, 64.0, z)
+    srv.stage8.vehicle_kinds.insert(eid, name.clone())
+    srv.stage8.vehicle_state.insert(eid, s8_veh_default_state(.Minecart))
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.vx[r] = vx
+        v.vy[r] = 0.0
+        v.vz[r] = 0.0
+    }
+    eid
+}
+
+priv fn mgc_spawn_mob(mut srv: ServerState, kind: xb_mobs.MobKind, x: f64, z: f64) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, 64.0, z)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    srv.stage7.entity_no_ai.insert(eid.cast_signed())
+    eid
+}
+
+priv fn mgc_vel_x(srv: ServerState, eid: u32) -> f64 {
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if r < srv.stage8.mobs.hot.len() {
+            return v.vx[r]
+        }
+    }
+    0.0
+}
+
+test "moving minecart pushes iron golem without boarding while ordinary mob boards" {
+    let (ok, srv) = mgc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        mgc_place_rail(mut srv, 8, 14, 10)
+        mgc_place_rail(mut srv, 8, 14, 20)
+        mgc_place_rail(mut srv, 8, 14, 30)
+
+        let golem_cart = mgc_spawn_cart(mut srv, "minecraft:minecart", 10.5, 10.5, 0.25)
+        let golem = mgc_spawn_mob(mut srv, .IronGolem, 10.95, 10.5)
+
+        let cow_cart = mgc_spawn_cart(mut srv, "minecraft:minecart", 10.5, 20.5, 0.25)
+        let cow = mgc_spawn_mob(mut srv, .Cow, 10.95, 20.5)
+
+        let ctrl_cart = mgc_spawn_cart(mut srv, "minecraft:minecart", 10.5, 30.5, 0.25)
+
+        s8_tick_vehicles(mut srv)
+
+        // Iron golem must not auto-board a fast empty minecart; both push apart.
+        assert srv.stage8.rider_vehicle.lookup(golem.cast_signed()).is_none()
+        assert s8_veh_live_passenger_count(srv, golem_cart) == 0u64
+        assert mgc_vel_x(srv, golem) > 0.0
+        assert mgc_vel_x(srv, golem_cart) < mgc_vel_x(srv, ctrl_cart)
+
+        // Positive control: an ordinary pushable mob boards the fast empty minecart.
+        assert srv.stage8.rider_vehicle.lookup(cow.cast_signed()) == .Some(cow_cart)
+        assert s8_veh_live_passenger_count(srv, cow_cart) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "slow, non-rideable, and occupied minecarts do not auto-board colliding mobs" {
+    let (ok, srv) = mgc_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        mgc_place_rail(mut srv, 8, 14, 10)
+        mgc_place_rail(mut srv, 8, 14, 20)
+        mgc_place_rail(mut srv, 8, 14, 30)
+
+        // Slow rideable minecart (horizontal speed_sqr < 0.01).
+        let slow_cart = mgc_spawn_cart(mut srv, "minecraft:minecart", 10.5, 10.5, 0.05)
+        let slow_cow = mgc_spawn_mob(mut srv, .Cow, 10.95, 10.5)
+        let slow_golem = mgc_spawn_mob(mut srv, .IronGolem, 10.95, 10.5)
+
+        // Fast non-rideable chest minecart.
+        let chest_cart = mgc_spawn_cart(mut srv, "minecraft:chest_minecart", 10.5, 20.5, 0.25)
+        let chest_cow = mgc_spawn_mob(mut srv, .Cow, 10.95, 20.5)
+        let chest_golem = mgc_spawn_mob(mut srv, .IronGolem, 10.95, 20.5)
+
+        // Fast occupied rideable minecart.
+        let occ_cart = mgc_spawn_cart(mut srv, "minecraft:minecart", 10.5, 30.5, 0.25)
+        let rider_pig = mgc_spawn_mob(mut srv, .Pig, 10.5, 30.5)
+        assert s8_mount_entity(mut srv, rider_pig.cast_signed(), occ_cart.cast_signed())
+        let occ_cow = mgc_spawn_mob(mut srv, .Cow, 10.95, 30.5)
+
+        s8_tick_vehicles(mut srv)
+
+        assert srv.stage8.rider_vehicle.lookup(slow_cow.cast_signed()).is_none()
+        assert srv.stage8.rider_vehicle.lookup(slow_golem.cast_signed()).is_none()
+        assert s8_veh_live_passenger_count(srv, slow_cart) == 0u64
+
+        assert srv.stage8.rider_vehicle.lookup(chest_cow.cast_signed()).is_none()
+        assert srv.stage8.rider_vehicle.lookup(chest_golem.cast_signed()).is_none()
+        assert s8_veh_live_passenger_count(srv, chest_cart) == 0u64
+
+        assert srv.stage8.rider_vehicle.lookup(rider_pig.cast_signed()) == .Some(occ_cart)
+        assert srv.stage8.rider_vehicle.lookup(occ_cow.cast_signed()).is_none()
+        assert mgc_vel_x(srv, occ_cow) > 0.0
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

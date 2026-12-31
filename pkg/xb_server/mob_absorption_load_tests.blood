@@ -1,0 +1,272 @@
+/// Consumer-visible tests for loading, summoning, saving, and reloading mobs
+/// with partially depleted, missing, zero, invalid, or above-tier AbsorptionAmount
+/// alongside active Absorption effects.
+namespace xb_server
+
+priv fn malt_approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01f32
+}
+
+priv fn malt_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    srv
+}
+
+priv fn malt_despawn_mob(mut srv: ServerState, eid: i32) {
+    let ueid = eid.cast_unsigned()
+    let _ = srv.stage8.mobs.despawn_mob(ueid)
+    let _ = srv.stage8.last_sent_pos.remove(ueid)
+    let _ = srv.stage8.last_sent_on_fire.remove(ueid)
+    s8_cleanup_entity_state(mut srv, eid)
+}
+
+priv fn malt_data_get(
+    mut srv: ServerState,
+    tag: str,
+    path: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, _) = handle_rcon_command(mut srv, "data get entity @e[tag=$tag,limit=1] $path")
+    reply
+}
+
+priv fn malt_cow_nbt(
+    tag: str,
+    x: f64,
+    move abs_tag: Option<xb_nbt.NbtTag>,
+    with_absorption: bool,
+    amp: i8,
+    dur: i32,
+    with_speed: bool,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_str("id", "minecraft:cow")
+    pb_put_vec3(mut comp, "Pos", x, 201.0, 2.5)
+    pb_put_vec3(mut comp, "Motion", 0.0, 0.0, 0.0)
+    pb_put_rotation(mut comp, 0.0f32, 0.0f32)
+    comp.put_byte("NoAI", 1i8)
+    comp.put_byte("NoGravity", 1i8)
+    comp.put_byte("PersistenceRequired", 1i8)
+    let tags = xb_nbt.NbtList.new()
+    tags.push(.String(tag.clone()))
+    comp.put_list("Tags", move tags)
+    if abs_tag is .Some(val) {
+        match val {
+            .Float(v) => comp.put_float("AbsorptionAmount", v),
+            .Double(v) => comp.put_double("AbsorptionAmount", v),
+            .Int(v) => comp.put_int("AbsorptionAmount", v),
+            _ => {},
+        }
+    }
+    if with_absorption || with_speed {
+        let effs = xb_nbt.NbtList.new()
+        if with_absorption {
+            let ec = xb_nbt.NbtCompound.new()
+            ec.put_str("id", "minecraft:absorption")
+            ec.put_int("duration", dur)
+            ec.put_byte("amplifier", amp)
+            effs.push(.Compound(move ec))
+        }
+        if with_speed {
+            let sc = xb_nbt.NbtCompound.new()
+            sc.put_str("id", "minecraft:speed")
+            sc.put_int("duration", 600)
+            effs.push(.Compound(move sc))
+        }
+        comp.put_list("active_effects", move effs)
+    }
+    comp
+}
+
+test "summon cow absorption load matches vanilla partial none and zero across ticks" {
+    let srv = malt_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "LoadObs")
+        let (rf, _) = handle_rcon_command(mut srv, "tick freeze")
+        assert rf == "The game is frozen"
+
+        let (rs1, _) = handle_rcon_command(
+            mut srv,
+            "summon cow 2.5 201 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"partial\"],AbsorptionAmount:3.0f,active_effects:[{id:\"minecraft:absorption\",duration:1200,amplifier:1b}]}",
+        )
+        let (rs2, _) = handle_rcon_command(
+            mut srv,
+            "summon cow 4.5 201 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"none\"],active_effects:[{id:\"minecraft:absorption\",duration:1200,amplifier:1b}]}",
+        )
+        let (rs3, _) = handle_rcon_command(
+            mut srv,
+            "summon cow 6.5 201 2.5 {NoAI:1b,NoGravity:1b,Tags:[\"zero\"],AbsorptionAmount:0.0f,active_effects:[{id:\"minecraft:absorption\",duration:1200,amplifier:1b}]}",
+        )
+        assert rs1 == "Summoned new Cow"
+        assert rs2 == "Summoned new Cow"
+        assert rs3 == "Summoned new Cow"
+
+        // Pre-tick: exact amounts reported and never invented from amplifier 1b (8.0f).
+        assert malt_data_get(mut srv, "partial", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        assert malt_data_get(mut srv, "none", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "zero", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+
+        let pa0 = malt_data_get(mut srv, "partial", "active_effects")
+        assert pa0.contains("id: \"minecraft:absorption\"") && pa0.contains("duration: 1200") && pa0.contains("amplifier: 1b") && pa0.contains("show_icon: 1b")
+        let na0 = malt_data_get(mut srv, "none", "active_effects")
+        assert na0.contains("id: \"minecraft:absorption\"") && na0.contains("duration: 1200") && na0.contains("amplifier: 1b")
+        let za0 = malt_data_get(mut srv, "zero", "active_effects")
+        assert za0.contains("id: \"minecraft:absorption\"") && za0.contains("duration: 1200") && za0.contains("amplifier: 1b")
+
+        // Advance two ticks via tick sprint + step_tick.
+        let (rsp, _) = handle_rcon_command(mut srv, "tick sprint 2")
+        assert rsp == "The game is sprinting"
+        step_tick(mut srv, .None)
+        step_tick(mut srv, .None)
+
+        // Post-tick: partial keeps 3.0f and decremented effect; missing and zero lose effect.
+        assert malt_data_get(mut srv, "partial", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        let pa1 = malt_data_get(mut srv, "partial", "active_effects")
+        assert pa1.contains("id: \"minecraft:absorption\"") && pa1.contains("duration: 1198") && pa1.contains("amplifier: 1b") && pa1.contains("show_icon: 1b")
+        assert malt_data_get(mut srv, "none", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "zero", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "none", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "zero", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob absorption save and reload preserves partial amount and does not resurrect expired effects" {
+    let srv = malt_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "ReloadObs")
+
+        // 1. Live partial shield via /effect give + /damage round-trips through pe_mob_nbt and pe_load_entity_compound.
+        let (sm, _) = handle_rcon_command(mut srv, "summon cow 2.5 201 2.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"livepart\"]}")
+        assert sm == "Summoned new Cow"
+        let live_eid = srv.stage8.last_summon_eid
+        let (rg, _) = handle_rcon_command(mut srv, "effect give @e[tag=livepart,limit=1] minecraft:absorption 60 1")
+        assert rg == "Applied 1 effect(s) to Cow"
+        let (rd, _) = handle_rcon_command(mut srv, "damage @e[tag=livepart,limit=1] 5 minecraft:generic")
+        assert rd == "Applied 5.0 damage to Cow"
+        assert malt_data_get(mut srv, "livepart", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+
+        let .Some(saved_live) = pb_live_entity_nbt(srv, live_eid) else { assert false; return }
+        assert malt_approx(saved_live.get_float("AbsorptionAmount") ?? -1.0f32, 3.0f32)
+        assert saved_live.get_list("active_effects").is_some()
+        malt_despawn_mob(mut srv, live_eid)
+
+        let .Some(reloaded_live) = pe_load_entity_compound(mut srv, "minecraft:cow", saved_live, 0u8) else { assert false; return }
+        assert malt_data_get(mut srv, "livepart", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        let rl_ae0 = malt_data_get(mut srv, "livepart", "active_effects")
+        assert rl_ae0.contains("id: \"minecraft:absorption\"") && rl_ae0.contains("duration: 1200") && rl_ae0.contains("amplifier: 1b")
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+        assert malt_data_get(mut srv, "livepart", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        let rl_ae1 = malt_data_get(mut srv, "livepart", "active_effects")
+        assert rl_ae1.contains("id: \"minecraft:absorption\"") && rl_ae1.contains("duration: 1199") && rl_ae1.contains("amplifier: 1b")
+
+        // Save again after tick and reload to confirm second round-trip keeps 3.0f and 1199.
+        let .Some(saved_live2) = pb_live_entity_nbt(srv, reloaded_live) else { assert false; return }
+        malt_despawn_mob(mut srv, reloaded_live)
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", saved_live2, 0u8) else { assert false; return }
+        assert malt_data_get(mut srv, "livepart", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        let rl_ae2 = malt_data_get(mut srv, "livepart", "active_effects")
+        assert rl_ae2.contains("id: \"minecraft:absorption\"") && rl_ae2.contains("duration: 1199")
+
+        // 2. Loaded missing and explicit zero do not invent 8.0f, expire on tick, and stay absent after save/reload.
+        let .Some(eid_none) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("ldnone", 4.5, .None, true, 1i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(eid_zero) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("ldzero", 6.5, .Some(.Float(0.0f32)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+
+        assert malt_data_get(mut srv, "ldnone", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "ldzero", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "ldnone", "active_effects").contains("minecraft:absorption")
+        assert malt_data_get(mut srv, "ldzero", "active_effects").contains("minecraft:absorption")
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+        assert malt_data_get(mut srv, "ldnone", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "ldzero", "active_effects") == "Found no elements matching active_effects"
+
+        let .Some(saved_none) = pb_live_entity_nbt(srv, eid_none) else { assert false; return }
+        let .Some(saved_zero) = pb_live_entity_nbt(srv, eid_zero) else { assert false; return }
+        let built_none = s7_build_entity_compound(srv, eid_none)
+        assert saved_none.get_list("active_effects").is_none()
+        assert saved_zero.get_list("active_effects").is_none()
+        assert built_none.get_list("active_effects").is_none()
+
+        malt_despawn_mob(mut srv, eid_none)
+        malt_despawn_mob(mut srv, eid_zero)
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", saved_none, 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", saved_zero, 0u8) else { assert false; return }
+        assert malt_data_get(mut srv, "ldnone", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "ldzero", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "ldnone", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "ldzero", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob absorption load handles edge values above-tier fractional negative NaN numeric types and coexisting effects" {
+    let srv = malt_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "EdgeLoadObs")
+
+        let nan_f32: f32 = 0.0f32 / 0.0f32
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("neg", 2.5, .Some(.Float(-2.0f32)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("nan", 4.5, .Some(.Float(nan_f32)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("high", 6.5, .Some(.Float(12.0f32)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("frac", 8.5, .Some(.Float(1.5f32)), true, 0i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("coex", 10.5, .None, true, 1i8, 1200, true), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("noeff", 12.5, .Some(.Float(3.0f32)), false, 0i8, 0, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("dbl", 14.5, .Some(.Double(3.0)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+        let .Some(_) = pe_load_entity_compound(mut srv, "minecraft:cow", malt_cow_nbt("inum", 16.5, .Some(.Int(3)), true, 1i8, 1200, false), 0u8) else { assert false; return }
+
+        // Pre-tick reports.
+        assert malt_data_get(mut srv, "neg", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "nan", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "high", "AbsorptionAmount") == "Cow has the following entity data: 12.0f"
+        assert malt_data_get(mut srv, "frac", "AbsorptionAmount") == "Cow has the following entity data: 1.5f"
+        assert malt_data_get(mut srv, "coex", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "noeff", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        assert malt_data_get(mut srv, "dbl", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        assert malt_data_get(mut srv, "inum", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+
+        srv.tick += 1u64
+        step_stage8_tick(mut srv)
+
+        // Invalid values lose Absorption.
+        assert malt_data_get(mut srv, "neg", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "nan", "active_effects") == "Found no elements matching active_effects"
+        assert malt_data_get(mut srv, "neg", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "nan", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+
+        // Above-tier clamps to the active Absorption II cap (8.0f) on tick and keeps the effect.
+        assert malt_data_get(mut srv, "high", "AbsorptionAmount") == "Cow has the following entity data: 8.0f"
+        assert malt_data_get(mut srv, "high", "active_effects").contains("duration: 1199")
+
+        // Fractional, double, and int partial amounts survive unchanged.
+        assert malt_data_get(mut srv, "frac", "AbsorptionAmount") == "Cow has the following entity data: 1.5f"
+        assert malt_data_get(mut srv, "frac", "active_effects").contains("duration: 1199")
+        assert malt_data_get(mut srv, "dbl", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        assert malt_data_get(mut srv, "dbl", "active_effects").contains("duration: 1199")
+        assert malt_data_get(mut srv, "inum", "AbsorptionAmount") == "Cow has the following entity data: 3.0f"
+        assert malt_data_get(mut srv, "inum", "active_effects").contains("duration: 1199")
+
+        // Coexisting Speed survives while missing-amount Absorption expires.
+        let coex_ae = malt_data_get(mut srv, "coex", "active_effects")
+        assert !coex_ae.contains("minecraft:absorption")
+        assert coex_ae.contains("id: \"minecraft:speed\"") && coex_ae.contains("duration: 599")
+
+        // Orphan AbsorptionAmount with no active_effects clears to 0.0f on tick.
+        assert malt_data_get(mut srv, "noeff", "AbsorptionAmount") == "Cow has the following entity data: 0.0f"
+        assert malt_data_get(mut srv, "noeff", "active_effects") == "Found no elements matching active_effects"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,405 @@
+/// Security and anti-spoofing tests for forwarded dot-prefixed identities,
+/// access-control UUID binding, and unauthenticated plugin-message non-trust.
+namespace xb_server
+
+priv fn fi_decode_login_disconnect(frames: [Vec<u8>]) -> Option<str> {
+    for i in 0u64..frames.len() {
+        let dec: Option<str> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.LOGIN_CB_DISCONNECT {
+                .Some(r.read_str(32767u64)?)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if dec is .Some(msg) {
+            return .Some(move msg)
+        }
+    }
+    .None
+}
+
+priv fn fi_send_hello(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    peer: str,
+    name: str,
+) -> xb_net.ConnId {
+    let cid = xb_net.client_connect(hub, peer)
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Intention {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        server_address: "localhost",
+        server_port: 25565,
+        next_state: xb_proto.INTENT_LOGIN,
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.HANDSHAKE_SB_INTENTION, w)
+
+    w.clear()
+    xb_proto.Hello { name: name.clone(), uuid: xb_proto.Uuid.nil() }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.LOGIN_SB_HELLO, w)
+    cid
+}
+
+priv fn fi_answer_modern(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    peer: str,
+    hello_name: str,
+    move payload: Option<Vec<u8>>,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { xb_proto.ProtoError } {
+    let cid = fi_send_hello(hub, peer, hello_name)
+    step_tick(mut srv, .Some(0u64))
+    let qframes = drain_s2c(hub, cid)
+    assert qframes.len() == 1u64
+    let (qid, qr) = read_pkt_id(qframes[0].view_of())?
+    assert qid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+    let q = xb_proto.CustomQuery.decode(mut qr)?
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.CustomQueryAnswer { msg_id: q.msg_id, payload: move payload }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+    step_tick(mut srv, .Some(0u64))
+    cid
+}
+
+priv fn fi_brand_payload(brand: str) -> Vec<u8> {
+    let bw = xb_proto.PacketWriter.new()
+    bw.write_str(brand)
+    let w = xb_proto.PacketWriter.new()
+    w.write_str("minecraft:brand")
+    w.write_bytes(bw.view_of())
+    w.into_vec()
+}
+
+priv fn fi_signed_client_meta_payload(secret: [u8], proto: i32, is_bedrock: bool, kind: u8) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.with_capacity(7u64)
+    hdr.push_byte(1u8)
+    hdr.push_u32_be(proto.cast_unsigned())
+    hdr.push_byte(if is_bedrock { 1u8 } else { 0u8 })
+    hdr.push_byte(kind)
+    let tag = xb_proto.hmac_sha256(secret, hdr.view_of())
+    let w = xb_proto.PacketWriter.new()
+    w.write_str("beichen:client_meta")
+    w.write_bytes(hdr.view_of())
+    for i in 0u64..16u64 {
+        w.write_u8(tag[i])
+    }
+    w.into_vec()
+}
+
+priv fn fi_raw_custom_payload(channel: str, data: [u8]) -> Vec<u8> {
+    let w = xb_proto.PacketWriter.new()
+    w.write_str(channel)
+    w.write_bytes(data)
+    w.into_vec()
+}
+
+priv fn fi_send_raw_c2s(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cid: xb_net.ConnId,
+    pkt_id: i32,
+    body: [u8],
+) {
+    let w = xb_proto.PacketWriter.new()
+    w.write_bytes(body)
+    send_c2s(hub, cid, pkt_id, w)
+}
+
+test "offline mode rejects dot-prefixed usernames while allowing ordinary names" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_lay = tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(hub_lay, tap_lay) } {
+        let bad_names: Vec<str> = [".Steve", ".Player_1", ".a"]
+        for i in 0u64..bad_names.len() {
+            let cid = fi_send_hello(hub, "127.0.0.1:${44100u64 + i}", bad_names[i])
+            step_tick(mut srv, .Some(0u64))
+            let sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+            let disc = fi_decode_login_disconnect(sent.view_of())
+            assert disc is .Some(msg) && msg.contains("Invalid username")
+            assert xb_net.is_client_disconnected(hub, cid)
+            assert srv.play_player_count() == 0u64
+        }
+
+        let ok_cid = fi_send_hello(hub, "127.0.0.1:44199", "Steve")
+        step_tick(mut srv, .Some(0u64))
+        let ok_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(ok_cid.raw) ?? [] }
+        assert fi_decode_login_disconnect(ok_sent.view_of()).is_none()
+        assert has_packet_id(ok_sent.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+        assert srv.sessions.get_view(ok_cid.raw) is .Some(s) && s.name == "Steve" && s.op_level == 0u8
+    }
+    std.sync.Shared.release_mutex(move tap_lay)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "modern forwarding rejects untrusted, unsigned, missing, and non-XUID dot profiles" {
+    let secret = "fi-velocity-secret-26-4"
+    let secret_bytes = std.bytes.of_str(secret)
+    let wrong_secret_bytes = std.bytes.of_str("fi-wrong-secret-26-4")
+    let xuid_uuid = xb_proto.Uuid.new(0u64, 0x0009_01F0_1234_5678u64)
+
+    let cfg = ServerConfig.default()
+    cfg.forwarding = .Modern
+    cfg.velocity_secret = secret.clone()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_lay = tap.share()
+    let run_err: Option<xb_proto.ProtoError> = try {
+        provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(hub_lay, tap_lay) } {
+            // Untrusted proxy peer is rejected before CustomQuery even for a dot-prefixed name.
+            let untrusted = fi_send_hello(hub, "10.0.0.5:44200", ".Sample_1")
+            step_tick(mut srv, .Some(0u64))
+            let untrusted_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(untrusted.raw) ?? [] }
+            let untrusted_disc = fi_decode_login_disconnect(untrusted_sent.view_of())
+            assert untrusted_disc is .Some(msg) && msg.contains("Untrusted proxy")
+            assert xb_net.is_client_disconnected(hub, untrusted)
+
+            // Missing forwarding response (None) fails closed.
+            let missing = fi_answer_modern(mut srv, hub, "127.0.0.1:44201", ".Sample_1", .None)?
+            let missing_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(missing.raw) ?? [] }
+            let missing_disc = fi_decode_login_disconnect(missing_sent.view_of())
+            assert missing_disc is .Some(msg) && msg.contains("requires you to connect through the proxy")
+            assert xb_net.is_client_disconnected(hub, missing)
+
+            // Wrong HMAC secret fails closed.
+            let wrong_sig = xb_proto.build_modern_forwarding_payload(
+                wrong_secret_bytes.view_of(),
+                4u8,
+                "203.0.113.10",
+                xuid_uuid,
+                ".Sample_1",
+                [],
+            )
+            let wrong_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44202", ".Sample_1", .Some(move wrong_sig))?
+            let wrong_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(wrong_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(wrong_sent.view_of()) is .Some(msg) && msg.contains("Invalid proxy forwarding signature")
+            assert xb_net.is_client_disconnected(hub, wrong_cid)
+
+            // Tampered MAC fails closed.
+            let tampered = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.11",
+                xuid_uuid,
+                ".Sample_1",
+                [],
+            )
+            tampered[0] = tampered[0] ^ 0x01u8
+            let tam_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44203", ".Sample_1", .Some(move tampered))?
+            let tam_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(tam_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(tam_sent.view_of()) is .Some(msg) && msg.contains("Invalid proxy forwarding signature")
+            assert xb_net.is_client_disconnected(hub, tam_cid)
+
+            // Validly signed dot-prefixed names with non-XUID UUIDs fail closed.
+            let bad_uuids: [xb_proto.Uuid; 3] = [
+                xb_proto.Uuid.nil(),
+                xb_proto.Uuid.offline_player("Sample_1"),
+                xb_proto.Uuid.new(1u64, 1u64),
+            ]
+            for i in 0u64..3u64 {
+                let p = xb_proto.build_modern_forwarding_payload(
+                    secret_bytes.view_of(),
+                    4u8,
+                    "203.0.113.${20u64 + i}",
+                    bad_uuids[i],
+                    ".Sample_1",
+                    [],
+                )
+                let cid = fi_answer_modern(mut srv, hub, "127.0.0.1:${44210u64 + i}", ".Sample_1", .Some(move p))?
+                let sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+                assert fi_decode_login_disconnect(sent.view_of()) is .Some(msg) && msg.contains("Invalid proxy forwarding signature")
+                assert xb_net.is_client_disconnected(hub, cid)
+            }
+
+            // Ordinary Hello cannot swap into a dot-prefixed profile with a non-XUID UUID.
+            let swap = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.30",
+                xb_proto.Uuid.offline_player("Alice"),
+                ".Alice",
+                [],
+            )
+            let swap_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44220", "Alice", .Some(move swap))?
+            let swap_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(swap_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(swap_sent.view_of()) is .Some(msg) && msg.contains("Invalid proxy forwarding signature")
+            assert xb_net.is_client_disconnected(hub, swap_cid)
+
+            // Positive control: validly signed dot-prefixed name with nonzero XUID-shaped UUID succeeds without privileges.
+            let good = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.40",
+                xuid_uuid,
+                ".Sample_1",
+                [],
+            )
+            let good_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44230", ".Sample_1", .Some(move good))?
+            let good_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(good_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(good_sent.view_of()).is_none()
+            assert has_packet_id(good_sent.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+            assert srv.sessions.get_view(good_cid.raw) is .Some(s)
+                && s.name == ".Sample_1"
+                && s.uuid == xuid_uuid
+                && s.forwarded_addr == "203.0.113.40"
+                && s.op_level == 0u8
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sync.Shared.release_mutex(move tap_lay)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert run_err.is_none()
+}
+
+test "dot prefix, brand, client_meta, and play-phase player_info never alter identity or access control" {
+    let secret = "fi-acl-secret-26-4"
+    let secret_bytes = std.bytes.of_str(secret)
+    let xuid_uuid = xb_proto.Uuid.new(0u64, 0x0009_01F0_1234_5678u64)
+    let plain_uuid = xb_proto.Uuid.offline_player("Sample_1")
+    let admin_uuid = xb_proto.Uuid.offline_player("Admin")
+
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/srv_fi"
+    cfg.forwarding = .Modern
+    cfg.velocity_secret = secret.clone()
+    cfg.compression_threshold = -1
+    cfg.white_list = .Some(true)
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_lay = tap.share()
+    let run_err: Option<xb_proto.ProtoError> = .None
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(hub_lay, tap_lay) } {
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all("/srv_fi")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert dir_ok || (std.sys.Fs.exists("/srv_fi") ?? false)
+        run_err = try {
+            // Whitelisting plain "Sample_1" must not admit ".Sample_1" with an XUID-shaped UUID.
+            assert access_whitelist_add(mut srv, plain_uuid.to_dashed_str(), "Sample_1")
+            let p_denied = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.55",
+                xuid_uuid,
+                ".Sample_1",
+                [],
+            )
+            let denied_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44300", ".Sample_1", .Some(move p_denied))?
+            let denied_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(denied_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(denied_sent.view_of()) is .Some(msg) && msg.contains("white-listed")
+            assert xb_net.is_client_disconnected(hub, denied_cid)
+
+            // Whitelist the XUID-shaped UUID, then confirm UUID ban still blocks renamed ".Renamed_1".
+            assert access_whitelist_add(mut srv, xuid_uuid.to_dashed_str(), ".Sample_1")
+            assert access_ban_player(mut srv, xuid_uuid.to_dashed_str(), ".Sample_1", "test", "uuid ban")
+            let p_banned = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.56",
+                xuid_uuid,
+                ".Renamed_1",
+                [],
+            )
+            let banned_cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44301", ".Renamed_1", .Some(move p_banned))?
+            let banned_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(banned_cid.raw) ?? [] }
+            assert fi_decode_login_disconnect(banned_sent.view_of()) is .Some(msg) && msg.contains("banned")
+            assert xb_net.is_client_disconnected(hub, banned_cid)
+
+            // Lift the ban and verify Configuration/Play custom payloads cannot mutate identity or privilege.
+            assert access_pardon_player(mut srv, ".Sample_1")
+            let p_ok = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "203.0.113.57",
+                xuid_uuid,
+                ".Sample_1",
+                [],
+            )
+            let cid = fi_answer_modern(mut srv, hub, "127.0.0.1:44302", ".Sample_1", .Some(move p_ok))?
+            let ok_sent = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+            assert has_packet_id(ok_sent.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+
+            send_c2s_empty(hub, cid, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+            step_tick(mut srv, .Some(0u64))
+            let _ = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+
+            // Configuration-phase brand claim is currently ignored (never promoted to trusted state).
+            let cfg_brand = fi_brand_payload("Geyser")
+            fi_send_raw_c2s(hub, cid, xb_proto.CONFIG_SB_CUSTOM_PAYLOAD, cfg_brand.view_of())
+            step_tick(mut srv, .Some(0u64))
+            assert srv.sessions.get_view(cid.raw) is .Some(sc) && sc.brand.is_empty()
+
+            let kp = xb_proto.PacketWriter.new()
+            xb_proto.SelectKnownPacks {
+                known_packs: [xb_proto.KnownPack { r#namespace: "minecraft", id: "core", version: "26.4" }],
+            }.encode(mut kp)
+            send_c2s(hub, cid, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, kp)
+            step_tick(mut srv, .Some(0u64))
+            send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+            step_tick(mut srv, .Some(0u64))
+            let _ = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(cid.raw) ?? [] }
+
+            // Play-phase spoof attempts: brand, validly-signed replayable client_meta, and velocity:player_info.
+            let play_brand = fi_brand_payload("Geyser")
+            fi_send_raw_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, play_brand.view_of())
+
+            let signed_meta = fi_signed_client_meta_payload(secret_bytes.view_of(), 779, true, 3u8)
+            fi_send_raw_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, signed_meta.view_of())
+
+            let bad_meta = fi_raw_custom_payload("beichen:client_meta", [1u8, 0u8, 0u8, 3u8, 11u8, 1u8, 3u8])
+            fi_send_raw_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, bad_meta.view_of())
+
+            let spoof_fwd = xb_proto.build_modern_forwarding_payload(
+                secret_bytes.view_of(),
+                4u8,
+                "127.0.0.1",
+                admin_uuid,
+                "Admin",
+                [],
+            )
+            let spoof_fwd_cp = fi_raw_custom_payload(xb_proto.VELOCITY_CHANNEL, spoof_fwd.view_of())
+            fi_send_raw_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, spoof_fwd_cp.view_of())
+            step_tick(mut srv, .Some(0u64))
+
+            if srv.sessions.get_view(cid.raw) is .Some(sp) {
+                // Brand is recorded only as an untrusted Play debug string; identity and privilege are unchanged.
+                assert sp.brand == "Geyser"
+                assert sp.name == ".Sample_1"
+                assert sp.uuid == xuid_uuid
+                assert sp.forwarded_addr == "203.0.113.57"
+                assert sp.op_level == 0u8
+                assert ac_op_level(srv, sp) == 0u8
+            } else {
+                assert false
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+    }
+    std.sync.Shared.release_mutex(move tap_lay)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert run_err.is_none()
+}

@@ -1,10 +1,679 @@
-/// Helper routines for `block_transformer` item component overrides/removal,
-/// protocol-aware offhand shield precedence with block-transforming tools, and
-/// deferring Bad Omen raid conversion when a trial spawner can detect the player.
+/// Helper routines for data-driven `block_transformer` decoding/execution,
+/// component overrides/removal, protocol-aware offhand shield precedence with
+/// block-transforming tools, and deferring Bad Omen raid conversion when a
+/// trial spawner can detect the player.
 namespace xb_server
 
 /// First Java protocol version where hoes defer to an offhand shield while standing.
 priv const PROTO_26_3: i32 = 777
+
+priv const BT_MAX_ENTRIES: u64 = 200u64
+priv const BT_MAX_DEPTH: u32 = 16u32
+priv const BT_DROP_CLICKED_FACE: u8 = 0u8
+priv const BT_DROP_FROM_MIDDLE: u8 = 1u8
+priv const BT_TYPE_SINGLE_BLOCK: u8 = 0u8
+priv const BT_TYPE_COPPER_CHEST: u8 = 1u8
+
+priv enum BtBlockPred {
+    AllOf(Vec<BtBlockPred>)
+    AnyOf(Vec<BtBlockPred>)
+    Not(Vec<BtBlockPred>)
+    MatchingBlocks { ox: i32, oy: i32, oz: i32, names: Vec<str>, tags: Vec<str> }
+    MatchingBlockTag { ox: i32, oy: i32, oz: i32, tag: str }
+}
+
+priv struct BtRule {
+    if_true: BtBlockPred,
+    then: BtStateProvider,
+}
+
+priv enum BtStateProvider {
+    State { id: str, props: Vec<(str, str)> }
+    CopyProperties { source: Vec<BtStateProvider> }
+    RuleBased { rules: Vec<BtRule>, fallback: Vec<BtStateProvider> }
+}
+
+priv struct BtEntry {
+    provider: BtStateProvider,
+    sound: Option<str>,
+    particle_event: i32,
+    disallowed_mask: u8,
+    loot: Option<str>,
+    drop_strategy: u8,
+    update_from_neighbors: bool,
+    transform_type: u8,
+    consume_on_use: bool,
+    item_damage_per_use: i32,
+}
+
+priv fn bt_norm_id(move raw: str) -> str {
+    if raw.contains(":") {
+        raw
+    } else {
+        "minecraft:$raw"
+    }
+}
+
+priv fn bt_parse_bool(tag: view xb_nbt.NbtTag) -> Option<bool> {
+    match tag {
+        .Byte(0i8) => .Some(false),
+        .Byte(1i8) => .Some(true),
+        _ => .None,
+    }
+}
+
+priv fn bt_parse_nonneg_int(tag: view xb_nbt.NbtTag) -> Option<i32> {
+    match tag {
+        .Int(v) => if v >= 0 { .Some(v) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn bt_dir_bit(d: xb_math.Direction) -> u8 {
+    match d {
+        .Down => 1u8,
+        .Up => 2u8,
+        .North => 4u8,
+        .South => 8u8,
+        .West => 16u8,
+        .East => 32u8,
+    }
+}
+
+priv fn bt_parse_dir_bit(raw: str) -> Option<u8> {
+    match raw {
+        "down" => .Some(1u8),
+        "up" => .Some(2u8),
+        "north" => .Some(4u8),
+        "south" => .Some(8u8),
+        "west" => .Some(16u8),
+        "east" => .Some(32u8),
+        _ => .None,
+    }
+}
+
+priv fn bt_parse_particle(raw: str) -> Option<i32> {
+    match raw {
+        "none" => .Some(0),
+        "scrape" => .Some(3005),
+        "wax_on" => .Some(3003),
+        "wax_off" => .Some(3004),
+        _ => .None,
+    }
+}
+
+priv fn bt_parse_drop_strategy(raw: str) -> Option<u8> {
+    match raw {
+        "clicked_face" => .Some(BT_DROP_CLICKED_FACE),
+        "from_middle" => .Some(BT_DROP_FROM_MIDDLE),
+        _ => .None,
+    }
+}
+
+priv fn bt_parse_transform_type(raw: str) -> Option<u8> {
+    match raw {
+        "single_block" => .Some(BT_TYPE_SINGLE_BLOCK),
+        "copper_chest" => .Some(BT_TYPE_COPPER_CHEST),
+        _ => .None,
+    }
+}
+
+priv fn bt_parse_offset(c: xb_nbt.NbtCompound) -> Option<(i32, i32, i32)> {
+    match c.get_view("offset") {
+        .None => .Some((0, 0, 0)),
+        .Some(.IntArray(arr)) => {
+            if arr.len() != 3u64 {
+                return .None
+            }
+            let x = arr[0]
+            let y = arr[1]
+            let z = arr[2]
+            if x < -16 || x > 16 || y < -16 || y > 16 || z < -16 || z > 16 {
+                return .None
+            }
+            .Some((x, y, z))
+        },
+        .Some(.List(list)) => {
+            if list.len() != 3u64 {
+                return .None
+            }
+            let vals: [i32; 3] = [0, 0, 0]
+            for i in 0..3u64 {
+                let .Some(.Int(v)) = list.get_view(i) else { return .None }
+                if v < -16 || v > 16 {
+                    return .None
+                }
+                vals[i] = v
+            }
+            .Some((vals[0], vals[1], vals[2]))
+        },
+        .Some(_) => .None,
+    }
+}
+
+priv fn bt_parse_state_compound(c: xb_nbt.NbtCompound) -> Option<BtStateProvider> {
+    let .Some(.String(raw_id)) = c.get_view("id") else { return .None }
+    if raw_id.is_empty() {
+        return .None
+    }
+    let props: Vec<(str, str)> = []
+    match c.get_view("properties") {
+        .None => {},
+        .Some(.Compound(pc)) => {
+            let keys = pc.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let .Some(.String(v)) = pc.get_view(k) else { return .None }
+                props.push((k.clone(), v.clone()))
+            }
+        },
+        .Some(_) => return .None,
+    }
+    .Some(.State { id: bt_norm_id(raw_id.clone()), props })
+}
+
+priv fn bt_parse_pred_list(list: xb_nbt.NbtList, depth: u32) -> Option<Vec<BtBlockPred>> {
+    let out: Vec<BtBlockPred> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let .Some(.Compound(pc)) = list.get_view(i) else { return .None }
+        let .Some(pred) = bt_parse_pred(pc, depth) else { return .None }
+        out.push(move pred)
+    }
+    .Some(move out)
+}
+
+priv fn bt_parse_pred(c: xb_nbt.NbtCompound, depth: u32) -> Option<BtBlockPred> {
+    if depth >= BT_MAX_DEPTH {
+        return .None
+    }
+    let .Some(.String(raw_type)) = c.get_view("type") else { return .None }
+    let norm_type = bt_norm_id(raw_type.clone())
+    if norm_type == "minecraft:all_of" {
+        let .Some(.List(plist)) = c.get_view("predicates") else { return .None }
+        let .Some(preds) = bt_parse_pred_list(plist, depth + 1u32) else { return .None }
+        return .Some(.AllOf(move preds))
+    }
+    if norm_type == "minecraft:any_of" {
+        let .Some(.List(plist)) = c.get_view("predicates") else { return .None }
+        let .Some(preds) = bt_parse_pred_list(plist, depth + 1u32) else { return .None }
+        return .Some(.AnyOf(move preds))
+    }
+    if norm_type == "minecraft:not" {
+        let .Some(.Compound(pc)) = c.get_view("predicate") else { return .None }
+        let .Some(inner) = bt_parse_pred(pc, depth + 1u32) else { return .None }
+        return .Some(.Not([move inner]))
+    }
+    if norm_type == "minecraft:matching_blocks" {
+        let .Some((ox, oy, oz)) = bt_parse_offset(c) else { return .None }
+        let names: Vec<str> = []
+        let tags: Vec<str> = []
+        match c.get_view("blocks") {
+            .Some(.String(s)) => {
+                if s.is_empty() {
+                    return .None
+                }
+                if s.starts_with("#") {
+                    let rest = s[1..s.len()].clone()
+                    if rest.is_empty() {
+                        return .None
+                    }
+                    tags.push(bt_norm_id(move rest))
+                } else {
+                    names.push(bt_norm_id(s.clone()))
+                }
+            },
+            .Some(.List(blist)) => {
+                for i in 0..blist.len() {
+                    let .Some(.String(s)) = blist.get_view(i) else { return .None }
+                    if s.is_empty() {
+                        return .None
+                    }
+                    names.push(bt_norm_id(s.clone()))
+                }
+            },
+            _ => return .None,
+        }
+        return .Some(.MatchingBlocks { ox, oy, oz, names, tags })
+    }
+    if norm_type == "minecraft:matching_block_tag" {
+        let .Some((ox, oy, oz)) = bt_parse_offset(c) else { return .None }
+        let .Some(.String(raw_tag)) = c.get_view("tag") else { return .None }
+        if raw_tag.is_empty() {
+            return .None
+        }
+        return .Some(.MatchingBlockTag { ox, oy, oz, tag: bt_norm_id(raw_tag.clone()) })
+    }
+    .None
+}
+
+priv fn bt_parse_provider(c: xb_nbt.NbtCompound, depth: u32) -> Option<BtStateProvider> {
+    if depth >= BT_MAX_DEPTH {
+        return .None
+    }
+    let type_opt = c.get_view("type")
+    if type_opt.is_none() {
+        return bt_parse_state_compound(c)
+    }
+    let .Some(.String(raw_type)) = type_opt else { return .None }
+    let norm_type = bt_norm_id(raw_type.clone())
+    if norm_type == "minecraft:simple" {
+        let .Some(.Compound(sc)) = c.get_view("state") else { return .None }
+        return bt_parse_state_compound(sc)
+    }
+    if norm_type == "minecraft:copy_properties" {
+        let .Some(.Compound(src_c)) = c.get_view("source") else { return .None }
+        let .Some(src) = bt_parse_provider(src_c, depth + 1u32) else { return .None }
+        return .Some(.CopyProperties { source: [move src] })
+    }
+    if norm_type == "minecraft:rule_based" {
+        let .Some(.List(rlist)) = c.get_view("rules") else { return .None }
+        let rules: Vec<BtRule> = Vec.with_capacity(rlist.len())
+        for i in 0..rlist.len() {
+            let .Some(.Compound(rc)) = rlist.get_view(i) else { return .None }
+            let .Some(.Compound(pred_c)) = rc.get_view("if_true") else { return .None }
+            let .Some(.Compound(then_c)) = rc.get_view("then") else { return .None }
+            let .Some(pred) = bt_parse_pred(pred_c, depth + 1u32) else { return .None }
+            let .Some(then_p) = bt_parse_provider(then_c, depth + 1u32) else { return .None }
+            rules.push(BtRule { if_true: move pred, then: move then_p })
+        }
+        let fallback: Vec<BtStateProvider> = []
+        match c.get_view("fallback") {
+            .None => {},
+            .Some(.Compound(fc)) => {
+                let .Some(fb) = bt_parse_provider(fc, depth + 1u32) else { return .None }
+                fallback.push(move fb)
+            },
+            .Some(_) => return .None,
+        }
+        return .Some(.RuleBased { rules, fallback })
+    }
+    .None
+}
+
+priv fn bt_decode_entry(c: xb_nbt.NbtCompound) -> Option<BtEntry> {
+    let .Some(.Compound(prov_c)) = c.get_view("block_state_provider") else { return .None }
+    let .Some(provider) = bt_parse_provider(prov_c, 0u32) else { return .None }
+
+    let sound: Option<str> = .None
+    match c.get_view("sound") {
+        .None => {},
+        .Some(.String(s)) => {
+            if s.is_empty() {
+                return .None
+            }
+            sound = .Some(bt_norm_id(s.clone()))
+        },
+        .Some(_) => return .None,
+    }
+
+    let particle_event = 0
+    match c.get_view("particle") {
+        .None => {},
+        .Some(.String(s)) => {
+            let .Some(ev) = bt_parse_particle(s) else { return .None }
+            particle_event = ev
+        },
+        .Some(_) => return .None,
+    }
+
+    let disallowed_mask: u8 = 0u8
+    match c.get_view("disallowed_faces") {
+        .None => {},
+        .Some(.List(dlist)) => {
+            for i in 0..dlist.len() {
+                let .Some(.String(s)) = dlist.get_view(i) else { return .None }
+                let .Some(bit) = bt_parse_dir_bit(s) else { return .None }
+                disallowed_mask = disallowed_mask | bit
+            }
+        },
+        .Some(_) => return .None,
+    }
+
+    let loot: Option<str> = .None
+    match c.get_view("loot") {
+        .None => {},
+        .Some(.String(s)) => {
+            if s.is_empty() {
+                return .None
+            }
+            loot = .Some(bt_norm_id(s.clone()))
+        },
+        .Some(_) => return .None,
+    }
+
+    let drop_strategy = BT_DROP_FROM_MIDDLE
+    match c.get_view("drop_strategy") {
+        .None => {},
+        .Some(.String(s)) => {
+            let .Some(ds) = bt_parse_drop_strategy(s) else { return .None }
+            drop_strategy = ds
+        },
+        .Some(_) => return .None,
+    }
+
+    let update_from_neighbors = true
+    match c.get_view("update_from_neighbors") {
+        .None => {},
+        .Some(tag) => {
+            let .Some(b) = bt_parse_bool(tag) else { return .None }
+            update_from_neighbors = b
+        },
+    }
+
+    let transform_type = BT_TYPE_SINGLE_BLOCK
+    match c.get_view("transform_type") {
+        .None => {},
+        .Some(.String(s)) => {
+            let .Some(tt) = bt_parse_transform_type(s) else { return .None }
+            transform_type = tt
+        },
+        .Some(_) => return .None,
+    }
+
+    let consume_on_use = true
+    match c.get_view("consume_on_use") {
+        .None => {},
+        .Some(tag) => {
+            let .Some(b) = bt_parse_bool(tag) else { return .None }
+            consume_on_use = b
+        },
+    }
+
+    // Codec default for omitted `item_damage_per_use` is 0 (builder default is 1).
+    let item_damage_per_use = 0
+    match c.get_view("item_damage_per_use") {
+        .None => {},
+        .Some(tag) => {
+            let .Some(d) = bt_parse_nonneg_int(tag) else { return .None }
+            item_damage_per_use = d
+        },
+    }
+
+    .Some(BtEntry {
+        provider: move provider,
+        sound,
+        particle_event,
+        disallowed_mask,
+        loot,
+        drop_strategy,
+        update_from_neighbors,
+        transform_type,
+        consume_on_use,
+        item_damage_per_use,
+    })
+}
+
+priv fn bt_decode_registry_entry(nbt_bytes: [u8]) -> Option<Vec<BtEntry>> {
+    let acc = xb_nbt.Accounter.default_quota()
+    let decoded_opt: Option<(xb_nbt.NbtTag, u64)> = try {
+        .Some(xb_nbt.decode_network_tag(nbt_bytes, 0u64, mut acc)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some((tag, consumed)) = move decoded_opt else { return .None }
+    if consumed != nbt_bytes.len() {
+        return .None
+    }
+    let .List(list) = tag else { return .None }
+    if list.len() == 0u64 || list.len() > BT_MAX_ENTRIES {
+        return .None
+    }
+    let entries: Vec<BtEntry> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let .Some(.Compound(ec)) = list.get_view(i) else { return .None }
+        let .Some(entry) = bt_decode_entry(ec) else { return .None }
+        entries.push(move entry)
+    }
+    .Some(move entries)
+}
+
+priv fn bt_eval_pred(srv: ServerState, pos: xb_math.BlockPos, pred: BtBlockPred) -> bool {
+    match pred {
+        .AllOf(preds) => {
+            for i in 0..preds.len() {
+                if !bt_eval_pred(srv, pos, preds[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        .AnyOf(preds) => {
+            for i in 0..preds.len() {
+                if bt_eval_pred(srv, pos, preds[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        .Not(inner) => {
+            if inner.len() == 0u64 {
+                return false
+            }
+            !bt_eval_pred(srv, pos, inner[0])
+        },
+        .MatchingBlocks { ox, oy, oz, names, tags } => {
+            let st = srv.world.get_block(pos.offset(ox, oy, oz))
+            let bname = s6_block_name_for_state(srv, st)
+            for i in 0..names.len() {
+                if bname == names[i] {
+                    return true
+                }
+            }
+            if tags.len() > 0u64 {
+                let bid = srv.stage6.blocks.block_id_of_state(st)
+                for i in 0..tags.len() {
+                    if uo_tag_has(srv, tags[i], bid) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .MatchingBlockTag { ox, oy, oz, tag } => {
+            let st = srv.world.get_block(pos.offset(ox, oy, oz))
+            let bid = srv.stage6.blocks.block_id_of_state(st)
+            uo_tag_has(srv, tag, bid)
+        },
+    }
+}
+
+priv fn bt_eval_provider(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    cur_state: u32,
+    prov: BtStateProvider,
+) -> Option<u32> {
+    match prov {
+        .State { id, props } => {
+            let .Some(st) = srv.stage6.blocks.default_state_of(id) else { return .None }
+            for i in 0..props.len() {
+                let (k, v) = props[i]
+                if srv.stage6.blocks.with_prop(st, k, v) is .Some(ns) {
+                    st = ns
+                }
+            }
+            .Some(st)
+        },
+        .CopyProperties { source } => {
+            if source.len() == 0u64 {
+                return .None
+            }
+            let .Some(src_st) = bt_eval_provider(srv, pos, cur_state, source[0]) else { return .None }
+            .Some(srv.stage6.blocks.copy_properties_of(src_st, cur_state))
+        },
+        .RuleBased { rules, fallback } => {
+            for i in 0..rules.len() {
+                if bt_eval_pred(srv, pos, rules[i].if_true) {
+                    if bt_eval_provider(srv, pos, cur_state, rules[i].then) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+            if fallback.len() > 0u64 {
+                return bt_eval_provider(srv, pos, cur_state, fallback[0])
+            }
+            .None
+        },
+    }
+}
+
+priv fn bt_copper_chest_peer(srv: ServerState, pos: xb_math.BlockPos, state: u32) -> Option<xb_math.BlockPos> {
+    let .Some(ctype) = s6_prop_value(srv, state, "type") else { return .None }
+    if ctype == "single" {
+        return .None
+    }
+    let .Some(facing_name) = s6_prop_value(srv, state, "facing") else { return .None }
+    let .Some(facing) = wi_dir_from_name(facing_name) else { return .None }
+    let dir = if ctype == "left" {
+        wi_dir_clockwise(facing)
+    } else if ctype == "right" {
+        xb_math.Direction.opposite(wi_dir_clockwise(facing))
+    } else {
+        return .None
+    }
+    .Some(pos.offset_dir(dir, 1))
+}
+
+priv fn bt_drop_loot(
+    mut srv: ServerState,
+    table_id: str,
+    pos: xb_math.BlockPos,
+    clicked_face: xb_math.Direction,
+    drop_strategy: u8,
+) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_tile_drops {
+        return
+    }
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let drops: Vec<xb_menu.ItemStack> = []
+    let rng = srv.stage8.loot_rng
+    xb_loot.roll_loot(
+        srv.stage7.loot_reg,
+        table_id,
+        xb_loot.LootContext.default(),
+        items_view,
+        mut rng,
+        mut drops,
+    )
+    srv.stage8.loot_rng = rng
+    for i in 0..drops.len() {
+        let st = xb_menu.clone_stack(drops[i])
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        if drop_strategy == BT_DROP_CLICKED_FACE {
+            uo_drop_from_face(mut srv, pos, clicked_face, move st)
+        } else {
+            let _ = drop_from_block(mut srv, pos, move st)
+        }
+    }
+}
+
+priv fn bt_try_data_driven_use_on(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+    held_stack: xb_menu.ItemStack,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(ridx) = srv.synced_registries.find_registry("minecraft:block_transformer") else {
+        return false
+    }
+    if held_stack.components.contains("!minecraft:block_transformer") {
+        return false
+    }
+    let .Some(tag) = item_component_tag(srv, held_stack, "minecraft:block_transformer") else {
+        return false
+    }
+    let .String(raw_id) = tag else {
+        return false
+    }
+    let entry_id = bt_norm_id(raw_id.clone())
+    let .Some(eidx) = srv.synced_registries.entry_index("minecraft:block_transformer", entry_id) else {
+        return false
+    }
+    if uo_offhand_shield_blocks_transform(srv, s, uio.hand, uo_strip_mc(entry_id)) {
+        return false
+    }
+    let eidx_u = eidx.to_u64()
+    if eidx_u >= srv.synced_registries.registries[ridx].entries.len() {
+        return false
+    }
+    let .Some(nbt_bytes) = srv.synced_registries.registries[ridx].entries[eidx_u].nbt_bytes else {
+        return false
+    }
+    let .Some(entries) = bt_decode_registry_entry(nbt_bytes.view_of()) else {
+        return false
+    }
+
+    let pos = uio.block_hit.pos
+    let clicked_face = wi_face_direction(uio.block_hit.direction)
+    let face_bit = bt_dir_bit(clicked_face)
+    let old_state = srv.world.get_block(pos)
+    let old_name = s6_block_name_for_state(srv, old_state)
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if (entry.disallowed_mask & face_bit) != 0u8 {
+            continue
+        }
+        let .Some(new_state) = bt_eval_provider(srv, pos, old_state, entry.provider) else {
+            continue
+        }
+        if entry.loot is .Some(table_id) {
+            bt_drop_loot(mut srv, table_id, pos, clicked_face, entry.drop_strategy)
+        }
+        let unbreakable = item_has_component(srv, held_stack, "minecraft:unbreakable")
+        let is_damageable = held_stack.max_damage > 0u16 && !unbreakable
+        let is_stackable = xb_menu.max_stack_size(held_stack) > 1u8 && !(is_damageable && held_stack.damage > 0u16)
+        if is_stackable {
+            if entry.consume_on_use {
+                uo_consume_one(mut srv, mut s, slot_idx)
+            }
+        } else if entry.item_damage_per_use > 0 && s.vitals.gamemode != .Creative {
+            let amt: u16 = if entry.item_damage_per_use > 65535 {
+                65535u16
+            } else {
+                entry.item_damage_per_use.to_u16()
+            }
+            let holder = s.name.clone()
+            let broke = cf_damage_item_slot_session(mut srv, mut s, slot_idx, amt)
+            if broke {
+                award_item_broken_holder(mut srv, holder, item_name)
+            }
+            wi_cauldron_sync_slot(mut srv, mut s)
+        }
+        let _ = entry.update_from_neighbors
+        let _ = pr_set_block_diff(mut srv, pos, new_state, .Some(s.conn_id.raw), s.entity_id)
+        if entry.sound is .Some(sound_id) {
+            uo_sound_for(mut srv, sound_id, pos, 1.0f32, .Some(s.conn_id.raw))
+        }
+        if entry.particle_event != 0 {
+            broadcast_level_event(mut srv, entry.particle_event, pos, 0, false, .Some(s.conn_id.raw))
+        }
+        let sdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        game_event_dispatch(mut srv, sdim, GE_BLOCK_CHANGE, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, s.entity_id)
+        if entry.transform_type == BT_TYPE_COPPER_CHEST && uo_strip_mc(old_name).ends_with("copper_chest") {
+            if bt_copper_chest_peer(srv, pos, old_state) is .Some(peer_pos) {
+                game_event_dispatch(mut srv, sdim, GE_BLOCK_CHANGE, peer_pos.x.to_f64() + 0.5, peer_pos.y.to_f64() + 0.5, peer_pos.z.to_f64() + 0.5, s.entity_id)
+                if entry.particle_event != 0 {
+                    broadcast_level_event(mut srv, entry.particle_event, peer_pos, 0, false, .Some(s.conn_id.raw))
+                }
+            }
+        }
+        let used_holder = s.name.clone()
+        uo_used(mut srv, used_holder, item_name)
+        return true
+    }
+    false
+}
 
 priv fn uo_default_transformer_kind(bare: str) -> str {
     if bare.ends_with("_hoe") {
@@ -34,34 +703,18 @@ priv fn uo_block_transformer_kind(srv: ServerState, stack: xb_menu.ItemStack, ba
     if item_component_tag(srv, stack, "minecraft:block_transformer") is .Some(tag) {
         return match tag {
             .String(name) => uo_resolve_transformer_name(name),
-            .Int(id) => uo_block_transformer_by_id(srv, id),
-            .Short(id) => uo_block_transformer_by_id(srv, id.to_i32()),
-            .Byte(id) => uo_block_transformer_by_id(srv, id.to_i32()),
-            _ => uo_default_transformer_kind(bare),
+            _ => "",
         }
     }
     uo_default_transformer_kind(bare)
 }
 
-priv fn uo_block_transformer_by_id(srv: ServerState, id: i32) -> str {
-    if id < 0 {
-        return ""
-    }
-    let .Some(ridx) = srv.synced_registries.find_registry("minecraft:block_transformer") else {
-        return ""
-    }
-    let idx = id.to_u64()
-    if idx >= srv.synced_registries.registries[ridx].entries.len() {
-        return ""
-    }
-    uo_resolve_transformer_name(srv.synced_registries.registries[ridx].entries[idx].id)
-}
-
 /// Returns `true` when standing right-click with a mainhand transforming tool
 /// should defer to an offhand item that has `minecraft:blocks_attacks`.
-/// Pre-26.3 Java clients allow hoes to till while standing with an offhand
-/// shield, whereas axes still defer. Bedrock/Geyser metadata is not wired into
-/// `xb_server` sessions, so Bedrock-specific bypass is not modeled here.
+/// In 26.4.1 Vanilla all `block_transformer` entries defer; pre-26.3 Java
+/// clients allow hoes to till while standing with an offhand shield.
+/// Bedrock/Geyser metadata is not wired into `xb_server` sessions, so
+/// Bedrock-specific bypass is not modeled here.
 priv fn uo_offhand_shield_blocks_transform(
     srv: ServerState,
     s: Session,
@@ -78,13 +731,10 @@ priv fn uo_offhand_shield_blocks_transform(
     if xb_menu.is_empty(off) || blocks_attacks_of(srv, off).is_none() {
         return false
     }
-    if xform_kind == "axe" {
-        return true
-    }
     if xform_kind == "hoe" {
         return s.protocol_version == 0 || s.protocol_version >= PROTO_26_3
     }
-    false
+    true
 }
 
 /// Returns `true` when a loaded Overworld non-ominous trial spawner can detect

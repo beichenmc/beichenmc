@@ -25,6 +25,8 @@ priv const WE_COST_SWEEP_ENTITIES: u64 = 256u64
 priv const WE_COST_SHELF_OP: u64 = 16u64
 priv const WE_COST_HEAD_PROFILE: u64 = 16u64
 priv const WE_COST_PRIME_MARKED_CHEST: u64 = 16u64
+priv const WE_COST_STRUCTURE_QUERY: u64 = 16u64
+priv const WE_COST_STRUCTURE_REPLACE: u64 = 98304u64
 
 @derive(Copy)
 priv struct WeOwnerState {
@@ -102,7 +104,9 @@ priv fn we_op_is_owner_gated(op: xb_api.WorldEditOp) -> bool {
         | .ShelfRead { .. }
         | .ShelfWrite { .. }
         | .HeadProfile { .. }
-        | .PrimeMarkedChest { .. } => true,
+        | .PrimeMarkedChest { .. }
+        | .QueryStructurePieces { .. }
+        | .ReplaceGeneratedStructureBlock { .. } => true,
         _ => false,
     }
 }
@@ -397,6 +401,8 @@ pub fn we_op_world(op: xb_api.WorldEditOp) -> str {
         .ShelfWrite { world, .. } => world.clone(),
         .HeadProfile { world, .. } => world.clone(),
         .PrimeMarkedChest { world, .. } => world.clone(),
+        .QueryStructurePieces { world, .. } => world.clone(),
+        .ReplaceGeneratedStructureBlock { world, .. } => world.clone(),
     }
 }
 
@@ -446,6 +452,8 @@ priv fn we_op_cost_estimate(op: xb_api.WorldEditOp) -> u64 {
         .ShelfRead { .. } | .ShelfWrite { .. } => WE_COST_SHELF_OP,
         .HeadProfile { .. } => WE_COST_HEAD_PROFILE,
         .PrimeMarkedChest { .. } => WE_COST_PRIME_MARKED_CHEST,
+        .QueryStructurePieces { .. } => WE_COST_STRUCTURE_QUERY,
+        .ReplaceGeneratedStructureBlock { .. } => WE_COST_STRUCTURE_REPLACE,
     }
 }
 
@@ -971,7 +979,9 @@ priv fn we_exec_op(
         | .ShelfRead { .. }
         | .ShelfWrite { .. }
         | .HeadProfile { .. }
-        | .PrimeMarkedChest { .. } => .Err("unreachable"),
+        | .PrimeMarkedChest { .. }
+        | .QueryStructurePieces { .. }
+        | .ReplaceGeneratedStructureBlock { .. } => .Err("unreachable"),
     }
 }
 
@@ -1021,6 +1031,12 @@ priv fn we_exec_owner_gated_op(
                 },
                 .PrimeMarkedChest { world, .. } => {
                     we_report_result_str(mut srv, owner, world, "error:stale")
+                },
+                .QueryStructurePieces { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", "error:stale")
+                },
+                .ReplaceGeneratedStructureBlock { request, .. } => {
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", "error:stale")
                 },
                 _ => {},
             }
@@ -1319,6 +1335,50 @@ priv fn we_exec_owner_gated_op(
                 },
             }
         },
+        .QueryStructurePieces { world, request, cx, cz, structure_id } => {
+            match we_exec_query_structure_pieces(srv, world, cx, cz, structure_id) {
+                .Ok(payload) => {
+                    if we_validate_ok_payload(payload, false, "empty structure query result") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner query_structure_pieces req=$request world=$world error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.structure.$request", "error:$clean")
+                        return est
+                    }
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", payload)
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", "error:$clean")
+                    est
+                },
+            }
+        },
+        .ReplaceGeneratedStructureBlock { world, request, cx, cz, structure_id, from_block, to_block } => {
+            match we_exec_replace_generated_structure_block(mut srv, world, cx, cz, structure_id, from_block, to_block) {
+                .Ok(summary) => {
+                    if we_validate_ok_payload(summary, false, "empty structure replace result") is .Err(reason) {
+                        let clean = we_sanitize_reason(reason)
+                        srv.world_edits.failed_ops += 1u64
+                        srv.log_line("[world-edit] owner=$owner replace_generated_structure_block req=$request world=$world error=$clean")
+                        we_publish_receipt(mut srv, owner, "host.structure.$request", "error:$clean")
+                        return est
+                    }
+                    srv.world_edits.completed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", "ok:$summary")
+                    est
+                },
+                .Err(reason) => {
+                    let clean = we_sanitize_reason(reason)
+                    srv.world_edits.failed_ops += 1u64
+                    we_publish_receipt(mut srv, owner, "host.structure.$request", "error:$clean")
+                    est
+                },
+            }
+        },
         _ => {
             srv.world_edits.failed_ops += 1u64
             1u64
@@ -1394,6 +1454,14 @@ pub fn world_edit_queue(mut srv: ServerState, owner: str, op: xb_api.WorldEditOp
                 .PrimeMarkedChest { world, .. } => {
                     we_report_result_str(mut srv, owned_owner, world, "error:world edit queue full")
                     srv.log_line("[world-edit] dropped prime_marked_chest op for owner=$owned_owner world=$world: queue full")
+                },
+                .QueryStructurePieces { request, world, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.structure.$request", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped query_structure_pieces op for owner=$owned_owner req=$request world=$world: queue full")
+                },
+                .ReplaceGeneratedStructureBlock { request, world, .. } => {
+                    we_publish_receipt(mut srv, owned_owner, "host.structure.$request", "error:world edit queue full")
+                    srv.log_line("[world-edit] dropped replace_generated_structure_block op for owner=$owned_owner req=$request world=$world: queue full")
                 },
                 _ => {},
             }

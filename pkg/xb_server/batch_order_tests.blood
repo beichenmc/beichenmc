@@ -1,0 +1,98 @@
+/// Consumer-visible regression tests for multi-worker sparse batch ordering,
+/// mixed-sign `GenPool` streaming parity, and unloaded re-request consistency.
+namespace xb_server
+
+priv fn bot_make_map(move list: Vec<S9PreparedChunk>) -> Map<i64, S9PreparedChunk> {
+    let out: Map<i64, S9PreparedChunk> = Map.new()
+    for item in move list {
+        out.insert(item.pos.pack_long(), move item)
+    }
+    move out
+}
+
+@tag("vanilla")
+test "batch order sparse multi worker matches single worker across forward reverse and shuffled" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let light = s9_seed_light_engine(srv)
+        let biome_ids = srv.gen_biome_ids.view_of()
+        let p0 = xb_math.ChunkPos.new(-32, 35)
+        let p1 = xb_math.ChunkPos.new(-32, 36)
+        let p2 = xb_math.ChunkPos.new(-1, 0)
+        let p3 = xb_math.ChunkPos.new(0, -1)
+        let fwd: [xb_math.ChunkPos; 4] = [p0, p1, p2, p3]
+        let rev: [xb_math.ChunkPos; 4] = [p3, p2, p1, p0]
+        let shuf: [xb_math.ChunkPos; 4] = [p2, p0, p3, p1]
+        assert live_detect_contiguous_rect(fwd[0..4]).is_none()
+
+        let .Some(vg1) = ssot_clone_vgen(srv) else { assert false; return }
+        let a1 = std.sync.Shared.new(move vg1)
+        let out_1_fwd = bot_make_map(live_vanilla_generate_batch(a1, light, biome_ids, fwd[0..4], 1u64))
+        let out_1_fwd2 = bot_make_map(live_vanilla_generate_batch(a1, light, biome_ids, fwd[0..4], 1u64))
+        std.sync.Shared.release(move a1)
+
+        let .Some(vg2) = ssot_clone_vgen(srv) else { assert false; return }
+        let a2 = std.sync.Shared.new(move vg2)
+        let out_2_rev = bot_make_map(live_vanilla_generate_batch(a2, light, biome_ids, rev[0..4], 2u64))
+        std.sync.Shared.release(move a2)
+
+        let .Some(vg3) = ssot_clone_vgen(srv) else { assert false; return }
+        let a3 = std.sync.Shared.new(move vg3)
+        let out_4_shuf = bot_make_map(live_vanilla_generate_batch(a3, light, biome_ids, shuf[0..4], 4u64))
+        std.sync.Shared.release(move a3)
+
+        for i in 0u64..4u64 {
+            let pos = fwd[i]
+            let key = pos.pack_long()
+            let .Some(ref_item) = out_1_fwd.remove(key) else { assert false; return }
+            let .Some(ref_item2) = out_1_fwd2.remove(key) else { assert false; return }
+            let .Some(rev_item) = out_2_rev.remove(key) else { assert false; return }
+            let .Some(shuf_item) = out_4_shuf.remove(key) else { assert false; return }
+            ssot_assert_prep_eq_with_light(srv, "sparse_w2_rev_vs_w1_fwd", move rev_item, move ref_item)
+            ssot_assert_prep_eq_with_light(srv, "sparse_w4_shuf_vs_w1_fwd", move shuf_item, move ref_item2)
+        }
+    }
+}
+
+@tag("vanilla")
+test "genpool mixed sign (-1, 0) and (0, -1) matches across forward reverse and solo" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(srv) = ssot_setup_server(424242i64, .Overworld) else {
+            assert false
+            return
+        }
+        let pm = xb_math.ChunkPos.new(-1, 0)
+        let pz = xb_math.ChunkPos.new(0, -1)
+        let fwd: [xb_math.ChunkPos; 2] = [pm, pz]
+        let rev: [xb_math.ChunkPos; 2] = [pz, pm]
+        let solo_m: [xb_math.ChunkPos; 1] = [pm]
+        let solo_z: [xb_math.ChunkPos; 1] = [pz]
+
+        let out_fwd = ssot_run_genpool_seq(srv, fwd[0..2], .None)
+        let out_rev = ssot_run_genpool_seq(srv, rev[0..2], .None)
+        let out_sm = ssot_run_genpool_seq(srv, solo_m[0..1], .None)
+        let out_sz = ssot_run_genpool_seq(srv, solo_z[0..1], .None)
+
+        let .Some(fm) = out_fwd.remove(pm.pack_long()) else { assert false; return }
+        let .Some(rm) = out_rev.remove(pm.pack_long()) else { assert false; return }
+        let .Some(fz) = out_fwd.remove(pz.pack_long()) else { assert false; return }
+        let .Some(rz) = out_rev.remove(pz.pack_long()) else { assert false; return }
+        let .Some(sm) = out_sm.remove(pm.pack_long()) else { assert false; return }
+        let .Some(sz) = out_sz.remove(pz.pack_long()) else { assert false; return }
+        assert fm.gc.fingerprint == rm.gc.fingerprint
+        assert fz.gc.fingerprint == rz.gc.fingerprint
+        ssot_assert_prep_eq_with_light(srv, "genpool_m10_fwd_vs_rev", move fm, move rm)
+        ssot_assert_prep_eq_with_light(srv, "genpool_0m1_fwd_vs_rev", move fz, move rz)
+
+        let out_fwd2 = ssot_run_genpool_seq(srv, fwd[0..2], .None)
+        let .Some(fm2) = out_fwd2.remove(pm.pack_long()) else { assert false; return }
+        let .Some(fz2) = out_fwd2.remove(pz.pack_long()) else { assert false; return }
+        assert fm2.gc.fingerprint == sm.gc.fingerprint
+        assert fz2.gc.fingerprint == sz.gc.fingerprint
+        ssot_assert_prep_eq_with_light(srv, "genpool_m10_fwd_vs_solo", move fm2, move sm)
+        ssot_assert_prep_eq_with_light(srv, "genpool_0m1_fwd_vs_solo", move fz2, move sz)
+    }
+}

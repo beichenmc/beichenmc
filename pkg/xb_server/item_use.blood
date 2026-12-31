@@ -650,21 +650,7 @@ pub fn apply_effect_to_session_from(
                 let _ = send_set_health(mut srv, s.conn_id, s.vitals)
             }
         } else if heal < 0.0f32 {
-            let hurt = session_hurt_state(srv, s)
-            let armor = armor_profile_for_damage(srv, s, .Magic)
-            let res = xb_combat.apply_hurt_with_iframes(hurt, -heal, .Magic, armor, .None)
-            let pname = s.name.clone()
-            apply_hurt_resolution_to_session(
-                mut srv,
-                mut s,
-                res,
-                .Magic,
-                -1,
-                -1,
-                .None,
-                0.0f32,
-                "$pname was killed by magic",
-            )
+            apply_instant_harm_to_session(mut srv, mut s, -heal, source_eid)
         }
         return
     }
@@ -675,18 +661,20 @@ pub fn apply_effect_to_session_from(
     sync_session_to_entity_table(mut srv, s)
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     flush_player_metadata_if_dirty(mut srv, mut s)
-    adv_on_effects_changed_session(mut srv, s, source_eid)
+    adv_on_effects_changed_mut_session(mut srv, mut s, source_eid)
 }
 
 priv fn apply_visible_effect(mut srv: ServerState, mut s: Session, inst: xb_player.EffectInstance) needs { xb_net.NetTransport } {
+    if inst.duration_ticks == 0 || inst.duration_ticks < -1 { return }
     let prev = xb_player.get_effect(s.vitals.effects, inst.kind)
     xb_player.apply(mut s.vitals.effects, inst)
     let .Some(active) = xb_player.get_effect(s.vitals.effects, inst.kind) else { return }
-    if prev is .Some(old) && active == old { return }
-    if active.kind == .Absorption {
-        let grant = xb_player.absorption_for_amplifier(active.amplifier.to_i32())
-        s.vitals.absorption = std.f32.max(s.vitals.absorption, grant)
+    if inst.kind == .Absorption {
+        let grant = xb_player.absorption_for_amplifier(inst.amplifier.to_i32())
+        let max_abs = xb_player.absorption_for_amplifier(active.amplifier.to_i32())
+        s.vitals.absorption = std.f32.min(std.f32.max(s.vitals.absorption, grant), max_abs)
     }
+    if prev is .Some(old) && active == old { return }
     let _ = send_update_mob_effect_with_blend(mut srv, s.conn_id, s.entity_id, active, prev.is_none())
 }
 
@@ -699,7 +687,7 @@ pub fn remove_effect_from_session(
     if xb_player.remove_effect(mut s.vitals, kind) {
         let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, kind)
         flush_player_metadata_if_dirty(mut srv, mut s)
-        adv_on_effects_changed_session(mut srv, s, -1i32)
+        adv_on_effects_changed_mut_session(mut srv, mut s, -1i32)
     }
 }
 
@@ -712,7 +700,7 @@ pub fn clear_effects_from_session(mut srv: ServerState, mut s: Session) needs { 
     }
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     flush_player_metadata_if_dirty(mut srv, mut s)
-    adv_on_effects_changed_session(mut srv, s, -1i32)
+    adv_on_effects_changed_mut_session(mut srv, mut s, -1i32)
 }
 
 /// Parses one `mob_effect` instance compound from component SNBT.
@@ -1251,11 +1239,7 @@ pub fn apply_potion_contents_to_session_from(
         .Compound(c) => c.get_str("potion") ?? "",
         _ => "",
     }
-    let scale = match item_component_tag(srv, stack, "minecraft:potion_duration_scale") {
-        .Some(st) => tag_f64(st, 1.0).to_f32(),
-        .None => 1.0f32,
-    }
-    let duration_scale = if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+    let duration_scale = ae_potion_duration_scale(srv, stack)
     if !potion_name.is_empty() {
         apply_named_potion(mut srv, mut s, potion_name, atten, splash, duration_scale)
     }
@@ -1268,14 +1252,13 @@ pub fn apply_potion_contents_to_session_from(
                     if parse_effect_instance(ic) is .Some(parsed) {
                         let (kind, amp, dur, ambient, sp, si) = parsed
                         let _ = ambient
-                        let final_dur = if splash {
-                            let scaled = xb_math.floor_f32(dur.to_f32() * atten * duration_scale)
-                            if scaled < 1 { 1 } else { scaled }
+                        let final_dur = ae_scale_duration(dur, atten, duration_scale, splash)
+                        let eff_src = if !splash && source_eid < 0i32 && kind == xb_player.EffectKind.InstantDamage {
+                            s.entity_id
                         } else {
-                            let scaled = xb_math.floor_f32(dur.to_f32() * duration_scale)
-                            if dur > 0 && scaled < 1 { 1 } else { scaled }
+                            source_eid
                         }
-                        apply_effect_to_session_from(mut srv, mut s, kind, amp, final_dur, sp, si, source_eid)
+                        apply_effect_to_session_from(mut srv, mut s, kind, amp, final_dur, sp, si, eff_src)
                     }
                 }
             }
@@ -1339,34 +1322,14 @@ pub fn apply_named_potion(
     if base == "harming" {
         if !player_effect_allowed(mut srv, mut s, .InstantDamage, amp) { return }
         let dmg = -xb_player.apply_instant_health_or_damage(.InstantDamage, amp.to_i32(), false) * attenuation
-        if dmg > 0.0f32 {
-            let hurt = session_hurt_state(srv, s)
-            let armor = armor_profile_for_damage(srv, s, .Magic)
-            let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Magic, armor, .None)
-            let pname = s.name.clone()
-            apply_hurt_resolution_to_session(
-                mut srv,
-                mut s,
-                res,
-                .Magic,
-                -1,
-                -1,
-                .None,
-                0.0f32,
-                "$pname was killed by magic",
-            )
-        }
+        let src_eid = if !splash { s.entity_id } else { -1i32 }
+        apply_instant_harm_to_session(mut srv, mut s, dmg, src_eid)
         return
     }
     let effects = named_potion_effects(raw_name)
     for ei in 0..effects.len() {
         let (kind, final_amp, base_t) = effects[ei]
-        let scaled = if splash {
-            xb_math.floor_f32(base_t.to_f32() * attenuation * duration_scale)
-        } else {
-            xb_math.floor_f32(base_t.to_f32() * duration_scale)
-        }
-        let dur = if base_t > 0 && scaled < 1 { 1 } else { scaled }
+        let dur = ae_scale_duration(base_t, attenuation, duration_scale, splash)
         apply_effect_to_session(mut srv, mut s, kind, final_amp, dur, true, true)
     }
 }

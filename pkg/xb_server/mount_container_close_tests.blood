@@ -1,0 +1,259 @@
+/// Consumer-visible wire tests for closing container ID 0 while a mount
+/// inventory screen is open, plus negative controls for closing the mount's
+/// own ID, closing an unrelated non-zero ID, and closing 0 with no mount open.
+namespace xb_server
+
+priv fn mcc_send_close(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    container_id: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ContainerCloseSb { container_id }.encode(mut w)
+    send_c2s(hub, conn, xb_proto.PLAY_SB_CONTAINER_CLOSE, w)
+}
+
+priv fn mcc_send_click(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    container_id: i32,
+    state_id: i32,
+    slot_num: i16,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ContainerClick {
+        container_id,
+        state_id,
+        slot_num,
+        button_num: 0i8,
+        container_input: 0i32,
+        changed_slots: [],
+        carried_item: .Empty,
+    }.encode(mut w)
+    send_c2s(hub, conn, xb_proto.PLAY_SB_CONTAINER_CLICK, w)
+}
+
+priv fn mcc_has_content_for(frames: [Vec<u8>], want_cid: i32) -> bool {
+    for i in 0..frames.len() {
+        let matched: bool = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT {
+                let pkt = xb_proto.ContainerSetContent.decode(mut r)?
+                pkt.container_id == want_cid
+            } else {
+                false
+            }
+        } catch {
+            err => { let _ = err; false },
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcc_spawn_donkey_with_chest(mut srv: ServerState, x: f64, y: f64, z: f64) -> i32 {
+    let du = srv.stage8.mobs.spawn_mob(.Donkey, x, y, z)
+    let deid = du.cast_signed()
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_bool("ChestedHorse", true)
+    extra.put_bool("Tame", true)
+    let items = xb_nbt.NbtList.new()
+    let st = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 5u8, 64u8)
+    let ic = s7_item_stack_compound(srv, st)
+    ic.put_byte("Slot", 0i8)
+    items.push(.Compound(move ic))
+    extra.put_list("Items", move items)
+    srv.stage8.mob_nbt_extra.insert(du, move extra)
+    deid
+}
+
+priv fn mcc_open_mount(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+    mount_eid: i32,
+) -> i32 needs { xb_net.NetTransport } {
+    let cid = 0i32
+    if srv.sessions.remove(conn.raw) is .Some(s) {
+        assert menu_mount_open(mut srv, mut s, mount_eid)
+        cid = s.open_container_id
+        assert s.open_container_kind == OPEN_CONT_MOUNT
+        srv.sessions.insert(conn.raw, move s)
+    } else {
+        assert false
+    }
+    assert cid != 0i32
+    let open_frames = drain_s2c(hub, conn)
+    assert s5_count_pkt(open_frames.view_of(), xb_proto.PLAY_CB_MOUNT_SCREEN_OPEN) == 1u64
+    cid
+}
+
+priv fn mcc_count_item_in_player(srv: ServerState, conn_raw: u64, item_id: u32) -> u64 {
+    let total = 0u64
+    if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        for i in 0..sv.inventory.slots.len() {
+            if sv.inventory.slots[i].item_id == item_id {
+                total += sv.inventory.slots[i].count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+test "closing_container_zero_with_mount_open_closes_mount_syncs_player_inventory_and_restores_player_clicks" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let donkey = mcc_spawn_donkey_with_chest(mut srv, 1.5, -60.0, 0.5)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 3u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Case 1a: Close container 0 while mount screen is open and cursor holds items.
+        let cid1 = mcc_open_mount(mut srv, hub, alice, donkey)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 4u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        mcc_send_close(hub, alice, 0i32)
+        step_tick(mut srv, .Some(0u64))
+        let close_frames = drain_s2c(hub, alice)
+        assert s5_count_pkt(close_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        assert mcc_has_content_for(close_frames.view_of(), 0i32)
+        assert s5_count_pkt(close_frames.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM) >= 1u64
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == 0i32
+            assert sv.open_container_kind == OPEN_CONT_NONE
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        } else {
+            assert false
+        }
+        assert mcc_count_item_in_player(srv, alice.raw, xb_menu.FALLBACK_STICK) == 4u64
+
+        // After closing 0, a stale click targeting the closed mount ID must not change mount storage.
+        mcc_send_click(hub, alice, cid1, -1, 2i16)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        }
+        let donkey_storage = menu_mount_storage(srv, donkey.cast_unsigned(), 15u64)
+        assert donkey_storage[0].item_id == xb_menu.FALLBACK_RAW_IRON && donkey_storage[0].count == 5u8
+
+        // After closing 0, a click targeting container 0 (player inventory) must be accepted.
+        let sid_now = 0i32
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            sid_now = sv.inventory.state_id
+        }
+        mcc_send_click(hub, alice, 0i32, sid_now, xb_menu.SLOT_HOTBAR_START.to_i16())
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.inventory.cursor.item_id == xb_menu.FALLBACK_COAL && sv.inventory.cursor.count == 3u8
+            assert xb_menu.is_empty(sv.inventory.slots[xb_menu.SLOT_HOTBAR_START])
+        } else {
+            assert false
+        }
+
+        // Case 1b: Close container 0 while mount screen is open and cursor is empty still closes and syncs container 0.
+        let _ = mcc_open_mount(mut srv, hub, alice, donkey)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            // Put the held coal back so cursor is empty before close(0).
+            s.inventory.slots[xb_menu.SLOT_HOTBAR_START] = std.mem.replace(mut s.inventory.cursor, xb_menu.ItemStack.empty())
+            srv.sessions.insert(alice.raw, move s)
+        }
+        mcc_send_close(hub, alice, 0i32)
+        step_tick(mut srv, .Some(0u64))
+        let close_empty_frames = drain_s2c(hub, alice)
+        assert s5_count_pkt(close_empty_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        assert mcc_has_content_for(close_empty_frames.view_of(), 0i32)
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == 0i32
+            assert sv.open_container_kind == OPEN_CONT_NONE
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mount_container_close_negative_controls_own_id_unrelated_nonzero_and_no_mount" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let donkey = mcc_spawn_donkey_with_chest(mut srv, 1.5, -60.0, 0.5)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 0.5
+            s.y = -60.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+
+        // Control 1: Closing the mount's own container ID closes the mount without echoing ContainerClose.
+        let cid_own = mcc_open_mount(mut srv, hub, alice, donkey)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 2u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        mcc_send_close(hub, alice, cid_own)
+        step_tick(mut srv, .Some(0u64))
+        let own_frames = drain_s2c(hub, alice)
+        assert s5_count_pkt(own_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        assert mcc_has_content_for(own_frames.view_of(), 0i32)
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == 0i32
+            assert sv.open_container_kind == OPEN_CONT_NONE
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        } else {
+            assert false
+        }
+        assert mcc_count_item_in_player(srv, alice.raw, xb_menu.FALLBACK_STICK) == 2u64
+
+        // Control 2: Closing an unrelated non-zero ID leaves the active mount menu open.
+        let cid_keep = mcc_open_mount(mut srv, hub, alice, donkey)
+        let unrelated_id = cid_keep + 50i32
+        mcc_send_close(hub, alice, unrelated_id)
+        step_tick(mut srv, .Some(0u64))
+        let keep_frames = drain_s2c(hub, alice)
+        assert s5_count_pkt(keep_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == cid_keep
+            assert sv.open_container_kind == OPEN_CONT_MOUNT
+        } else {
+            assert false
+        }
+        mcc_send_close(hub, alice, cid_keep)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, alice)
+
+        // Control 3: Closing container 0 with no mount open returns cursor and syncs container 0.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            assert s.open_container_id == 0i32
+            s.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 1u8, 64u8)
+            srv.sessions.insert(alice.raw, move s)
+        }
+        mcc_send_close(hub, alice, 0i32)
+        step_tick(mut srv, .Some(0u64))
+        let none_frames = drain_s2c(hub, alice)
+        assert s5_count_pkt(none_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE) == 0u64
+        assert mcc_has_content_for(none_frames.view_of(), 0i32)
+        if srv.sessions.get_view(alice.raw) is .Some(sv) {
+            assert sv.open_container_id == 0i32
+            assert xb_menu.is_empty(sv.inventory.cursor)
+        } else {
+            assert false
+        }
+        assert mcc_count_item_in_player(srv, alice.raw, xb_menu.FALLBACK_COAL) == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

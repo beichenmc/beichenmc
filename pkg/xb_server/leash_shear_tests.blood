@@ -1,0 +1,353 @@
+/// Behavior tests for shearing leashes versus bare-hand untie across
+/// sneaking, game modes, holders, leash knots, sheep, and boats.
+namespace xb_server
+
+priv fn ls_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:shears","class":"ShearsItem","max_stack_size":1,"components":"{\\"minecraft:max_damage\\":238,\\"minecraft:damage\\":0}"},{"id":2,"name":"minecraft:lead","class":"LeadItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:white_wool","class":"BlockItem","max_stack_size":64,"components":"{}"}]}
+    """
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    srv.stage7.gamerules.do_mob_loot = true
+    srv.stage7.gamerules.do_entity_drops = true
+    (true, move srv)
+}
+
+priv fn ls_decode_sounds(pkts: [(i32, Vec<u8>)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pkts.len() {
+        if pkts[i].0 != xb_proto.PLAY_CB_SOUND {
+            continue
+        }
+        let res: Option<xb_proto.SoundPacket> = try {
+            let r = xb_proto.PacketReader.new(pkts[i].1.view_of())
+            .Some(xb_proto.SoundPacket.decode(mut r)?)
+        } catch {
+            err => {
+                dbg(err)
+                assert false
+                .None
+            },
+        }
+        if res is .Some(snd) {
+            out.push(snd.sound.name.clone())
+        }
+    }
+    out
+}
+
+priv fn ls_has_sound(sounds: [str], want: str) -> bool {
+    for i in 0..sounds.len() {
+        if sounds[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ls_count_dropped_leads(srv: ServerState) -> u64 {
+    let n: u64 = 0u64
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        if srv.ground_stacks.get_view(gkeys[i]) is .Some(st) {
+            if item_name_by_id(srv, st.item_id) == "minecraft:lead" {
+                n += st.count.to_u64()
+            }
+        }
+    }
+    n
+}
+
+priv fn ls_clear_ground_and_vib(mut srv: ServerState, sensor_pos: xb_math.BlockPos) {
+    srv.ground_stacks.clear()
+    let _ = srv.stage6.game_vibrations.remove(sensor_pos.pack_long())
+}
+
+priv fn ls_equip(mut srv: ServerState, conn_raw: u64, item_name: str, gm: xb_player.GameMode, sneaking: bool) -> Option<u64> {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return .None }
+    s.vitals.gamemode = gm
+    s.sneaking = sneaking
+    let slot = xb_menu.selected_slot_index(s.inventory)
+    if item_name.is_empty() {
+        xb_menu.clear_stack(mut s.inventory.slots[slot])
+    } else if new_item_stack_by_name(srv, item_name, 1u8) is .Some(st) {
+        s.inventory.slots[slot] = move st
+    } else {
+        srv.sessions.insert(conn_raw, move s)
+        return .None
+    }
+    srv.sessions.insert(conn_raw, move s)
+    .Some(slot)
+}
+
+priv fn ls_spawn_mob(mut srv: ServerState, kind: xb_mobs.MobKind, x: f64, y: f64, z: f64) -> u32 {
+    s8_sync_next_id_in(mut srv)
+    let id = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    id
+}
+
+priv fn ls_slot_damage(srv: ServerState, conn_raw: u64, slot: u64) -> u16 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.inventory.slots[slot].damage,
+        .None => 65535u16,
+    }
+}
+
+priv fn ls_sensor_event(srv: ServerState, sensor_pos: xb_math.BlockPos) -> u8 {
+    match srv.stage6.game_vibrations.lookup(sensor_pos.pack_long()) {
+        .Some(v) => v.event,
+        .None => 0u8,
+    }
+}
+
+test "shears snip player-held leash in survival standing and sneaking and in creative" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ls_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        dk_prepare_survival(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        let player_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => 0u32,
+        }
+        let sensor = xb_math.BlockPos.new(2, 64, 0)
+        ge_listener_add(mut srv, sensor, GE_LISTENER_SENSOR)
+
+        // Survival, standing.
+        let cow1 = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, cow1, player_eid)
+        let .Some(slot) = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false) else { assert false; return }
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow1.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow1)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        let sounds1 = ls_decode_sounds(test_drain_packets(hub, alice).view_of())
+        assert ls_has_sound(sounds1.view_of(), "minecraft:item.shears.snip")
+        assert !ls_has_sound(sounds1.view_of(), "minecraft:item.lead.untied")
+
+        // Survival, sneaking.
+        let cow2 = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, cow2, player_eid)
+        let _ = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, true)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow2.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow2)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        let sounds2 = ls_decode_sounds(test_drain_packets(hub, alice).view_of())
+        assert ls_has_sound(sounds2.view_of(), "minecraft:item.shears.snip")
+        assert !ls_has_sound(sounds2.view_of(), "minecraft:item.lead.untied")
+
+        // Creative: drops lead unconditionally, plays snip, fires GE_SHEAR, no durability wear.
+        let cow3 = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, cow3, player_eid)
+        let _ = ls_equip(mut srv, alice.raw, "minecraft:shears", .Creative, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow3.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow3)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 0u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        let sounds3 = ls_decode_sounds(test_drain_packets(hub, alice).view_of())
+        assert ls_has_sound(sounds3.view_of(), "minecraft:item.shears.snip")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "shears snip knot-held and mob-held leashes and leash knots directly" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ls_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        dk_prepare_survival(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        let sensor = xb_math.BlockPos.new(2, 64, 0)
+        ge_listener_add(mut srv, sensor, GE_LISTENER_SENSOR)
+        let .Some(slot) = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false) else { assert false; return }
+
+        // Knot-held cow: shearing cow detaches it and discards empty knot.
+        let ktag = xb_nbt.NbtCompound.new()
+        ktag.put_int_array("block_pos", [1, 64, 0])
+        let knot1 = decor_spawn(mut srv, S8_EXTRA_LEASH_KNOT, 1.5, 64.375, 0.5, 0.0f32, 0.0f32, move ktag)
+        assert knot1 > 0i32
+        let cow_k = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        srv.stage8.mobs.leashed_to.insert(cow_k, knot1.cast_unsigned())
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow_k.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow_k)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.shears.snip")
+        assert decor_find_index(srv, knot1) is .None
+
+        // Shearing a holder mob drops all leashes attached to it.
+        let pig = ls_spawn_mob(mut srv,.Pig, 1.5, 64.0, 0.5)
+        let c_a = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        let c_b = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 1.5)
+        srv.stage8.mobs.leashed_to.insert(c_a, pig)
+        srv.stage8.mobs.leashed_to.insert(c_b, pig)
+        let _ = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, pig.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(c_a)
+        assert !srv.stage8.mobs.leashed_to.contains(c_b)
+        assert ls_count_dropped_leads(srv) == 2u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.shears.snip")
+
+        // Shearing the knot directly drops all tethered mobs and discards knot.
+        let ktag2 = xb_nbt.NbtCompound.new()
+        ktag2.put_int_array("block_pos", [1, 64, 0])
+        let knot2 = decor_spawn(mut srv, S8_EXTRA_LEASH_KNOT, 1.5, 64.375, 0.5, 0.0f32, 0.0f32, move ktag2)
+        let c_c = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        srv.stage8.mobs.leashed_to.insert(c_c, knot2.cast_unsigned())
+        let _ = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert decor_interact_entity(mut srv, alice.raw, knot2, 0)
+        assert !srv.stage8.mobs.leashed_to.contains(c_c)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.shears.snip")
+        assert decor_find_index(srv, knot2) is .None
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "bare hand unties only player-held leashes and unleashing sheep happens before wool shear" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ls_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        dk_prepare_survival(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        let player_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => 0u32,
+        }
+        let sensor = xb_math.BlockPos.new(2, 64, 0)
+        ge_listener_add(mut srv, sensor, GE_LISTENER_SENSOR)
+
+        // Bare hand survival on player-held cow: unties with lead.untied, drops lead, GE_ENTITY_INTERACT.
+        let cow_s = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, cow_s, player_eid)
+        let _ = ls_equip(mut srv, alice.raw, "", .Survival, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow_s.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow_s)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_sensor_event(srv, sensor) == GE_ENTITY_INTERACT
+        let sounds_s = ls_decode_sounds(test_drain_packets(hub, alice).view_of())
+        assert ls_has_sound(sounds_s.view_of(), "minecraft:item.lead.untied")
+        assert !ls_has_sound(sounds_s.view_of(), "minecraft:item.shears.snip")
+
+        // Bare hand creative on player-held cow: unties WITHOUT dropping a lead.
+        let cow_c = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, cow_c, player_eid)
+        let _ = ls_equip(mut srv, alice.raw, "", .Creative, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, cow_c.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(cow_c)
+        assert ls_count_dropped_leads(srv) == 0u64
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.lead.untied")
+
+        // Bare hand on knot-held cow does NOT untie.
+        let ktag = xb_nbt.NbtCompound.new()
+        ktag.put_int_array("block_pos", [1, 64, 0])
+        let knot = decor_spawn(mut srv, S8_EXTRA_LEASH_KNOT, 1.5, 64.375, 0.5, 0.0f32, 0.0f32, move ktag)
+        let cow_k = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        srv.stage8.mobs.leashed_to.insert(cow_k, knot.cast_unsigned())
+        let _ = ls_equip(mut srv, alice.raw, "", .Survival, false)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert !handle_stage8_mob_interact(mut srv, alice.raw, cow_k.cast_signed(), 0)
+        assert srv.stage8.mobs.leashed_to.lookup(cow_k) == .Some(knot.cast_unsigned())
+
+        // Shears on unleashed cow: negative control (no drop, no sound, no durability wear).
+        let cow_free = ls_spawn_mob(mut srv,.Cow, 1.5, 64.0, 0.5)
+        let .Some(slot) = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false) else { assert false; return }
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert !handle_stage8_mob_interact(mut srv, alice.raw, cow_free.cast_signed(), 0)
+        assert ls_count_dropped_leads(srv) == 0u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 0u16
+        assert ls_decode_sounds(test_drain_packets(hub, alice).view_of()).is_empty()
+
+        // Shears on leashed sheep: first click snips leash before shearing wool; second click shears wool.
+        let sheep = ls_spawn_mob(mut srv,.Sheep, 1.5, 64.0, 0.5)
+        assert xb_mobs.attach_leash(mut srv.stage8.mobs, sheep, player_eid)
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert handle_stage8_mob_interact(mut srv, alice.raw, sheep.cast_signed(), 0)
+        assert !srv.stage8.mobs.leashed_to.contains(sheep)
+        assert !mob_extra_bool(srv, sheep, "Sheared")
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.shears.snip")
+        assert handle_stage8_mob_interact(mut srv, alice.raw, sheep.cast_signed(), 0)
+        assert mob_extra_bool(srv, sheep, "Sheared")
+        assert ls_slot_damage(srv, alice.raw, slot) == 2u16
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "shears snip a leashed boat instead of mounting it" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let (ok, srv) = ls_setup_server()
+        assert ok
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        dk_prepare_survival(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32)
+        let player_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0i32,
+        }
+        let sensor = xb_math.BlockPos.new(2, 64, 0)
+        ge_listener_add(mut srv, sensor, GE_LISTENER_SENSOR)
+        let boat = ls_spawn_mob(mut srv,.Boat, 1.5, 64.0, 0.5)
+        srv.stage8.vehicle_kinds.insert(boat, "minecraft:oak_boat")
+        srv.stage8.mobs.leashed_to.insert(boat, player_eid.cast_unsigned())
+        let .Some(slot) = ls_equip(mut srv, alice.raw, "minecraft:shears", .Survival, false) else { assert false; return }
+        let _ = test_drain_packets(hub, alice)
+        ls_clear_ground_and_vib(mut srv, sensor)
+        assert s8_vehicle_interact(mut srv, alice.raw, boat.cast_signed(), false, false)
+        assert !srv.stage8.mobs.leashed_to.contains(boat)
+        assert !srv.stage8.rider_vehicle.contains(player_eid)
+        assert ls_count_dropped_leads(srv) == 1u64
+        assert ls_slot_damage(srv, alice.raw, slot) == 1u16
+        assert ls_sensor_event(srv, sensor) == GE_SHEAR
+        assert ls_has_sound(ls_decode_sounds(test_drain_packets(hub, alice).view_of()).view_of(), "minecraft:item.shears.snip")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

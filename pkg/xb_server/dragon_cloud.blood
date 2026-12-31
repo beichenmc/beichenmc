@@ -42,7 +42,7 @@ pub fn dragon_cloud_spawn(
         DRAGON_BREATH_REAPP,
         DRAGON_BREATH_RADIUS_ON_USE,
         DRAGON_BREATH_RADIUS_PER_TICK,
-        1.0f32,
+        0.25f32,
         owner,
     )
     if ceid >= 0i32 {
@@ -118,4 +118,204 @@ pub fn dragon_cloud_remove(mut srv: ServerState, entity_id: u32) -> u64 needs { 
         }
     }
     ids.len()
+}
+
+/// Scales an effect duration using Vanilla `MobEffectInstance.withScaledDuration`:
+/// infinite (`-1`) and `0` stay unchanged; all other durations floor `dur * scale`
+/// and clamp to at least `1`.
+pub fn cloud_scale_duration(dur: i32, scale: f32) -> i32 {
+    if dur == -1 || dur == 0 {
+        return dur
+    }
+    let scaled = xb_math.floor_f32(dur.to_f32() * scale)
+    if scaled < 1 { 1 } else { scaled }
+}
+
+/// Reads the cloud's `potion_duration_scale` NBT float (default `1.0`).
+/// Preserves `0.0` and negative values so scaling clamps finite durations to `1`.
+pub fn cloud_duration_scale(stored: xb_nbt.NbtCompound) -> f32 {
+    s7_nbt_num(stored, "potion_duration_scale", 1.0).to_f32()
+}
+
+/// True when `custom_particle` selects the `dragon_breath` particle.
+pub fn cloud_is_dragon_particle(comp: xb_nbt.NbtCompound) -> bool {
+    if comp.get_compound("custom_particle") is .Some(cp) {
+        if cp.get_str("type") is .Some(t) {
+            return et_bare(t) == "dragon_breath"
+        }
+    }
+    if comp.get_str("custom_particle") is .Some(s) {
+        return et_bare(s) == "dragon_breath"
+    }
+    false
+}
+
+/// Finds a live player (including dead session) or mob entity id matching UUID `(hi, lo)`.
+pub fn cloud_find_owner_eid(srv: ServerState, hi: u64, lo: u64) -> i32 {
+    if hi == 0u64 && lo == 0u64 {
+        return 0i32
+    }
+    let conns = srv.play_conns.items_view()
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(ps) {
+            if ps.uuid.hi == hi && ps.uuid.lo == lo {
+                return ps.entity_id
+            }
+        }
+    }
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let u = entity_uuid(srv, v.entity_id[i])
+        if u.hi == hi && u.lo == lo {
+            return v.entity_id[i].cast_signed()
+        }
+    }
+    0i32
+}
+
+/// Looks up the UUID `(hi, lo)` of a player or mob entity id.
+pub fn cloud_owner_uuid(srv: ServerState, owner_eid: i32) -> (u64, u64) {
+    if owner_eid <= 0i32 {
+        return (0u64, 0u64)
+    }
+    if find_conn_by_entity_id(srv, owner_eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(ps) {
+            return (ps.uuid.hi, ps.uuid.lo)
+        }
+    }
+    let ueid = owner_eid.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        let u = entity_uuid(srv, ueid)
+        return (u.hi, u.lo)
+    }
+    (0u64, 0u64)
+}
+
+/// Lazily resolves a cloud's owner entity id from its persisted owner UUID,
+/// updating cached `owner_eid` when the owner loads later or reconnects.
+pub fn cloud_resolve_owner_eid(mut srv: ServerState, cloud_eid: i32, mut m: S8ExtraMeta) -> i32 {
+    if m.owner_hi == 0u64 && m.owner_lo == 0u64 {
+        return m.owner_eid
+    }
+    if m.owner_eid > 0i32 {
+        let (chi, clo) = cloud_owner_uuid(srv, m.owner_eid)
+        if chi == m.owner_hi && clo == m.owner_lo {
+            return m.owner_eid
+        }
+    }
+    let resolved = cloud_find_owner_eid(srv, m.owner_hi, m.owner_lo)
+    if resolved != m.owner_eid {
+        m.owner_eid = resolved
+        s8_extra_meta_put(mut srv, cloud_eid, m)
+    }
+    resolved
+}
+
+/// Applies `Owner` from a full merged cloud compound into `meta`.
+pub fn cloud_apply_owner_nbt(srv: ServerState, comp: xb_nbt.NbtCompound, mut meta: S8ExtraMeta) -> S8ExtraMeta {
+    if comp.get_int_array("Owner") is .Some(ua) {
+        if ua.len() >= 4u64 {
+            meta.owner_hi = (ua[0].cast_unsigned().to_u64() << 32) | ua[1].cast_unsigned().to_u64()
+            meta.owner_lo = (ua[2].cast_unsigned().to_u64() << 32) | ua[3].cast_unsigned().to_u64()
+            meta.owner_eid = cloud_find_owner_eid(srv, meta.owner_hi, meta.owner_lo)
+            return meta
+        }
+    }
+    meta.owner_hi = 0u64
+    meta.owner_lo = 0u64
+    meta.owner_eid = 0i32
+    meta
+}
+
+/// Serializes an area-effect cloud's persistent NBT fields and optional tags.
+pub fn cloud_append_save_nbt(
+    srv: ServerState,
+    e: S8ExtraEntity,
+    m: S8ExtraMeta,
+    stored: xb_nbt.NbtCompound,
+    mut comp: xb_nbt.NbtCompound,
+) {
+    let _ = srv
+    if stored.get_int_array("UUID") is .Some(ua) {
+        if ua.len() == 4u64 {
+            comp.put_int_array("UUID", move ua)
+        }
+    }
+    comp.put_int("Age", e.age.cast_signed())
+    comp.put_int("ReapplicationDelay", m.cloud_reapp)
+    comp.put_float("Radius", m.cloud_radius)
+    comp.put_int("DurationOnUse", m.cloud_duration_on_use)
+    comp.put_int("Duration", m.cloud_duration)
+    comp.put_float("RadiusPerTick", m.cloud_radius_per_tick)
+    comp.put_float("RadiusOnUse", m.cloud_radius_on_use)
+    comp.put_int("WaitTime", m.cloud_wait_time)
+    if m.cloud_dragon_particle {
+        let cp = xb_nbt.NbtCompound.new()
+        cp.put_str("type", "minecraft:dragon_breath")
+        cp.put_float("power", 1.0f32)
+        comp.put_compound("custom_particle", move cp)
+    } else if stored.get_cloned("custom_particle") is .Some(cp_tag) {
+        comp.insert("custom_particle", cp_tag)
+    }
+    if m.owner_hi != 0u64 || m.owner_lo != 0u64 {
+        comp.put_int_array("Owner", et_uuid_words(m.owner_hi, m.owner_lo))
+    } else if stored.get_int_array("Owner") is .Some(oa) {
+        if oa.len() == 4u64 {
+            comp.put_int_array("Owner", move oa)
+        }
+    }
+    if stored.get_compound("potion_contents") is .Some(pc) {
+        comp.insert("potion_contents", .Compound(et_canon_potion(pc)))
+    }
+    let scale = cloud_duration_scale(stored)
+    if scale != 1.0f32 {
+        comp.put_float("potion_duration_scale", scale)
+    }
+}
+
+/// Collects named potion and custom effects for an area-effect cloud, keeping
+/// explicit `duration: 0` entries intact instead of coercing them to `1`.
+pub fn cloud_collect_effects(stored: xb_nbt.NbtCompound) -> Vec<(xb_player.EffectKind, u8, i32, bool, bool)> {
+    let fx: Vec<(xb_player.EffectKind, u8, i32, bool, bool)> = []
+    if stored.get_compound("potion_contents") is .Some(pc) {
+        if pc.get_str("potion") is .Some(pn) {
+            let named = named_potion_effects(pn)
+            for ni in 0..named.len() {
+                let (k, amp, dur) = named[ni]
+                fx.push((k, amp, dur, true, true))
+            }
+        }
+        if pc.get_list("custom_effects") is .Some(list) {
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(ic) {
+                    if parse_effect_instance(ic) is .Some(parsed) {
+                        let (k, amp, dur, _amb, sp, si) = parsed
+                        let raw_dur = s7_nbt_num(ic, "duration", 1.0).to_i32()
+                        let eff_dur = if raw_dur == 0 { 0 } else { dur }
+                        fx.push((k, amp, eff_dur, sp, si))
+                    }
+                }
+            }
+        }
+    }
+    fx
+}
+
+/// Reads `minecraft:potion_duration_scale` from a thrown lingering potion's
+/// stored `Item` NBT, defaulting to `0.25`.
+pub fn cloud_thrown_duration_scale(stored: xb_nbt.NbtCompound) -> f32 {
+    if stored.get_compound("Item") is .Some(ic) {
+        if ic.get_compound("components") is .Some(cc) {
+            if cc.get_cloned("minecraft:potion_duration_scale") is .Some(tag) {
+                if tag.as_f64() is .Some(v) {
+                    return v.to_f32()
+                }
+            }
+        }
+    }
+    0.25f32
 }

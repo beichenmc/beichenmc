@@ -1,0 +1,276 @@
+/// Consumer-visible tests for first-tick hopper pulling from a chest minecart
+/// on a detector rail versus a normal rail, covering both symbolic and live block
+/// update paths as well as chunk-scan registration and cart arrival across ticks.
+namespace xb_server
+
+priv fn drh_blocks_json() -> str {
+    """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},{"name":"minecraft:hopper","id":2,"item":"minecraft:hopper","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":4.8,"bounce_restitution":0.0,"property_keys":["enabled","facing"],"property_values":[["true","false"],["down","north"]],"state_min":2,"state_max":5,"default_state":2,"has_block_entity":true},{"name":"minecraft:rail","id":3,"item":"minecraft:rail","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.7,"bounce_restitution":0.0,"property_keys":["shape"],"property_values":[["north_south","east_west"]],"state_min":6,"state_max":7,"default_state":6,"has_block_entity":false},{"name":"minecraft:detector_rail","id":4,"item":"minecraft:detector_rail","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.7,"bounce_restitution":0.0,"property_keys":["powered","shape"],"property_values":[["false","true"],["north_south","east_west"]],"state_min":8,"state_max":11,"default_state":8,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,0],[["true","down"],3.0,4.8,0,0,false,true,true,false,false,false,false,0],[["true","north"],3.0,4.8,0,0,false,true,true,false,false,false,false,0],[["false","down"],3.0,4.8,0,0,false,true,true,false,false,false,false,0],[["false","north"],3.0,4.8,0,0,false,true,true,false,false,false,false,0],[["north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,0],[["east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,0],[["false","north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,0],[["false","east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,0],[["true","north_south"],0.7,0.7,0,0,false,false,false,false,false,false,false,0],[["true","east_west"],0.7,0.7,0,0,false,false,false,false,false,false,false,0]]}
+    """
+}
+
+priv fn drh_items_json() -> str {
+    """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:stone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:cobblestone","class":"BlockItem","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:chest_minecart","class":"MinecartItem","max_stack_size":1,"components":"{}"}]}
+    """
+}
+
+priv const DRH_STONE: u32 = 1u32
+priv const DRH_HOPPER_ON_DOWN: u32 = 2u32
+priv const DRH_RAIL_NS: u32 = 6u32
+priv const DRH_RAIL_EW: u32 = 7u32
+priv const DRH_DET_OFF_NS: u32 = 8u32
+priv const DRH_DET_OFF_EW: u32 = 9u32
+
+priv fn drh_setup_server(live_tags: bool) -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(drh_blocks_json()).view_of(), "mem:drh_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(drh_items_json()).view_of(), "mem:drh_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { assert false; return move srv }
+    let .Some(ireg) = move ireg_opt else { assert false; return move srv }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    if live_tags {
+        let tags_json = """
+        {"minecraft:block":{},"minecraft:item":{}}
+        """
+        let treg_opt: Option<xb_data.TagRegistry> = try {
+            .Some(xb_data.TagRegistry.parse(std.bytes.of_str(tags_json).view_of(), "mem:drh_tags.json")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        let .Some(treg) = move treg_opt else { assert false; return move srv }
+        srv.tags = .Some(move treg)
+    }
+    let cpos = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.ChunkColumn.empty(cpos, srv.flat_spec.min_y, srv.flat_spec.section_count, 0u32)
+    srv.world.insert_chunk(move col)
+    srv
+}
+
+priv fn drh_place_block(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+) needs { xb_net.NetTransport } {
+    let old_st = srv.world.get_block(pos)
+    let _ = srv.world.set_block(pos, state_id)
+    stage6_on_block_mutated(mut srv, pos, old_st, state_id)
+}
+
+priv fn drh_spawn_chest_cart(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    cobble_count: u8,
+) -> i32 {
+    let ueid = srv.stage8.mobs.spawn_mob(.Minecart, x, y, z)
+    let eid = ueid.cast_signed()
+    srv.stage8.vehicle_kinds.insert(ueid, "minecraft:chest_minecart")
+    srv.stage8.vehicle_state.insert(ueid, s8_veh_default_state(.Minecart))
+    let slots: Vec<xb_menu.ItemStack> = Vec.with_capacity(27u64)
+    for _ in 0u64..27u64 {
+        slots.push(xb_menu.ItemStack.empty())
+    }
+    let stack = new_item_stack_by_name(srv, "minecraft:cobblestone", cobble_count) ?? xb_menu.ItemStack.empty()
+    assert !xb_menu.is_empty(stack)
+    slots[0] = move stack
+    srv.stage6.cart_items.insert(eid, move slots)
+    eid
+}
+
+priv fn drh_cart_count(srv: ServerState, eid: i32) -> u64 {
+    let total: u64 = 0u64
+    if srv.stage6.cart_items.get_view(eid) is .Some(slots) {
+        for i in 0u64..slots.len() {
+            if !xb_menu.is_empty(slots[i]) {
+                total += slots[i].count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn drh_hopper_count(srv: ServerState, pos: xb_math.BlockPos) -> u64 {
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Hopper(h)) => h.total_items(),
+        _ => 0u64,
+    }
+}
+
+priv fn drh_hopper_locked(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Hopper(h)) => h.redstone_locked,
+        _ => false,
+    }
+}
+
+priv fn drh_cart_x(srv: ServerState, eid: i32) -> f64 {
+    let ucart = cart_u32(eid)
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0u64..n {
+        if v.entity_id[i] == ucart {
+            return v.x[i]
+        }
+    }
+    -999.0
+}
+
+priv fn cart_u32(eid: i32) -> u32 {
+    eid.cast_unsigned()
+}
+
+priv fn drh_step_world_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.tick += 1u64
+    step_stage6_tick(mut srv)
+    step_stage8_tick(mut srv)
+}
+
+test "chest cart on unpowered detector rail locks hopper before first pull" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        for mode in 0u8..2u8 {
+            let live = mode == 1u8
+            let srv = drh_setup_server(live)
+            if live {
+                assert s6_live_ensure(mut srv)
+            }
+
+            // Positive control: normal rail allows first-tick pull.
+            let norm_h = xb_math.BlockPos.new(2, 64, 2)
+            let norm_r = xb_math.BlockPos.new(2, 65, 2)
+            drh_place_block(mut srv, norm_h, DRH_HOPPER_ON_DOWN)
+            drh_place_block(mut srv, norm_r, DRH_RAIL_NS)
+            let norm_cart = drh_spawn_chest_cart(mut srv, 2.5, 65.0625, 2.5, 4u8)
+
+            // Test subject: initially unpowered detector rail above unlocked hopper.
+            let det_h = xb_math.BlockPos.new(6, 64, 2)
+            let det_r = xb_math.BlockPos.new(6, 65, 2)
+            drh_place_block(mut srv, det_h, DRH_HOPPER_ON_DOWN)
+            drh_place_block(mut srv, det_r, DRH_DET_OFF_NS)
+            let det_cart = drh_spawn_chest_cart(mut srv, 6.5, 65.0625, 2.5, 4u8)
+
+            // Negative control: empty detector rail stays unpowered and unlocked.
+            let idle_h = xb_math.BlockPos.new(10, 64, 2)
+            let idle_r = xb_math.BlockPos.new(10, 65, 2)
+            drh_place_block(mut srv, idle_h, DRH_HOPPER_ON_DOWN)
+            drh_place_block(mut srv, idle_r, DRH_DET_OFF_NS)
+
+            // Negative control: cart beside detector rail does not power it.
+            let off_h = xb_math.BlockPos.new(10, 64, 6)
+            let off_r = xb_math.BlockPos.new(10, 65, 6)
+            drh_place_block(mut srv, off_h, DRH_HOPPER_ON_DOWN)
+            drh_place_block(mut srv, off_r, DRH_DET_OFF_NS)
+            let _ = drh_spawn_chest_cart(mut srv, 12.5, 65.0625, 6.5, 4u8)
+
+            drh_step_world_tick(mut srv)
+
+            assert drh_hopper_count(srv, norm_h) == 1u64
+            assert drh_cart_count(srv, norm_cart) == 3u64
+            assert !drh_hopper_locked(srv, norm_h)
+
+            assert s6_prop_bool(srv, srv.world.get_block(det_r), "powered")
+            assert drh_hopper_locked(srv, det_h)
+            assert !s6_prop_bool(srv, srv.world.get_block(det_h), "enabled")
+            assert drh_hopper_count(srv, det_h) == 0u64
+            assert drh_cart_count(srv, det_cart) == 4u64
+
+            assert !s6_prop_bool(srv, srv.world.get_block(idle_r), "powered")
+            assert !drh_hopper_locked(srv, idle_h)
+            assert !s6_prop_bool(srv, srv.world.get_block(off_r), "powered")
+            assert !drh_hopper_locked(srv, off_h)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "moving chest cart arriving on detector rail locks hopper before pull" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        for mode in 0u8..2u8 {
+            let live = mode == 1u8
+            let srv = drh_setup_server(live)
+            if live {
+                assert s6_live_ensure(mut srv)
+            }
+            let hpos = xb_math.BlockPos.new(6, 64, 6)
+            let dpos = xb_math.BlockPos.new(6, 65, 6)
+            let approach_floor = xb_math.BlockPos.new(5, 64, 6)
+            let approach_rail = xb_math.BlockPos.new(5, 65, 6)
+            drh_place_block(mut srv, approach_floor, DRH_STONE)
+            drh_place_block(mut srv, approach_rail, DRH_RAIL_EW)
+            drh_place_block(mut srv, hpos, DRH_HOPPER_ON_DOWN)
+            drh_place_block(mut srv, dpos, DRH_DET_OFF_EW)
+
+            let cart = drh_spawn_chest_cart(mut srv, 5.75, 65.0625, 6.5, 4u8)
+            {
+                let ucart = cart.cast_unsigned()
+                let n = srv.stage8.mobs.hot.len()
+                let mv = srv.stage8.mobs.hot.view_of_mut()
+                for i in 0u64..n {
+                    if mv.entity_id[i] == ucart {
+                        mv.vx[i] = 0.4
+                        break
+                    }
+                }
+            }
+
+            // Tick 1: cart rolls from x=5.75 onto detector rail cell x=6.
+            drh_step_world_tick(mut srv)
+            let cx = drh_cart_x(srv, cart)
+            assert cx >= 6.0 && cx < 7.0
+            assert drh_hopper_count(srv, hpos) == 0u64
+
+            // Tick 2: detector rail must power and lock hopper before hopper pulls.
+            drh_step_world_tick(mut srv)
+            assert s6_prop_bool(srv, srv.world.get_block(dpos), "powered")
+            assert drh_hopper_locked(srv, hpos)
+            assert drh_hopper_count(srv, hpos) == 0u64
+            assert drh_cart_count(srv, cart) == 4u64
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk scanned detector rail locks hopper before first pull" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = drh_setup_server(true)
+        assert s6_live_ensure(mut srv)
+        let hpos = xb_math.BlockPos.new(4, 64, 4)
+        let dpos = xb_math.BlockPos.new(4, 65, 4)
+        let _ = srv.world.set_block(hpos, DRH_HOPPER_ON_DOWN)
+        let _ = srv.world.set_block(dpos, DRH_DET_OFF_NS)
+        srv.stage6.block_entities.insert(hpos, xb_block_entities.BlockEntity.Hopper(xb_block_entities.HopperBe.new(0u8)))
+        let cart = drh_spawn_chest_cart(mut srv, 4.5, 65.0625, 4.5, 4u8)
+
+        drh_step_world_tick(mut srv)
+
+        assert s6_prop_bool(srv, srv.world.get_block(dpos), "powered")
+        assert drh_hopper_locked(srv, hpos)
+        assert drh_hopper_count(srv, hpos) == 0u64
+        assert drh_cart_count(srv, cart) == 4u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

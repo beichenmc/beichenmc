@@ -71,7 +71,7 @@ Parsed by `xb_mod.parse_mod_toml` (supports optional `[mod]` section header, `#`
 id = "example"
 version = "0.1.0"
 sdk_semver = "0.1.0"
-abi_hash = "e43357fb19c54cb5"
+abi_hash = "ec1469a00fe4ab28"
 mc_version = "26.4.1"
 caps = []
 dependencies = []
@@ -84,7 +84,7 @@ authors = ["BeichenMC Contributors"]
 | `id` | Yes | 1–64 bytes matching `[a-z0-9_-]` (`MAX_MOD_ID_LEN = 64`) |
 | `version` | Yes | Non-empty string |
 | `sdk_semver` | Yes | Non-empty string |
-| `abi_hash` | Yes | 16 lowercase/uppercase hex chars (optional `0x` prefix) matching `xb_api.ABI_SCHEMA_HASH` (`e43357fb19c54cb5`) |
+| `abi_hash` | Yes | 16 lowercase/uppercase hex chars (optional `0x` prefix) matching `xb_api.ABI_SCHEMA_HASH` (`ec1469a00fe4ab28`) |
 | `mc_version` | Yes | Must equal `REQUIRED_MC_VERSION` (`"26.4.1"`) |
 | `caps` | Yes | Must be `[]` (any entry fails with `ModError.UnsupportedCaps`) |
 | `dependencies` | No | Array of mod `id` strings; ordered deterministically before dependents |

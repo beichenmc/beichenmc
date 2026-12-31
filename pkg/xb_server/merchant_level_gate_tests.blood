@@ -1,0 +1,410 @@
+/// Offline tests for merchant level-up gates, immediate post-trade
+/// progression without legacy delay, NoAI interaction, and player trade controls.
+namespace xb_server
+
+priv fn mlg_item_reg_json() -> str {
+    """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:emerald","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:book","class":"Item","max_stack_size":64,"components":"{}"}]}
+    """
+}
+
+priv fn mlg_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.world_time.day_time = 3000i64
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(mlg_item_reg_json()).view_of(), "mem:mlg_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert ireg_opt.is_some()
+    let .Some(ireg) = move ireg_opt else { return move srv }
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 64, 2u64, 0u32)
+    srv
+}
+
+priv fn mlg_spawn_trader(
+    mut srv: ServerState,
+    prof: xb_mobs.VillagerProfession,
+    level: u8,
+    xp: u32,
+    offer_xp: u32,
+    reward_exp: bool,
+    no_ai: bool,
+) -> u32 {
+    let ueid = srv.stage8.mobs.spawn_mob(.Villager, 1.5, 64.0, 0.5)
+    let vd = xb_mobs.VillagerData.new(prof)
+    vd.level = level
+    vd.xp = xp
+    let offer = xb_mobs.MerchantOffer.new(
+        "minecraft:emerald", 1, "minecraft:book", 1, 32u32, offer_xp, 0.0f32,
+    )
+    offer.reward_exp = reward_exp
+    vd.offers.push(move offer)
+    srv.stage8.mobs.villagers.insert(ueid, move vd)
+    if no_ai {
+        let _ = srv.stage7.entity_no_ai.insert(ueid.cast_signed())
+    }
+    ueid
+}
+
+priv fn mlg_place_player(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { assert false; return }
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vitals.dead = false
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn mlg_fund_trade(mut srv: ServerState, conn_raw: u64, count: u8) {
+    let .Some(ms) = srv.merchant_sessions.remove(conn_raw) else { assert false; return }
+    let .Some(pay) = new_item_stack_by_name(srv, "minecraft:emerald", count) else {
+        assert false
+        return
+    }
+    ms.payment_a = move pay
+    ms.offer_index = 0i32
+    srv.merchant_sessions.insert(conn_raw, move ms)
+}
+
+priv fn mlg_click_result(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { assert false; return }
+    let cc = xb_proto.ContainerClick {
+        container_id: s.open_container_id,
+        state_id: s.inventory.state_id,
+        slot_num: 2i16,
+        button_num: 0i8,
+        container_input: 0i32,
+        changed_slots: [],
+        carried_item: .Empty,
+    }
+    trading_click(mut srv, mut s, cc, .Pickup, false)
+    s.inventory.cursor = xb_menu.ItemStack.empty()
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn mlg_total_xp_orbs(srv: ServerState) -> i32 {
+    let total = 0i32
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let orb = srv.stage8.xp_orbs[i]
+        if orb.alive {
+            total += orb.value
+        }
+    }
+    total
+}
+
+priv fn mlg_last_offers_packet(frames: [Vec<u8>]) -> Option<(i32, i32)> {
+    let out: Option<(i32, i32)> = .None
+    for i in 0..frames.len() {
+        let parsed: Option<(i32, i32)> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_MERCHANT_OFFERS {
+                let pkt = xb_proto.MerchantOffersPacket.decode(mut r)?
+                .Some((pkt.villager_level, pkt.villager_xp))
+            } else {
+                .None
+            }
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some(pair) {
+            out = .Some(pair)
+        }
+    }
+    out
+}
+
+test "merchant levels up immediately without legacy delay and honors rewardExp false" {
+    let srv = mlg_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let buyer = join_offline_player(mut srv, hub, "BuyerA")
+        mlg_place_player(mut srv, buyer.raw, 0.5, 64.0, 0.5)
+        let ueid = mlg_spawn_trader(mut srv, .Librarian, 1u8, 0u32, 10u32, true, false)
+        let eid = ueid.cast_signed()
+
+        assert trading_interact_villager(mut srv, buyer.raw, eid)
+        let _ = drain_s2c(hub, buyer)
+        mlg_fund_trade(mut srv, buyer.raw, 4u8)
+        mlg_click_result(mut srv, buyer.raw)
+
+        // Immediate level-up on the same tick (no 40-tick timer deferral).
+        let .Some(vd) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd.level == 2u8
+        assert vd.xp == 10u32
+        let frames = drain_s2c(hub, buyer)
+        assert mlg_last_offers_packet(frames.view_of()) == .Some((2i32, 10i32))
+        // Regeneration I for 200 ticks and bonus XP orb (3..=6 + 5 = 8..=11).
+        let .Some(es) = srv.stage8.mob_effects.get_view(ueid) else {
+            assert false
+            return
+        }
+        let .Some(reg) = xb_player.get_effect(es, .Regeneration) else {
+            assert false
+            return
+        }
+        assert reg.amplifier == 0u8
+        assert reg.duration_ticks == 200i32
+        let xp_sum = mlg_total_xp_orbs(srv)
+        assert xp_sum >= 8i32 && xp_sum <= 11i32
+
+        // Pre-seeded XP with rewardExp:false still levels up immediately without spawning orbs.
+        let ueid2 = mlg_spawn_trader(mut srv, .Farmer, 1u8, 10u32, 0u32, false, false)
+        let buyer2 = join_offline_player(mut srv, hub, "BuyerB")
+        mlg_place_player(mut srv, buyer2.raw, 0.5, 64.0, 0.5)
+        let orbs_before = mlg_total_xp_orbs(srv)
+        assert trading_interact_villager(mut srv, buyer2.raw, ueid2.cast_signed())
+        mlg_fund_trade(mut srv, buyer2.raw, 2u8)
+        mlg_click_result(mut srv, buyer2.raw)
+        let .Some(vd2) = srv.stage8.mobs.villagers.get_view(ueid2) else {
+            assert false
+            return
+        }
+        assert vd2.level == 2u8
+        assert vd2.xp == 10u32
+        assert mlg_total_xp_orbs(srv) == orbs_before
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "merchant single-step level-up gate and level zero or five bounds" {
+    let srv = mlg_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let buyer = join_offline_player(mut srv, hub, "StepBuyer")
+        mlg_place_player(mut srv, buyer.raw, 0.5, 64.0, 0.5)
+        let ueid = mlg_spawn_trader(mut srv, .Librarian, 1u8, 250u32, 0u32, false, false)
+        assert trading_interact_villager(mut srv, buyer.raw, ueid.cast_signed())
+        mlg_fund_trade(mut srv, buyer.raw, 16u8)
+
+        // Each trade advances exactly +1 level (1 -> 2 -> 3 -> 4 -> 5), then stops at 5.
+        for want_lvl in 2u8..=5u8 {
+            let _ = drain_s2c(hub, buyer)
+            mlg_click_result(mut srv, buyer.raw)
+            let .Some(vd) = srv.stage8.mobs.villagers.get_view(ueid) else {
+                assert false
+                return
+            }
+            assert vd.level == want_lvl
+            let frames = drain_s2c(hub, buyer)
+            assert mlg_last_offers_packet(frames.view_of()) == .Some((want_lvl.to_i32(), 250i32))
+        }
+        mlg_click_result(mut srv, buyer.raw)
+        let .Some(vd_max) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd_max.level == 5u8
+
+        // Level 0 cannot level up even when XP exceeds all thresholds.
+        let buyer0 = join_offline_player(mut srv, hub, "ZeroBuyer")
+        mlg_place_player(mut srv, buyer0.raw, 0.5, 64.0, 0.5)
+        let ueid0 = mlg_spawn_trader(mut srv, .Farmer, 0u8, 100u32, 0u32, false, false)
+        assert trading_interact_villager(mut srv, buyer0.raw, ueid0.cast_signed())
+        mlg_fund_trade(mut srv, buyer0.raw, 2u8)
+        mlg_click_result(mut srv, buyer0.raw)
+        let .Some(vd0) = srv.stage8.mobs.villagers.get_view(ueid0) else {
+            assert false
+            return
+        }
+        assert vd0.level == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "noai merchant levels up on trade while deferring trading gossip until ai resumes" {
+    let srv = mlg_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let buyer = join_offline_player(mut srv, hub, "NoAiBuyer")
+        mlg_place_player(mut srv, buyer.raw, 0.5, 64.0, 0.5)
+        let ueid = mlg_spawn_trader(mut srv, .Librarian, 1u8, 0u32, 10u32, true, true)
+        let eid = ueid.cast_signed()
+
+        assert trading_interact_villager(mut srv, buyer.raw, eid)
+        let _ = drain_s2c(hub, buyer)
+        mlg_fund_trade(mut srv, buyer.raw, 2u8)
+        mlg_click_result(mut srv, buyer.raw)
+
+        let .Some(vd_after) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd_after.level == 2u8
+        assert vd_after.xp == 10u32
+        assert vd_after.pending_trade_player.is_some()
+        assert vd_after.gossip_trading.len() == 0u64
+        let frames = drain_s2c(hub, buyer)
+        assert mlg_last_offers_packet(frames.view_of()) == .Some((2i32, 10i32))
+        let xp_sum = mlg_total_xp_orbs(srv)
+        assert xp_sum >= 8i32 && xp_sum <= 11i32
+        let .Some(es) = srv.stage8.mob_effects.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert xb_player.get_effect(es, .Regeneration).is_some()
+
+        // Ticking AI while NoAI is set must not drain pending trade gossip.
+        smp_tick_villagers(mut srv)
+        let .Some(vd_still_noai) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd_still_noai.pending_trade_player.is_some()
+        assert vd_still_noai.gossip_trading.len() == 0u64
+
+        // Once NoAI is cleared, the next villager tick applies pending trade gossip.
+        let _ = srv.stage7.entity_no_ai.remove(eid)
+        smp_tick_villagers(mut srv)
+        let .Some(vd_resumed) = srv.stage8.mobs.villagers.get_view(ueid) else {
+            assert false
+            return
+        }
+        assert vd_resumed.pending_trade_player.is_none()
+        assert vd_resumed.gossip_trading.len() == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "merchant player controls reject dead, spectator, concurrent, and invalid sessions" {
+    let srv = mlg_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p1 = join_offline_player(mut srv, hub, "TraderOne")
+        let p2 = join_offline_player(mut srv, hub, "TraderTwo")
+        mlg_place_player(mut srv, p1.raw, 0.5, 64.0, 0.5)
+        mlg_place_player(mut srv, p2.raw, 0.5, 64.0, 0.5)
+        let ueid = mlg_spawn_trader(mut srv, .Librarian, 1u8, 0u32, 2u32, true, false)
+        let eid = ueid.cast_signed()
+
+        // Spectator and dead players cannot open trading.
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(p1.raw, move s)
+        }
+        assert !trading_interact_villager(mut srv, p1.raw, eid)
+        assert !srv.merchant_sessions.contains(p1.raw)
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.vitals.dead = true
+            srv.sessions.insert(p1.raw, move s)
+        }
+        assert !trading_interact_villager(mut srv, p1.raw, eid)
+        assert !srv.merchant_sessions.contains(p1.raw)
+
+        // Alive survival player opens trading; second and same player are both rejected while active.
+        mlg_place_player(mut srv, p1.raw, 0.5, 64.0, 0.5)
+        assert trading_interact_villager(mut srv, p1.raw, eid)
+        assert !trading_interact_villager(mut srv, p2.raw, eid)
+        assert !trading_interact_villager(mut srv, p1.raw, eid)
+        assert srv.merchant_sessions.contains(p1.raw)
+
+        // Select trade works for valid active player, rejected for spectator/dead/out-of-range.
+        trading_select_trade(mut srv, p1.raw, 0i32)
+        if srv.merchant_sessions.get_view(p1.raw) is .Some(ms) {
+            assert ms.offer_index == 0i32
+        } else {
+            assert false
+        }
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Spectator
+            srv.sessions.insert(p1.raw, move s)
+        }
+        trading_select_trade(mut srv, p1.raw, 3i32)
+        if srv.merchant_sessions.get_view(p1.raw) is .Some(ms) {
+            assert ms.offer_index == 0i32
+        } else {
+            assert false
+        }
+        if srv.sessions.remove(p1.raw) is .Some(s) {
+            s.vitals.gamemode = .Survival
+            s.vitals.dead = true
+            srv.sessions.insert(p1.raw, move s)
+        }
+        trading_select_trade(mut srv, p1.raw, 4i32)
+        if srv.merchant_sessions.get_view(p1.raw) is .Some(ms) {
+            assert ms.offer_index == 0i32
+        } else {
+            assert false
+        }
+        mlg_place_player(mut srv, p1.raw, 0.5, 64.0, 0.5)
+
+        // menu_still_valid requires matching merchant_sessions entry and alive villager.
+        if srv.sessions.get_view(p1.raw) is .Some(s) {
+            assert menu_still_valid(srv, s)
+        } else {
+            assert false
+        }
+        if srv.merchant_sessions.remove(p1.raw) is .Some(ms) {
+            if srv.sessions.get_view(p1.raw) is .Some(s) {
+                assert !menu_still_valid(srv, s)
+            } else {
+                assert false
+            }
+            let saved_eid = ms.entity_id
+            ms.entity_id = saved_eid + 99i32
+            srv.merchant_sessions.insert(p1.raw, move ms)
+            if srv.sessions.get_view(p1.raw) is .Some(s) {
+                assert !menu_still_valid(srv, s)
+            } else {
+                assert false
+            }
+            if srv.merchant_sessions.remove(p1.raw) is .Some(ms2) {
+                ms2.entity_id = saved_eid
+                srv.merchant_sessions.insert(p1.raw, move ms2)
+            }
+        }
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.alive[row] = false
+            }
+            if srv.sessions.get_view(p1.raw) is .Some(s) {
+                assert !menu_still_valid(srv, s)
+            } else {
+                assert false
+            }
+            {
+                let v2 = srv.stage8.mobs.hot.view_of_mut()
+                v2.alive[row] = true
+            }
+        } else {
+            assert false
+        }
+
+        // Moving out of range closes the session and returns payment via trading_tick.
+        mlg_fund_trade(mut srv, p1.raw, 3u8)
+        mlg_place_player(mut srv, p1.raw, 20.5, 64.0, 0.5)
+        trading_tick(mut srv)
+        assert !srv.merchant_sessions.contains(p1.raw)
+        if srv.sessions.get_view(p1.raw) is .Some(s) {
+            assert s.open_container_kind == OPEN_CONT_NONE
+            assert s.open_container_id == 0
+        } else {
+            assert false
+        }
+
+        // After closing, the same player can reopen trading again.
+        mlg_place_player(mut srv, p1.raw, 0.5, 64.0, 0.5)
+        assert trading_interact_villager(mut srv, p1.raw, eid)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -201,6 +201,21 @@ priv fn exec_i32_wrap(v: i64) -> i32 {
     }
 }
 
+/// Wraps a tick count to a signed 32-bit command result modulo `i32::MAX`.
+priv fn s7_wrap_time(v: i64) -> i32 {
+    (v % 2147483647i64).to_i32()
+}
+
+@overflow(wrap)
+priv fn s7_add_ticks_wrapping(cur: i64, delta: i64) -> i64 {
+    cur + delta
+}
+
+priv fn s7_add_ticks_clamped(cur: i64, delta: i64) -> i64 {
+    let sum = s7_add_ticks_wrapping(cur, delta)
+    if sum < 0i64 { 0i64 } else { sum }
+}
+
 priv fn exec_parse_prefix_count(reply: str, prefix: str) -> Option<i32> {
     if !reply.starts_with(prefix) {
         return .None
@@ -985,39 +1000,48 @@ priv fn exec_s7_parsed_result(
         },
         .Time(tcmd) => match tcmd {
             .Set(t) => {
+                if world_climate_time_for_dim(srv, ctx.dim).0 == t {
+                    return (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.already_at_time", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$t")], "Clock minecraft:overworld is already set to $t tick(s)", true), false, false, 0i32)
+                }
                 let n = exec_s7_set_time_dim(mut srv, ctx.dim, t)
+                // Setting an absolute tick count returns the raw int argument rather than wrapped remainder.
                 (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.absolute", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$n")], "Set minecraft:overworld to $n tick(s)", false), false, true, exec_i32_wrap(n))
             },
             .SetMarker(marker) => {
                 let id = if marker.contains(":") { marker.clone() } else { "minecraft:$marker" }
-                let n: i64 = match id {
-                    "minecraft:day" => 1000,
-                    "minecraft:noon" => 6000,
-                    "minecraft:night" => 13000,
-                    "minecraft:midnight" => 18000,
-                    _ => -1,
+                let target_mod: i64 = match id {
+                    "minecraft:day" => 1000i64,
+                    "minecraft:noon" => 6000i64,
+                    "minecraft:night" => 13000i64,
+                    "minecraft:midnight" => 18000i64,
+                    _ => -1i64,
                 }
-                if n < 0 {
+                if target_mod < 0i64 {
                     return ("Time marker $id does not exist for clock minecraft:overworld", false, false, 0i32)
                 }
-                if world_climate_time_for_dim(srv, ctx.dim).0 == xb_rules.normalize_day_time(n) {
+                let cur = world_climate_time_for_dim(srv, ctx.dim).0
+                let period: i64 = 24000i64
+                let cur_mod = cur % period
+                if cur_mod == target_mod {
                     return (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.already_at_time_marker", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain(id)], "Clock minecraft:overworld is already at time marker $id", true), false, false, 0i32)
                 }
-                let _ = exec_s7_set_time_dim(mut srv, ctx.dim, xb_rules.normalize_day_time(n))
-                (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.time_marker", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain(id)], "Set minecraft:overworld to time marker $id", false), false, true, exec_i32_wrap(n))
+                let diff = target_mod - cur_mod
+                let step = if diff > 0i64 { diff } else { period + diff }
+                let n = exec_s7_set_time_dim(mut srv, ctx.dim, s7_add_ticks_wrapping(cur, step))
+                (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.time_marker", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain(id)], "Set minecraft:overworld to time marker $id", false), false, true, s7_wrap_time(n))
             },
             .Add(d) => {
                 let cur = world_climate_time_for_dim(srv, ctx.dim).0
-                let n = exec_s7_set_time_dim(mut srv, ctx.dim, cur + d)
-                (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.absolute", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$n")], "Set minecraft:overworld to $n tick(s)", false), false, true, exec_i32_wrap(n))
+                let n = exec_s7_set_time_dim(mut srv, ctx.dim, s7_add_ticks_clamped(cur, d))
+                (s7_reply_tr_tc(mut srv, ctx, "commands.time.set.absolute", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$n")], "Set minecraft:overworld to $n tick(s)", false), false, true, s7_wrap_time(n))
             },
             .Query(kind) => {
                 if kind == "gametime" {
                     let wt = srv.stage7.world_time.world_age
-                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.gametime", [xb_proto.TextComponent.plain("$wt")], "The game time is $wt tick(s)", false), false, true, exec_i32_wrap(wt))
+                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.gametime", [xb_proto.TextComponent.plain("$wt")], "The game time is $wt tick(s)", false), false, true, s7_wrap_time(wt))
                 } else if kind == "time" {
                     let dt = world_climate_time_for_dim(srv, ctx.dim).0
-                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.absolute", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$dt")], "Clock minecraft:overworld is at $dt tick(s)", false), false, true, exec_i32_wrap(dt))
+                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.absolute", [xb_proto.TextComponent.plain("minecraft:overworld"), xb_proto.TextComponent.plain("$dt")], "Clock minecraft:overworld is at $dt tick(s)", false), false, true, s7_wrap_time(dt))
                 } else {
                     let tl = if kind.contains(":") { kind.clone() } else { "minecraft:$kind" }
                     let period = s7_timeline_period(tl)
@@ -1026,7 +1050,7 @@ priv fn exec_s7_parsed_result(
                     }
                     let now = world_climate_time_for_dim(srv, ctx.dim).0
                     let n = if period == 0 { now } else { now % period }
-                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.timeline", [xb_proto.TextComponent.plain(tl), xb_proto.TextComponent.plain("$n")], "Timeline $tl is at $n tick(s)", false), false, true, exec_i32_wrap(n))
+                    (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.timeline", [xb_proto.TextComponent.plain(tl), xb_proto.TextComponent.plain("$n")], "Timeline $tl is at $n tick(s)", false), false, true, s7_wrap_time(n))
                 }
             },
             .QueryRepetition(kind) => {
@@ -1038,8 +1062,8 @@ priv fn exec_s7_parsed_result(
                 if period == 0 {
                     return (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.timeline.repetitions", [xb_proto.TextComponent.plain(tl), xb_proto.TextComponent.plain("0")], "Timeline $tl has passed 0 repetition(s)", false), false, true, 0i32)
                 }
-                let reps = world_climate_time_for_dim(srv, ctx.dim).0 / period
-                (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.timeline.repetitions", [xb_proto.TextComponent.plain(tl), xb_proto.TextComponent.plain("$reps")], "Timeline $tl has passed $reps repetition(s)", false), false, true, exec_i32_wrap(reps))
+                let reps = exec_i32_wrap(world_climate_time_for_dim(srv, ctx.dim).0 / period).to_i64()
+                (s7_reply_tr_tc(mut srv, ctx, "commands.time.query.timeline.repetitions", [xb_proto.TextComponent.plain(tl), xb_proto.TextComponent.plain("$reps")], "Timeline $tl has passed $reps repetition(s)", false), false, true, s7_wrap_time(reps))
             },
             .Pause => {
                 let _ = game_rule_store_for_dim(mut srv, ctx.dim, "advance_time", "doDaylightCycle", "false")
@@ -1370,22 +1394,48 @@ priv fn exec_s7_parsed_result(
                         if decision is .Cancel { .. } { continue }
                     }
                     let .Some(s) = srv.sessions.remove(cid) else { continue }
-                    last_name = s.name.clone()
+                    let target_name = s.name.clone()
+                    let prev_eff = xb_player.get_effect(s.vitals.effects, inst.kind)
                     apply_visible_effect(mut srv, mut s, inst)
+                    let eff_changed = match xb_player.get_effect(s.vitals.effects, inst.kind) {
+                        .Some(cur) => match prev_eff {
+                            .Some(old) => cur != old,
+                            .None => true,
+                        },
+                        .None => false,
+                    }
                     sync_session_to_entity_table(mut srv, s)
+                    flush_player_metadata_if_dirty(mut srv, mut s)
                     srv.sessions.insert(cid, move s)
-                    applied += 1u64
+                    if eff_changed {
+                        adv_on_effects_changed(mut srv, cid, -1i32)
+                        last_name = move target_name
+                        applied += 1u64
+                    }
                 } else if srv.stage8.mobs.contains(eid.cast_unsigned()) {
+                    if inst.duration_ticks == 0 || inst.duration_ticks < -1 {
+                        continue
+                    }
                     let ueid = eid.cast_unsigned()
-                    last_name = s7_entity_display_name(srv, eid)
                     let es = match srv.stage8.mob_effects.remove(ueid) {
                         .Some(e) => e,
                         .None => xb_player.EffectSet.new(),
                     }
+                    let prev_eff = xb_player.get_effect(es, inst.kind)
                     xb_player.apply(mut es, inst)
+                    let eff_changed = match xb_player.get_effect(es, inst.kind) {
+                        .Some(cur) => match prev_eff {
+                            .Some(old) => cur != old,
+                            .None => true,
+                        },
+                        .None => false,
+                    }
                     srv.stage8.mob_effects.insert(ueid, move es)
                     smp_mob_sync_effect_applied(mut srv, ueid, kind, amplifier)
-                    applied += 1u64
+                    if eff_changed {
+                        last_name = s7_entity_display_name(srv, eid)
+                        applied += 1u64
+                    }
                 }
             }
             if applied == 0u64 {
@@ -1500,6 +1550,9 @@ priv fn exec_s7_parsed_result(
                     }
                     sync_session_to_entity_table(mut srv, s)
                     srv.sessions.insert(cid, move s)
+                    if n > 0u64 {
+                        adv_on_effects_changed(mut srv, cid, -1i32)
+                    }
                 } else if srv.stage8.mobs.contains(eid.cast_unsigned()) {
                     let ueid = eid.cast_unsigned()
                     last_name = s7_entity_display_name(srv, eid)

@@ -34,13 +34,15 @@ In `pkg/xb_plugins/dispatch.blood`, Tier-A hooks are invoked through narrow-effe
 
 ## 2. ABI Version & 64-bit `ABI_SCHEMA_HASH` (`pkg/xb_api/hot_abi.blood`)
 
-**Alpha.5 changes the plugin layout.** Rebuild the complete plugin set with Blood `0.0.26` and this release's SDK (`0x82E0B87BF99253BA`) before starting a new process. Do not mix host and plugin builds from different alphas.
+**Alpha.9 changes the plugin layout.** Rebuild the complete plugin set with Blood `0.0.26` and this release's SDK (`0xEC1469A00FE4AB28`) before starting a new process. Do not mix host and plugin builds from different alphas.
 
 - `ctx.emit_log(text)` writes a bounded, single-line message to the server log, not chat. The loader binds it to the calling plugin.
 - In a player death callback, use `ctx.emit_transfer_marked_death_loot(target, x, y, z, marker)` for one-shot delayed activation. Pass the same marker and world to `WorldEditOp.PrimeMarkedChest`. Only a new chest owned by this plugin is eligible; do not rely on marks surviving reload.
 - `WorldEditOp.HeadProfile` applies a player name to a loaded player head. Queue placement before the profile, and omit it when identity must be hidden.
 - Owner-scoped virtual players expose `host.virtual.<key>.uuid`, `.name`, `.world`, `.pos` (`x,y,z`), `.entity_id` and `.hp`. Use `VirtualPlayerOp.Teleport` and `SetResistance` with that key, never a made-up connection ID.
 - `CellGuard.Loaded` is for construction on a disposable map, before play. It can replace existing blocks, including containers. Only already resident cells inside the scope and budget are eligible. Use `Exact` or `Blocks` to protect player changes during play.
+- `WorldEditOp.QueryStructurePieces` returns generated structure bounds clipped to a loaded chunk. `ReplaceGeneratedStructureBlock` only changes matching, untouched blocks in verified pieces in the primary Overworld. Neither operation loads chunks. Read the result from `host.structure.<request>` in the requesting plugin's context. Old saves without generation records are not eligible for replacement.
+- `AppendEvent` accepts up to 256 KiB of JSON per payload and 384 KiB per encoded line. Escaping can increase the size. The shared queue is still limited to 8 MiB.
 - Retrying a stage request with the same owner, ticket and coordinates does not double-pin. Another coordinate set needs a new ticket. Releasing a missing ticket succeeds with `released=0` and never releases another plugin's chunks.
 
 Before the host ever dereferences `HotPluginContext` inside a Tier-B `.so`, it probes the plugin using sentinel `ctx_handle` values:

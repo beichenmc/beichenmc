@@ -118,22 +118,6 @@ priv fn smp_extra_nested_str(srv: ServerState, ueid: u32, outer: str, inner: str
     .None
 }
 
-priv fn smp_extra_set_offhand(mut srv: ServerState, ueid: u32, item_name: str, count: i32) {
-    let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
-        .Some(old) => old,
-        .None => xb_nbt.NbtCompound.new(),
-    }
-    let eq = xb_nbt.NbtCompound.new()
-    if count > 0 {
-        let oh = xb_nbt.NbtCompound.new()
-        oh.put_str("id", item_name.clone())
-        oh.put_int("count", count)
-        eq.put_compound("offhand", move oh)
-    }
-    c.put_compound("equipment", move eq)
-    srv.stage8.mob_nbt_extra.insert(ueid, move c)
-}
-
 // ---------------------------------------------------------------------------
 // Block helpers
 // ---------------------------------------------------------------------------
@@ -222,7 +206,7 @@ pub fn smp_apply_effect_to_entity_from(
     duration: i32,
     source_eid: i32,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
-    if duration <= 0 {
+    if duration == 0 || duration < -1 {
         return
     }
     if find_conn_by_entity_id(srv, target_eid) is .Some(cid) {
@@ -241,7 +225,7 @@ priv fn smp_apply_effect_to_mob(
     mut srv: ServerState, target_eid: i32, kind: xb_player.EffectKind, amp: u8, duration: i32,
 ) {
     let ueid = target_eid.cast_unsigned()
-    if duration <= 0 || !srv.stage8.mobs.contains(ueid) {
+    if (duration == 0 || duration < -1) || !srv.stage8.mobs.contains(ueid) {
         return
     }
     let es_opt = srv.stage8.mob_effects.remove(ueid)
@@ -1839,7 +1823,7 @@ priv fn smp_tick_mob_pickup(mut srv: ServerState) needs { xb_net.NetTransport } 
                         adv_on_picked_up_item(mut srv, tc, xb_menu.clone_stack(stack), true, best_eid.cast_signed(), false)
                     }
                 }
-                smp_extra_set_offhand(mut srv, best_eid, "minecraft:gold_ingot", 1)
+                smp_set_mob_offhand(mut srv, best_eid, "minecraft:gold_ingot", 1)
                 srv.stage8.mob_barter.insert(best_eid, SMP_PIGLIN_BARTER_TICKS)
                 if stack.count > 1u8 {
                     stack.count -= 1u8
@@ -1849,6 +1833,8 @@ priv fn smp_tick_mob_pickup(mut srv: ServerState) needs { xb_net.NetTransport } 
                     }
                 }
             }
+        } else if kind_val == .Piglin && smp_is_piglin_food(item_name) {
+            let _ = smp_piglin_try_eat(mut srv, best_eid, item_eid, thrower_eid)
         }
     }
     buf.clear()
@@ -1887,7 +1873,7 @@ priv fn smp_tick_piglin_barter(mut srv: ServerState) needs { xb_net.NetTransport
             continue
         }
         let _ = srv.stage8.mob_barter.remove(ueid)
-        smp_extra_set_offhand(mut srv, ueid, "", 0)
+        smp_set_mob_offhand(mut srv, ueid, "", 0)
         let pos_opt = srv.stage8.mobs.pos_of(ueid)
         let .Some((px, py, pz)) = pos_opt else { continue }
         let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
@@ -1964,9 +1950,13 @@ priv fn smp_tick_piglin_zombify(mut srv: ServerState) needs { xb_net.NetTranspor
         }
         let t = (srv.stage8.mob_zombify_ticks.lookup(ueid) ?? 0u16) + 1u16
         if t >= SMP_PIGLIN_ZOMBIFY_TICKS {
-            let _ = srv.stage8.mob_zombify_ticks.remove(ueid)
-            let _ = srv.stage8.mob_barter.remove(ueid)
-            let target_kind: xb_mobs.MobKind = if is_hoglin { .Zoglin } else { .ZombifiedPiglin }
+            let target_kind: xb_mobs.MobKind = if is_hoglin {
+                let _ = srv.stage8.mob_zombify_ticks.remove(ueid)
+                .Zoglin
+            } else {
+                smp_finish_piglin_zombify(mut srv, ueid)
+                .ZombifiedPiglin
+            }
             s8_convert_mob_kind(mut srv, ueid, target_kind, false)
         } else {
             srv.stage8.mob_zombify_ticks.insert(ueid, t)
@@ -3746,6 +3736,7 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
                     let _ = s8_drop_named_at_mob(mut srv, entity_id, item_id, count)
                 },
                 .PiglinZombify { entity_id } => {
+                    smp_finish_piglin_zombify(mut srv, entity_id)
                     s8_convert_mob_kind(mut srv, entity_id, .ZombifiedPiglin, false)
                 },
                 .HoglinZombify { entity_id } => {
@@ -4356,9 +4347,13 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         return "ok piglin_barter id=$eid item=${rolled.0} count=${rolled.1}"
     }
     if act == "piglin_zombify" {
-        let _ = srv.stage8.mob_zombify_ticks.remove(eid)
-        let _ = srv.stage8.mob_barter.remove(eid)
-        let target: xb_mobs.MobKind = if kind == .Hoglin { .Zoglin } else { .ZombifiedPiglin }
+        let target: xb_mobs.MobKind = if kind == .Hoglin {
+            let _ = srv.stage8.mob_zombify_ticks.remove(eid)
+            .Zoglin
+        } else {
+            smp_finish_piglin_zombify(mut srv, eid)
+            .ZombifiedPiglin
+        }
         s8_convert_mob_kind(mut srv, eid, target, false)
         return "ok piglin_zombify id=$eid new_type=${xb_mobs.mob_spec(target).registry_name}"
     }

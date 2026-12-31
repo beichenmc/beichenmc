@@ -1,0 +1,242 @@
+/// Consumer-visible tests for falling block landing on upward speleothem tips
+/// versus non-tip speleothem shapes, full solid blocks, torches, and replaceable foliage.
+namespace xb_blocks
+
+priv fn flt_add_block(
+    mut blocks: Vec<xb_data.BlockRecord>,
+    mut states: Vec<xb_data.BlockStateRecord>,
+    mut by_name: Map<str, u32>,
+    name: str,
+    is_air: bool,
+    is_solid: bool,
+    blocks_motion: bool,
+    replaceable: bool,
+    move property_keys: Vec<str>,
+    move property_values: Vec<Vec<str>>,
+    state_count: u32,
+) -> u32 {
+    let bid = blocks.len().to_u32()
+    let min_sid = states.len().to_u32()
+    let max_sid = min_sid + state_count - 1u32
+    blocks.push(xb_data.BlockRecord {
+        id: bid,
+        name: name.clone(),
+        item: if is_air { .None } else { .Some(name.clone()) },
+        default_state_id: min_sid,
+        min_state_id: min_sid,
+        max_state_id: max_sid,
+        friction: 0.6f32,
+        speed_factor: 1.0f32,
+        jump_factor: 1.0f32,
+        explosion_resistance: if is_solid { 3.0f32 } else { 0.0f32 },
+        bounce_restitution: 0.0f32,
+        has_block_entity: false,
+        property_keys,
+        property_values,
+    })
+    for _ in 0..state_count {
+        states.push(xb_data.BlockStateRecord {
+            block_id: bid,
+            destroy_speed: if is_solid { 1.5f32 } else { 0.0f32 },
+            explosion_resistance: if is_solid { 3.0f32 } else { 0.0f32 },
+            light_emission: 0u8,
+            light_damp: if is_solid && blocks_motion { 15u8 } else { 0u8 },
+            sky_down: !(is_solid && blocks_motion),
+            is_air,
+            is_solid,
+            blocks_motion,
+            occludes: is_solid && name == "minecraft:stone",
+            redstone_conductor: is_solid && name == "minecraft:stone",
+            replaceable,
+            liquid: false,
+            random_tick: false,
+            collision_shape: xb_data.NO_SHAPE_DATA,
+            has_offset: false,
+            special_shape: xb_data.SHAPE_SPECIAL_NONE,
+            instrument: 0u8,
+        })
+    }
+    by_name.insert(name.clone(), bid)
+    min_sid
+}
+
+priv struct FltIds {
+    stone: u32,
+    sand: u32,
+    torch: u32,
+    short_grass: u32,
+    dripstone_base: u32,
+    icicle_base: u32,
+    sulfur_base: u32,
+}
+
+priv fn flt_table() -> (BlockSemanticsTable, FltIds) {
+    let blocks: Vec<xb_data.BlockRecord> = []
+    let states: Vec<xb_data.BlockStateRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+
+    let _air = flt_add_block(mut blocks, mut states, mut by_name, "minecraft:air", true, false, false, true, [], [], 1u32)
+    let stone = flt_add_block(mut blocks, mut states, mut by_name, "minecraft:stone", false, true, true, false, [], [], 1u32)
+    let sand = flt_add_block(mut blocks, mut states, mut by_name, "minecraft:sand", false, true, true, false, [], [], 1u32)
+    let torch = flt_add_block(mut blocks, mut states, mut by_name, "minecraft:torch", false, false, false, false, [], [], 1u32)
+    let short_grass = flt_add_block(mut blocks, mut states, mut by_name, "minecraft:short_grass", false, false, false, true, [], [], 1u32)
+
+    let pd_th: Vec<str> = ["tip_merge", "tip", "frustum", "middle", "base"]
+    let pd_vd: Vec<str> = ["up", "down"]
+    let pd_wl: Vec<str> = ["true", "false"]
+    let dripstone_base = flt_add_block(
+        mut blocks, mut states, mut by_name,
+        "minecraft:pointed_dripstone", false, true, true, false,
+        ["thickness", "vertical_direction", "waterlogged"],
+        [move pd_th, move pd_vd, move pd_wl],
+        20u32,
+    )
+
+    let ic_at: Vec<str> = ["true", "false"]
+    let ic_th: Vec<str> = ["tip_merge", "tip", "frustum", "middle", "base"]
+    let ic_vd: Vec<str> = ["up", "down"]
+    let ic_wl: Vec<str> = ["true", "false"]
+    let icicle_base = flt_add_block(
+        mut blocks, mut states, mut by_name,
+        "minecraft:icicle", false, true, true, false,
+        ["attached", "thickness", "vertical_direction", "waterlogged"],
+        [move ic_at, move ic_th, move ic_vd, move ic_wl],
+        40u32,
+    )
+
+    let sf_th: Vec<str> = ["tip_merge", "tip", "frustum", "middle", "base"]
+    let sf_vd: Vec<str> = ["up", "down"]
+    let sf_wl: Vec<str> = ["true", "false"]
+    let sulfur_base = flt_add_block(
+        mut blocks, mut states, mut by_name,
+        "minecraft:sulfur_spike", false, true, true, false,
+        ["thickness", "vertical_direction", "waterlogged"],
+        [move sf_th, move sf_vd, move sf_wl],
+        20u32,
+    )
+
+    let reg = xb_data.BlockRegistry {
+        blocks,
+        states,
+        by_name,
+        shapes: xb_data.CollisionShapes.default(),
+    }
+    let tbl = BlockSemanticsTable.from_registry(reg)
+    (move tbl, FltIds { stone, sand, torch, short_grass, dripstone_base, icicle_base, sulfur_base })
+}
+
+priv fn flt_speleothem(tbl: BlockSemanticsTable, base: u32, thickness: str, vdir: str, wl: str) -> u32 {
+    let s1 = tbl.with_prop(base, "thickness", thickness) ?? base
+    let s2 = tbl.with_prop(s1, "vertical_direction", vdir) ?? s1
+    tbl.with_prop(s2, "waterlogged", wl) ?? s2
+}
+
+priv fn flt_drop_sand_on(tbl: BlockSemanticsTable, support: u32, x: i32) -> (FallingStepResult, u32, u32) {
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 0, 2, 1u32)
+    let support_pos = xb_math.BlockPos.new(x, 5, 4)
+    let above_pos = xb_math.BlockPos.new(x, 6, 4)
+    let spawn_pos = xb_math.BlockPos.new(x, 10, 4)
+    let _ = world.set_block(support_pos, support)
+    let _ = world.set_block(spawn_pos, tbl.ids.sand)
+    let .Some(fb) = check_spawn_falling(mut world, tbl, spawn_pos) else {
+        return (FallingStepResult.Airborne, 0u32, 0u32)
+    }
+    let outcome = FallingStepResult.Airborne
+    for _ in 0..100 {
+        let (res, _) = step_falling_block_with_old(mut fb, mut world, tbl)
+        if !(res is .Airborne) {
+            outcome = res
+            break
+        }
+    }
+    (outcome, world.get_block(support_pos), world.get_block(above_pos))
+}
+
+test "falling block breaks on upward speleothem tips and stacks on non-tip shapes" {
+    let (tbl, ids) = flt_table()
+
+    // Upward pointed dripstone tip breaks falling sand into a drop without stacking.
+    let drip_tip_up = flt_speleothem(tbl, ids.dripstone_base, "tip", "up", "false")
+    let (res_tip, at_tip, above_tip) = flt_drop_sand_on(tbl, drip_tip_up, 2)
+    assert res_tip is .BrokenToDrop { pos: xb_math.BlockPos { x: 2, y: 5, z: 4 }, state_id: s } && s == ids.sand
+    assert at_tip == drip_tip_up
+    assert above_tip == tbl.ids.air
+
+    // Upward waterlogged pointed dripstone tip also breaks falling sand.
+    let drip_tip_wl = flt_speleothem(tbl, ids.dripstone_base, "tip", "up", "true")
+    let (res_tip_wl, at_tip_wl, above_tip_wl) = flt_drop_sand_on(tbl, drip_tip_wl, 3)
+    assert res_tip_wl is .BrokenToDrop { pos: xb_math.BlockPos { x: 3, y: 5, z: 4 }, state_id: s } && s == ids.sand
+    assert at_tip_wl == drip_tip_wl
+    assert above_tip_wl == tbl.ids.air
+
+    // Upward icicle and sulfur_spike tips share the same partial-height collision shape.
+    let icicle_tip = flt_speleothem(tbl, ids.icicle_base, "tip", "up", "false")
+    let (res_ic, at_ic, above_ic) = flt_drop_sand_on(tbl, icicle_tip, 4)
+    assert res_ic is .BrokenToDrop { pos: xb_math.BlockPos { x: 4, y: 5, z: 4 }, state_id: s } && s == ids.sand
+    assert at_ic == icicle_tip
+    assert above_ic == tbl.ids.air
+
+    let sulfur_tip = flt_speleothem(tbl, ids.sulfur_base, "tip", "up", "false")
+    let (res_sf, at_sf, above_sf) = flt_drop_sand_on(tbl, sulfur_tip, 5)
+    assert res_sf is .BrokenToDrop { pos: xb_math.BlockPos { x: 5, y: 5, z: 4 }, state_id: s } && s == ids.sand
+    assert at_sf == sulfur_tip
+    assert above_sf == tbl.ids.air
+
+    // Full-height speleothem segments and downward tip allow sand to stack directly above.
+    let full_thicknesses: Vec<str> = ["frustum", "middle", "base", "tip_merge"]
+    for i in 0..full_thicknesses.len() {
+        let st = flt_speleothem(tbl, ids.dripstone_base, full_thicknesses[i], "up", "false")
+        let (res, at_st, above_st) = flt_drop_sand_on(tbl, st, 6 + i.to_i32())
+        assert res is .Landed { pos: xb_math.BlockPos { x: _, y: 6, z: 4 }, state_id: s, anvil_damage: 0u32 } && s == ids.sand
+        assert at_st == st
+        assert above_st == ids.sand
+    }
+
+    let drip_tip_down = flt_speleothem(tbl, ids.dripstone_base, "tip", "down", "false")
+    let (res_down, at_down, above_down) = flt_drop_sand_on(tbl, drip_tip_down, 11)
+    assert res_down is .Landed { pos: xb_math.BlockPos { x: 11, y: 6, z: 4 }, state_id: s, anvil_damage: 0u32 } && s == ids.sand
+    assert at_down == drip_tip_down
+    assert above_down == ids.sand
+}
+
+test "falling block lands on stone, breaks on torch, and replaces short grass" {
+    let (tbl, ids) = flt_table()
+
+    // Positive control: full solid stone stacks sand at y+1.
+    let (res_stone, at_stone, above_stone) = flt_drop_sand_on(tbl, ids.stone, 2)
+    assert res_stone is .Landed { pos: xb_math.BlockPos { x: 2, y: 6, z: 4 }, state_id: s, anvil_damage: 0u32 } && s == ids.sand
+    assert at_stone == ids.stone
+    assert above_stone == ids.sand
+
+    // Non-solid non-replaceable control: torch pops falling sand to a drop.
+    let (res_torch, at_torch, above_torch) = flt_drop_sand_on(tbl, ids.torch, 4)
+    assert res_torch is .BrokenToDrop { pos: xb_math.BlockPos { x: 4, y: 5, z: 4 }, state_id: s } && s == ids.sand
+    assert at_torch == ids.torch
+    assert above_torch == tbl.ids.air
+
+    // Replaceable foliage control: sand passes through short grass and replaces it on stone.
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 0, 2, 1u32)
+    let _ = world.set_block(xb_math.BlockPos.new(6, 5, 4), ids.stone)
+    let _ = world.set_block(xb_math.BlockPos.new(6, 6, 4), ids.short_grass)
+    let _ = world.set_block(xb_math.BlockPos.new(6, 10, 4), ids.sand)
+    let .Some(fb) = check_spawn_falling(mut world, tbl, xb_math.BlockPos.new(6, 10, 4)) else {
+        assert false
+        return
+    }
+    let landed = false
+    for _ in 0..100 {
+        let (res, old_st) = step_falling_block_with_old(mut fb, mut world, tbl)
+        if res is .Landed { pos, state_id, anvil_damage } {
+            assert pos == xb_math.BlockPos.new(6, 6, 4)
+            assert state_id == ids.sand
+            assert anvil_damage == 0u32
+            assert old_st == ids.short_grass
+            landed = true
+            break
+        }
+    }
+    assert landed
+    assert world.get_block(xb_math.BlockPos.new(6, 6, 4)) == ids.sand
+}

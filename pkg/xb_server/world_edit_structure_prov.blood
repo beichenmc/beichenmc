@@ -1,0 +1,493 @@
+/// Narrow, provenance-backed handlers for `WorldEditOp.QueryStructurePieces` and
+/// `WorldEditOp.ReplaceGeneratedStructureBlock`.
+///
+/// Guarantees:
+/// - Loaded primary Overworld chunks only (`code == 0u8`); never loads, generates,
+///   or scans unloaded chunks or non-overworld worlds.
+/// - Requires genuine chunk-attached worldgen provenance; skips cells modified since
+///   generation (and fails closed on overflow/tainted/missing provenance).
+/// - Replies strictly to owner-only `ctx.kv["host.structure.<request>"]`.
+/// - Zero silent truncation: refuses chunks with more than `STRUCTURE_QUERY_MAX_PIECES`
+///   matching/recorded pieces.
+namespace xb_server
+
+pub const STRUCTURE_QUERY_MAX_PIECES: u64 = 64u64
+priv const STRUCTURE_ID_MAX_BYTES: u64 = 128u64
+priv const STRUCTURE_BLOCK_MAX_BYTES: u64 = 256u64
+
+priv fn we_validate_structure_id(raw: str, allow_empty: bool) -> Result<str, str> {
+    if pai_has_nul(raw) {
+        return .Err("invalid_structure_id")
+    }
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return if allow_empty { .Ok("") } else { .Err("invalid_structure_id") }
+    }
+    if clean.len() > STRUCTURE_ID_MAX_BYTES {
+        return .Err("invalid_structure_id")
+    }
+    let .Some(colon_idx) = we_find_byte(clean, 58u8, 0u64) else {
+        return .Err("invalid_structure_id")
+    }
+    if we_find_byte(clean, 58u8, colon_idx + 1u64).is_some() {
+        return .Err("invalid_structure_id")
+    }
+    let ns = clean[0u64..colon_idx]
+    let path = clean[(colon_idx + 1u64)..clean.len()]
+    if !we_validate_ns(ns) || !we_validate_path(path) {
+        return .Err("invalid_structure_id")
+    }
+    .Ok(xb_api.own_str(clean))
+}
+
+priv fn we_resolve_structure_overworld(srv: ServerState, world: str) -> Result<(), str> {
+    let trimmed = world.trim()
+    if trimmed.is_empty() || pai_has_nul(trimmed) {
+        return .Err("dim_unloaded")
+    }
+    let .Some(dim) = managed_resolve(srv, trimmed) else {
+        return .Err("dim_unloaded")
+    }
+    if !(dim is .Overworld) || srv.active_dim != 0u8 {
+        return .Err("unsupported_world")
+    }
+    .Ok(())
+}
+
+priv fn we_validate_chunk_coords(cx: i32, cz: i32) -> Result<(), str> {
+    if cx < -MAX_S9_CHUNK_COORD || cx > MAX_S9_CHUNK_COORD
+        || cz < -MAX_S9_CHUNK_COORD || cz > MAX_S9_CHUNK_COORD
+    {
+        return .Err("invalid_chunk")
+    }
+    .Ok(())
+}
+
+priv fn we_is_disallowed_structure_block_name(name: str) -> bool {
+    match name {
+        "minecraft:air"
+        | "minecraft:cave_air"
+        | "minecraft:void_air"
+        | "minecraft:water"
+        | "minecraft:lava"
+        | "minecraft:bubble_column"
+        | "minecraft:bedrock"
+        | "minecraft:barrier"
+        | "minecraft:light"
+        | "minecraft:command_block"
+        | "minecraft:chain_command_block"
+        | "minecraft:repeating_command_block"
+        | "minecraft:structure_block"
+        | "minecraft:structure_void"
+        | "minecraft:jigsaw"
+        | "minecraft:end_portal"
+        | "minecraft:end_portal_frame"
+        | "minecraft:end_gateway"
+        | "minecraft:nether_portal"
+        | "minecraft:moving_piston"
+        | "minecraft:piston_head"
+        | "minecraft:spawner"
+        | "minecraft:trial_spawner"
+        | "minecraft:vault"
+        | "minecraft:reinforced_deepslate"
+        | "minecraft:player_head"
+        | "minecraft:player_wall_head"
+        | "minecraft:test_block"
+        | "minecraft:test_instance_block" => true,
+        _ => !s6_be_registry_name(name).is_empty(),
+    }
+}
+
+priv fn we_structure_block_disallowed(srv: ServerState, name: str, state_id: u32) -> bool {
+    if state_id == 0u32 || we_is_disallowed_structure_block_name(name) {
+        return true
+    }
+    if srv.block_registry is .Some(reg) {
+        let .Some(sr) = reg.states.get_view(state_id.to_u64()) else {
+            return true
+        }
+        if sr.is_air || sr.liquid || sr.destroy_speed < 0.0f32 {
+            return true
+        }
+        if reg.blocks.get_view(sr.block_id.to_u64()) is .Some(br) {
+            if br.has_block_entity {
+                return true
+            }
+        }
+        return false
+    }
+    let m = srv.stage6.blocks.meta(state_id)
+    m.is_air || m.liquid || m.hardness < 0.0f32
+}
+
+priv fn we_section_might_contain(sec: xb_world_core.ChunkSection, state: u32) -> bool {
+    if sec.blocks.single_value() is .Some(u) {
+        return u == state
+    }
+    let plen = sec.blocks.palette_len()
+    if plen == 0u64 {
+        return true
+    }
+    for i in 0u64..plen {
+        if sec.blocks.palette_entry(i) == .Some(state) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn we_push_piece_row(
+    mut out: std.bytes.Bytes,
+    p: xb_world_core.GeneratedStructurePiece,
+    chunk_min_x: i32,
+    chunk_max_x: i32,
+    chunk_min_y: i32,
+    chunk_max_y: i32,
+    chunk_min_z: i32,
+    chunk_max_z: i32,
+) {
+    let cx0 = we_max_i32(p.min_x, chunk_min_x)
+    let cy0 = we_max_i32(p.min_y, chunk_min_y)
+    let cz0 = we_max_i32(p.min_z, chunk_min_z)
+    let cx1 = we_min_i32(p.max_x, chunk_max_x)
+    let cy1 = we_min_i32(p.max_y, chunk_max_y)
+    let cz1 = we_min_i32(p.max_z, chunk_max_z)
+    out.push_byte(10u8)
+    out.push_str(p.structure_id)
+    out.push_byte(124u8)
+    out.push_str(p.piece_kind)
+    out.push_byte(124u8)
+    out.push_i64(p.min_x.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(p.min_y.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(p.min_z.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(p.max_x.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(p.max_y.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(p.max_z.to_i64())
+    out.push_byte(124u8)
+    out.push_i64(cx0.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(cy0.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(cz0.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(cx1.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(cy1.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(cz1.to_i64())
+}
+
+/// Read-only query returning verified worldgen structure pieces overlapping loaded chunk `(cx, cz)`.
+pub fn we_exec_query_structure_pieces(
+    srv: ServerState,
+    world: str,
+    cx: i32,
+    cz: i32,
+    raw_structure_id: str,
+) -> Result<str, str> {
+    we_resolve_structure_overworld(srv, world)?
+    we_validate_chunk_coords(cx, cz)?
+    let filter_id = we_validate_structure_id(raw_structure_id, true)?
+    let cpos = xb_math.ChunkPos.new(cx, cz)
+    let .Some(col) = srv.world.get_chunk_view(cpos) else {
+        return .Err("chunk_unloaded")
+    }
+    if !col.provenance_armed && !col.provenance_tainted_all {
+        return .Ok("ok:0;provenance=none")
+    }
+    let chunk_min_x = cx << 4
+    let chunk_max_x = chunk_min_x + 15
+    let chunk_min_z = cz << 4
+    let chunk_max_z = chunk_min_z + 15
+    let chunk_min_y = col.min_y
+    let chunk_max_y = col.max_y() - 1
+    let matched: Vec<u64> = []
+    for i in 0u64..col.generated_structure_pieces.len() {
+        let p = col.generated_structure_pieces[i]
+        if p.source != xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN {
+            continue
+        }
+        if !filter_id.is_empty() && p.structure_id != filter_id {
+            continue
+        }
+        if !p.intersects_xz(chunk_min_x, chunk_min_z, chunk_max_x, chunk_max_z) {
+            continue
+        }
+        if p.max_y < chunk_min_y || p.min_y > chunk_max_y {
+            continue
+        }
+        if matched.len() >= STRUCTURE_QUERY_MAX_PIECES {
+            return .Err("result_too_large")
+        }
+        matched.push(i)
+    }
+    let status = if col.provenance_tainted_all { "tainted" } else { "worldgen" }
+    let out = std.bytes.Bytes.with_capacity(64u64 + matched.len() * 80u64)
+    out.push_str("ok:")
+    out.push_u64(matched.len())
+    out.push_str(";provenance=")
+    out.push_str(status)
+    for mi in 0u64..matched.len() {
+        we_push_piece_row(
+            mut out,
+            col.generated_structure_pieces[matched[mi]],
+            chunk_min_x,
+            chunk_max_x,
+            chunk_min_y,
+            chunk_max_y,
+            chunk_min_z,
+            chunk_max_z,
+        )
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Replaces untouched worldgen blocks matching exact `raw_from` with `raw_to` strictly
+/// inside verified generated pieces matching `raw_structure_id` in loaded chunk `(cx, cz)`.
+pub fn we_exec_replace_generated_structure_block(
+    mut srv: ServerState,
+    world: str,
+    cx: i32,
+    cz: i32,
+    raw_structure_id: str,
+    raw_from: str,
+    raw_to: str,
+) -> Result<str, str> needs { xb_net.NetTransport } {
+    we_resolve_structure_overworld(srv, world)?
+    we_validate_chunk_coords(cx, cz)?
+    let structure_id = we_validate_structure_id(raw_structure_id, false)?
+    if pai_has_nul(raw_from) || pai_has_nul(raw_to)
+        || raw_from.len() > STRUCTURE_BLOCK_MAX_BYTES || raw_to.len() > STRUCTURE_BLOCK_MAX_BYTES
+        || raw_from.trim().is_empty() || raw_to.trim().is_empty()
+    {
+        return .Err("invalid_block")
+    }
+    let (from_name, from_state) = match we_parse_block_spec(srv, raw_from) {
+        .Ok(pair) => pair,
+        .Err(_) => return .Err("invalid_block"),
+    }
+    let (to_name, to_state) = match we_parse_block_spec(srv, raw_to) {
+        .Ok(pair) => pair,
+        .Err(_) => return .Err("invalid_block"),
+    }
+    if from_state == to_state
+        || we_structure_block_disallowed(srv, from_name, from_state)
+        || we_structure_block_disallowed(srv, to_name, to_state)
+    {
+        return .Err("disallowed_block")
+    }
+    let cpos = xb_math.ChunkPos.new(cx, cz)
+    let ckey = cpos.pack_long()
+    let .Some(col_chk) = srv.world.get_chunk_view(cpos) else {
+        return .Err("chunk_unloaded")
+    }
+    if col_chk.provenance_tainted_all {
+        return .Err("provenance_tainted")
+    }
+    if !col_chk.provenance_armed || col_chk.generated_structure_pieces.is_empty() {
+        return .Err("no_provenance")
+    }
+    if col_chk.generated_structure_pieces.len() > STRUCTURE_QUERY_MAX_PIECES {
+        return .Err("result_too_large")
+    }
+
+    let .Some(col) = srv.world.chunks.remove(ckey) else {
+        return .Err("chunk_unloaded")
+    }
+    let chunk_min_x = cx << 4
+    let chunk_max_x = chunk_min_x + 15
+    let chunk_min_z = cz << 4
+    let chunk_max_z = chunk_min_z + 15
+    let chunk_min_y = col.min_y
+    let chunk_max_y = col.max_y() - 1
+    let has_viewers = we_chunk_has_viewers(mut srv, cpos)
+    let check_poi = !srv.stage6.poi_lut.is_empty()
+    let applied: u64 = 0u64
+    let skipped_modified: u64 = 0u64
+    let pieces_matched: u64 = 0u64
+    let light_changes: Vec<WeLightChange> = []
+    let empty_be: Vec<WeLightChange> = []
+    let empty_tv: Vec<WeLightChange> = []
+    let empty_tv_sec: Vec<(xb_math.ChunkPos, i32)> = []
+    let poi_syncs: Vec<WeLightChange> = []
+    let empty_poi_sec: Vec<WePoiSection> = []
+    let reinit_chunks: Vec<WeReinitChunk> = []
+    let chunk_use_reinit = false
+
+    let matching: Vec<u64> = []
+    for pi in 0u64..col.generated_structure_pieces.len() {
+        let p = col.generated_structure_pieces[pi]
+        if p.source != xb_world_core.STRUCTURE_PROV_SOURCE_WORLDGEN || p.structure_id != structure_id {
+            continue
+        }
+        if !p.intersects_xz(chunk_min_x, chunk_min_z, chunk_max_x, chunk_max_z) {
+            continue
+        }
+        if p.max_y < chunk_min_y || p.min_y > chunk_max_y {
+            continue
+        }
+        matching.push(pi)
+    }
+    pieces_matched = matching.len()
+    if pieces_matched == 0u64 {
+        srv.world.chunks.insert(ckey, move col)
+        return .Ok("0,0,0")
+    }
+
+    let max_new_modified: u64 = if col.modified_structure_cells.len() >= xb_world_core.MAX_MODIFIED_STRUCTURE_CELLS {
+        0u64
+    } else {
+        xb_world_core.MAX_MODIFIED_STRUCTURE_CELLS - col.modified_structure_cells.len()
+    }
+    let to_convert: Vec<u32> = []
+    let rows: Vec<u16> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        rows.push(0u16)
+    }
+
+    for si in 0u64..col.sections.len() {
+        if !we_section_might_contain(col.sections[si], from_state) {
+            continue
+        }
+        let sec_min_y = chunk_min_y + (si.to_i32() << 4)
+        let sec_max_y = sec_min_y + 15
+        let sec_hit = false
+        for mi in 0u64..matching.len() {
+            let p = col.generated_structure_pieces[matching[mi]]
+            if p.max_y < sec_min_y || p.min_y > sec_max_y {
+                continue
+            }
+            if !sec_hit {
+                for ri in 0u64..256u64 {
+                    rows[ri] = 0u16
+                }
+                sec_hit = true
+            }
+            let x0 = we_max_i32(p.min_x, chunk_min_x)
+            let x1 = we_min_i32(p.max_x, chunk_max_x)
+            let y0 = we_max_i32(p.min_y, sec_min_y)
+            let y1 = we_min_i32(p.max_y, sec_max_y)
+            let z0 = we_max_i32(p.min_z, chunk_min_z)
+            let z1 = we_min_i32(p.max_z, chunk_max_z)
+            let xmask = xb_world_core.structure_row_mask((x0 - chunk_min_x).to_u64(), (x1 - chunk_min_x).to_u64())
+            let ly0 = (y0 - sec_min_y).to_u64()
+            let ly1 = (y1 - sec_min_y).to_u64()
+            let lz0 = (z0 - chunk_min_z).to_u64()
+            let lz1 = (z1 - chunk_min_z).to_u64()
+            for ly in ly0..=ly1 {
+                let row_base = ly * 16u64
+                for lz in lz0..=lz1 {
+                    rows[row_base + lz] = rows[row_base + lz] | xmask
+                }
+            }
+        }
+        if !sec_hit {
+            continue
+        }
+        for ly in 0u64..16u64 {
+            let wy = sec_min_y + ly.to_i32()
+            let rel_y = (wy - chunk_min_y).to_u64()
+            let row_base = ly * 16u64
+            for lz in 0u64..16u64 {
+                let mask = rows[row_base + lz]
+                if mask == 0u16 {
+                    continue
+                }
+                for lx in 0u64..16u64 {
+                    if (mask & (1u16 << lx.to_u16())) == 0u16 {
+                        continue
+                    }
+                    if col.sections[si].get_block(lx, ly, lz) != from_state {
+                        continue
+                    }
+                    let .Some(cell_key) = xb_world_core.structure_cell_key(lx, rel_y, lz) else {
+                        col.provenance_tainted_all = true
+                        col.modified_structure_cells.clear()
+                        srv.world.chunks.insert(ckey, move col)
+                        return .Err("provenance_tainted")
+                    }
+                    if col.is_structure_cell_modified(lx, rel_y, lz) {
+                        skipped_modified += 1u64
+                        continue
+                    }
+                    if to_convert.len() >= max_new_modified {
+                        srv.world.chunks.insert(ckey, move col)
+                        return .Err("result_too_large")
+                    }
+                    to_convert.push(cell_key)
+                }
+            }
+        }
+    }
+
+    let overflow_tainted = false
+    for ci in 0u64..to_convert.len() {
+        let cell_key = to_convert[ci]
+        let lx = (cell_key & 15u32).to_u64()
+        let lz = ((cell_key >> 4u32) & 15u32).to_u64()
+        let rel_y = (cell_key >> 8u32).to_u64()
+        let wx = chunk_min_x + lx.to_i32()
+        let wy = chunk_min_y + rel_y.to_i32()
+        let wz = chunk_min_z + lz.to_i32()
+        let prev = col.set_block(lx, wy, lz, to_state)
+        if prev != to_state {
+            applied += 1u64
+            let bpos = xb_math.BlockPos.new(wx, wy, wz)
+            if has_viewers {
+                srv.world.dirty_tracker.record(bpos, prev, to_state)
+            }
+            if !chunk_use_reinit {
+                if applied <= WE_LIGHT_REINIT_THRESHOLD {
+                    light_changes.push(WeLightChange {
+                        pos: bpos,
+                        old_state: prev,
+                        new_state: to_state,
+                    })
+                } else {
+                    chunk_use_reinit = true
+                }
+            }
+            if check_poi {
+                poi_syncs.push(WeLightChange {
+                    pos: bpos,
+                    old_state: prev,
+                    new_state: to_state,
+                })
+            }
+        }
+        if col.provenance_tainted_all {
+            overflow_tainted = true
+            break
+        }
+    }
+    srv.world.chunks.insert(ckey, move col)
+    if applied > 0u64 {
+        stage6_mark_chunk_dirty(mut srv, cpos)
+        srv.block_mutation_epoch += 1u64
+        if chunk_use_reinit {
+            let was_lit = srv.light.get_chunk_light(cpos).is_some()
+            reinit_chunks.push(WeReinitChunk { pos: cpos, was_lit, has_viewers })
+        }
+        we_flush_post_edit_sync(
+            mut srv,
+            empty_be.view_of(),
+            empty_tv.view_of(),
+            empty_tv_sec.view_of(),
+            poi_syncs.view_of(),
+            empty_poi_sec.view_of(),
+            light_changes.view_of(),
+            reinit_chunks.view_of(),
+            has_viewers,
+        )
+    }
+    if overflow_tainted {
+        srv.log_line("[world-edit] replace_generated_structure_block tainted chunk=($cx,$cz) after applied=$applied")
+        return .Err("provenance_tainted")
+    }
+    .Ok("$applied,$skipped_modified,$pieces_matched")
+}

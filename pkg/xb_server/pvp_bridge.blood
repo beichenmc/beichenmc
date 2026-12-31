@@ -1359,53 +1359,6 @@ pub fn handle_player_death(
     handle_player_death_with_killer(mut srv, mut s, death_msg, 0u64, "", component)
 }
 
-priv fn combat_death_component(
-    srv: ServerState, s: Session, cause: str, causing: i32, direct: i32,
-) -> xb_proto.TextComponent {
-    let source = if causing >= 0 { causing } else { direct }
-    let player = srv.entity_to_conn.lookup(source)
-    let key = match cause {
-        "player_attack" | "mob_attack" | "mob_attack_no_aggro" => if player.is_some() { "player" } else { "mob" },
-        "generic_kill" => "genericKill",
-        "out_of_world" | "void" => "outOfWorld",
-        "in_fire" => "inFire",
-        "on_fire" => "onFire",
-        "hot_floor" => "hotFloor",
-        "fly_into_wall" => "flyIntoWall",
-        "in_wall" => "inWall",
-        "sweet_berry_bush" => "sweetBerryBush",
-        "player_explosion" => "explosion.player",
-        "indirect_magic" => "indirectMagic",
-        "sonic_boom" => "sonic_boom",
-        "poison" => "magic",
-        _ => cause,
-    }
-    let args: Vec<xb_proto.TextComponent> = [xb_proto.TextComponent.plain(s.name)]
-    let suffix = ""
-    if player is .Some(cid) && srv.sessions.get_view(cid) is .Some(killer) {
-        args.push(xb_proto.TextComponent.plain(killer.name))
-        let slot = slot_for_hand(killer, 0)
-        if killer.inventory.slots[slot].components.get_str("minecraft:custom_name") is .Some(name) && !name.is_empty() {
-            suffix = ".item"
-            args.push(xb_proto.TextComponent.translatable("chat.square_brackets", [xb_proto.TextComponent.plain(name)]))
-        }
-    } else if source >= 0 {
-        let id = entity_type_name_for_stat(srv, source)
-        if id.starts_with("minecraft:") {
-            let path = id[10..id.len()]
-            args.push(xb_proto.TextComponent.translatable("entity.minecraft.$path", []))
-        }
-    } else if srv.extra.combat_windows.lookup(s.conn_id.raw) is .Some(window)
-        && window.last_player >= 0 && srv.tick <= window.last_player_tick + 100u64 {
-        let name = player_name_for_entity(srv, window.last_player)
-        if !name.is_empty() {
-            args.push(xb_proto.TextComponent.plain(name))
-            suffix = ".player"
-        }
-    }
-    xb_proto.TextComponent.translatable("death.attack.${key}${suffix}", args)
-}
-
 priv fn handle_player_death_with_killer(
     mut srv: ServerState,
     mut s: Session,
@@ -2072,9 +2025,6 @@ priv fn apply_hurt_resolution_with_direct(
     }
     s.vitals.health = res.new_health
     s.vitals.absorption = res.new_absorption
-    if s.vitals.absorption <= 0.0f32 && commit_absorbed > 0.0f32 {
-        remove_effect_from_session(mut srv, mut s, .Absorption)
-    }
     sync_session_to_entity_table(mut srv, s)
     let _ = send_set_health(mut srv, s.conn_id, s.vitals)
     flush_player_metadata_if_dirty(mut srv, mut s)
@@ -2456,9 +2406,11 @@ priv fn release_using_item_action(
         launch_arrow_velocity(mut srv.stage8.rng, mut proj, power.to_f32() * 3.0f32,
             s.vel_x, s.vel_y, s.vel_z, s.on_ground)
         let bow_carrier = srv.next_entity_id
-        let .Some(back) = launch_player_projectile(mut srv, move s, move proj, DEFAULT_ARROW_ENTITY_TYPE_ID) else { return .None }
+        let bow_etid = if spectral { SPECTRAL_ARROW_ENTITY_TYPE_ID } else { DEFAULT_ARROW_ENTITY_TYPE_ID }
+        let .Some(back) = launch_player_projectile(mut srv, move s, move proj, bow_etid) else { return .None }
         s = move back
         srv.stage8.projectile_weapons.insert(bow_carrier, xb_menu.clone_stack(weapon))
+        ae_stash_shot_arrow_item(mut srv, bow_carrier, ammo)
         let shot_pitch = 1.0f32 / (srv.stage8.rng.next_float() * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32
         broadcast_sound(mut srv, "minecraft:entity.arrow.shoot", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, shot_pitch, .None)
         // Infinity does not consume plain arrows.
@@ -2647,9 +2599,11 @@ priv fn fire_crossbow_action(
             launch_arrow_velocity(mut srv.stage8.rng, mut proj0, 3.15f32, 0.0, 0.0, 0.0, true)
             proj0.pierce_level = piercing
             let xbow_carrier = srv.next_entity_id
-            let .Some(back) = launch_player_projectile(mut srv, move s, move proj0, DEFAULT_ARROW_ENTITY_TYPE_ID) else { return .None }
+            let xbow_etid = if spectral { SPECTRAL_ARROW_ENTITY_TYPE_ID } else { DEFAULT_ARROW_ENTITY_TYPE_ID }
+            let .Some(back) = launch_player_projectile(mut srv, move s, move proj0, xbow_etid) else { return .None }
             s = move back
             srv.stage8.projectile_weapons.insert(xbow_carrier, xb_menu.clone_stack(weapon))
+            ae_stash_shot_arrow_item(mut srv, xbow_carrier, ammo)
             let pitch = if i == 0 {
                 1.0f32
             } else {
@@ -3597,14 +3551,9 @@ priv fn spawn_stuck_arrow_extra(
     let tipped_pid = meta_flags & 0x3Fu8
     let spectral = (meta_flags & 0x40u8) != 0u8
     let burning = (meta_flags & 0x80u8) != 0u8
-    let st_opt: Option<xb_menu.ItemStack> = if tipped_pid > 0u8 {
-        .Some(tipped_arrow_stack_for_id(srv, tipped_pid))
-    } else if spectral {
-        new_item_stack_by_name(srv, "minecraft:spectral_arrow", 1u8)
-    } else {
-        new_item_stack_by_name(srv, "minecraft:arrow", 1u8)
-    }
+    let st_opt: Option<xb_menu.ItemStack> = ae_shot_arrow_item_stack(srv, carrier_eid, spectral, tipped_pid)
     let .Some(st) = st_opt else { return }
+    let ent_name = if spectral { "minecraft:spectral_arrow" } else { "minecraft:arrow" }
     let nbt = xb_nbt.NbtCompound.new()
     let motion = xb_nbt.NbtList.new()
     motion.push(.Double(0.0))
@@ -3614,21 +3563,19 @@ priv fn spawn_stuck_arrow_extra(
     nbt.put_bool("inGround", true)
     nbt.put_int("pickup", 1)
     nbt.put_double("damage", proj.base_damage.to_f64())
-    if burning {
-        nbt.put_short("Fire", 100i16)
-    }
+    if spectral { nbt.put_int("Duration", SPECTRAL_ARROW_DEFAULT_DURATION) }
+    if burning { nbt.put_short("Fire", 100i16) }
     nbt.put_compound("item", stack_to_template_nbt_pub(srv, st))
     let keep = xb_nbt.clone_compound(nbt)
     if carrier_eid > 0i32 {
-        let res2 = s8_load_extra_nbt_with_eid(mut srv, "minecraft:arrow", hx, hy, hz, .Some(move nbt), carrier_eid)
+        let res2 = s8_load_extra_nbt_with_eid(mut srv, ent_name, hx, hy, hz, .Some(move nbt), carrier_eid)
         if res2 is .Ok(_) {
-            // Clients already know this id; the tick must not send a second AddEntity.
             let _ = srv.stage8.sent_extra_add.insert(carrier_eid)
             srv.stage7.extra_summon_nbt.insert(carrier_eid.cast_unsigned(), keep)
         }
         return
     }
-    let res = s8_summon_extra(mut srv, "minecraft:arrow", hx, hy, hz, .Some(move nbt))
+    let res = s8_summon_extra(mut srv, ent_name, hx, hy, hz, .Some(move nbt))
     if res is .Ok(_) && srv.stage8.last_summon_eid > 0i32 {
         srv.stage7.extra_summon_nbt.insert(srv.stage8.last_summon_eid.cast_unsigned(), keep)
     }
@@ -3861,13 +3808,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.N
                                 false,
                             )
                             if res.applied && !res.died && !res.totem_triggered && !tgt_s.vitals.dead {
-                                if spectral_arrow {
-                                    apply_effect_to_session(mut srv, mut tgt_s, .Glowing, 0u8, 200, true, true)
-                                }
-                                if tipped_pid > 0u8 {
-                                    let arrow_st = tipped_arrow_stack_for_id(srv, tipped_pid)
-                                    apply_potion_contents_to_session_from(mut srv, mut tgt_s, arrow_st, 1.0f32, false, proj.owner_id)
-                                }
+                                ae_apply_player_shot_arrow_to_player(mut srv, mut tgt_s, carrier_eid, proj.owner_id, spectral_arrow, tipped_pid)
                             }
                             play_hit_sound = res.applied || res.blocked_by_shield
                             flush_player_metadata_if_dirty(mut srv, mut tgt_s)
@@ -3925,12 +3866,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.N
                                     let _ = srv.stage8.mobs.ignite_fire_ticks(mob_eid, 100)
                                 }
                                 if !outcome.died {
-                                    if spectral_arrow {
-                                        smp_apply_effect_to_entity(mut srv, mob_eid.cast_signed(), .Glowing, 0u8, 200)
-                                    }
-                                    if tipped_pid > 0u8 {
-                                        apply_tipped_arrow_to_mob(mut srv, mob_eid, tipped_pid)
-                                    }
+                                    ae_apply_player_shot_arrow_to_mob(mut srv, mob_eid, carrier_eid, spectral_arrow, tipped_pid)
                                 }
                             }
                             if outcome.died {
@@ -4020,6 +3956,7 @@ priv fn step_projectiles_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.N
             if !proj.alive && carrier_eid > 0 {
                 let _ = srv.stage8.projectile_weapons.remove(carrier_eid)
                 let _ = srv.stage8.projectile_kills.remove(carrier_eid)
+                if !sticks_on_block { let _ = srv.stage7.extra_summon_nbt.remove(carrier_eid.cast_unsigned()) }
             }
             if proj.alive && proj.age_ticks < 1200u32 {
                 if carrier_opt is .Some(cslot) {

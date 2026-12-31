@@ -1,0 +1,415 @@
+/// Consumer-visible regression tests for unpinned isolated decoration,
+/// `grow(3)` outer-read halos, phase-gated `decorated_before`, pin clearing,
+/// canonical procedural start ordering, and unloaded eviction stability.
+namespace xb_worldgen
+
+priv fn dit_vanilla_root() -> str {
+    "vanilla-data"
+}
+
+priv fn dit_load_overworld(seed: i64) -> Option<VanillaWorldGenerator> needs { std.sys.Fs } {
+    let reg_res: Result<xb_data.BlockRegistry, str> = try {
+        .Ok(xb_data.BlockRegistry.load(dit_vanilla_root())?)
+    } catch {
+        _ => .Err("BlockRegistry.load failed"),
+    }
+    let .Ok(reg) = move reg_res else { return .None }
+    let resolver = BlockStateResolver.from_registry(move reg)
+    let cfg = WorldgenConfig.vanilla()
+    let data_res: Result<VanillaPipelineData, str> = try {
+        .Ok(VanillaPipelineData.load(dit_vanilla_root(), seed, DimensionKind.Overworld, cfg, move resolver)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(msg) => .Err(msg),
+        xb_worldgen_noise.WorldgenDataError.Parse(msg) => .Err(msg),
+    }
+    let .Ok(data) = move data_res else { return .None }
+    .Some(VanillaWorldGenerator.new(seed, DimensionKind.Overworld, cfg, move data))
+}
+
+priv fn dit_pregen_chunk(
+    vgen: VanillaWorldGenerator,
+    rect: PregenRect,
+    cx: i32,
+    cz: i32,
+) -> GeneratedChunk needs { std.tasks.Tasks } {
+    let pcfg = PipelineConfig.new(vgen.seed, .Overworld, vgen.config, vgen.data.blocks, 1u64)
+    pcfg.run_spawns = true
+    let batch = pregen_rect_vanilla_core(pcfg, vgen.data, rect)
+    let w = rect.width().to_u64()
+    let idx = (cz - rect.z0).to_u64() * w + (cx - rect.x0).to_u64()
+    let slots: Vec<Option<PregenChunkResult>> = Vec.with_capacity(batch.chunks.len())
+    for item in move batch.chunks { slots.push(.Some(move item)) }
+    let s = slots.items.slice_mut(idx, idx + 1u64)
+    let .Some(raw) = std.mem.replace(mut s[0], .None) else {
+        assert false
+        return generate_chunk_vanilla(vgen.data, vgen.seed, .Overworld, vgen.config, cx, cz)
+    }
+    let fp = fingerprint_chunk(raw.chunk)
+    GeneratedChunk {
+        chunk: move raw.chunk,
+        surface_y: raw.surface_y,
+        primary_biome: raw.primary_biome,
+        structures: move raw.structures,
+        chest_markers: move raw.chest_markers,
+        fingerprint: fp,
+    }
+}
+
+priv fn dit_make_empty_spack() -> StructureDataPack {
+    StructureDataPack {
+        vanilla_root: "",
+        structure_sets: [],
+        set_index_by_id: Map.new(),
+        structures: [],
+        structure_index_by_id: Map.new(),
+        template_pools: Map.new(),
+        processor_lists: Map.new(),
+        biome_tags: Map.new(),
+        template_cache: Map.new(),
+        template_missing: Map.new(),
+    }
+}
+
+priv fn dit_make_synth_data(seed: i64, move fpack: FeatureDataPack) -> Option<VanillaPipelineData> {
+    let settings_json = "{\"legacy_random_source\":false,\"disable_mob_generation\":true,\"sea_level\":63,\"default_fluid\":\"minecraft:water\",\"noise\":{\"min_y\":0,\"height\":64},\"noise_router\":{\"final_density\":1.0,\"chunk_surface_level\":32.0}}"
+    let settings: Map<str, str> = Map.new()
+    settings.insert("minecraft:overworld", settings_json)
+    let pack = xb_worldgen_noise.NoisePack264 {
+        noises: Map.new(),
+        densities: Map.new(),
+        settings,
+    }
+    let .Some(rs) = (try {
+        .Some(xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", seed)?)
+    } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+    }) else {
+        return .None
+    }
+    let resolver = BlockStateResolver.from_fallback(WorldgenBlocks.default_fallback())
+    let blocks = resolver.blocks.duplicate()
+    let surface_sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let rule_sys = SurfaceSystem264.new(seed, DimensionKind.Overworld, resolver, false)
+    let empty_src = RuleSource {
+        rules: [RuleNode.Sequence { children: [] }],
+        conds: [],
+        root: 0u32,
+    }
+    let compiled_rule = CompiledSurfaceRule.compile(
+        empty_src,
+        resolver,
+        rule_sys.noises,
+        0,
+        64,
+        63,
+        seed,
+        false,
+    )
+    let spack = dit_make_empty_spack()
+    let structure_state = StructureState264.create(seed, spack)
+    let vein_blocks = OreVeinBlocks.from_worldgen(blocks)
+    let default_block = blocks.stone
+    let default_fluid = blocks.water
+    .Some(VanillaPipelineData {
+        rs,
+        biome_source: xb_worldgen_noise.BiomeSource264.from_dimension("minecraft:overworld"),
+        compiled_rule,
+        surface_sys,
+        carver_pack: CarverConfigPack.defaults(),
+        feature_pack: move fpack,
+        structure_pack: move spack,
+        structure_state,
+        resolver,
+        blocks,
+        vein_blocks,
+        default_block,
+        default_fluid,
+        settings_id: "minecraft:overworld",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic (asset-free) positive & negative controls
+// ---------------------------------------------------------------------------
+
+test "deco plan and eviction pins cover grow3 base grow4 biome and grow11 starts" {
+    let rect = PregenRect.new(-32, -32, 35, 36)
+    let cache_pin = LiveTerrainCache.new_for_rect(16u64, 64u64, rect)
+    let plan_pin = lr_build_deco_plan(cache_pin, -32, 35)
+    assert plan_pin.start_bounds.x0 <= -43 && plan_pin.start_bounds.x1 >= -21
+    assert plan_pin.start_bounds.z0 <= 24 && plan_pin.start_bounds.z1 >= 47
+    // Every chunk in rect.grow(3) around scheduled passes must be requested.
+    let want_outer_z = 38
+    let found_outer = false
+    for i in 0u64..plan_pin.missing_chunks.len() {
+        if plan_pin.missing_chunks[i].0 == -32 && plan_pin.missing_chunks[i].1 == want_outer_z {
+            found_outer = true
+            break
+        }
+    }
+    assert found_outer
+
+    // Pinning protects grow(3) protos, grow(4) biome snaps, grow(11) shells,
+    // while evicting entries strictly outside those halos.
+    let b3 = rect.grow(3)
+    loop (cz: i32 = b3.z0 - 2) {
+        if cz > b3.z1 + 2 { break }
+        loop (cx: i32 = b3.x0 - 2) {
+            if cx > b3.x1 + 2 { break }
+            let ch = make_neighbor_placeholder(cx, cz, -64, 4u64, BIOME_PLAINS)
+            lr_store_base_chunk(mut cache_pin, cx, cz, move ch, BIOME_PLAINS)
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    lr_evict_protos(mut cache_pin, -32, 35, 2)
+    assert cache_pin.chunks.contains(lr_pack(b3.x0, b3.z0))
+    assert cache_pin.chunks.contains(lr_pack(b3.x1, b3.z1))
+    assert !cache_pin.chunks.contains(lr_pack(b3.x0 - 2, b3.z0 - 2))
+
+    let b4 = rect.grow(4)
+    loop (cz: i32 = b4.z0 - 15) {
+        if cz > b4.z1 + 15 { break }
+        loop (cx: i32 = b4.x0 - 15) {
+            if cx > b4.x1 + 15 { break }
+            lr_store_biome_snap_key(mut cache_pin, lr_pack(cx, cz), ChunkBiomeSnapshot.empty(cx, cz, -64))
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    lr_evict_biome_snaps(mut cache_pin, -32, 35, 2)
+    assert cache_pin.biome_snaps.contains(lr_pack(b4.x0, b4.z0))
+    assert cache_pin.biome_snaps.contains(lr_pack(b4.x1, b4.z1))
+    assert !cache_pin.biome_snaps.contains(lr_pack(b4.x0 - 15, b4.z0 - 15))
+
+    let b11 = rect.grow(11)
+    lr_insert_starts_into_cache(mut cache_pin, b11.x0, b11.z0, [])
+    lr_insert_starts_into_cache(mut cache_pin, b11.x1, b11.z1, [])
+    lr_insert_starts_into_cache(mut cache_pin, b11.x0 - 2, b11.z0 - 2, [])
+    for idx in 0i32..70i32 {
+        lr_insert_starts_into_cache(mut cache_pin, 40 + idx, 0, [])
+    }
+    lr_evict_shells(mut cache_pin, -32, 35, 2)
+    assert cache_pin.proc_starts_done.contains(lr_pack(b11.x0, b11.z0))
+    assert cache_pin.proc_starts_done.contains(lr_pack(b11.x1, b11.z1))
+    assert !cache_pin.proc_starts_done.contains(lr_pack(b11.x0 - 2, b11.z0 - 2))
+
+    // Unpinned plan covers exact 7x7 base window (49 chunks) and 9 passes in phase order.
+    let cache_un = LiveTerrainCache.default()
+    let _ = cache_un.deco_done.insert(lr_pack(-32, 36))
+    let plan_un = lr_build_deco_plan(cache_un, -32, 36)
+    assert plan_un.passes.len() == 9u64
+    assert plan_un.missing_chunks.len() == 49u64
+    assert plan_un.start_bounds.x0 == -43 && plan_un.start_bounds.x1 == -21
+    assert plan_un.start_bounds.z0 == 25 && plan_un.start_bounds.z1 == 47
+    for i in 1u64..9u64 {
+        assert vanilla_deco_phase_precedes(
+            plan_un.passes[i - 1u64].0,
+            plan_un.passes[i - 1u64].1,
+            plan_un.passes[i].0,
+            plan_un.passes[i].1,
+        )
+    }
+    // Negative control: phase-gating in pinned decorated_before must ignore a
+    // higher-phase neighbor even if stale deco_done contains it.
+    let p_lo: (i32, i32) = (0, 0)
+    let p_hi: (i32, i32) = (-1, 0)
+    assert vanilla_deco_phase_of(p_hi.0, p_hi.1) > vanilla_deco_phase_of(p_lo.0, p_lo.1)
+    let r_phase = PregenRect.new(-1, 0, 0, 0)
+    let c_phase = LiveTerrainCache.default_for_rect(r_phase)
+    let _ = c_phase.deco_done.insert(lr_pack(p_hi.0, p_hi.1))
+    assert lr_compute_decorated_before(c_phase, p_lo.0, p_lo.1) == 0u16
+    // Positive control: a lower-phase neighbor inside rect.grow(1) sets its bit.
+    let _ = c_phase.deco_done.insert(lr_pack(p_lo.0, p_lo.1))
+    let bit_east = 1u16 << 5u16
+    assert (lr_compute_decorated_before(c_phase, p_hi.0, p_hi.1) & bit_east) != 0u16
+    // Negative control: a lower-phase neighbor outside rect.grow(1) stays masked out.
+    let r_edge = PregenRect.new(1, 1, 0, 0)
+    let c_edge = LiveTerrainCache.default_for_rect(r_edge)
+    let _ = c_edge.deco_done.insert(lr_pack(-1, 0))
+    assert lr_compute_decorated_before(c_edge, 0, 0) == 0u16
+}
+
+test "unpinned isolated deco keeps base cache untouched and ignores stale deco_done" {
+    let resolver = BlockStateResolver.from_fallback(WorldgenBlocks.default_fallback())
+    let fpack = FeatureDataPack.empty(resolver)
+    let .Some(data) = dit_make_synth_data(424242i64, move fpack) else {
+        assert false
+        return
+    }
+    let cache = LiveTerrainCache.default()
+    // Pre-seed base chunks across 7x7 around (0, 0) with a marker block on (0, 0).
+    let marker = data.blocks.obsidian
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(dx, dz), 0, 4u64, BIOME_PLAINS)
+            if dx == 0 && dz == 0 {
+                let _ = ch.set_block(1u64, 10, 1u64, marker)
+            }
+            let (ws, of) = pg_snapshot_chunk_wg(ch, data.resolver)
+            lr_store_base_chunk_with_wg(mut cache, dx, dz, move ch, BIOME_PLAINS, ws, of)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    // Negative control: insert stale deco_done on a neighbor; unpinned isolation
+    // must still keep resident base chunks untouched and never record new deco_done.
+    let _ = cache.deco_done.insert(lr_pack(-1, 0))
+    let grid = lr_iso_build_grid_from_cache(mut cache, data, .Overworld, 0, 0, false, [])
+    let dscratch = DecorationScratch.new()
+    let fast_res = data.resolver.clone()
+    let (gc, outer_back) = lr_iso_run_deco_and_finalize(mut grid, data, 424242i64, .Overworld, mut dscratch, mut fast_res)
+    lr_iso_restore_outer_ring(mut cache, 0, 0, mut outer_back)
+    assert gc.chunk.get_block(1u64, 10, 1u64) == marker
+    assert cache.deco_done.len() == 1u64
+    assert !cache.deco_done.contains(lr_pack(0, 0))
+    assert cache.chunk_count() == 49u64
+    // Outer ring chunk (-3, -3) was restored intact without losing its slot.
+    assert cache.chunks.contains(lr_pack(-3, -3))
+    assert cache.chunks.contains(lr_pack(3, 3))
+    // Resident base chunk refuses overwrite (preserves existing/modified state).
+    let replacement = make_neighbor_placeholder(0, 0, 0, 4u64, BIOME_PLAINS)
+    lr_store_base_chunk_with_wg(mut cache, 0, 0, move replacement, BIOME_PLAINS, [0; 256], [0; 256])
+    if cache.chunks.get_view(lr_pack(0, 0)) is .Some(resident) {
+        assert resident.get_block(1u64, 10, 1u64) == marker
+    } else {
+        assert false
+    }
+}
+
+test "clear_requested_rect drops decorated chunks but keeps immutable caches" {
+    let rect = PregenRect.new(0, 0, 0, 0)
+    let cache = LiveTerrainCache.default_for_rect(rect)
+    let ch = make_neighbor_placeholder(0, 0, -64, 4u64, BIOME_PLAINS)
+    lr_store_base_chunk_with_wg(mut cache, 0, 0, move ch, BIOME_PLAINS, [-64; 256], [-64; 256])
+    lr_store_biome_snap_key(mut cache, lr_pack(0, 0), ChunkBiomeSnapshot.empty(0, 0, -64))
+    lr_insert_starts_into_cache(mut cache, 0, 0, [])
+    // Negative control: before any decoration, clearing pin keeps clean base chunks.
+    cache.clear_requested_rect()
+    assert cache.requested_rect().is_none()
+    assert cache.chunks.contains(lr_pack(0, 0))
+
+    // Positive control: once deco_done is non-empty, clearing pin drops decorated chunks
+    // while retaining immutable biome snapshots and structure starts.
+    let cache2 = LiveTerrainCache.default_for_rect(rect)
+    let ch2 = make_neighbor_placeholder(0, 0, -64, 4u64, BIOME_PLAINS)
+    lr_store_base_chunk_with_wg(mut cache2, 0, 0, move ch2, BIOME_PLAINS, [-64; 256], [-64; 256])
+    lr_store_biome_snap_key(mut cache2, lr_pack(0, 0), ChunkBiomeSnapshot.empty(0, 0, -64))
+    lr_insert_starts_into_cache(mut cache2, 0, 0, [])
+    let _ = cache2.deco_done.insert(lr_pack(0, 0))
+    cache2.clear_requested_rect()
+    assert cache2.requested_rect().is_none()
+    assert cache2.chunks.is_empty()
+    assert cache2.deco_done.is_empty()
+    assert cache2.biome_snaps.contains(lr_pack(0, 0))
+    assert cache2.proc_starts_done.contains(lr_pack(0, 0))
+}
+
+test "lr_sort_hit_coords_canon orders mixed sign coordinates by (cz, cx)" {
+    let coords: Vec<(i32, i32)> = [(1, 0), (-2, 1), (0, -1), (-1, -1), (-32, 36), (-32, 35)]
+    lr_sort_hit_coords_canon(mut coords)
+    assert coords[0] == (-1, -1)
+    assert coords[1] == (0, -1)
+    assert coords[2] == (1, 0)
+    assert coords[3] == (-2, 1)
+    assert coords[4] == (-32, 35)
+    assert coords[5] == (-32, 36)
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla-data integration controls (eviction, diagonals, finite-window note)
+// ---------------------------------------------------------------------------
+
+@tag("vanilla")
+test "unpinned eviction and re-request reproduces identical chunk output" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = dit_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let cache = LiveTerrainCache.default()
+        let sc = VanillaChunkScratch.new(vgen.data)
+        let first_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -32, 36)
+        // Generate neighbors and force eviction of (-32, 36) from the base cache.
+        let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -32, 35)
+        let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -31, 36)
+        let _ = cache.chunks.remove(lr_pack(-32, 36))
+        let _ = cache.wg_ws_cache.remove(lr_pack(-32, 36))
+        let _ = cache.wg_of_cache.remove(lr_pack(-32, 36))
+        let reloaded_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -32, 36)
+        wsot_assert_generated_eq("evict_reload_36", -32, 36, first_36, reloaded_36)
+        assert cache.deco_done.is_empty()
+    }
+}
+
+@tag("vanilla")
+test "unpinned diagonal approaches and mixed sign (-1, 0) vs (0, -1) match solo" {
+    provide { std.sys.SystemFs } {
+        let .Some(vgen) = dit_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        let c_s = LiveTerrainCache.default()
+        let sc_s = VanillaChunkScratch.new(vgen.data)
+        let solo_36 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_s, mut c_s, -32, 36)
+        let diags: [(i32, i32); 4] = [(-33, 35), (-31, 35), (-33, 37), (-31, 37)]
+        for i in 0u64..4u64 {
+            let (lx, lz) = diags[i]
+            let cache = LiveTerrainCache.default()
+            let sc = VanillaChunkScratch.new(vgen.data)
+            let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, lx, lz)
+            let got = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc, mut cache, -32, 36)
+            wsot_assert_generated_eq("diag_lead_$i", -32, 36, got, solo_36)
+            assert got.fingerprint == solo_36.fingerprint
+        }
+
+        // Mixed-sign (-1, 0) and (0, -1): cardinal/diagonal leads match singleton solo.
+        let c_m = LiveTerrainCache.default()
+        let sc_m = VanillaChunkScratch.new(vgen.data)
+        let solo_m10 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_m, mut c_m, -1, 0)
+        let c_z = LiveTerrainCache.default()
+        let sc_z = VanillaChunkScratch.new(vgen.data)
+        let solo_0m1 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_z, mut c_z, 0, -1)
+
+        let c_rev = LiveTerrainCache.default()
+        let sc_rev = VanillaChunkScratch.new(vgen.data)
+        let rev_0m1 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut c_rev, 0, -1)
+        let rev_m10 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_rev, mut c_rev, -1, 0)
+        wsot_assert_generated_eq("mixed_rev_vs_solo_m10", -1, 0, rev_m10, solo_m10)
+        wsot_assert_generated_eq("mixed_rev_vs_solo_0m1", 0, -1, rev_0m1, solo_0m1)
+        assert rev_m10.fingerprint == solo_m10.fingerprint
+        assert rev_0m1.fingerprint == solo_0m1.fingerprint
+    }
+}
+
+@tag("vanilla")
+test "live decoration matches pregeneration for the same singleton or pinned 2x2 bounds" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(vgen) = dit_load_overworld(424242i64) else {
+            assert false
+            return
+        }
+        // Use the reference for each requested window, including its decoration halo.
+        let pre_solo = dit_pregen_chunk(vgen, PregenRect.new(-1, -1, 0, 0), -1, 0)
+        let pre_2x2 = dit_pregen_chunk(vgen, PregenRect.new(-1, 0, -1, 0), -1, 0)
+        let c_live = LiveTerrainCache.default()
+        let sc_live = VanillaChunkScratch.new(vgen.data)
+        let live_m10 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_live, mut c_live, -1, 0)
+        wsot_assert_generated_eq("unpinned_matches_pre_solo_m10", -1, 0, live_m10, pre_solo)
+
+        // Pinned 2x2 cache must match pregen_rect_vanilla_core(2x2) in both orders.
+        let rect2 = PregenRect.new(-1, 0, -1, 0)
+        let c_pf = LiveTerrainCache.default_for_rect(rect2)
+        let sc_pf = VanillaChunkScratch.new(vgen.data)
+        let pf_m10 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_pf, mut c_pf, -1, 0)
+        let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_pf, mut c_pf, 0, -1)
+        let c_pr = LiveTerrainCache.default_for_rect(rect2)
+        let sc_pr = VanillaChunkScratch.new(vgen.data)
+        let _ = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_pr, mut c_pr, 0, -1)
+        let pr_m10 = live_generate_chunk_vanilla_cached(vgen.data, vgen.seed, .Overworld, vgen.config, mut sc_pr, mut c_pr, -1, 0)
+        wsot_assert_generated_eq("pinned_2x2_fwd_vs_pregen", -1, 0, pf_m10, pre_2x2)
+        wsot_assert_generated_eq("pinned_2x2_rev_vs_pregen", -1, 0, pr_m10, pre_2x2)
+    }
+}

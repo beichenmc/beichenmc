@@ -1,0 +1,260 @@
+/// Regression tests for piglin food consumption and zombification equipment handling.
+namespace xb_server
+
+priv fn pb_setup_server() -> (bool, ServerState) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],1.5,6.0,0,15,true,true,true,false,false,false,false,1]]}
+    """
+    let items_json = """
+    {"items":[{"id":0,"name":"minecraft:air","class":"AirItem","max_stack_size":64,"components":"{}"},{"id":1,"name":"minecraft:bread","class":"Item","max_stack_size":64,"components":"{}"},{"id":2,"name":"minecraft:porkchop","class":"Item","max_stack_size":64,"components":"{}"},{"id":3,"name":"minecraft:cooked_porkchop","class":"Item","max_stack_size":64,"components":"{}"},{"id":4,"name":"minecraft:beef","class":"Item","max_stack_size":64,"components":"{}"},{"id":5,"name":"minecraft:gold_ingot","class":"Item","max_stack_size":64,"components":"{}"},{"id":6,"name":"minecraft:golden_sword","class":"SwordItem","max_stack_size":1,"components":"{}"},{"id":7,"name":"minecraft:golden_helmet","class":"ArmorItem","max_stack_size":1,"components":"{}"},{"id":8,"name":"minecraft:shield","class":"ShieldItem","max_stack_size":1,"components":"{}"}]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:pb_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let ireg_opt: Option<xb_data.ItemRegistry> = try {
+        .Some(xb_data.ItemRegistry.parse(std.bytes.of_str(items_json).view_of(), "mem:pb_items.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let .Some(ireg) = move ireg_opt else { return (false, move srv) }
+    let breg_view: Option<view xb_data.BlockRegistry> = .Some(breg)
+    let opacity = build_light_opacity(breg_view, 1u32, 1u32, 1u32)
+    srv.light = xb_light.LightEngine.new(srv.flat_spec.min_y, srv.flat_spec.section_count, true, move opacity)
+    srv.stage6 = Stage6State.new_seeded(breg_view, 0i64)
+    srv.stage8 = Stage8State.new(0i64, breg_view, .None)
+    srv.block_registry = .Some(move breg)
+    srv.item_components = load_item_components(ireg)
+    srv.item_registry = .Some(move ireg)
+    (true, move srv)
+}
+
+priv fn pb_spawn_piglin(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, hp: f32) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(.Piglin, x, y, z)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), dim)
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let hot_len = srv.stage8.mobs.hot.len()
+        if row < hot_len {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.hp[row] = hp
+        }
+    }
+    eid
+}
+
+priv fn pb_spawn_item(mut srv: ServerState, name: str, count: u8, x: f64, y: f64, z: f64) -> i32 needs { xb_net.NetTransport } {
+    let .Some(st) = new_item_stack_by_name(srv, name, count) else { return -1i32 }
+    spawn_ground_item(mut srv, x, y, z, 0.0, 0.0, 0.0, move st, 0u16)
+}
+
+priv fn pb_ground_total(srv: ServerState, name: str) -> u64 {
+    let total: u64 = 0u64
+    let keys = srv.ground_stacks.keys_view()
+    for i in 0..keys.len() {
+        let eid = keys[i]
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if item_name_by_id(srv, st.item_id) == name {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn pb_equip_id(srv: ServerState, eid: u32, slot: str) -> str {
+    if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(extra) {
+        if extra.get_view("equipment") is .Some(xb_nbt.NbtTag.Compound(eq)) {
+            if eq.get_view(slot) is .Some(xb_nbt.NbtTag.Compound(ic)) {
+                return ic.get_str("id") ?? ""
+            }
+        }
+    }
+    ""
+}
+
+priv fn pb_drop_chance(srv: ServerState, eid: u32, slot: str) -> f32 {
+    if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(extra) {
+        if extra.get_view("drop_chances") is .Some(xb_nbt.NbtTag.Compound(dc)) {
+            return compound_f32(dc, slot, -1.0f32)
+        }
+    }
+    -1.0f32
+}
+
+priv fn pb_inv_len(srv: ServerState, eid: u32) -> u64 {
+    match srv.stage8.mob_inventory.get_view(eid) {
+        .Some(inv) => inv.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn pb_wire_has_slot(srv: ServerState, eid: u32, kind: xb_mobs.MobKind, target_slot: u8) -> bool {
+    let pkt = s8_make_mob_equipment(srv, eid.cast_signed(), kind, "")
+    for i in 0..pkt.entries.len() {
+        if pkt.entries[i].slot == target_slot {
+            return true
+        }
+    }
+    false
+}
+
+test "piglin porkchop pickup consumes one item without healing and applies cooldown" {
+    let (ok, srv) = pb_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.tick = 100u64
+        let pig = pb_spawn_piglin(mut srv, 1u8, 0.5, 64.0, 0.5, 10.0f32)
+        assert pb_spawn_item(mut srv, "minecraft:porkchop", 2u8, 0.5, 64.1, 0.5) > 0
+
+        smp_tick_mob_pickup(mut srv)
+        assert (srv.stage8.mobs.hp_of(pig) ?? 0.0f32) == 10.0f32
+        assert pb_ground_total(srv, "minecraft:porkchop") == 1u64
+        assert pb_inv_len(srv, pig) == 0u64
+        assert pb_equip_id(srv, pig, "offhand") == ""
+        assert !srv.stage8.mob_barter.contains(pig)
+
+        // Immediately after eating, cooldown blocks consuming the second porkchop.
+        smp_tick_mob_pickup(mut srv)
+        assert pb_ground_total(srv, "minecraft:porkchop") == 1u64
+        srv.tick = 299u64
+        smp_tick_mob_pickup(mut srv)
+        assert pb_ground_total(srv, "minecraft:porkchop") == 1u64
+
+        // After 200 ticks, the piglin can eat again without healing.
+        srv.tick = 300u64
+        smp_tick_mob_pickup(mut srv)
+        assert pb_ground_total(srv, "minecraft:porkchop") == 0u64
+        assert (srv.stage8.mobs.hp_of(pig) ?? 0.0f32) == 10.0f32
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "piglin cooked porkchop pickup consumes without healing and ignores non-food items" {
+    let (ok, srv) = pb_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        srv.tick = 50u64
+        let pig = pb_spawn_piglin(mut srv, 1u8, 0.5, 64.0, 0.5, 9.0f32)
+        assert pb_spawn_item(mut srv, "minecraft:beef", 1u8, 0.5, 64.1, 0.5) > 0
+        smp_tick_mob_pickup(mut srv)
+        assert pb_ground_total(srv, "minecraft:beef") == 1u64
+        assert (srv.stage8.mobs.hp_of(pig) ?? 0.0f32) == 9.0f32
+
+        assert pb_spawn_item(mut srv, "minecraft:cooked_porkchop", 1u8, 0.5, 64.1, 0.5) > 0
+        smp_tick_mob_pickup(mut srv)
+        assert pb_ground_total(srv, "minecraft:cooked_porkchop") == 0u64
+        assert (srv.stage8.mobs.hp_of(pig) ?? 0.0f32) == 9.0f32
+        assert pb_inv_len(srv, pig) == 0u64
+        assert pb_equip_id(srv, pig, "offhand") == ""
+        assert !srv.stage8.mob_barter.contains(pig)
+        assert pb_ground_total(srv, "minecraft:beef") == 1u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "piglin zombification drops admired offhand and inventory while preserving other equipment" {
+    let (ok, srv) = pb_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let pig = pb_spawn_piglin(mut srv, 0u8, 0.5, 64.0, 0.5, 16.0f32)
+        s8_set_mob_equipment_slot(mut srv, pig, "mainhand", "minecraft:golden_sword", 0.085f32)
+        s8_set_mob_equipment_slot(mut srv, pig, "head", "minecraft:golden_helmet", 0.085f32)
+        if new_item_stack_by_name(srv, "minecraft:bread", 2u8) is .Some(st) {
+            smp_inv_add(mut srv, pig, move st)
+        }
+        assert pb_spawn_item(mut srv, "minecraft:gold_ingot", 1u8, 0.5, 64.1, 0.5) > 0
+        smp_tick_mob_pickup(mut srv)
+        assert srv.stage8.mob_barter.contains(pig)
+        assert pb_equip_id(srv, pig, "offhand") == "minecraft:gold_ingot"
+        assert pb_equip_id(srv, pig, "mainhand") == "minecraft:golden_sword"
+        assert pb_equip_id(srv, pig, "head") == "minecraft:golden_helmet"
+
+        for _ in 0..SMP_PIGLIN_ZOMBIFY_TICKS.to_u64() {
+            smp_tick_piglin_zombify(mut srv)
+        }
+        assert srv.stage8.mobs.kind_of(pig) == .Some(.ZombifiedPiglin)
+        assert pb_equip_id(srv, pig, "offhand") == ""
+        assert pb_equip_id(srv, pig, "mainhand") == "minecraft:golden_sword"
+        assert pb_equip_id(srv, pig, "head") == "minecraft:golden_helmet"
+        assert pb_drop_chance(srv, pig, "mainhand") == 0.085f32
+        assert pb_drop_chance(srv, pig, "head") == 0.085f32
+        assert pb_ground_total(srv, "minecraft:gold_ingot") == 1u64
+        assert pb_ground_total(srv, "minecraft:bread") == 2u64
+        assert pb_inv_len(srv, pig) == 0u64
+        assert !pb_wire_has_slot(srv, pig, .ZombifiedPiglin, xb_proto.EQUIP_OFF_HAND)
+        assert pb_wire_has_slot(srv, pig, .ZombifiedPiglin, xb_proto.EQUIP_MAIN_HAND)
+        assert pb_wire_has_slot(srv, pig, .ZombifiedPiglin, xb_proto.EQUIP_HEAD)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "piglin zombification preserves non-admired offhand and full equipment set" {
+    let (ok, srv) = pb_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let pig_a = pb_spawn_piglin(mut srv, 0u8, 0.5, 64.0, 0.5, 16.0f32)
+        s8_set_mob_equipment_slot(mut srv, pig_a, "mainhand", "minecraft:golden_sword", 0.25f32)
+        s8_set_mob_equipment_slot(mut srv, pig_a, "offhand", "minecraft:shield", 1.5f32)
+        s8_set_mob_equipment_slot(mut srv, pig_a, "head", "minecraft:golden_helmet", 0.5f32)
+
+        let pig_b = pb_spawn_piglin(mut srv, 0u8, 4.5, 64.0, 0.5, 16.0f32)
+        s8_set_mob_equipment_slot(mut srv, pig_b, "offhand", "minecraft:gold_ingot", 2.0f32)
+
+        for _ in 0..SMP_PIGLIN_ZOMBIFY_TICKS.to_u64() {
+            smp_tick_piglin_zombify(mut srv)
+        }
+        assert srv.stage8.mobs.kind_of(pig_a) == .Some(.ZombifiedPiglin)
+        assert pb_equip_id(srv, pig_a, "mainhand") == "minecraft:golden_sword"
+        assert pb_equip_id(srv, pig_a, "offhand") == "minecraft:shield"
+        assert pb_equip_id(srv, pig_a, "head") == "minecraft:golden_helmet"
+        assert pb_drop_chance(srv, pig_a, "mainhand") == 0.25f32
+        assert pb_drop_chance(srv, pig_a, "offhand") == 1.5f32
+        assert pb_drop_chance(srv, pig_a, "head") == 0.5f32
+        assert pb_wire_has_slot(srv, pig_a, .ZombifiedPiglin, xb_proto.EQUIP_OFF_HAND)
+
+        assert srv.stage8.mobs.kind_of(pig_b) == .Some(.ZombifiedPiglin)
+        assert pb_equip_id(srv, pig_b, "offhand") == "minecraft:gold_ingot"
+        assert pb_drop_chance(srv, pig_b, "offhand") == 2.0f32
+        assert pb_ground_total(srv, "minecraft:shield") == 0u64
+        assert pb_ground_total(srv, "minecraft:gold_ingot") == 0u64
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "piglin barter completion clears only offhand and preserves worn equipment" {
+    let (ok, srv) = pb_setup_server()
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let pig = pb_spawn_piglin(mut srv, 1u8, 0.5, 64.0, 0.5, 16.0f32)
+        s8_set_mob_equipment_slot(mut srv, pig, "mainhand", "minecraft:golden_sword", 0.085f32)
+        s8_set_mob_equipment_slot(mut srv, pig, "head", "minecraft:golden_helmet", 0.085f32)
+        assert pb_spawn_item(mut srv, "minecraft:gold_ingot", 1u8, 0.5, 64.1, 0.5) > 0
+        smp_tick_mob_pickup(mut srv)
+        for _ in 0..SMP_PIGLIN_BARTER_TICKS.to_u64() {
+            smp_tick_piglin_barter(mut srv)
+        }
+        assert pb_equip_id(srv, pig, "offhand") == ""
+        assert pb_equip_id(srv, pig, "mainhand") == "minecraft:golden_sword"
+        assert pb_equip_id(srv, pig, "head") == "minecraft:golden_helmet"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -416,6 +416,72 @@ priv fn s8_pos_changed_chunk(ox: f64, oz: f64, nx: f64, nz: f64) -> bool {
         || (xb_math.floor_f64(oz) >> 4) != (xb_math.floor_f64(nz) >> 4)
 }
 
+priv fn s8_mob_max_head_y_rot(srv: ServerState, ueid: u32, kind: xb_mobs.MobKind) -> f32 {
+    match kind {
+        .Armadillo => {
+            if srv.stage8.ambient_store.armadillos.get_view(ueid) is .Some(a) {
+                if a.roll_state != .Idle {
+                    return 0.0f32
+                }
+            }
+            32.0f32
+        },
+        .Axolotl | .Dolphin => 1.0f32,
+        .Frog => 5.0f32,
+        .Goat => 15.0f32,
+        .Camel | .CamelHusk | .Breeze => 30.0f32,
+        .Ravager => 45.0f32,
+        .Sniffer => 50.0f32,
+        .Shulker => 180.0f32,
+        _ => 75.0f32,
+    }
+}
+
+/// `AbstractBoat.clampRotation` for `Mob` passengers (skips `CAN_TURN_IN_BOATS`).
+priv fn s8_clamp_mob_in_boat(
+    mut srv: ServerState,
+    passenger_u: u32,
+    vehicle_u: u32,
+    boat_yaw: f32,
+    count: u64,
+) {
+    let .Some(pk) = srv.stage8.mobs.kind_of(passenger_u) else { return }
+    if pk == .Breeze || pk == .Boat || pk == .Minecart {
+        return
+    }
+    let max_pax = s8_vehicle_max_passengers(srv, vehicle_u)
+    let body_yaw = if xb_mobs.kind_is_animal(pk) && count == max_pax {
+        let offset: f32 = if passenger_u % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }
+        boat_yaw + offset
+    } else {
+        boat_yaw
+    }
+    let cur_head_opt = srv.stage8.mob_head_yaw.lookup(passenger_u)
+    let max_head = s8_mob_max_head_y_rot(srv, passenger_u, pk)
+    let head_yaw: f32 = 0.0f32
+    let have = false
+    if srv.stage8.mobs.row_of(passenger_u) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            let cur_head = cur_head_opt ?? v.yaw[row]
+            let diff = xb_math.wrap_degrees_f32(body_yaw - cur_head)
+            let clamped = if diff < -max_head {
+                -max_head
+            } else if diff > max_head {
+                max_head
+            } else {
+                diff
+            }
+            head_yaw = xb_math.wrap_degrees_f32(cur_head + diff - clamped)
+            v.yaw[row] = xb_math.wrap_degrees_f32(body_yaw)
+            have = true
+        }
+    }
+    if have {
+        srv.stage8.mob_head_yaw.insert(passenger_u, head_yaw)
+    }
+}
+
 /// Places a rider at its vehicle's seat. Players are teleported only when moved or on mount.
 priv fn s8_position_rider(
     mut srv: ServerState,
@@ -476,6 +542,11 @@ priv fn s8_position_rider(
         return
     }
     let pu = passenger.cast_unsigned()
+    if srv.stage8.mobs.kind_of(vehicle.cast_unsigned()) is .Some(.Boat) {
+        if s8_entity_pos_yaw(srv, vehicle) is .Some(vp) {
+            s8_clamp_mob_in_boat(mut srv, pu, vehicle.cast_unsigned(), vp.3, count)
+        }
+    }
     if srv.stage8.mobs.row_of(pu) is .Some(row) {
         if row < srv.stage8.mobs.hot.len() {
             let moved_chunk = false
@@ -732,6 +803,7 @@ priv fn s8_dismount_entity(
         }
     }
     let _ = srv.stage8.player_vehicle_last_good.remove(passenger)
+    let _ = srv.stage8.mob_head_yaw.remove(passenger.cast_unsigned())
     if send_packet && veh_alive {
         s8_send_vehicle_metadata_passengers_for(mut srv, vid, passenger)
     }
@@ -1310,6 +1382,24 @@ priv fn s8_dim_is_portal(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i
     false
 }
 
+priv fn s8_collision_max_y(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> f64 {
+    let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
+    if st == 0u32 {
+        return 0.0
+    }
+    if srv.block_registry is .Some(reg) {
+        let boxes = reg.shapes.boxes(st)
+        let max_y = 0.0
+        for i in 0..boxes.len() {
+            if boxes[i].max_y > max_y {
+                max_y = boxes[i].max_y
+            }
+        }
+        return max_y
+    }
+    if s8_state_is_solid(srv, st) { 1.0 } else { 0.0 }
+}
+
 priv fn s8_non_climbable_max_y(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> f64 {
     let st = dim_get_block(srv, dim_code, xb_math.BlockPos.new(bx, by, bz))
     if st == 0u32 {
@@ -1338,16 +1428,17 @@ priv fn s8_non_climbable_max_y(srv: ServerState, dim_code: u8, bx: i32, by: i32,
                 }
             }
         }
-        let boxes = reg.shapes.boxes(st)
-        let max_y = 0.0
-        for i in 0..boxes.len() {
-            if boxes[i].max_y > max_y {
-                max_y = boxes[i].max_y
-            }
-        }
-        return max_y
     }
-    if s8_state_is_solid(srv, st) { 1.0 } else { 0.0 }
+    s8_collision_max_y(srv, dim_code, bx, by, bz)
+}
+
+priv fn s8_collision_floor_height_dim(srv: ServerState, dim_code: u8, bx: i32, by: i32, bz: i32) -> f64 {
+    let here = s8_collision_max_y(srv, dim_code, bx, by, bz)
+    if here > 0.0 {
+        return here
+    }
+    let below = s8_collision_max_y(srv, dim_code, bx, by - 1, bz)
+    if below >= 1.0 { below - 1.0 } else { -std.f64.INFINITY }
 }
 
 priv fn s8_is_block_floor_valid(h: f64) -> bool {
@@ -1542,11 +1633,11 @@ priv fn s8_boat_dismount_pos_for(
         return .None
     }
     let targets: Vec<(f64, f64, f64)> = []
-    let here_floor = s8_floor_height_dim(srv, vdim, target_bx, target_by, target_bz)
+    let here_floor = s8_collision_floor_height_dim(srv, vdim, target_bx, target_by, target_bz)
     if s8_is_block_floor_valid(here_floor) {
         targets.push((target_x, target_by.to_f64() + here_floor, target_z))
     }
-    let below_floor = s8_floor_height_dim(srv, vdim, target_bx, below_y, target_bz)
+    let below_floor = s8_collision_floor_height_dim(srv, vdim, target_bx, below_y, target_bz)
     if s8_is_block_floor_valid(below_floor) {
         targets.push((target_x, below_y.to_f64() + below_floor, target_z))
     }

@@ -1,0 +1,277 @@
+/// Deterministic tests for boat/raft passenger yaw parity, head rotation
+/// clamping, seat offsets, free-turning passengers, and boat entity-ID variants.
+namespace xb_server
+
+priv fn bpy_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 6u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv
+}
+
+priv fn bpy_spawn_boat(mut srv: ServerState, name: str, x: f64, y: f64, z: f64, yaw: f32) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(.Boat, x, y, z)
+    srv.stage8.vehicle_kinds.insert(eid, name.clone())
+    srv.stage8.vehicle_state.insert(eid, s8_veh_default_state(.Boat))
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.yaw[r] = yaw
+    }
+    eid
+}
+
+priv fn bpy_spawn_mob(mut srv: ServerState, kind: xb_mobs.MobKind, x: f64, y: f64, z: f64, yaw: f32) -> u32 {
+    let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 0u8)
+    srv.stage7.entity_no_ai.insert(eid.cast_signed())
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.yaw[r] = yaw
+    }
+    eid
+}
+
+priv fn bpy_mob_pos_yaw(srv: ServerState, eid: u32) -> (f64, f64, f64, f32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(r) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if r < srv.stage8.mobs.hot.len() {
+            return (v.x[r], v.y[r], v.z[r], v.yaw[r])
+        }
+    }
+    (0.0, 0.0, 0.0, 0.0f32)
+}
+
+priv fn bpy_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-5
+}
+
+priv fn bpy_last_add_head_yaw(frames: [Vec<u8>], target_eid: i32) -> Option<f32> fails { xb_proto.ProtoError } {
+    let out: Option<f32> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            if add.id == target_eid {
+                out = .Some(xb_proto.unpack_angle_byte(add.y_head_rot))
+            }
+        }
+    }
+    out
+}
+
+priv fn bpy_last_wire_head_yaw(frames: [Vec<u8>], target_eid: i32) -> Option<f32> fails { xb_proto.ProtoError } {
+    let out: Option<f32> = .None
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ROTATE_HEAD {
+            let rh = xb_proto.RotateHead.decode(mut r)?
+            if rh.entity_id == target_eid {
+                out = .Some(xb_proto.unpack_angle_byte(rh.y_head_rot))
+            }
+        } else if pid == xb_proto.PLAY_CB_ENTITY_POSITION_SYNC {
+            let ps = xb_proto.EntityPositionSync.decode(mut r)?
+            if ps.id == target_eid {
+                out = .Some(ps.y_head_rot)
+            }
+        }
+    }
+    out
+}
+
+priv fn bpy_angle_near(actual: f32, expected: f32, tol: f32) -> bool {
+    xb_math.wrap_degrees_f32(actual - expected).abs() <= tol
+}
+
+test "full oak boat rotates animal yaw by eid parity, clamps head rotation, and sets animal seats" {
+    let srv = bpy_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let viewer = join_offline_player(mut srv, hub, "BoatViewer")
+        let boat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 0.5, 64.0, 0.5, 0.0f32)
+        let cow_a = bpy_spawn_mob(mut srv, .Cow, 0.5, 64.0, 0.5, 0.0f32)
+        let cow_b = bpy_spawn_mob(mut srv, .Cow, 0.5, 64.0, 0.5, 0.0f32)
+
+        assert s8_mount_entity(mut srv, cow_a.cast_signed(), boat.cast_signed())
+        assert s8_mount_entity(mut srv, cow_b.cast_signed(), boat.cast_signed())
+        s8_tick_riders(mut srv)
+
+        let (ax, ay, az, ayaw) = bpy_mob_pos_yaw(srv, cow_a)
+        let (bx, by, bz, byaw) = bpy_mob_pos_yaw(srv, cow_b)
+        let exp_a: f32 = if cow_a % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }
+        let exp_b: f32 = if cow_b % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }
+        let exp_head_a: f32 = if cow_a % 2u32 == 0u32 { 15.0f32 } else { -15.0f32 }
+        let exp_head_b: f32 = if cow_b % 2u32 == 0u32 { 15.0f32 } else { -15.0f32 }
+
+        assert bpy_near(ax, 0.5) && bpy_near(ay, 64.1875) && bpy_near(az, 0.9)
+        assert bpy_near(bx, 0.5) && bpy_near(by, 64.1875) && bpy_near(bz, 0.1)
+        assert bpy_angle_near(ayaw, exp_a, 0.01f32)
+        assert bpy_angle_near(byaw, exp_b, 0.01f32)
+
+        // Pairing wire packets must carry the clamped head rotation, not body yaw.
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let frames = drain_s2c(hub, viewer)
+        let .Some(wire_ha) = bpy_last_add_head_yaw(frames.view_of(), cow_a.cast_signed())? else {
+            assert false
+            return
+        }
+        let .Some(wire_hb) = bpy_last_add_head_yaw(frames.view_of(), cow_b.cast_signed())? else {
+            assert false
+            return
+        }
+        assert bpy_angle_near(wire_ha, exp_head_a, 2.0f32)
+        assert bpy_angle_near(wire_hb, exp_head_b, 2.0f32)
+
+        // Goat has maxHeadYRot = 15, so 90° body turn drags initial head 0° to ±75°.
+        let gboat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 4.5, 64.0, 0.5, 0.0f32)
+        let goat = bpy_spawn_mob(mut srv, .Goat, 4.5, 64.0, 0.5, 0.0f32)
+        let pig = bpy_spawn_mob(mut srv, .Pig, 4.5, 64.0, 0.5, 0.0f32)
+        assert s8_mount_entity(mut srv, goat.cast_signed(), gboat.cast_signed())
+        assert s8_mount_entity(mut srv, pig.cast_signed(), gboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (_, _, _, gyaw) = bpy_mob_pos_yaw(srv, goat)
+        let exp_g: f32 = if goat % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }
+        let exp_g_head: f32 = if goat % 2u32 == 0u32 { 75.0f32 } else { -75.0f32 }
+        assert bpy_angle_near(gyaw, exp_g, 0.01f32)
+        tr_reconcile_conn_now(mut srv, viewer.raw)
+        let gframes = drain_s2c(hub, viewer)
+        let .Some(wire_hg) = bpy_last_add_head_yaw(gframes.view_of(), goat.cast_signed())? else {
+            assert false
+            return
+        }
+        assert bpy_angle_near(wire_hg, exp_g_head, 2.0f32)
+        let _ = bpy_last_wire_head_yaw(gframes.view_of(), goat.cast_signed())?
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chest boat, raft, partial boat, non-animal, breeze, and player boat yaw parity" {
+    let srv = bpy_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let p = join_offline_player(mut srv, hub, "BoatRider")
+
+        // Partial oak boat (1/2): animal keeps boat yaw (30°), centered seat.
+        let pboat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 0.5, 64.0, 0.5, 30.0f32)
+        let pcow = bpy_spawn_mob(mut srv, .Cow, 0.5, 64.0, 0.5, 30.0f32)
+        assert s8_mount_entity(mut srv, pcow.cast_signed(), pboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (px, py, pz, pyaw) = bpy_mob_pos_yaw(srv, pcow)
+        assert bpy_near(px, 0.5) && bpy_near(py, 64.1875) && bpy_near(pz, 0.5)
+        assert bpy_angle_near(pyaw, 30.0f32, 0.01f32)
+
+        // Full chest boat (1/1): animal rotates by eid % 2 parity and sits at +0.15.
+        let cboat = bpy_spawn_boat(mut srv, "minecraft:oak_chest_boat", 5.5, 64.0, 0.5, 0.0f32)
+        let ccow = bpy_spawn_mob(mut srv, .Cow, 5.5, 64.0, 0.5, 0.0f32)
+        assert s8_mount_entity(mut srv, ccow.cast_signed(), cboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (cx, cy, cz, cyaw) = bpy_mob_pos_yaw(srv, ccow)
+        let exp_c: f32 = if ccow % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }
+        assert bpy_near(cx, 5.5) && bpy_near(cy, 64.1875) && bpy_near(cz, 0.65)
+        assert bpy_angle_near(cyaw, exp_c, 0.01f32)
+
+        // Full bamboo raft (2/2): raft rideHeight (~0.5) and animal parity yaw.
+        let rboat = bpy_spawn_boat(mut srv, "minecraft:bamboo_raft", 10.5, 64.0, 0.5, 0.0f32)
+        let rcow_a = bpy_spawn_mob(mut srv, .Cow, 10.5, 64.0, 0.5, 0.0f32)
+        let rcow_b = bpy_spawn_mob(mut srv, .Cow, 10.5, 64.0, 0.5, 0.0f32)
+        assert s8_mount_entity(mut srv, rcow_a.cast_signed(), rboat.cast_signed())
+        assert s8_mount_entity(mut srv, rcow_b.cast_signed(), rboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (rax, ray, raz, rayaw) = bpy_mob_pos_yaw(srv, rcow_a)
+        let (rbx, rby, rbz, rbyaw) = bpy_mob_pos_yaw(srv, rcow_b)
+        assert bpy_near(rax, 10.5) && bpy_near(ray, 64.5) && bpy_near(raz, 0.9)
+        assert bpy_near(rbx, 10.5) && bpy_near(rby, 64.5) && bpy_near(rbz, 0.1)
+        assert bpy_angle_near(rayaw, if rcow_a % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }, 0.01f32)
+        assert bpy_angle_near(rbyaw, if rcow_b % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }, 0.01f32)
+
+        // Full bamboo chest raft (1/1): raft rideHeight (~0.5), +0.15 seat, animal parity yaw.
+        let crboat = bpy_spawn_boat(mut srv, "minecraft:bamboo_chest_raft", 15.5, 64.0, 0.5, 0.0f32)
+        let crcow = bpy_spawn_mob(mut srv, .Cow, 15.5, 64.0, 0.5, 0.0f32)
+        assert s8_mount_entity(mut srv, crcow.cast_signed(), crboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (crx, cry, crz, cryaw) = bpy_mob_pos_yaw(srv, crcow)
+        assert bpy_near(crx, 15.5) && bpy_near(cry, 64.5) && bpy_near(crz, 0.65)
+        assert bpy_angle_near(cryaw, if crcow % 2u32 == 0u32 { 90.0f32 } else { 270.0f32 }, 0.01f32)
+
+        // Non-animal mob (Zombie) in full boat keeps boat yaw and uses +0.2 / -0.6 seats.
+        let zboat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 20.5, 64.0, 0.5, 0.0f32)
+        let z_a = bpy_spawn_mob(mut srv, .Zombie, 20.5, 64.0, 0.5, 45.0f32)
+        let z_b = bpy_spawn_mob(mut srv, .Zombie, 20.5, 64.0, 0.5, -45.0f32)
+        assert s8_mount_entity(mut srv, z_a.cast_signed(), zboat.cast_signed())
+        assert s8_mount_entity(mut srv, z_b.cast_signed(), zboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (zax, zay, zaz, zayaw) = bpy_mob_pos_yaw(srv, z_a)
+        let (zbx, zby, zbz, zbyaw) = bpy_mob_pos_yaw(srv, z_b)
+        assert bpy_near(zax, 20.5) && bpy_near(zay, 64.1875) && bpy_near(zaz, 0.7)
+        assert bpy_near(zbx, 20.5) && bpy_near(zby, 64.1875) && bpy_near(zbz, -0.1)
+        assert bpy_angle_near(zayaw, 0.0f32, 0.01f32)
+        assert bpy_angle_near(zbyaw, 0.0f32, 0.01f32)
+
+        // Breeze is in CAN_TURN_IN_BOATS: keeps its own yaw unchanged.
+        let bboat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 25.5, 64.0, 0.5, 0.0f32)
+        let breeze = bpy_spawn_mob(mut srv, .Breeze, 25.5, 64.0, 0.5, 135.0f32)
+        assert s8_mount_entity(mut srv, breeze.cast_signed(), bboat.cast_signed())
+        s8_tick_riders(mut srv)
+        let (_, _, _, breeze_yaw) = bpy_mob_pos_yaw(srv, breeze)
+        assert bpy_angle_near(breeze_yaw, 135.0f32, 0.01f32)
+
+        // Non-mob player clamps yaw to boat yaw ±105°.
+        let peid = match srv.sessions.get_view(p.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        if srv.sessions.remove(p.raw) is .Some(ps) {
+            ps.yaw = 170.0f32
+            srv.sessions.insert(p.raw, move ps)
+        }
+        let uboat = bpy_spawn_boat(mut srv, "minecraft:oak_boat", 30.5, 64.0, 0.5, 0.0f32)
+        assert s8_mount_entity(mut srv, peid, uboat.cast_signed())
+        if srv.sessions.get_view(p.raw) is .Some(ps) {
+            assert bpy_angle_near(ps.yaw, 105.0f32, 0.01f32)
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "all 22 boat and raft entity ID variants resolve with correct passenger capacity" {
+    let srv = bpy_setup_server()
+    let variants: Vec<str> = [
+        "acacia_boat", "acacia_chest_boat",
+        "bamboo_raft", "bamboo_chest_raft",
+        "birch_boat", "birch_chest_boat",
+        "cherry_boat", "cherry_chest_boat",
+        "dark_oak_boat", "dark_oak_chest_boat",
+        "jungle_boat", "jungle_chest_boat",
+        "mangrove_boat", "mangrove_chest_boat",
+        "oak_boat", "oak_chest_boat",
+        "pale_oak_boat", "pale_oak_chest_boat",
+        "poplar_boat", "poplar_chest_boat",
+        "spruce_boat", "spruce_chest_boat",
+    ]
+    let names = xb_proto.ENTITY_TYPE_NAMES.split(",")
+    assert names.len() == 163u64
+    for i in 0..variants.len() {
+        let bare = variants[i]
+        let found = false
+        for j in 0..names.len() {
+            if names[j] == bare {
+                found = true
+            }
+        }
+        assert found
+        let boat = bpy_spawn_boat(mut srv, "minecraft:$bare", i.to_f64() * 3.0, 64.0, 0.5, 0.0f32)
+        let exp_cap: u64 = if bare.contains("chest_") { 1u64 } else { 2u64 }
+        assert s8_vehicle_max_passengers(srv, boat) == exp_cap
+    }
+}

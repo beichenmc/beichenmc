@@ -1,0 +1,478 @@
+/// Consumer-visible tests for self-consumed instant harm attribution and
+/// knockback, and for `generic_kill` hurt-cooldown bypass semantics.
+namespace xb_server
+
+priv const HCP_DT_GENERIC: u32 = 0u32
+priv const HCP_DT_GENERIC_KILL: u32 = 1u32
+priv const HCP_DT_INDIRECT_MAGIC: u32 = 2u32
+priv const HCP_DT_MAGIC: u32 = 3u32
+priv const HCP_DT_OUT_OF_WORLD: u32 = 4u32
+
+priv fn hcp_setup_server() -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 3u8
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    srv.stage7.gamerules.pvp = true
+    try {
+        assert srv.synced_registries.register_mod_damage_type("minecraft:generic_kill", "{}")? == HCP_DT_GENERIC_KILL
+        assert srv.synced_registries.register_mod_damage_type("minecraft:indirect_magic", "{}")? == HCP_DT_INDIRECT_MAGIC
+        assert srv.synced_registries.register_mod_damage_type("minecraft:magic", "{}")? == HCP_DT_MAGIC
+        assert srv.synced_registries.register_mod_damage_type("minecraft:out_of_world", "{}")? == HCP_DT_OUT_OF_WORLD
+    } catch {
+        _ => assert false,
+    }
+    let dt_tags: Map<str, xb_data.TagEntry> = Map.new()
+    dt_tags.insert(
+        "minecraft:bypasses_cooldown",
+        xb_data.TagEntry {
+            name: "minecraft:bypasses_cooldown",
+            ids: [HCP_DT_GENERIC_KILL],
+            sorted_ids: [HCP_DT_GENERIC_KILL],
+        },
+    )
+    let by_reg: Map<str, Map<str, xb_data.TagEntry>> = Map.new()
+    by_reg.insert("minecraft:damage_type", move dt_tags)
+    srv.tags = .Some(xb_data.TagRegistry {
+        by_registry: move by_reg,
+        total_tags: 1u64,
+        total_members: 1u64,
+    })
+    srv
+}
+
+priv fn hcp_stage_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    hp: f32,
+    gm: xb_player.GameMode,
+) -> i32 {
+    let eid = -1i32
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        eid = s.entity_id
+        s.loaded = true
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.vel_x = 0.0
+        s.vel_y = 0.0
+        s.vel_z = 0.0
+        s.yaw = 0.0f32
+        s.pitch = 0.0f32
+        s.on_ground = true
+        s.vitals.gamemode = gm
+        s.vitals.dead = false
+        s.vitals.health = hp
+        s.vitals.max_health = 20.0f32
+        s.vitals.absorption = 0.0f32
+        s.vitals.effects = xb_player.EffectSet.new()
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        s.is_using_item = false
+        s.use_item_ticks_remaining = 0
+        s.use_item_elapsed = 0
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(conn_raw, move s)
+    } else {
+        assert false
+    }
+    eid
+}
+
+priv fn hcp_potion_stack(potion_id: str) -> xb_menu.ItemStack {
+    let st = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+    let cons = xb_nbt.NbtCompound.new()
+    cons.put_str("animation", "drink")
+    cons.put_float("consume_seconds", 1.6f32)
+    st.components.insert("minecraft:consumable", .Compound(move cons))
+    let pc = xb_nbt.NbtCompound.new()
+    pc.put_str("potion", potion_id.clone())
+    st.components.insert("minecraft:potion_contents", .Compound(move pc))
+    st
+}
+
+priv fn hcp_custom_harm_potion() -> xb_menu.ItemStack {
+    let st = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+    let cons = xb_nbt.NbtCompound.new()
+    cons.put_str("animation", "drink")
+    cons.put_float("consume_seconds", 1.6f32)
+    st.components.insert("minecraft:consumable", .Compound(move cons))
+    let pc = xb_nbt.NbtCompound.new()
+    let fx_list = xb_nbt.NbtList.new()
+    let inst = xb_nbt.NbtCompound.new()
+    inst.put_str("id", "minecraft:instant_damage")
+    inst.put_int("amplifier", 0)
+    inst.put_int("duration", 1)
+    fx_list.push(.Compound(move inst))
+    pc.insert("custom_effects", .List(move fx_list))
+    st.components.insert("minecraft:potion_contents", .Compound(move pc))
+    st
+}
+
+priv fn hcp_equip_and_drink(
+    mut srv: ServerState,
+    conn_raw: u64,
+    move stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.sessions.remove(conn_raw) is .Some(s) {
+        let slot = xb_menu.selected_slot_index(s.inventory)
+        s.inventory.slots[slot] = move stack
+        let _ = complete_consumable_use(mut srv, mut s, false)
+        srv.sessions.insert(conn_raw, move s)
+    } else {
+        assert false
+    }
+}
+
+priv fn hcp_hp(srv: ServerState, conn_raw: u64) -> f32 {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.health,
+        .None => -1.0f32,
+    }
+}
+
+priv fn hcp_dead(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.vitals.dead,
+        .None => false,
+    }
+}
+
+priv fn hcp_decode_damage_events(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.DamageEvent> {
+    let out: Vec<xb_proto.DamageEvent> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_DAMAGE_EVENT {
+            let dec: Option<xb_proto.DamageEvent> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.DamageEvent.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => {
+                        assert false
+                        .None
+                    },
+            }
+            if dec is .Some(ev) {
+                out.push(ev)
+            }
+        }
+    }
+    out
+}
+
+priv fn hcp_decode_motions(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.SetEntityMotion> {
+    let out: Vec<xb_proto.SetEntityMotion> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SET_ENTITY_MOTION {
+            let dec: Option<xb_proto.SetEntityMotion> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                .Some(xb_proto.SetEntityMotion.decode(mut r)?)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => {
+                        assert false
+                        .None
+                    },
+            }
+            if dec is .Some(m) {
+                out.push(m)
+            }
+        }
+    }
+    out
+}
+
+priv fn hcp_count_pid(pkts: [(i32, Vec<u8>)], want: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..pkts.len() {
+        if pkts[i].0 == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn hcp_decode_system_chat_components(pkts: [(i32, Vec<u8>)]) -> Vec<xb_proto.TextComponent> {
+    let out: Vec<xb_proto.TextComponent> = []
+    for i in 0..pkts.len() {
+        let (pid, payload) = pkts[i]
+        if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+            let dec: Option<xb_proto.TextComponent> = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                let pkt = xb_proto.SystemChat.decode(mut r)?
+                .Some(pkt.content)
+            } catch {
+                xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                    | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                    | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                    | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                    | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => {
+                        assert false
+                        .None
+                    },
+            }
+            if dec is .Some(c) {
+                out.push(move c)
+            }
+        }
+    }
+    out
+}
+
+priv fn hcp_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "self-drunk harming potion attributes indirect magic and applies knockback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let observer = join_offline_player(mut srv, hub, "Observer")
+        let alice_eid = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        let _ = hcp_stage_player(mut srv, observer.raw, 2.5, 64.0, 0.5, 20.0f32, .Survival)
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+        let _ = test_drain_packets(hub, observer)
+
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_potion_stack("minecraft:harming"))
+        let a_pkts = test_drain_packets(hub, alice)
+        let o_pkts = test_drain_packets(hub, observer)
+
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 14.0f32, 1.0e-3f32)
+        let a_evs = hcp_decode_damage_events(a_pkts.view_of())
+        let o_evs = hcp_decode_damage_events(o_pkts.view_of())
+        assert a_evs.len() == 1u64
+        assert a_evs[0].entity_id == alice_eid
+        assert a_evs[0].source_type == HCP_DT_INDIRECT_MAGIC.cast_signed()
+        assert a_evs[0].source_cause_id == alice_eid
+        assert a_evs[0].source_direct_id == alice_eid
+        assert a_evs[0].source_position.is_none()
+        assert o_evs.len() == 1u64
+        assert o_evs[0].source_type == HCP_DT_INDIRECT_MAGIC.cast_signed()
+        assert o_evs[0].source_cause_id == alice_eid
+        assert o_evs[0].source_direct_id == alice_eid
+
+        assert hcp_count_pid(a_pkts.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert hcp_count_pid(o_pkts.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 0u64
+
+        let a_mot = hcp_decode_motions(a_pkts.view_of())
+        let o_mot = hcp_decode_motions(o_pkts.view_of())
+        assert a_mot.len() == 1u64
+        assert a_mot[0].id == alice_eid
+        let horiz = (a_mot[0].vx * a_mot[0].vx + a_mot[0].vz * a_mot[0].vz).sqrt()
+        assert horiz >= 0.35 && horiz <= 0.45
+        assert a_mot[0].vy >= 0.35 && a_mot[0].vy <= 0.45
+        assert o_mot.len() == 1u64
+        assert o_mot[0].id == alice_eid
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "self-drunk custom instant damage potion attributes indirect magic and applies knockback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_custom_harm_potion())
+        let pkts = test_drain_packets(hub, alice)
+
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 14.0f32, 1.0e-3f32)
+        let evs = hcp_decode_damage_events(pkts.view_of())
+        assert evs.len() == 1u64
+        assert evs[0].source_type == HCP_DT_INDIRECT_MAGIC.cast_signed()
+        assert evs[0].source_cause_id == alice_eid
+        assert evs[0].source_direct_id == alice_eid
+        let mot = hcp_decode_motions(pkts.view_of())
+        assert mot.len() == 1u64
+        let horiz = (mot[0].vx * mot[0].vx + mot[0].vz * mot[0].vz).sqrt()
+        assert horiz >= 0.35 && horiz <= 0.45
+        assert mot[0].vy >= 0.35 && mot[0].vy <= 0.45
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "lethal self-drunk harming potion emits self indirectMagic death message" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 4.0f32, .Survival)
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_potion_stack("minecraft:harming"))
+        assert hcp_dead(srv, alice.raw)
+        let chats = hcp_decode_system_chat_components(test_drain_packets(hub, alice).view_of())
+        assert chats.len() == 1u64
+        assert chats[0].translate == .Some("death.attack.indirectMagic")
+        assert chats[0].translate_with.len() == 2u64
+        assert chats[0].translate_with[0].text == "Alice"
+        assert chats[0].translate_with[1].text == "Alice"
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "harming negative controls: effect give has no attribution or knockback, cooldown/creative/healing stay quiet" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        tr_reconcile_all_now(mut srv)
+        let _ = test_drain_packets(hub, alice)
+
+        // Unattributed instant damage uses magic with no source ids or knockback.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            apply_effect_to_session_from(mut srv, mut s, .InstantDamage, 0u8, 1, true, true, -1i32)
+            srv.sessions.insert(alice.raw, move s)
+        } else {
+            assert false
+        }
+        let eff_pkts = test_drain_packets(hub, alice)
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 14.0f32, 1.0e-3f32)
+        let eff_evs = hcp_decode_damage_events(eff_pkts.view_of())
+        assert eff_evs.len() == 1u64
+        assert eff_evs[0].source_type == HCP_DT_MAGIC.cast_signed()
+        assert eff_evs[0].source_cause_id == -1
+        assert eff_evs[0].source_direct_id == -1
+        assert hcp_decode_motions(eff_pkts.view_of()).len() == 0u64
+
+        // Equal/weaker self-drunk harming during hurt cooldown is ignored.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.hurt_invuln_ticks = 20u8
+            s.last_hurt_raw = 6.0f32
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = test_drain_packets(hub, alice)
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_potion_stack("minecraft:harming"))
+        let cd_pkts = test_drain_packets(hub, alice)
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 20.0f32, 1.0e-3f32)
+        assert hcp_decode_damage_events(cd_pkts.view_of()).len() == 0u64
+        assert hcp_decode_motions(cd_pkts.view_of()).len() == 0u64
+
+        // Creative drinker takes no damage or knockback.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Creative)
+        let _ = test_drain_packets(hub, alice)
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_potion_stack("minecraft:harming"))
+        let cr_pkts = test_drain_packets(hub, alice)
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 20.0f32, 1.0e-3f32)
+        assert hcp_decode_damage_events(cr_pkts.view_of()).len() == 0u64
+        assert hcp_decode_motions(cr_pkts.view_of()).len() == 0u64
+
+        // Healing potion heals without damage event or knockback.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 10.0f32, .Survival)
+        let _ = test_drain_packets(hub, alice)
+        hcp_equip_and_drink(mut srv, alice.raw, hcp_potion_stack("minecraft:healing"))
+        let hl_pkts = test_drain_packets(hub, alice)
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 14.0f32, 1.0e-3f32)
+        assert hcp_decode_damage_events(hl_pkts.view_of()).len() == 0u64
+        assert hcp_decode_motions(hl_pkts.view_of()).len() == 0u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "generic_kill bypasses player hurt cooldown with full damage while out_of_world and generic respect it" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        // Equal/lower generic_kill during hurt cooldown deals full damage.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        let _ = handle_rcon_command(mut srv, "damage Alice 10 minecraft:generic")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 10.0f32, 1.0e-3f32)
+        let _ = test_drain_packets(hub, alice)
+        let (r_gk1, _) = handle_rcon_command(mut srv, "damage Alice 5 minecraft:generic_kill")
+        let gk1_pkts = test_drain_packets(hub, alice)
+        assert r_gk1.starts_with("Applied ")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 5.0f32, 1.0e-3f32)
+        let gk1_evs = hcp_decode_damage_events(gk1_pkts.view_of())
+        assert gk1_evs.len() == 1u64
+        assert gk1_evs[0].source_type == HCP_DT_GENERIC_KILL.cast_signed()
+        assert srv.sessions.get_view(alice.raw) is .Some(s1)
+            && s1.hurt_invuln_ticks == 20u8
+            && hcp_approx_f32(s1.last_hurt_raw, 5.0f32, 1.0e-3f32)
+
+        // Higher generic_kill during hurt cooldown applies full damage, not delta.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        let _ = handle_rcon_command(mut srv, "damage Alice 6 minecraft:generic")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 14.0f32, 1.0e-3f32)
+        let (r_gk2, _) = handle_rcon_command(mut srv, "damage Alice 8 minecraft:generic_kill")
+        assert r_gk2.starts_with("Applied ")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 6.0f32, 1.0e-3f32)
+
+        // Negative control: out_of_world is NOT in bypasses_cooldown.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        let _ = handle_rcon_command(mut srv, "damage Alice 10 minecraft:generic")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 10.0f32, 1.0e-3f32)
+        let (r_oow1, _) = handle_rcon_command(mut srv, "damage Alice 5 minecraft:out_of_world")
+        assert !r_oow1.starts_with("Applied ")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 10.0f32, 1.0e-3f32)
+        let (r_oow2, _) = handle_rcon_command(mut srv, "damage Alice 12 minecraft:out_of_world")
+        assert r_oow2.starts_with("Applied ")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 8.0f32, 1.0e-3f32)
+
+        // Negative control: generic respects hurt cooldown.
+        let _ = hcp_stage_player(mut srv, alice.raw, 0.5, 64.0, 0.5, 20.0f32, .Survival)
+        let _ = handle_rcon_command(mut srv, "damage Alice 10 minecraft:generic")
+        let (r_gen, _) = handle_rcon_command(mut srv, "damage Alice 5 minecraft:generic")
+        assert !r_gen.starts_with("Applied ")
+        assert hcp_approx_f32(hcp_hp(srv, alice.raw), 10.0f32, 1.0e-3f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "generic_kill bypasses mob hurt cooldown while out_of_world respects it" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let srv = hcp_setup_server()
+        let _ = join_offline_player(mut srv, hub, "Observer")
+        let z = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 4.5, 64.0, 0.5)
+        let (r0, _) = handle_rcon_command(mut srv, "damage @e[type=zombie,limit=1] 10 minecraft:generic")
+        assert r0.starts_with("Applied ")
+        assert hcp_approx_f32(bci_mob_hp(srv, z), 10.0f32, 1.0e-3f32)
+
+        let (r_oow, _) = handle_rcon_command(mut srv, "damage @e[type=zombie,limit=1] 5 minecraft:out_of_world")
+        assert !r_oow.starts_with("Applied ")
+        assert hcp_approx_f32(bci_mob_hp(srv, z), 10.0f32, 1.0e-3f32)
+
+        let (r_gk, _) = handle_rcon_command(mut srv, "damage @e[type=zombie,limit=1] 5 minecraft:generic_kill")
+        assert r_gk.starts_with("Applied ")
+        assert hcp_approx_f32(bci_mob_hp(srv, z), 5.0f32, 1.0e-3f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

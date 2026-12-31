@@ -1,0 +1,294 @@
+/// Spectral arrow duration metadata helpers and tipped-arrow potion duration
+/// scaling shared across launch, impact, persistence, and entity tracking.
+namespace xb_server
+
+pub const SPECTRAL_ARROW_DEFAULT_DURATION: i32 = 200
+pub const SPECTRAL_ARROW_ENTITY_TYPE_ID: i32 = 128
+pub const TIPPED_ARROW_DEFAULT_DURATION_SCALE: f32 = 0.125f32
+
+priv fn ae_is_spectral_extra(srv: ServerState, eid: i32, kind: u8) -> bool {
+    kind == S8_EXTRA_ARROW
+        && match srv.stage8.extra_meta.lookup(eid) {
+            .Some(m) => m.is_spectral,
+            .None => false,
+        }
+}
+
+priv fn s8_extra_registry_name_of(srv: ServerState, e: S8ExtraEntity) -> str {
+    if ae_is_spectral_extra(srv, e.entity_id, e.kind) {
+        "minecraft:spectral_arrow"
+    } else {
+        s8_extra_registry_name(e.kind)
+    }
+}
+
+priv fn s8_extra_type_id_of(srv: ServerState, e: S8ExtraEntity) -> i32 {
+    if ae_is_spectral_extra(srv, e.entity_id, e.kind) {
+        SPECTRAL_ARROW_ENTITY_TYPE_ID
+    } else {
+        s8_extra_type_id(e.kind)
+    }
+}
+
+priv fn ae_read_spectral_duration(nbt_opt: Option<xb_nbt.NbtCompound>) -> i32 {
+    match nbt_opt {
+        .Some(comp) => match comp.get_int("Duration") {
+            .Some(d) => d,
+            .None => if comp.contains("Duration") {
+                s7_nbt_num(comp, "Duration", SPECTRAL_ARROW_DEFAULT_DURATION.to_f64()).to_i32()
+            } else {
+                SPECTRAL_ARROW_DEFAULT_DURATION
+            },
+        },
+        .None => SPECTRAL_ARROW_DEFAULT_DURATION,
+    }
+}
+
+/// Effective `minecraft:potion_duration_scale` for a stack: explicit patch
+/// (allowing `0.0f`), `!key` removal (`1.0f`), item registry default, then the
+/// `0.125f` tipped-arrow prototype default when registry defaults are absent.
+pub fn ae_potion_duration_scale(srv: ServerState, stack: xb_menu.ItemStack) -> f32 {
+    if stack.components.contains("!minecraft:potion_duration_scale") {
+        return 1.0f32
+    }
+    if stack.components.get_cloned("minecraft:potion_duration_scale") is .Some(tag) {
+        let raw = (xb_nbt.NbtTag.as_f64(tag) ?? 1.0).to_f32()
+        return if std.f32.is_finite(raw) && raw >= 0.0f32 { raw } else { 0.0f32 }
+    }
+    if srv.item_components.get_view(stack.item_id.to_u64()) is .Some(defaults) {
+        if defaults.get_cloned("minecraft:potion_duration_scale") is .Some(tag) {
+            let raw = (xb_nbt.NbtTag.as_f64(tag) ?? 1.0).to_f32()
+            return if std.f32.is_finite(raw) && raw >= 0.0f32 { raw } else { 0.0f32 }
+        }
+    }
+    if item_name_by_id(srv, stack.item_id) == "minecraft:tipped_arrow" {
+        return TIPPED_ARROW_DEFAULT_DURATION_SCALE
+    }
+    1.0f32
+}
+
+/// Scales an effect duration matching `MobEffectInstance.withScaledDuration`:
+/// leaves `-1` (infinite) and `0` untouched, otherwise floors and clamps to >= 1.
+pub fn ae_scale_duration(base_dur: i32, attenuation: f32, duration_scale: f32, splash: bool) -> i32 {
+    if base_dur == -1 || base_dur == 0 {
+        return base_dur
+    }
+    let factor = if splash { attenuation * duration_scale } else { duration_scale }
+    let scaled = xb_math.floor_f32(base_dur.to_f32() * factor)
+    if scaled < 1 { 1 } else { scaled }
+}
+
+priv fn ae_has_non_empty_potion_contents(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
+    let .Some(tag) = item_component_tag(srv, stack, "minecraft:potion_contents") else {
+        return false
+    }
+    match tag {
+        .String(s) => !s.is_empty(),
+        .Compound(c) => {
+            let has_potion = match c.get_str("potion") {
+                .Some(p) => !p.is_empty(),
+                .None => false,
+            }
+            let has_custom = match c.get_list("custom_effects") {
+                .Some(list) => !list.is_empty(),
+                .None => false,
+            }
+            has_potion || has_custom
+        },
+        _ => false,
+    }
+}
+
+priv fn ae_arrow_item_from_nbt(srv: ServerState, nbt: xb_nbt.NbtCompound) -> Option<xb_menu.ItemStack> {
+    match nbt.get_compound("item") {
+        .Some(ic) => s8_stack_from_template(srv, ic),
+        .None => .None,
+    }
+}
+
+priv fn ae_stash_shot_arrow_item(mut srv: ServerState, carrier_eid: i32, ammo: xb_menu.ItemStack) {
+    if carrier_eid <= 0i32 {
+        return
+    }
+    let ammo_name = item_name_by_id(srv, ammo.item_id)
+    let keep = ammo_name == "minecraft:tipped_arrow"
+        || ammo_name == "minecraft:spectral_arrow"
+        || ammo.components.contains("minecraft:potion_contents")
+        || ammo.components.contains("minecraft:potion_duration_scale")
+        || ammo.components.contains("!minecraft:potion_duration_scale")
+    if !keep {
+        return
+    }
+    let one = xb_menu.clone_stack(ammo)
+    one.count = 1u8
+    let wrap = xb_nbt.NbtCompound.new()
+    wrap.put_compound("item", stack_to_template_nbt_pub(srv, one))
+    srv.stage7.extra_summon_nbt.insert(carrier_eid.cast_unsigned(), move wrap)
+}
+
+priv fn ae_shot_arrow_item_stack(
+    srv: ServerState,
+    carrier_eid: i32,
+    spectral: bool,
+    tipped_pid: u8,
+) -> Option<xb_menu.ItemStack> {
+    if carrier_eid > 0i32 {
+        if srv.stage7.extra_summon_nbt.get_cloned(carrier_eid.cast_unsigned()) is .Some(nb) {
+            if ae_arrow_item_from_nbt(srv, nb) is .Some(st) {
+                return .Some(st)
+            }
+        }
+    }
+    if tipped_pid > 0u8 {
+        .Some(tipped_arrow_stack_for_id(srv, tipped_pid))
+    } else if spectral {
+        new_item_stack_by_name(srv, "minecraft:spectral_arrow", 1u8)
+    } else {
+        new_item_stack_by_name(srv, "minecraft:arrow", 1u8)
+    }
+}
+
+priv fn ae_apply_mob_effect_or_instant(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_player.EffectKind,
+    amp: u8,
+    duration: i32,
+) needs { xb_net.NetTransport } {
+    let amp_i32 = amp.to_i32()
+    if kind == xb_player.EffectKind.InstantHealth {
+        let heal = xb_player.apply_instant_health_or_damage(.InstantHealth, amp_i32, false)
+        if heal < 0.0f32 {
+            let _ = hurt_mob(mut srv, ueid, MobHit { amount: -heal, kind: .Magic, from_x: 0.0, from_z: 0.0 })
+        }
+    } else if kind == xb_player.EffectKind.InstantDamage {
+        let dmg = -xb_player.apply_instant_health_or_damage(.InstantDamage, amp_i32, false)
+        if dmg > 0.0f32 {
+            let _ = hurt_mob(mut srv, ueid, MobHit { amount: dmg, kind: .Magic, from_x: 0.0, from_z: 0.0 })
+        }
+    } else {
+        smp_apply_effect_to_mob(mut srv, ueid.cast_signed(), kind, amp, duration)
+    }
+}
+
+priv fn ae_apply_potion_contents_to_mob(
+    mut srv: ServerState,
+    ueid: u32,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if !srv.stage8.mobs.contains(ueid) {
+        return
+    }
+    let .Some(tag) = item_component_tag(srv, stack, "minecraft:potion_contents") else {
+        return
+    }
+    let potion_name = match tag.clone() {
+        .String(s) => s.clone(),
+        .Compound(c) => c.get_str("potion") ?? "",
+        _ => "",
+    }
+    let duration_scale = ae_potion_duration_scale(srv, stack)
+    if !potion_name.is_empty() {
+        let effects = named_potion_effects(potion_name)
+        for i in 0..effects.len() {
+            let (kind, amp, base_t) = effects[i]
+            let dur = ae_scale_duration(base_t, 1.0f32, duration_scale, false)
+            ae_apply_mob_effect_or_instant(mut srv, ueid, kind, amp, dur)
+        }
+    }
+    match tag {
+        .Compound(c) => {
+            if c.get_list("custom_effects") is .Some(list) {
+                for i in 0..list.len() {
+                    let .Some(it) = list.get_cloned(i) else { continue }
+                    let .Compound(ic) = it else { continue }
+                    if parse_effect_instance(ic) is .Some(parsed) {
+                        let (kind, amp, base_t, ambient, sp, si) = parsed
+                        let _ = ambient
+                        let _ = sp
+                        let _ = si
+                        let dur = ae_scale_duration(base_t, 1.0f32, duration_scale, false)
+                        ae_apply_mob_effect_or_instant(mut srv, ueid, kind, amp, dur)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ae_apply_player_shot_arrow_to_player(
+    mut srv: ServerState,
+    mut tgt_s: Session,
+    carrier_eid: i32,
+    owner_id: i32,
+    spectral: bool,
+    tipped_pid: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if spectral {
+        apply_effect_to_session(mut srv, mut tgt_s, .Glowing, 0u8, SPECTRAL_ARROW_DEFAULT_DURATION, true, true)
+    }
+    if ae_shot_arrow_item_stack(srv, carrier_eid, spectral, tipped_pid) is .Some(st) {
+        if ae_has_non_empty_potion_contents(srv, st) {
+            apply_potion_contents_to_session_from(mut srv, mut tgt_s, st, 1.0f32, false, owner_id)
+        }
+    }
+}
+
+priv fn ae_apply_player_shot_arrow_to_mob(
+    mut srv: ServerState,
+    mob_eid: u32,
+    carrier_eid: i32,
+    spectral: bool,
+    tipped_pid: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if spectral {
+        smp_apply_effect_to_entity(mut srv, mob_eid.cast_signed(), .Glowing, 0u8, SPECTRAL_ARROW_DEFAULT_DURATION)
+    }
+    if ae_shot_arrow_item_stack(srv, carrier_eid, spectral, tipped_pid) is .Some(st) {
+        if ae_has_non_empty_potion_contents(srv, st) {
+            ae_apply_potion_contents_to_mob(mut srv, mob_eid, st)
+        }
+    }
+}
+
+priv fn ae_apply_extra_arrow_tip(
+    mut srv: ServerState,
+    arrow_eid: i32,
+    target_eid: i32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(m) = srv.stage8.extra_meta.lookup(arrow_eid) else { return }
+    if m.is_spectral {
+        smp_apply_effect_to_entity(mut srv, target_eid, .Glowing, 0u8, m.spectral_duration)
+        return
+    }
+    if srv.stage7.extra_summon_nbt.get_cloned(arrow_eid.cast_unsigned()) is .Some(nb) {
+        if ae_arrow_item_from_nbt(srv, nb) is .Some(st) {
+            if ae_has_non_empty_potion_contents(srv, st) {
+                let owner = s8_extra_owner_eid(srv, arrow_eid, S8_EXTRA_ARROW)
+                let src_eid = if owner > 0i32 { owner } else { -1i32 }
+                if find_conn_by_entity_id(srv, target_eid) is .Some(cid) {
+                    if srv.sessions.remove(cid) is .Some(ps) {
+                        if !ps.vitals.dead && ps.vitals.gamemode != .Spectator {
+                            apply_potion_contents_to_session_from(mut srv, mut ps, st, 1.0f32, false, src_eid)
+                        }
+                        srv.sessions.insert(cid, move ps)
+                    }
+                    return
+                }
+                if srv.stage8.mobs.contains(target_eid.cast_unsigned()) {
+                    ae_apply_potion_contents_to_mob(mut srv, target_eid.cast_unsigned(), st)
+                    return
+                }
+            }
+        }
+    }
+    if m.pickup != 0u8 || m.potion_id == 0u8 { return }
+    if m.potion_id == xb_menu.POTION_SLOWNESS {
+        smp_apply_effect_to_entity(mut srv, target_eid, .Slowness, 0u8, 600)
+    } else if m.potion_id == xb_menu.POTION_POISON {
+        smp_apply_effect_to_entity(mut srv, target_eid, .Poison, 0u8, xb_mobs.BOGGED_ARROW_POISON_TICKS)
+    } else if m.potion_id == xb_menu.POTION_WEAKNESS {
+        smp_apply_effect_to_entity(mut srv, target_eid, .Weakness, 0u8, 600)
+    }
+}

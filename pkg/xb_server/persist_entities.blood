@@ -161,7 +161,12 @@ priv fn pe_spawn_loaded_mob(
     let motion = pb_read_vec3(comp, "Motion") ?? (0.0, 0.0, 0.0)
     let rot = pb_read_rotation(comp, "Rotation")
     let spec = xb_mobs.mob_spec(kind)
-    let hp = pb_get_f32_any(comp, "Health") ?? spec.max_hp
+    let default_hp = if kind != .Boat && kind != .Minecart {
+        s8_eval_nbt_max_health(comp) ?? spec.max_hp
+    } else {
+        spec.max_hp
+    }
+    let hp = pb_get_f32_any(comp, "Health") ?? default_hp
     let persistent = comp.get_bool("PersistenceRequired") ?? false
     let age_ticks = pb_get_i32_any(comp, "Age") ?? 0i32
     if srv.stage8.mobs.next_entity_id < srv.next_entity_id.cast_unsigned() {
@@ -537,6 +542,19 @@ priv fn pe_load_passengers(
     dcode: u8,
     depth: u32,
 ) {
+    let loaded_eids: Vec<i32> = []
+    pe_load_passengers_collect(mut srv, parent, comp, dcode, depth, mut loaded_eids)
+    leash_resolve_deferred_for(mut srv, loaded_eids.view_of())
+}
+
+priv fn pe_load_passengers_collect(
+    mut srv: ServerState,
+    parent: i32,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+    depth: u32,
+    mut loaded_eids: Vec<i32>,
+) {
     if depth > 64u32 {
         return
     }
@@ -551,8 +569,9 @@ priv fn pe_load_passengers(
         }
         let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
         let .Some(eid) = pe_load_entity_compound(mut srv, norm, child, dcode) else { continue }
+        loaded_eids.push(eid)
         let _ = s8_mount_entity_loaded(mut srv, eid, parent)
-        pe_load_passengers(mut srv, eid, child, dcode, depth + 1u32)
+        pe_load_passengers_collect(mut srv, eid, child, dcode, depth + 1u32, mut loaded_eids)
     }
 }
 
@@ -635,13 +654,19 @@ priv fn pe_living_defaults(mut c: xb_nbt.NbtCompound) {
 }
 
 priv fn pe_put_live_mob_state(mut c: xb_nbt.NbtCompound, srv: ServerState, eid_u: u32, kind: xb_mobs.MobKind) {
-    if kind == .Boat || kind == .Minecart {
+    let _ = c.remove("leash")
+    if kind == .Boat {
+        leash_write_nbt(srv, eid_u, mut c)
+        return
+    }
+    if kind == .Minecart {
         return
     }
     let .Some(row) = srv.stage8.mobs.row_of(eid_u) else { return }
     // A missing live key (including a zero seed) must replace stale raw NBT too.
     let _ = c.remove("DeathLootTable")
     let _ = c.remove("DeathLootTableSeed")
+    let _ = c.remove("active_effects")
     let live = xb_nbt.NbtCompound.new()
     s7_fill_mob_compound(srv, eid_u.cast_signed(), eid_u, row, mut live)
     let keys = live.keys_view()
@@ -711,6 +736,9 @@ priv fn pe_mob_nbt(
             vc.put_bool("HasTicked", false)
         }
         pe_write_vehicle_extras(mut vc, srv, eid_u)
+        if kind == xb_mobs.MobKind.Boat {
+            leash_write_nbt(srv, eid_u, mut vc)
+        }
         s7_put_tags(mut vc, srv, eid_u.cast_signed())
         return vc
     }
@@ -882,7 +910,7 @@ priv fn pe_extra_nbt(srv: ServerState, e: S8ExtraEntity) -> xb_nbt.NbtCompound {
             .None => xb_nbt.NbtCompound.new(),
         }
     }
-    comp.put_str("id", s8_extra_registry_name(e.kind))
+    comp.put_str("id", s8_extra_registry_name_of(srv, e))
     pb_put_vec3(mut comp, "Pos", e.x, e.y, e.z)
     pb_put_vec3(mut comp, "Motion", e.vx, e.vy, e.vz)
     pb_put_rotation(mut comp, e.yaw, e.pitch)
@@ -916,6 +944,8 @@ priv fn pe_extra_nbt(srv: ServerState, e: S8ExtraEntity) -> xb_nbt.NbtCompound {
                 ua.push(((meta.owner_lo >> 32) & 0xFFFFFFFFu64).to_u32().cast_signed())
                 ua.push((meta.owner_lo & 0xFFFFFFFFu64).to_u32().cast_signed())
                 comp.put_int_array("Owner", move ua)
+            } else if pt_owner_uuid_for_eid(srv, meta.owner_eid) is .Some(owner_u) {
+                pb_put_uuid_named(mut comp, "Owner", owner_u)
             }
         }
         if meta.fire_ticks > 0i32 {
@@ -1347,9 +1377,13 @@ priv fn pe_load_player_common(mut srv: ServerState, mut s: Session, p: xb_nbt.Nb
     for elem in mut s.inventory.slots {
         let _ = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
     }
+    let player_dv = p.get_int("DataVersion") ?? PB_DATA_VERSION
     if p.get_list("Inventory") is .Some(inv_list) {
         for i in 0..inv_list.len() {
             if inv_list.get_compound(i) is .Some(ic) {
+                if player_dv < xb_menu.POT_DECORATIONS_COMPONENT_DATA_VERSION {
+                    xb_menu.upgrade_item_stack_pot_decorations(mut ic, player_dv)
+                }
                 let vslot = pb_get_i32_any(ic, "Slot") ?? -1
                 if pe_inventory_slot_from_vanilla(vslot) is .Some(idx) {
                     if idx < s.inventory.slots.len() {
@@ -1375,6 +1409,9 @@ priv fn pe_load_player_common(mut srv: ServerState, mut s: Session, p: xb_nbt.Nb
     if p.get_list("EnderItems") is .Some(elist) {
         for i in 0..elist.len() {
             if elist.get_compound(i) is .Some(ic) {
+                if player_dv < xb_menu.POT_DECORATIONS_COMPONENT_DATA_VERSION {
+                    xb_menu.upgrade_item_stack_pot_decorations(mut ic, player_dv)
+                }
                 let slot = pb_get_i32_any(ic, "Slot") ?? -1
                 if slot >= 0 && slot < 27 {
                     let st = pb_parse_item_stack(srv, ic)

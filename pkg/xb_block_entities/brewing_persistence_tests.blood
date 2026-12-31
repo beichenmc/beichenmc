@@ -1,0 +1,330 @@
+/// Tests for brewing stand NBT tag types, round-trip persistence, legacy
+/// numeric tag compatibility, and block-entity store remainder drop events.
+namespace xb_block_entities
+
+priv fn assert_int_tag(comp: xb_nbt.NbtCompound, key: str, expected: i32) {
+    match comp.get_view(key) {
+        .Some(xb_nbt.NbtTag.Int(v)) => assert v == expected,
+        _ => assert false,
+    }
+}
+
+priv fn assert_float_tag(comp: xb_nbt.NbtCompound, key: str, expected: f32) {
+    match comp.get_view(key) {
+        .Some(xb_nbt.NbtTag.Float(v)) => assert v == expected,
+        _ => assert false,
+    }
+}
+
+priv fn roundtrip_binary_nbt(comp: xb_nbt.NbtCompound) -> Option<xb_nbt.NbtCompound> {
+    let buf = std.bytes.Bytes.new()
+    let enc_ok = try {
+        xb_nbt.encode_named("", comp, mut buf)?
+        true
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => false,
+    }
+    if !enc_ok {
+        return .None
+    }
+    let named = try {
+        xb_nbt.decode_named(buf.view_of())?
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => return .None,
+    }
+    .Some(move named.root)
+}
+
+test "brewing stand NBT saves BrewTime and Fuel as Int and preserves binary types" {
+    let pos = xb_math.BlockPos.new(4, 65, -3)
+    let bs = xb_menu.BrewingSession.new()
+    bs.bottles[0] = xb_menu.ItemStack.new_potion(xb_menu.FALLBACK_POTION, xb_menu.POTION_WATER)
+    bs.ingredient = xb_menu.ItemStack.new(xb_menu.FALLBACK_NETHER_WART, 2u8, 64u8)
+    bs.blaze_powder = xb_menu.ItemStack.new(xb_menu.FALLBACK_BLAZE_POWDER, 3u8, 64u8)
+    bs.fuel_charges = 19u8
+    bs.fuel_total = 20u8
+    bs.brew_time = 2u32
+    bs.brew_total = 400u32
+    bs.speed_multiplier = 1.5f32
+
+    let comp = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(bs), .None)
+    assert (comp.get_str("id") ?? "") == "minecraft:brewing_stand"
+    assert_int_tag(comp, "BrewTime", 399)
+    assert_int_tag(comp, "total_brew_time", 400)
+    assert_int_tag(comp, "Fuel", 19)
+    assert_int_tag(comp, "total_fuel", 20)
+    assert_float_tag(comp, "speed_multiplier", 1.5f32)
+    assert comp.get_short("BrewTime").is_none()
+    assert comp.get_byte("Fuel").is_none()
+
+    let .Some(wire) = roundtrip_binary_nbt(comp) else {
+        assert false
+        return
+    }
+    assert_int_tag(wire, "BrewTime", 399)
+    assert_int_tag(wire, "Fuel", 19)
+    assert wire.get_short("BrewTime").is_none()
+    assert wire.get_byte("Fuel").is_none()
+
+    let .Some((dpos, dbe)) = decode_block_entity_nbt(wire, .None) else {
+        assert false
+        return
+    }
+    assert dpos == pos
+    let .BrewingStand(rb) = dbe else {
+        assert false
+        return
+    }
+    assert rb.brew_time == 2u32 && rb.brew_total == 400u32
+    assert rb.fuel_charges == 19u8 && rb.fuel_total == 20u8
+    assert rb.speed_multiplier == 1.5f32
+    assert rb.bottles[0].potion_id == xb_menu.POTION_WATER
+    assert rb.ingredient.item_id == xb_menu.FALLBACK_NETHER_WART && rb.ingredient.count == 2u8
+    assert rb.blaze_powder.item_id == xb_menu.FALLBACK_BLAZE_POWDER && rb.blaze_powder.count == 3u8
+}
+
+test "brewing stand NBT handles idle, high Int boundaries, legacy tags, and invalid inputs" {
+    let pos = xb_math.BlockPos.new(1, 2, 3)
+
+    // Idle boundary.
+    let idle = xb_menu.BrewingSession.new()
+    idle.fuel_charges = 0u8
+    idle.fuel_total = 20u8
+    idle.brew_time = 0u32
+    idle.brew_total = 400u32
+    let idle_c = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(idle), .None)
+    assert_int_tag(idle_c, "BrewTime", 0)
+    assert_int_tag(idle_c, "Fuel", 0)
+    let .Some((_, BlockEntity.BrewingStand(idle_d))) = decode_block_entity_nbt(idle_c, .None) else {
+        assert false
+        return
+    }
+    assert idle_d.brew_time == 0u32 && idle_d.fuel_charges == 0u8
+
+    // Near-completion boundary (brew_time == brew_total -> remaining 1).
+    let last_tick = xb_menu.BrewingSession.new()
+    last_tick.brew_time = 400u32
+    last_tick.brew_total = 400u32
+    last_tick.fuel_charges = 1u8
+    last_tick.fuel_total = 20u8
+    let last_c = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(last_tick), .None)
+    assert_int_tag(last_c, "BrewTime", 1)
+    let .Some((_, BlockEntity.BrewingStand(last_d))) = decode_block_entity_nbt(last_c, .None) else {
+        assert false
+        return
+    }
+    assert last_d.brew_time == 400u32 && last_d.brew_total == 400u32
+
+    // High values exceeding signed Short max (32767) and signed Byte max (127).
+    let hi = xb_menu.BrewingSession.new()
+    hi.brew_time = 1u32
+    hi.brew_total = 40000u32
+    hi.fuel_charges = 200u8
+    hi.fuel_total = 200u8
+    let hi_c = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(hi), .None)
+    assert_int_tag(hi_c, "BrewTime", 40000)
+    assert_int_tag(hi_c, "Fuel", 200)
+    let .Some(hi_wire) = roundtrip_binary_nbt(hi_c) else {
+        assert false
+        return
+    }
+    let .Some((_, BlockEntity.BrewingStand(hi_d))) = decode_block_entity_nbt(hi_wire, .None) else {
+        assert false
+        return
+    }
+    assert hi_d.brew_time == 1u32 && hi_d.brew_total == 40000u32
+    assert hi_d.fuel_charges == 200u8 && hi_d.fuel_total == 200u8
+
+    // Legacy Short BrewTime and Byte Fuel decode cleanly and re-save as Int.
+    let legacy = xb_nbt.NbtCompound.new()
+    legacy.put_str("id", "minecraft:brewing_stand")
+    legacy.put_int("x", 1)
+    legacy.put_int("y", 2)
+    legacy.put_int("z", 3)
+    legacy.put_short("BrewTime", 200i16)
+    legacy.put_byte("Fuel", 7i8)
+    let .Some((_, BlockEntity.BrewingStand(leg_d))) = decode_block_entity_nbt(legacy, .None) else {
+        assert false
+        return
+    }
+    assert leg_d.brew_time == 201u32 && leg_d.brew_total == 400u32
+    assert leg_d.fuel_charges == 7u8
+    let upgraded = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(move leg_d), .None)
+    assert_int_tag(upgraded, "BrewTime", 200)
+    assert_int_tag(upgraded, "Fuel", 7)
+
+    // Negative controls: non-numeric strings and negative values do not start brewing.
+    let bad = xb_nbt.NbtCompound.new()
+    bad.put_str("id", "minecraft:brewing_stand")
+    bad.put_int("x", 1)
+    bad.put_int("y", 2)
+    bad.put_int("z", 3)
+    bad.put_str("BrewTime", "200")
+    bad.put_str("Fuel", "7")
+    let .Some((_, BlockEntity.BrewingStand(bad_d))) = decode_block_entity_nbt(bad, .None) else {
+        assert false
+        return
+    }
+    assert bad_d.brew_time == 0u32 && bad_d.fuel_charges == 0u8
+
+    let neg = xb_nbt.NbtCompound.new()
+    neg.put_str("id", "minecraft:brewing_stand")
+    neg.put_int("x", 1)
+    neg.put_int("y", 2)
+    neg.put_int("z", 3)
+    neg.put_int("BrewTime", -10)
+    neg.put_byte("Fuel", -5i8)
+    let .Some((_, BlockEntity.BrewingStand(neg_d))) = decode_block_entity_nbt(neg, .None) else {
+        assert false
+        return
+    }
+    assert neg_d.brew_time == 0u32 && neg_d.fuel_charges == 0u8
+}
+
+priv fn make_store_brewing_data() -> Option<(xb_data.ItemRegistry, xb_menu.RecipeBook)> {
+    let items_json = "{\"items\":[{\"id\":0,\"name\":\"minecraft:air\",\"max_stack_size\":64},{\"id\":1,\"name\":\"minecraft:splash_potion\",\"max_stack_size\":1},{\"id\":2,\"name\":\"minecraft:lingering_potion\",\"max_stack_size\":1},{\"id\":3,\"name\":\"minecraft:dragon_breath\",\"max_stack_size\":64},{\"id\":4,\"name\":\"minecraft:glass_bottle\",\"max_stack_size\":64},{\"id\":5,\"name\":\"minecraft:nether_wart\",\"max_stack_size\":64},{\"id\":6,\"name\":\"minecraft:blaze_powder\",\"max_stack_size\":64}]}"
+    let items_bytes = std.bytes.of_str(items_json)
+    let items = try {
+        xb_data.ItemRegistry.parse(items_bytes.view_of(), "synthetic")?
+    } catch {
+        xb_data.DataError.Io { .. }
+        | xb_data.DataError.Malformed { .. }
+        | xb_data.DataError.MissingField { .. }
+        | xb_data.DataError.InvalidSchema { .. }
+        | xb_data.DataError.NotFound { .. } => return .None,
+    }
+    let book = xb_menu.RecipeBook.empty()
+    let recipes_json = "[{\"_id\":\"minecraft:brewing/splash_awkward_dragon_breath\",\"input\":{\"item\":\"minecraft:splash_potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"reagent\":{\"item\":\"minecraft:dragon_breath\"},\"output\":{\"id\":\"minecraft:lingering_potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:awkward\"}}}},{\"_id\":\"minecraft:brewing/splash_water_nether_wart\",\"input\":{\"item\":\"minecraft:splash_potion\",\"potion_contents\":{\"potions\":\"minecraft:water\"}},\"reagent\":{\"item\":\"minecraft:nether_wart\"},\"output\":{\"id\":\"minecraft:splash_potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:awkward\"}}}}]"
+    let recipes_bytes = std.bytes.of_str(recipes_json)
+    let ok = try {
+        xb_menu.parse_brewing_json(recipes_bytes.view_of(), items, .None, mut book)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    xb_menu.brewing_register_remainders(mut book, items)
+    .Some((move items, move book))
+}
+
+test "brewing stand store tick emits dropped remainder only when ingredient stack remains" {
+    let .Some((items, book)) = make_store_brewing_data() else {
+        assert false
+        return
+    }
+    let splash_id = items.id_by_name("minecraft:splash_potion") ?? 0u32
+    let lingering_id = items.id_by_name("minecraft:lingering_potion") ?? 0u32
+    let dragon_id = items.id_by_name("minecraft:dragon_breath") ?? 0u32
+    let bottle_id = items.id_by_name("minecraft:glass_bottle") ?? 0u32
+    let wart_id = items.id_by_name("minecraft:nether_wart") ?? 0u32
+    let fuel_id = items.id_by_name("minecraft:blaze_powder") ?? 0u32
+    let world = xb_world_core.WorldMap.new()
+
+    // Count 1: remainder fills ingredient slot, event drop is empty.
+    let st1 = BlockEntityStore.new()
+    st1.blaze_powder_id = fuel_id
+    st1.glass_bottle_id = bottle_id
+    let p1 = xb_math.BlockPos.new(0, 64, 0)
+    let b1 = xb_menu.BrewingSession.new()
+    b1.bottles[0] = xb_menu.ItemStack.new_potion(splash_id, xb_menu.POTION_AWKWARD)
+    b1.ingredient = xb_menu.ItemStack.new(dragon_id, 1u8, 64u8)
+    b1.ingredient_id = dragon_id
+    b1.brew_time = 400u32
+    b1.brew_total = 400u32
+    st1.insert(p1, BlockEntity.BrewingStand(move b1))
+    let ev1: Vec<BeTickEvent> = []
+    st1.tick_all(world, book, 1u64, mut ev1)
+    assert ev1.len() == 1u64
+    let BeTickEvent.BrewingChanged { pos: _, brewed: br1, drop: dr1 } = ev1[0] else {
+        assert false
+        return
+    }
+    assert br1 && xb_menu.is_empty(dr1)
+    let .Some(BlockEntity.BrewingStand(a1)) = st1.get_view(p1) else {
+        assert false
+        return
+    }
+    assert a1.bottles[0].item_id == lingering_id
+    assert a1.ingredient.item_id == bottle_id && a1.ingredient.count == 1u8
+    assert xb_menu.is_empty(a1.pending_drop)
+
+    // Count 2: remaining reagent stays in slot, event carries dropped glass bottle.
+    let st2 = BlockEntityStore.new()
+    st2.blaze_powder_id = fuel_id
+    st2.glass_bottle_id = bottle_id
+    let p2 = xb_math.BlockPos.new(1, 64, 0)
+    let b2 = xb_menu.BrewingSession.new()
+    b2.bottles[0] = xb_menu.ItemStack.new_potion(splash_id, xb_menu.POTION_AWKWARD)
+    b2.ingredient = xb_menu.ItemStack.new(dragon_id, 2u8, 64u8)
+    b2.ingredient_id = dragon_id
+    b2.brew_time = 400u32
+    b2.brew_total = 400u32
+    st2.insert(p2, BlockEntity.BrewingStand(move b2))
+    let ev2: Vec<BeTickEvent> = []
+    st2.tick_all(world, book, 1u64, mut ev2)
+    assert ev2.len() == 1u64
+    let BeTickEvent.BrewingChanged { pos: _, brewed: br2, drop: dr2 } = ev2[0] else {
+        assert false
+        return
+    }
+    assert br2 && dr2.item_id == bottle_id && dr2.count == 1u8
+    let .Some(BlockEntity.BrewingStand(a2)) = st2.get_view(p2) else {
+        assert false
+        return
+    }
+    assert a2.bottles[0].item_id == lingering_id
+    assert a2.ingredient.item_id == dragon_id && a2.ingredient.count == 1u8
+    assert xb_menu.is_empty(a2.pending_drop)
+
+    // Negative control: non-remainder ingredient leaves empty slot and empty drop.
+    let st3 = BlockEntityStore.new()
+    st3.blaze_powder_id = fuel_id
+    st3.glass_bottle_id = bottle_id
+    let p3 = xb_math.BlockPos.new(2, 64, 0)
+    let b3 = xb_menu.BrewingSession.new()
+    b3.bottles[0] = xb_menu.ItemStack.new_potion(splash_id, xb_menu.POTION_WATER)
+    b3.ingredient = xb_menu.ItemStack.new(wart_id, 1u8, 64u8)
+    b3.ingredient_id = wart_id
+    b3.brew_time = 400u32
+    b3.brew_total = 400u32
+    st3.insert(p3, BlockEntity.BrewingStand(move b3))
+    let ev3: Vec<BeTickEvent> = []
+    st3.tick_all(world, book, 1u64, mut ev3)
+    assert ev3.len() == 1u64
+    let BeTickEvent.BrewingChanged { pos: _, brewed: br3, drop: dr3 } = ev3[0] else {
+        assert false
+        return
+    }
+    assert br3 && xb_menu.is_empty(dr3)
+    let .Some(BlockEntity.BrewingStand(a3)) = st3.get_view(p3) else {
+        assert false
+        return
+    }
+    assert a3.bottles[0].item_id == splash_id && a3.bottles[0].potion_id == xb_menu.POTION_AWKWARD
+    assert xb_menu.is_empty(a3.ingredient)
+    assert xb_menu.is_empty(a3.pending_drop)
+}

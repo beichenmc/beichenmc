@@ -1,0 +1,307 @@
+/// Shared `minecraft:pot_decorations` compound normalization, default lookup,
+/// canonical equality, and version-gated legacy-list upgrade helpers.
+namespace xb_menu
+
+pub const POT_DECORATIONS_COMPONENT_DATA_VERSION: i32 = 4996i32
+pub const POT_DECORATIONS_BE_DATA_VERSION: i32 = 4997i32
+
+pub fn pot_decorations_side_key(i: u64) -> str {
+    match i {
+        0u64 => "back",
+        1u64 => "left",
+        2u64 => "right",
+        _ => "front",
+    }
+}
+
+priv fn pd_qualify_item_id(raw: str) -> str {
+    if raw.contains(":") {
+        raw.clone()
+    } else {
+        "minecraft:$raw"
+    }
+}
+
+priv fn pd_tag_int(tag: view xb_nbt.NbtTag) -> Option<i64> {
+    match tag {
+        .Byte(v) => .Some(v.to_i64()),
+        .Short(v) => .Some(v.to_i64()),
+        .Int(v) => .Some(v.to_i64()),
+        .Long(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn pd_validate_item_id(
+    raw: str,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("Invalid item identifier")
+    }
+    let full = pd_qualify_item_id(raw)
+    if full == "minecraft:air" {
+        return .Err("Item must not be minecraft:air")
+    }
+    if items_reg is .Some(reg) {
+        if reg.id_by_name(full).is_none() {
+            return .Err("Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: $full")
+        }
+    }
+    .Ok(move full)
+}
+
+priv fn pd_normalize_template(
+    tag: view xb_nbt.NbtTag,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Result<xb_nbt.NbtCompound, str> {
+    match tag {
+        .String(raw_id) => {
+            let full = pd_validate_item_id(raw_id, items_reg)?
+            let out = xb_nbt.NbtCompound.new()
+            out.put_str("id", move full)
+            .Ok(move out)
+        },
+        .Compound(entry) => {
+            let .Some(raw_id) = entry.get_str("id") else {
+                return .Err("Failed to parse either. First: No key id in MapLike; Second: Not a string")
+            }
+            let full = pd_validate_item_id(raw_id, items_reg)?
+            let count: i64 = match entry.get_view("count") {
+                .Some(ct) => match pd_tag_int(ct) {
+                    .Some(v) => {
+                        if v < 1i64 || v > 99i64 {
+                            return .Err("Value must be within range [1;99]: $v")
+                        }
+                        v
+                    },
+                    .None => return .Err("Not a number"),
+                },
+                .None => 1i64,
+            }
+            let out = xb_nbt.NbtCompound.new()
+            out.put_str("id", move full)
+            if count != 1i64 {
+                out.put_int("count", count.to_i32())
+            }
+            if entry.get_view("components") is .Some(ctag) {
+                match ctag {
+                    .Compound(cc) => {
+                        if !cc.is_empty() {
+                            out.put_compound("components", xb_nbt.clone_compound(cc))
+                        }
+                    },
+                    _ => return .Err("Not a map"),
+                }
+            }
+            .Ok(move out)
+        },
+        _ => .Err("Failed to parse either. First: Not a map; Second: Not a string"),
+    }
+}
+
+/// Validates and canonicalizes a `minecraft:pot_decorations` compound tag.
+/// Accepts optional `back`, `left`, `right`, `front` `ItemStackTemplate` entries
+/// (shorthand item ID strings or `{id, count?, components?}` compounds),
+/// ignores unknown extra compound keys, and rejects lists, scalars, air,
+/// unknown items, and out-of-range counts.
+pub fn normalize_pot_decorations_tag(
+    tag: view xb_nbt.NbtTag,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Result<xb_nbt.NbtCompound, str> {
+    let .Compound(comp) = tag else {
+        return .Err("Not a map")
+    }
+    let out = xb_nbt.NbtCompound.new()
+    for i in 0..4u64 {
+        let key = pot_decorations_side_key(i)
+        if comp.get_view(key) is .Some(side_tag) {
+            let norm = pd_normalize_template(side_tag, items_reg)?
+            out.put_compound(key.clone(), move norm)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Exact canonical equality for two `minecraft:pot_decorations` values.
+pub fn pot_decorations_canonical_eq(
+    a: view xb_nbt.NbtTag,
+    b: view xb_nbt.NbtTag,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> bool {
+    let .Ok(na) = normalize_pot_decorations_tag(a, items_reg) else { return false }
+    let .Ok(nb) = normalize_pot_decorations_tag(b, items_reg) else { return false }
+    xb_nbt.compounds_equal_unordered(na, nb)
+}
+
+/// Effective `minecraft:pot_decorations` tag for `stack`, honoring explicit
+/// `!minecraft:pot_decorations` removal and prototype defaults from `items_reg`.
+pub fn effective_pot_decorations_tag(
+    stack: ItemStack,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Option<xb_nbt.NbtTag> {
+    if stack.components.contains("!minecraft:pot_decorations") {
+        return .None
+    }
+    if stack.components.get_cloned("minecraft:pot_decorations") is .Some(tag) {
+        return .Some(move tag)
+    }
+    if items_reg is .Some(reg) {
+        if reg.by_id(stack.item_id) is .Some(rec) {
+            if !rec.components.is_empty() {
+                let parsed: Option<xb_nbt.NbtCompound> = try {
+                    .Some(xb_nbt.parse_snbt_compound(rec.components)?)
+                } catch {
+                    err => { let _ = err; .None },
+                }
+                if parsed is .Some(defaults) {
+                    return defaults.get_cloned("minecraft:pot_decorations")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Unpacks a pre-4996 `pot_decorations` / `sherds` list into a 4-side compound.
+/// Missing or non-string entries default to `minecraft:brick`; entries past
+/// index 3 are ignored. Returns `.None` when `tag` is not a list or when any
+/// resolved entry in indices 0..3 is empty string `""`.
+pub fn unpack_pot_decorations_list(tag: view xb_nbt.NbtTag) -> Option<xb_nbt.NbtCompound> {
+    let .List(list) = tag else { return .None }
+    let out = xb_nbt.NbtCompound.new()
+    for i in 0..4u64 {
+        let item_id: str = if i < list.len() {
+            match list.get_str(i) {
+                .Some(s) => s,
+                .None => "minecraft:brick",
+            }
+        } else {
+            "minecraft:brick"
+        }
+        if item_id.is_empty() {
+            return .None
+        }
+        let side = xb_nbt.NbtCompound.new()
+        side.put_str("id", move item_id)
+        out.put_compound(pot_decorations_side_key(i), move side)
+    }
+    .Some(move out)
+}
+
+priv fn pd_all_brick_compound() -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    for i in 0..4u64 {
+        let side = xb_nbt.NbtCompound.new()
+        side.put_str("id", "minecraft:brick")
+        out.put_compound(pot_decorations_side_key(i), move side)
+    }
+    out
+}
+
+/// Upgrades a pre-4996 `minecraft:pot_decorations` list inside an item's
+/// `components` compound in place.
+pub fn upgrade_pot_decorations_components(mut comps: xb_nbt.NbtCompound, data_version: i32) {
+    if data_version >= POT_DECORATIONS_COMPONENT_DATA_VERSION {
+        return
+    }
+    let upgraded: Option<xb_nbt.NbtCompound> = match comps.get_view("minecraft:pot_decorations") {
+        .Some(tag) => unpack_pot_decorations_list(tag),
+        .None => .None,
+    }
+    if upgraded is .Some(comp) {
+        comps.put_compound("minecraft:pot_decorations", move comp)
+    }
+}
+
+/// Upgrades a pre-4996 serialized ItemStack compound's `components` in place.
+pub fn upgrade_item_stack_pot_decorations(mut item_comp: xb_nbt.NbtCompound, data_version: i32) {
+    if data_version >= POT_DECORATIONS_COMPONENT_DATA_VERSION {
+        return
+    }
+    if item_comp.get_compound("components") is .Some(comps) {
+        upgrade_pot_decorations_components(mut comps, data_version)
+        item_comp.put_compound("components", move comps)
+    }
+}
+
+priv fn pd_upgrade_item_list(mut parent: xb_nbt.NbtCompound, key: str, data_version: i32) {
+    if parent.get_list(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(ic) {
+                upgrade_item_stack_pot_decorations(mut ic, data_version)
+                list.items[i] = .Compound(move ic)
+            }
+        }
+        parent.put_list(key.clone(), move list)
+    }
+}
+
+priv fn pd_upgrade_item_field(mut parent: xb_nbt.NbtCompound, key: str, data_version: i32) {
+    if parent.get_compound(key) is .Some(ic) {
+        upgrade_item_stack_pot_decorations(mut ic, data_version)
+        parent.put_compound(key.clone(), move ic)
+    }
+}
+
+/// Upgrades a pre-4996.1 `minecraft:decorated_pot` block entity's `sherds`
+/// field (including missing `sherds` -> all-brick) and any pre-4996 nested
+/// item compounds on block entities.
+pub fn upgrade_pot_decorations_be_items(mut be_comp: xb_nbt.NbtCompound, data_version: i32) {
+    if data_version >= POT_DECORATIONS_BE_DATA_VERSION {
+        return
+    }
+    let be_id = be_comp.get_str("id") ?? ""
+    if be_id == "minecraft:decorated_pot" || be_id == "decorated_pot" {
+        match be_comp.get_view("sherds") {
+            .Some(tag) => {
+                if unpack_pot_decorations_list(tag) is .Some(upgraded) {
+                    be_comp.put_compound("sherds", move upgraded)
+                }
+            },
+            .None => {
+                be_comp.put_compound("sherds", pd_all_brick_compound())
+            },
+        }
+    }
+    if data_version < POT_DECORATIONS_COMPONENT_DATA_VERSION {
+        pd_upgrade_item_list(mut be_comp, "Items", data_version)
+        pd_upgrade_item_field(mut be_comp, "item", data_version)
+        pd_upgrade_item_field(mut be_comp, "Book", data_version)
+        pd_upgrade_item_field(mut be_comp, "RecordItem", data_version)
+    }
+}
+
+/// Upgrades pre-4996 item compounds held inside an entity NBT compound
+/// (including nested `Passengers`).
+pub fn upgrade_pot_decorations_entity_items(mut ent_comp: xb_nbt.NbtCompound, data_version: i32) {
+    if data_version >= POT_DECORATIONS_COMPONENT_DATA_VERSION {
+        return
+    }
+    pd_upgrade_item_field(mut ent_comp, "Item", data_version)
+    pd_upgrade_item_list(mut ent_comp, "Items", data_version)
+    pd_upgrade_item_list(mut ent_comp, "ArmorItems", data_version)
+    pd_upgrade_item_list(mut ent_comp, "HandItems", data_version)
+    if ent_comp.get_compound("equipment") is .Some(eq) {
+        let eq_keys: Vec<str> = []
+        {
+            let keys = eq.keys_view()
+            for i in 0..keys.len() {
+                eq_keys.push(keys[i].clone())
+            }
+        }
+        for i in 0..eq_keys.len() {
+            pd_upgrade_item_field(mut eq, eq_keys[i], data_version)
+        }
+        ent_comp.put_compound("equipment", move eq)
+    }
+    if ent_comp.get_list("Passengers") is .Some(passengers) {
+        for i in 0..passengers.len() {
+            if passengers.get_compound(i) is .Some(child) {
+                upgrade_pot_decorations_entity_items(mut child, data_version)
+                passengers.items[i] = .Compound(move child)
+            }
+        }
+        ent_comp.put_list("Passengers", move passengers)
+    }
+}

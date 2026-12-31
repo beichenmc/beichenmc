@@ -200,6 +200,8 @@ pub struct S8ExtraMeta {
     pub act_interact_time: i64,
     pub has_attack: bool,
     pub has_interaction: bool,
+    pub is_spectral: bool,
+    pub spectral_duration: i32,
 }
 
 /// Per-vehicle physics state keyed by the vehicle entity id in `Stage8State.vehicle_state`.
@@ -255,6 +257,13 @@ pub struct S8MoveResult {
     pub y_collision_below: bool,
 }
 
+/// Key indexing deferred leash waiters by dimension and holder entity UUID.
+@derive(Copy, Eq, Hash)
+pub struct LeashHolderKey {
+    pub dim: u8,
+    pub uuid: xb_proto.Uuid,
+}
+
 /// Per-server Stage 8 mob simulation, AI navigation, spawning, and diff-sync state.
 pub struct Stage8State {
     pub mobs: xb_mobs.MobWorld,
@@ -285,6 +294,8 @@ pub struct Stage8State {
     pub vehicle_type_ids: Map<str, i32>,
     priv last_sent_pos: Map<u32, (f64, f64, f64)>,
     priv last_sent_ang: Map<u32, (u8, u8, bool)>,
+    pub mob_head_yaw: Map<u32, f32>,
+    priv last_sent_head_ang: Map<u32, u8>,
     priv last_sent_on_fire: Map<u32, bool>,
     priv players_buf: Vec<xb_mobs.PlayerSnapshot>,
     priv no_ai_ids_buf: Vec<i32>,
@@ -302,10 +313,17 @@ pub struct Stage8State {
     /// Vehicles whose passenger list changed while an entity was removed; their
     /// `SetPassengers` packet is delivered on the next tick.
     pub dirty_passenger_vehicles: Vec<u32>,
+    /// Entities whose `max_health` dropped and still need a next-tick downward `Health` clamp.
+    pub dirty_max_health_mobs: Set<u32>,
+    pub dirty_max_health_players: Set<u64>,
     /// Player entity id -> `(attach_eid, fresh_root_eid)` pending a `RootVehicle` mount.
     pub pending_root_mount: Map<i32, (i32, i32)>,
     /// `RootVehicle` compounds captured when a mounted player left the world.
     pub root_vehicle_cache: Map<i32, xb_nbt.NbtCompound>,
+    /// Deferred leash waiters indexed by dimension and unloaded holder UUID.
+    pub pending_leash_by_holder: Map<LeashHolderKey, Vec<u32>>,
+    /// Reverse index from waiting leashee entity id to its pending holder key.
+    pub pending_leash_holder_of: Map<u32, LeashHolderKey>,
     /// Saved data of the entities in unloaded chunks, per dimension and chunk.
     pub suspended_entities: Vec<Map<i64, Vec<xb_nbt.NbtCompound>>>,
     pub player_input: Map<i32, u8>,
@@ -650,6 +668,8 @@ pub fn Stage8State.new(
         vehicle_type_ids: build_vehicle_type_table(entity_reg),
         last_sent_pos: Map.new(),
         last_sent_ang: Map.new(),
+        mob_head_yaw: Map.new(),
+        last_sent_head_ang: Map.new(),
         last_sent_on_fire: Map.new(),
         players_buf: Vec.with_capacity(16),
         no_ai_ids_buf: Vec.new(),
@@ -663,8 +683,12 @@ pub fn Stage8State.new(
         rider_vehicle: Map.new(),
         despawn_players_buf: [],
         dirty_passenger_vehicles: Vec.with_capacity(8),
+        dirty_max_health_mobs: Set.new(),
+        dirty_max_health_players: Set.new(),
         pending_root_mount: Map.new(),
         root_vehicle_cache: Map.new(),
+        pending_leash_by_holder: Map.new(),
+        pending_leash_holder_of: Map.new(),
         suspended_entities: [Map.new(), Map.new(), Map.new()],
         player_input: Map.new(),
         player_pickup_delay: Map.new(),
@@ -776,10 +800,12 @@ priv struct PendingMobMove {
     my: f64,
     mz: f64,
     yaw: f32,
+    head_yaw: f32,
     pitch: f32,
     on_ground: bool,
     old_pos: Option<(f64, f64, f64)>,
     old_ang: Option<(u8, u8, bool)>,
+    old_head_ang: Option<u8>,
 }
 
 @derive(Copy)
@@ -903,9 +929,17 @@ pub fn s8_cleanup_entity_state(mut srv: ServerState, eid: i32) {
             }
         }
     }
+    let _ = srv.stage8.mob_head_yaw.remove(ueid)
+    let _ = srv.stage8.last_sent_head_ang.remove(ueid)
     let _ = srv.stage8.entity_dims.remove(eid)
     let _ = srv.stage8.mob_effects.remove(ueid)
     let _ = srv.stage8.mob_nbt_extra.remove(ueid)
+    leash_unregister_pending(mut srv, ueid)
+    let _ = srv.stage8.dirty_max_health_mobs.remove(ueid)
+    if !srv.stage7.player_attributes.is_empty() {
+        let _ = srv.stage7.player_attributes.remove(s7_attr_key(eid, "max_health"))
+    }
+    ws_remove_attr_modifiers_for_eid(mut srv, eid)
     let _ = srv.stage8.enderman_state.remove(ueid)
     let _ = srv.stage8.shulker_state.remove(ueid)
     let _ = srv.stage8.pending_jockeys.remove(ueid)
@@ -950,10 +984,25 @@ priv fn s8_tick_mob_effects(mut srv: ServerState) {
     for i in 0..snap.len() {
         let ueid = snap[i]
         let .Some(es) = srv.stage8.mob_effects.remove(ueid) else { continue }
-        let delta = xb_player.tick_effects(mut es, mut expired)
         if !srv.stage8.mobs.contains(ueid) {
             continue
         }
+        // Expire depleted Absorption (and any hidden backup) before tick_effects,
+        // matching Vanilla AbsorptionMobEffect.applyEffectTick and tick_vitals_deferred.
+        if xb_player.has(es, .Absorption) {
+            match srv.stage8.mobs.absorption.lookup(ueid) {
+                .Some(amount) => {
+                    if !(amount > 0.0f32) {
+                        let _ = xb_player.remove(mut es, .Absorption)
+                        let _ = srv.stage8.mobs.absorption.remove(ueid)
+                    }
+                },
+                .None => {
+                    let _ = xb_player.remove(mut es, .Absorption)
+                },
+            }
+        }
+        let delta = xb_player.tick_effects(mut es, mut expired)
         let hurt = delta.poison_dmg + delta.wither_dmg
         if delta.heal_hp != 0.0f32 || hurt != 0.0f32 {
             let hp = srv.stage8.mobs.hp_of(ueid) ?? 0.0f32

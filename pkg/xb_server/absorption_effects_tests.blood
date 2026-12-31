@@ -1,0 +1,340 @@
+/// Consumer-visible tests for player and mob absorption clamping on hidden-effect
+/// downgrade and absorption refilling on reapplication after depletion.
+namespace xb_server
+
+priv fn abs_t_approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01f32
+}
+
+priv fn abs_t_set_player_abs(mut srv: ServerState, cid: u64, amount: f32) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.vitals.absorption = amount
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn abs_t_player_abs(srv: ServerState, cid: u64) -> f32 {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => s.vitals.absorption,
+        .None => -1.0f32,
+    }
+}
+
+priv fn abs_t_player_effect(srv: ServerState, cid: u64) -> Option<xb_player.EffectInstance> {
+    match srv.sessions.get_view(cid) {
+        .Some(s) => xb_player.get_effect(s.vitals.effects, .Absorption),
+        .None => .None,
+    }
+}
+
+priv fn abs_t_mob_effect(srv: ServerState, ueid: u32) -> Option<xb_player.EffectInstance> {
+    match srv.stage8.mob_effects.get_view(ueid) {
+        .Some(es) => xb_player.get_effect(es, .Absorption),
+        .None => .None,
+    }
+}
+
+priv fn abs_t_tick_player_vitals(mut srv: ServerState, cid: u64, ticks: i32) {
+    let expired: Vec<xb_player.EffectKind> = Vec.with_capacity(8)
+    let input = xb_player.VitalsTickInput {
+        in_water_eyes: false,
+        difficulty: srv.difficulty,
+        natural_regen: false,
+    }
+    if srv.sessions.remove(cid) is .Some(s) {
+        for _ in 0..ticks {
+            let _ = xb_player.tick_vitals_deferred(mut s.vitals, input, mut expired)
+        }
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn abs_t_clear_player_hurt_cd(mut srv: ServerState, cid: u64) {
+    if srv.sessions.remove(cid) is .Some(s) {
+        s.hurt_invuln_ticks = 0u8
+        s.last_hurt_raw = 0.0f32
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn abs_t_last_wire_absorption(frames: [(i32, Vec<u8>)], entity_id: i32) -> Option<f32> {
+    let found: Option<f32> = .None
+    for i in 0u64..frames.len() {
+        let (pid, payload) = frames[i]
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            continue
+        }
+        let parsed: Option<f32> = try {
+            let r = xb_proto.PacketReader.new(payload.view_of())
+            let pkt = xb_proto.SetEntityData.decode(mut r)?
+            let val: Option<f32> = .None
+            if pkt.entity_id == entity_id {
+                let mr = xb_proto.PacketReader.new(pkt.raw_entries.view_of())
+                while mr.remaining() > 0u64 {
+                    let idx = mr.read_u8()?
+                    let ser = mr.read_varint()?
+                    if ser == xb_proto.META_SER_BYTE || ser == xb_proto.META_SER_BOOLEAN {
+                        let _ = mr.read_u8()?
+                    } else if ser == xb_proto.META_SER_INT || ser == xb_proto.META_SER_POSE || ser == xb_proto.META_SER_BLOCK_STATE {
+                        let _ = mr.read_varint()?
+                    } else if ser == xb_proto.META_SER_FLOAT {
+                        let fv = mr.read_f32_be()?
+                        if idx == xb_proto.META_PLAYER_ABSORPTION {
+                            val = .Some(fv)
+                        }
+                    } else if ser == xb_proto.META_SER_PARTICLES {
+                        let cnt = mr.read_varint()?
+                        for _ in 0..cnt {
+                            let pt = mr.read_varint()?
+                            if pt == xb_proto.PARTICLE_ENTITY_EFFECT {
+                                let _ = mr.read_i32_be()?
+                            } else {
+                                break
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            val
+        } catch {
+            err => { let _ = err; .None },
+        }
+        if parsed is .Some(fv) {
+            found = .Some(fv)
+        }
+    }
+    found
+}
+
+priv fn abs_t_setup_server() -> ServerState {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.natural_regeneration = false
+    srv
+}
+
+test "player absorption clamps when hidden weaker effect becomes active" {
+    let srv = abs_t_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "ClampPlayer")
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_effect_to_session(mut srv, mut s, .Absorption, 0u8, 600, true, true)
+            apply_effect_to_session(mut srv, mut s, .Absorption, 1u8, 2, true, true)
+            srv.sessions.insert(p.raw, move s)
+        } else {
+            assert false
+            return
+        }
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 8.0f32)
+        abs_t_tick_player_vitals(mut srv, p.raw, 2)
+        let .Some(eff) = abs_t_player_effect(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert eff.amplifier == 0u8 && eff.duration_ticks == 598
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob absorption clamps when hidden weaker effect becomes active" {
+    let srv = abs_t_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "MobClampObs")
+
+        // Positive: Absorption II (2t) over Absorption I (600t) clamps 8.0 -> 4.0 on downgrade.
+        let z1 = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 2.5, 201.0, 0.5)
+        smp_apply_effect_to_mob(mut srv, z1.cast_signed(), .Absorption, 0u8, 600)
+        smp_apply_effect_to_mob(mut srv, z1.cast_signed(), .Absorption, 1u8, 2)
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z1) ?? 0.0f32, 8.0f32)
+        s8_tick_mob_effects(mut srv)
+        s8_smp_tick_mob_effects(mut srv)
+        s8_tick_mob_effects(mut srv)
+        s8_smp_tick_mob_effects(mut srv)
+        let .Some(e1) = abs_t_mob_effect(srv, z1) else {
+            assert false
+            return
+        }
+        assert e1.amplifier == 0u8 && e1.duration_ticks == 598
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z1) ?? 0.0f32, 4.0f32)
+
+        // Negative control: absorption already below promoted cap (2.0 < 4.0) stays 2.0.
+        let z2 = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 6.5, 201.0, 0.5)
+        smp_apply_effect_to_mob(mut srv, z2.cast_signed(), .Absorption, 0u8, 600)
+        smp_apply_effect_to_mob(mut srv, z2.cast_signed(), .Absorption, 1u8, 2)
+        let _ = hurt_mob(mut srv, z2, MobHit { amount: 6.0f32, kind: .Generic, from_x: 6.5, from_z: 0.5 })
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z2) ?? 0.0f32, 2.0f32)
+        s8_tick_mob_effects(mut srv)
+        s8_smp_tick_mob_effects(mut srv)
+        s8_tick_mob_effects(mut srv)
+        s8_smp_tick_mob_effects(mut srv)
+        let .Some(e2) = abs_t_mob_effect(srv, z2) else {
+            assert false
+            return
+        }
+        assert e2.amplifier == 0u8
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z2) ?? 0.0f32, 2.0f32)
+
+        // Full-expiry control: no hidden effect removes mob absorption completely.
+        let z3 = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 10.5, 201.0, 0.5)
+        smp_apply_effect_to_mob(mut srv, z3.cast_signed(), .Absorption, 0u8, 1)
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z3) ?? 0.0f32, 4.0f32)
+        s8_tick_mob_effects(mut srv)
+        s8_smp_tick_mob_effects(mut srv)
+        assert abs_t_mob_effect(srv, z3).is_none()
+        assert srv.stage8.mobs.absorption.lookup(z3).is_none()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "player reapplying absorption after depletion refills including unchanged parameters" {
+    let srv = abs_t_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "RefillPlayer")
+        let eid = match srv.sessions.get_view(p.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        let _ = test_drain_packets(hub, p)
+
+        // Partial depletion + unchanged amp and duration via /effect give.
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 30 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+        let _ = handle_rcon_command(mut srv, "damage RefillPlayer 2 minecraft:generic")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 2.0f32)
+        assert abs_t_player_effect(srv, p.raw).is_some()
+        let _ = test_drain_packets(hub, p)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 30 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+        let wire_abs = abs_t_last_wire_absorption(test_drain_packets(hub, p).view_of(), eid)
+        assert wire_abs is .Some(wa) && abs_t_approx(wa, 4.0f32)
+
+        // Full depletion while effect remains active + unchanged amp and duration.
+        abs_t_set_player_abs(mut srv, p.raw, 0.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 30 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+
+        // Partial depletion + shorter duration with same amp preserves duration and refills.
+        abs_t_set_player_abs(mut srv, p.raw, 1.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 10 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+        let .Some(eff_dur) = abs_t_player_effect(srv, p.raw) else {
+            assert false
+            return
+        }
+        assert eff_dur.duration_ticks == 600
+
+        // Precision control: weaker incoming amp after depletion grants incoming amp (4.0, not 8.0).
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 30 1")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 8.0f32)
+        abs_t_set_player_abs(mut srv, p.raw, 0.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 10 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+
+        // Precision control with flag change: active updates, yet grant still uses incoming amp 0.
+        abs_t_set_player_abs(mut srv, p.raw, 0.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 10 0 true")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+
+        // Negative control: existing absorption above incoming grant is not lowered.
+        abs_t_set_player_abs(mut srv, p.raw, 6.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give RefillPlayer minecraft:absorption 10 0")
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 6.0f32)
+
+        // Negative control: rejected zero-duration application does not refill absorption.
+        abs_t_clear_player_hurt_cd(mut srv, p.raw)
+        abs_t_set_player_abs(mut srv, p.raw, 0.0f32)
+        if srv.sessions.remove(p.raw) is .Some(s) {
+            apply_effect_to_session(mut srv, mut s, .Absorption, 0u8, 0, true, true)
+            srv.sessions.insert(p.raw, move s)
+        }
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 0.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "mob reapplying absorption after depletion refills including unchanged parameters" {
+    let srv = abs_t_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let _ = join_offline_player(mut srv, hub, "MobRefillObs")
+        let z = srv.stage8.mobs.spawn_mob_persistent(.Zombie, 4.5, 201.0, 0.5)
+
+        // Full depletion by hurt_mob + unchanged amp and duration via /effect give.
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 30 0")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 4.0f32)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 4.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        assert srv.stage8.mobs.absorption.lookup(z).is_none()
+        assert abs_t_mob_effect(srv, z).is_some()
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 30 0")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 4.0f32)
+
+        // Partial depletion + shorter duration with same amp preserves duration and refills.
+        let _ = srv.stage8.mobs.hurt_window.remove(z)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 2.5f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 1.5f32)
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 10 0")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 4.0f32)
+        let .Some(em) = abs_t_mob_effect(srv, z) else {
+            assert false
+            return
+        }
+        assert em.duration_ticks == 600
+
+        // Precision control: weaker incoming amp after depletion grants incoming amp (4.0, not 8.0).
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 30 1")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 8.0f32)
+        let _ = srv.stage8.mobs.hurt_window.remove(z)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 8.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        assert srv.stage8.mobs.absorption.lookup(z).is_none()
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 10 0")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 4.0f32)
+
+        // Negative control: existing absorption above incoming grant is preserved.
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 30 1")
+        let _ = srv.stage8.mobs.hurt_window.remove(z)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 2.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 6.0f32)
+        let _ = handle_rcon_command(mut srv, "effect give @e[type=zombie,limit=1] minecraft:absorption 10 0")
+        assert abs_t_approx(srv.stage8.mobs.absorption.lookup(z) ?? 0.0f32, 6.0f32)
+
+        // Negative control: zero-duration application does not refill depleted absorption.
+        let _ = srv.stage8.mobs.hurt_window.remove(z)
+        let _ = hurt_mob(mut srv, z, MobHit { amount: 6.0f32, kind: .Generic, from_x: 4.5, from_z: 0.5 })
+        smp_apply_effect_to_mob(mut srv, z.cast_signed(), .Absorption, 0u8, 0)
+        assert srv.stage8.mobs.absorption.lookup(z).is_none()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_add_effect weaker absorption after depletion grants incoming amplifier" {
+    let srv = abs_t_setup_server()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let p = join_offline_player(mut srv, hub, "PluginAbsPlayer")
+        plugin_add_effect(mut srv, p.raw, "absorption", 200, 1u8, false, true, true)
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 8.0f32)
+        abs_t_set_player_abs(mut srv, p.raw, 0.0f32)
+        plugin_add_effect(mut srv, p.raw, "absorption", 100, 0u8, false, true, true)
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 4.0f32)
+        abs_t_set_player_abs(mut srv, p.raw, 6.0f32)
+        plugin_add_effect(mut srv, p.raw, "absorption", 100, 0u8, false, true, true)
+        assert abs_t_approx(abs_t_player_abs(srv, p.raw), 6.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

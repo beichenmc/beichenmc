@@ -1,0 +1,672 @@
+/// Isolated phase-ordered 3x3 decoration over an immutable 7x7 (`grow(3)`)
+/// post-carver base-chunk cache for unpinned live streaming (`requested_rect: .None`).
+/// Keeps `LiveTerrainCache.chunks` strictly undecorated when unpinned so request order,
+/// concurrency, and chunk eviction never alter generated blocks, heightmaps, ticks,
+/// entities, biomes, or lighting.
+namespace xb_worldgen
+
+priv const LR_ISO_WORK_DIM: u64 = 5u64
+priv const LR_ISO_WORK_LEN: u64 = 25u64
+priv const LR_ISO_GRID_DIM: u64 = 7u64
+priv const LR_ISO_GRID_LEN: u64 = 49u64
+priv const LR_ISO_CENTER_WORK_IDX: u64 = 12u64
+priv const LR_ISO_CENTER_GRID_IDX: u64 = 24u64
+
+priv struct LrIsolatedGrid {
+    cx: i32,
+    cz: i32,
+    work_chunks: Vec<Option<xb_world_core.ChunkColumn>>,
+    outer_ring: Vec<Option<xb_world_core.ChunkColumn>>,
+    wg_ws: Vec<[i32; 256]>,
+    wg_of: Vec<[i32; 256]>,
+    has_wg: Vec<bool>,
+    prim_biomes: Vec<u32>,
+    starts: Vec<StructureStart264>,
+    missing_coords: Vec<(i32, i32)>,
+}
+
+priv fn lr_iso_take_chunk(
+    mut slots: Vec<Option<xb_world_core.ChunkColumn>>,
+    idx: u64,
+) -> Option<xb_world_core.ChunkColumn> {
+    let s = slots.items.slice_mut(idx, idx + 1u64)
+    std.mem.replace(mut s[0], .None)
+}
+
+priv fn lr_iso_put_chunk(
+    mut slots: Vec<Option<xb_world_core.ChunkColumn>>,
+    idx: u64,
+    move ch: xb_world_core.ChunkColumn,
+) {
+    let s = slots.items.slice_mut(idx, idx + 1u64)
+    s[0] = .Some(move ch)
+}
+
+priv fn lr_iso_build_grid_from_cache(
+    mut cache: LiveTerrainCache,
+    data: VanillaPipelineData,
+    dim: DimensionKind,
+    cx: i32,
+    cz: i32,
+    clone_outer: bool,
+    move starts: Vec<StructureStart264>,
+) -> LrIsolatedGrid {
+    let min_y = data.rs.min_y
+    let sec_count = (data.rs.height / 16).to_u64()
+    let default_biome = dim.default_biome_id()
+    let work_chunks: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(LR_ISO_WORK_LEN)
+    for _ in 0u64..LR_ISO_WORK_LEN {
+        work_chunks.push(.None)
+    }
+    let outer_ring: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(LR_ISO_GRID_LEN)
+    for _ in 0u64..LR_ISO_GRID_LEN {
+        outer_ring.push(.None)
+    }
+    let wg_ws: Vec<[i32; 256]> = Vec.with_capacity(LR_ISO_GRID_LEN)
+    let wg_of: Vec<[i32; 256]> = Vec.with_capacity(LR_ISO_GRID_LEN)
+    let has_wg: Vec<bool> = Vec.filled(LR_ISO_GRID_LEN, false)
+    let prim_biomes: Vec<u32> = Vec.filled(LR_ISO_GRID_LEN, default_biome)
+    let missing_coords: Vec<(i32, i32)> = Vec.new()
+    for _ in 0u64..LR_ISO_GRID_LEN {
+        wg_ws.push([min_y; 256])
+        wg_of.push([min_y; 256])
+    }
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        let nz = cz + dz
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            let nx = cx + dx
+            let key = lr_pack(nx, nz)
+            let gi = ((dz + 3).to_u64()) * LR_ISO_GRID_DIM + ((dx + 3).to_u64())
+            let is_inner = dx >= -2 && dx <= 2 && dz >= -2 && dz <= 2
+            let prim = cache.prim_biomes.lookup(key) ?? default_biome
+            prim_biomes[gi] = prim
+            let has_chunk = false
+            if cache.chunks.get_view(key) is .Some(base_ref) {
+                has_chunk = true
+                let need_ws = !cache.wg_ws_cache.contains(key)
+                let need_of = !cache.wg_of_cache.contains(key)
+                if need_ws || need_of {
+                    let (ws_a, of_a) = pg_snapshot_chunk_wg(base_ref, data.resolver)
+                    if need_ws { cache.wg_ws_cache.insert(key, ws_a) }
+                    if need_of { cache.wg_of_cache.insert(key, of_a) }
+                }
+                if cache.wg_ws_cache.get_view(key) is .Some(ws_v) {
+                    let dst = wg_ws.items.slice_mut(gi, gi + 1u64)
+                    for i in 0u64..256u64 { dst[0][i] = ws_v[i] }
+                }
+                if cache.wg_of_cache.get_view(key) is .Some(of_v) {
+                    let dst = wg_of.items.slice_mut(gi, gi + 1u64)
+                    for i in 0u64..256u64 { dst[0][i] = of_v[i] }
+                }
+                has_wg[gi] = cache.wg_ws_cache.contains(key) && cache.wg_of_cache.contains(key)
+                if is_inner {
+                    let wi = ((dz + 2).to_u64()) * LR_ISO_WORK_DIM + ((dx + 2).to_u64())
+                    lr_iso_put_chunk(mut work_chunks, wi, base_ref.to_owned())
+                } else if clone_outer {
+                    lr_iso_put_chunk(mut outer_ring, gi, base_ref.to_owned())
+                }
+            }
+            if has_chunk && !is_inner && !clone_outer {
+                if cache.chunks.remove(key) is .Some(moved_base) {
+                    lr_iso_put_chunk(mut outer_ring, gi, move moved_base)
+                }
+            }
+            if !has_chunk {
+                missing_coords.push((nx, nz))
+                if is_inner {
+                    let wi = ((dz + 2).to_u64()) * LR_ISO_WORK_DIM + ((dx + 2).to_u64())
+                    lr_iso_put_chunk(
+                        mut work_chunks,
+                        wi,
+                        make_neighbor_placeholder(nx, nz, min_y, sec_count, prim),
+                    )
+                }
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    LrIsolatedGrid {
+        cx,
+        cz,
+        work_chunks: move work_chunks,
+        outer_ring: move outer_ring,
+        wg_ws: move wg_ws,
+        wg_of: move wg_of,
+        has_wg: move has_wg,
+        prim_biomes: move prim_biomes,
+        starts: move starts,
+        missing_coords: move missing_coords,
+    }
+}
+
+priv fn lr_iso_fill_missing_bases(
+    mut grid: LrIsolatedGrid,
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+) {
+    if grid.missing_coords.is_empty() {
+        return
+    }
+    let min_y = data.rs.min_y
+    let sec_count = (data.rs.height / 16).to_u64()
+    let mycelium = data.resolver.resolve("minecraft:mycelium")
+    let carv_mask_max = min_y + (match dim {
+        .Overworld => 384,
+        .Nether => 128,
+        .TheEnd => 256,
+    }) - 8
+    let local_mask = CarvingMask.new(min_y + 1, carv_mask_max)
+    let snaps: Map<i64, ChunkBiomeSnapshot> = Map.new()
+    for i in 0u64..grid.missing_coords.len() {
+        let (nx, nz) = grid.missing_coords[i]
+        let own_key = lr_pack(nx, nz)
+        if !snaps.contains(own_key) {
+            snaps.insert(own_key, pg_compute_biome_snapshot(mut scratch.biome_source, data.rs, nx, nz, min_y, sec_count, mut scratch.noise_scratch.df_cache))
+        }
+        scratch.surface_ctx.neighbors.begin(nx, nz, min_y, sec_count)
+        loop (dz: i32 = -1) {
+            if dz > 1 { break }
+            loop (dx: i32 = -1) {
+                if dx > 1 { break }
+                if !(dx == 0 && dz == 0) {
+                    let ax = nx + dx
+                    let az = nz + dz
+                    let akey = lr_pack(ax, az)
+                    if !snaps.contains(akey) {
+                        snaps.insert(akey, pg_compute_biome_snapshot(mut scratch.biome_source, data.rs, ax, az, min_y, sec_count, mut scratch.noise_scratch.df_cache))
+                    }
+                    if snaps.get_view(akey) is .Some(ns) {
+                        scratch.surface_ctx.neighbors.set_neighbor_snapshot(dx, dz, ns)
+                    }
+                }
+                continue(dx + 1)
+            }
+            continue(dz + 1)
+        }
+        let beard = build_beardifier_grid_for_chunk(nx, nz, min_y, data.rs.height, grid.starts.view_of())
+        let base_opt: Option<(xb_world_core.ChunkColumn, u32)> = match snaps.get_view(own_key) {
+            .Some(own_snap) => .Some(pg_generate_base_chunk_vanilla(
+                data, eff_seed, dim, beard, mycelium, own_snap,
+                mut scratch.noise_scratch, mut scratch.compiled_rule,
+                mut scratch.surface_ctx, mut local_mask, nx, nz,
+            )),
+            .None => .None,
+        }
+        if base_opt is .Some((ch, prim)) {
+            let (ws_a, of_a) = pg_snapshot_chunk_wg(ch, data.resolver)
+            let dx_g = nx - grid.cx
+            let dz_g = nz - grid.cz
+            let gi = ((dz_g + 3).to_u64()) * LR_ISO_GRID_DIM + ((dx_g + 3).to_u64())
+            grid.prim_biomes[gi] = prim
+            let ws_dst = grid.wg_ws.items.slice_mut(gi, gi + 1u64)
+            let of_dst = grid.wg_of.items.slice_mut(gi, gi + 1u64)
+            for j in 0u64..256u64 {
+                ws_dst[0][j] = ws_a[j]
+                of_dst[0][j] = of_a[j]
+            }
+            grid.has_wg[gi] = true
+            if dx_g >= -2 && dx_g <= 2 && dz_g >= -2 && dz_g <= 2 {
+                let wi = ((dz_g + 2).to_u64()) * LR_ISO_WORK_DIM + ((dx_g + 2).to_u64())
+                lr_iso_put_chunk(mut grid.work_chunks, wi, move ch)
+            } else {
+                lr_iso_put_chunk(mut grid.outer_ring, gi, move ch)
+            }
+        }
+    }
+    grid.missing_coords.clear()
+}
+
+priv fn lr_compute_decorated_before(
+    cache: LiveTerrainCache,
+    dcx: i32,
+    dcz: i32,
+) -> u16 {
+    let decorated_before: u16 = 0u16
+    let cur_phase = vanilla_deco_phase_of(dcx, dcz)
+    let deco_bounds_opt: Option<PregenRect> = match cache.requested_rect {
+        .Some(rect) => .Some(rect.grow(1)),
+        .None => .None,
+    }
+    for dz_u in 0u64..3u64 {
+        let nz = dcz + dz_u.to_i32() - 1
+        for dx_u in 0u64..3u64 {
+            if dx_u == 1u64 && dz_u == 1u64 { continue }
+            let nx = dcx + dx_u.to_i32() - 1
+            let in_bounds = match deco_bounds_opt {
+                .Some(db) => db.contains(nx, nz),
+                .None => true,
+            }
+            if in_bounds
+                && cache.deco_done.contains(lr_pack(nx, nz))
+                && vanilla_deco_phase_of(nx, nz) < cur_phase
+            {
+                decorated_before = decorated_before | (1u16 << (dz_u * 3u64 + dx_u).to_u16())
+            }
+        }
+    }
+    decorated_before
+}
+
+priv fn lr_iso_restore_outer_ring(
+    mut cache: LiveTerrainCache,
+    cx: i32,
+    cz: i32,
+    mut outer_ring: Vec<Option<xb_world_core.ChunkColumn>>,
+) {
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        let nz = cz + dz
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            if dx >= -2 && dx <= 2 && dz >= -2 && dz <= 2 {
+                continue(dx + 1)
+            }
+            let gi = ((dz + 3).to_u64()) * LR_ISO_GRID_DIM + ((dx + 3).to_u64())
+            if lr_iso_take_chunk(mut outer_ring, gi) is .Some(ch) {
+                cache.chunks.insert(lr_pack(cx + dx, nz), move ch)
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+}
+
+priv fn lr_iso_run_deco_and_finalize(
+    mut grid: LrIsolatedGrid,
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut dscratch: DecorationScratch,
+    mut fast_resolver: BlockStateResolver,
+) -> (GeneratedChunk, Vec<Option<xb_world_core.ChunkColumn>>) {
+    if fast_resolver.registry.is_none() && data.resolver.registry.is_some() {
+        fast_resolver = data.resolver.clone()
+    }
+    let cx = grid.cx
+    let cz = grid.cz
+    let min_y = data.rs.min_y
+    let sec_count = (data.rs.height / 16).to_u64()
+    let default_biome = dim.default_biome_id()
+    let passes = lr_ordered_3x3_coords(cx, cz)
+    let local_deco_done: [bool; 9] = [false; 9]
+    let wg_ws_buf: Vec<i32> = Vec.filled(2304u64, min_y)
+    let wg_of_buf: Vec<i32> = Vec.filled(2304u64, min_y)
+    let struct_out = StructureDecorationOutput.new()
+    let out_kinds: Vec<StructureKind> = Vec.new()
+    let out_chests: Vec<StructureChestMarker> = Vec.new()
+
+    for oi in 0u64..9u64 {
+        let (dcx, dcz) = passes[oi]
+        let dgi = ((dcz - (cz - 3)).to_u64()) * LR_ISO_GRID_DIM + ((dcx - (cx - 3)).to_u64())
+        let center_biome = grid.prim_biomes[dgi]
+        let work_idxs: [u64; 9] = [0u64; 9]
+        let reg_chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
+        for dz_u in 0u64..3u64 {
+            let nz = dcz + dz_u.to_i32() - 1
+            for dx_u in 0u64..3u64 {
+                let nx = dcx + dx_u.to_i32() - 1
+                let k = dz_u * 3u64 + dx_u
+                let base = k * 256u64
+                let wi = ((nz - (cz - 2)).to_u64()) * LR_ISO_WORK_DIM + ((nx - (cx - 2)).to_u64())
+                let gi = ((nz - (cz - 3)).to_u64()) * LR_ISO_GRID_DIM + ((nx - (cx - 3)).to_u64())
+                work_idxs[k] = wi
+                if grid.has_wg[gi] {
+                    let ws_a = grid.wg_ws[gi]
+                    let of_a = grid.wg_of[gi]
+                    for i in 0u64..256u64 {
+                        wg_ws_buf[base + i] = ws_a[i]
+                        wg_of_buf[base + i] = of_a[i]
+                    }
+                } else {
+                    for i in 0u64..256u64 {
+                        wg_ws_buf[base + i] = min_y
+                        wg_of_buf[base + i] = min_y
+                    }
+                }
+                let nch = lr_iso_take_chunk(mut grid.work_chunks, wi)
+                    ?? make_neighbor_placeholder(nx, nz, min_y, sec_count, center_biome)
+                reg_chunks.push(move nch)
+            }
+        }
+        let decorated_before: u16 = 0u16
+        let cur_phase = vanilla_deco_phase_of(dcx, dcz)
+        for dz_u in 0u64..3u64 {
+            let nz = dcz + dz_u.to_i32() - 1
+            for dx_u in 0u64..3u64 {
+                if dx_u == 1u64 && dz_u == 1u64 { continue }
+                let nx = dcx + dx_u.to_i32() - 1
+                if nx >= cx - 1 && nx <= cx + 1 && nz >= cz - 1 && nz <= cz + 1 {
+                    let li = ((nz - (cz - 1)).to_u64()) * 3u64 + ((nx - (cx - 1)).to_u64())
+                    if local_deco_done[li] && vanilla_deco_phase_of(nx, nz) < cur_phase {
+                        decorated_before = decorated_before | (1u16 << (dz_u * 3u64 + dx_u).to_u16())
+                    }
+                }
+            }
+        }
+        let outer = OuterReadView.empty()
+        let restore_gi: Vec<i64> = []
+        for dz_o in 0u64..5u64 {
+            let dz_i = dz_o.to_i32() - 2
+            let oz = dcz + dz_i
+            for dx_o in 0u64..5u64 {
+                let dx_i = dx_o.to_i32() - 2
+                if dx_i >= -1 && dx_i <= 1 && dz_i >= -1 && dz_i <= 1 {
+                    continue
+                }
+                let ox = dcx + dx_i
+                let gi = ((oz - (cz - 3)).to_u64()) * LR_ISO_GRID_DIM + ((ox - (cx - 3)).to_u64())
+                let is_inner = ox >= cx - 2 && ox <= cx + 2 && oz >= cz - 2 && oz <= cz + 2
+                let och_opt: Option<xb_world_core.ChunkColumn> = if is_inner {
+                    let wi = ((oz - (cz - 2)).to_u64()) * LR_ISO_WORK_DIM + ((ox - (cx - 2)).to_u64())
+                    match grid.work_chunks[wi] {
+                        .Some(wref) => .Some(wref.clone()),
+                        .None => .None,
+                    }
+                } else {
+                    lr_iso_take_chunk(mut grid.outer_ring, gi)
+                }
+                if och_opt is .Some(och) {
+                    let has_w = grid.has_wg[gi]
+                    let ows: Vec<i32> = []
+                    let oof: Vec<i32> = []
+                    if has_w {
+                        ows = Vec.filled(256u64, min_y)
+                        oof = Vec.filled(256u64, min_y)
+                        let ws_a = grid.wg_ws[gi]
+                        let of_a = grid.wg_of[gi]
+                        for i in 0u64..256u64 {
+                            ows[i] = ws_a[i]
+                            oof[i] = of_a[i]
+                        }
+                    }
+                    restore_gi.push(if is_inner { -1i64 } else { gi.to_i64() })
+                    outer.insert(move och, has_w, move ows, move oof)
+                }
+            }
+        }
+        let dummy = fast_resolver.without_registry()
+        let moved_res = std.mem.replace(mut fast_resolver, move dummy)
+        let r = Region3x3.from_chunks(dcx, dcz, move reg_chunks, dim, move moved_res)
+        r.decorated_before = decorated_before
+        r.outer = move outer
+        r.wg_world_surface = std.mem.replace(mut wg_ws_buf, [])
+        r.wg_ocean_floor = std.mem.replace(mut wg_of_buf, [])
+        r.wg_snapshot_valid = true
+        decorate_with_structures(
+            eff_seed,
+            dim,
+            data.feature_pack,
+            data.resolver,
+            mut r,
+            mut dscratch,
+            true,
+            grid.starts.view_of(),
+            data.structure_pack,
+            mut struct_out,
+        )
+        if dcx == cx && dcz == cz {
+            out_kinds = std.mem.replace(mut struct_out.placed_kinds, [])
+            out_chests = std.mem.replace(mut struct_out.chest_markers, [])
+        }
+        let outer_back = r.outer.take_all()
+        let r_oi: u64 = 0u64
+        for oc in move outer_back {
+            let rgi = restore_gi[r_oi]
+            if rgi >= 0i64 {
+                lr_iso_put_chunk(mut grid.outer_ring, rgi.to_u64(), move oc.chunk)
+            }
+            r_oi += 1u64
+        }
+        wg_ws_buf = std.mem.replace(mut r.wg_world_surface, [])
+        wg_of_buf = std.mem.replace(mut r.wg_ocean_floor, [])
+        let dummy2 = fast_resolver.without_registry()
+        fast_resolver = std.mem.replace(mut r.resolver, move dummy2)
+        let back = Region3x3.into_chunks(move r)
+        let bk: u64 = 0u64
+        for c in move back {
+            lr_iso_put_chunk(mut grid.work_chunks, work_idxs[bk], move c)
+            bk += 1u64
+        }
+        let done_li = ((dcz - (cz - 1)).to_u64()) * 3u64 + ((dcx - (cx - 1)).to_u64())
+        local_deco_done[done_li] = true
+    }
+
+    let out_chunk = lr_iso_take_chunk(mut grid.work_chunks, LR_ISO_CENTER_WORK_IDX)
+        ?? make_neighbor_placeholder(cx, cz, min_y, sec_count, default_biome)
+    let sy = pg_compute_surface_and_heightmaps_with_resolver(mut out_chunk, data.blocks, data.resolver)
+    let fallback_prim = grid.prim_biomes[LR_ISO_CENTER_GRID_IDX]
+    let surface_primary = pg_read_surface_primary_biome(out_chunk, sy, fallback_prim)
+    let fp = fingerprint_chunk(out_chunk)
+    gt_finalize_chunk_ticks(mut out_chunk, data.resolver)
+    if !data.rs.disable_mob_generation {
+        let _ = apply_vanilla_initial_spawn_entities(
+            mut out_chunk,
+            eff_seed,
+            dim,
+            data.feature_pack,
+            surface_primary,
+            cx,
+            cz,
+        )
+    }
+    let gc = GeneratedChunk {
+        chunk: move out_chunk,
+        surface_y: sy,
+        primary_biome: surface_primary,
+        structures: move out_kinds,
+        chest_markers: move out_chests,
+        fingerprint: fp,
+    }
+    let outer_out = std.mem.replace(mut grid.outer_ring, [])
+    (move gc, move outer_out)
+}
+
+priv fn lr_iso_evict_base_cache(mut cache: LiveTerrainCache, cx: i32, cz: i32) {
+    lr_evict_shells(mut cache, cx, cz, 11)
+    lr_evict_protos(mut cache, cx, cz, 3)
+    lr_evict_biome_snaps(mut cache, cx, cz, 4)
+}
+
+priv fn lr_sort_hit_coords_canon(mut hit_coords: Vec<(i32, i32)>) {
+    let n = hit_coords.len()
+    if n <= 1u64 {
+        return
+    }
+    for i in 1u64..n {
+        let cur = hit_coords[i]
+        let j = i
+        while j > 0u64 {
+            let prev = hit_coords[j - 1u64]
+            if prev.1 < cur.1 || (prev.1 == cur.1 && prev.0 <= cur.0) {
+                break
+            }
+            hit_coords[j] = prev
+            j -= 1u64
+        }
+        hit_coords[j] = cur
+    }
+}
+
+priv fn lr_clear_decorated_state(mut cache: LiveTerrainCache) {
+    cache.chunks = Map.new()
+    cache.chunk_order.clear()
+    cache.prim_biomes = Map.new()
+    cache.surface_y_cache = Map.new()
+    cache.wg_ws_cache = Map.new()
+    cache.wg_of_cache = Map.new()
+    cache.dirty_hm = Set.new()
+    cache.deco_done = Set.new()
+    cache.struct_placed_done = Set.new()
+    cache.placed_kinds = Map.new()
+    cache.placed_chests = Map.new()
+}
+
+priv fn lr_ordered_3x3_coords(cx: i32, cz: i32) -> [(i32, i32); 9] {
+    let coords: [(i32, i32); 9] = [(0, 0); 9]
+    let k: u64 = 0u64
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            coords[k] = (cx + dx, cz + dz)
+            k += 1u64
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    // Sort by canonical `vanilla_deco_phase_of` (9 items -> tiny insertion sort).
+    for i in 1u64..9u64 {
+        let cur = coords[i]
+        let j = i
+        while j > 0u64 && vanilla_deco_phase_precedes(cur.0, cur.1, coords[j - 1u64].0, coords[j - 1u64].1) {
+            coords[j] = coords[j - 1u64]
+            j -= 1u64
+        }
+        coords[j] = cur
+    }
+    coords
+}
+
+priv fn lr_collect_deco_passes(cache: LiveTerrainCache, cx: i32, cz: i32) -> Vec<(i32, i32)> {
+    let local = lr_ordered_3x3_coords(cx, cz)
+    let out: Vec<(i32, i32)> = Vec.new()
+    match cache.requested_rect {
+        .None => {
+            for oi in 0u64..9u64 {
+                let (dcx, dcz) = local[oi]
+                if !cache.deco_done.contains(lr_pack(dcx, dcz)) {
+                    out.push((dcx, dcz))
+                }
+            }
+            return out
+        },
+        .Some(rect) => {
+            let deco_bounds = rect.grow(1)
+            let seen: Set<i64> = Set.new()
+            for oi in 0u64..9u64 {
+                let (dcx, dcz) = local[oi]
+                let key = lr_pack(dcx, dcz)
+                if !cache.deco_done.contains(key) && seen.insert(key) {
+                    out.push((dcx, dcz))
+                }
+            }
+            let rad = LIVE_DECO_CONFLICT_RADIUS
+            let head: u64 = 0u64
+            while head < out.len() {
+                let (cur_x, cur_z) = out[head]
+                head += 1u64
+                let cur_phase = vanilla_deco_phase_of(cur_x, cur_z)
+                loop (dz: i32 = -rad) {
+                    if dz > rad { break }
+                    let oz = cur_z + dz
+                    if oz >= deco_bounds.z0 && oz <= deco_bounds.z1 {
+                        loop (dx: i32 = -rad) {
+                            if dx > rad { break }
+                            let ox = cur_x + dx
+                            if (dx != 0 || dz != 0) && ox >= deco_bounds.x0 && ox <= deco_bounds.x1 {
+                                if vanilla_deco_phase_of(ox, oz) < cur_phase {
+                                    let okey = lr_pack(ox, oz)
+                                    if !cache.deco_done.contains(okey) && seen.insert(okey) {
+                                        out.push((ox, oz))
+                                    }
+                                }
+                            }
+                            continue(dx + 1)
+                        }
+                    }
+                    continue(dz + 1)
+                }
+            }
+            let n = out.len()
+            if n > 1u64 {
+                for i in 1u64..n {
+                    let cur = out[i]
+                    let j = i
+                    while j > 0u64 && vanilla_deco_phase_precedes(cur.0, cur.1, out[j - 1u64].0, out[j - 1u64].1) {
+                        out[j] = out[j - 1u64]
+                        j -= 1u64
+                    }
+                    out[j] = cur
+                }
+            }
+            return out
+        },
+    }
+}
+
+priv fn lr_build_deco_plan(cache: LiveTerrainCache, cx: i32, cz: i32) -> LrDecoPlan {
+    let passes: Vec<(i32, i32)> = match cache.requested_rect {
+        .None => {
+            let local = lr_ordered_3x3_coords(cx, cz)
+            let p: Vec<(i32, i32)> = Vec.with_capacity(9u64)
+            for oi in 0u64..9u64 {
+                p.push(local[oi])
+            }
+            move p
+        },
+        .Some(_) => lr_collect_deco_passes(cache, cx, cz),
+    }
+    let missing_chunks: Vec<(i32, i32)> = Vec.new()
+    let seen_c: Set<i64> = Set.new()
+    let min_bx = cx - 3
+    let max_bx = cx + 3
+    let min_bz = cz - 3
+    let max_bz = cz + 3
+    loop (dz: i32 = -3) {
+        if dz > 3 { break }
+        let nz = cz + dz
+        loop (dx: i32 = -3) {
+            if dx > 3 { break }
+            let nx = cx + dx
+            let nkey = lr_pack(nx, nz)
+            if !cache.chunks.contains(nkey) && seen_c.insert(nkey) {
+                missing_chunks.push((nx, nz))
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    for i in 0..passes.len() {
+        let (dcx, dcz) = passes[i]
+        if dcx - 2 < min_bx { min_bx = dcx - 2 }
+        if dcx + 2 > max_bx { max_bx = dcx + 2 }
+        if dcz - 2 < min_bz { min_bz = dcz - 2 }
+        if dcz + 2 > max_bz { max_bz = dcz + 2 }
+        loop (dz: i32 = -2) {
+            if dz > 2 { break }
+            let nz = dcz + dz
+            loop (dx: i32 = -2) {
+                if dx > 2 { break }
+                let nx = dcx + dx
+                let nkey = lr_pack(nx, nz)
+                if !cache.chunks.contains(nkey) && seen_c.insert(nkey) {
+                    missing_chunks.push((nx, nz))
+                }
+                continue(dx + 1)
+            }
+            continue(dz + 1)
+        }
+    }
+    let start_bounds = match cache.requested_rect {
+        .Some(rect) => {
+            let base_sb = rect.grow(11)
+            PregenRect.new(
+                if min_bx - 8 < base_sb.x0 { min_bx - 8 } else { base_sb.x0 },
+                if max_bx + 8 > base_sb.x1 { max_bx + 8 } else { base_sb.x1 },
+                if min_bz - 8 < base_sb.z0 { min_bz - 8 } else { base_sb.z0 },
+                if max_bz + 8 > base_sb.z1 { max_bz + 8 } else { base_sb.z1 },
+            )
+        },
+        .None => PregenRect.new(cx - 11, cx + 11, cz - 11, cz + 11),
+    }
+    LrDecoPlan {
+        passes: move passes,
+        missing_chunks: move missing_chunks,
+        start_bounds,
+    }
+}

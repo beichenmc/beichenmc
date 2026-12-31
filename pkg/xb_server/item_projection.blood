@@ -821,6 +821,209 @@ pub fn ip_remove_wire_component(mut st: xb_menu.ItemStack, id: i32, iname: str) 
     ip_remove_component(mut st.components, key)
 }
 
+/// Normalizes a component patch compound against the item prototype defaults:
+/// strips conflicting added/removed entries, empty `bundle_contents`, added
+/// entries equal to the prototype default, and `!` removal markers for keys
+/// absent from the prototype default map.
+pub fn ip_normalize_patch_for_item(
+    srv: ServerState,
+    item_id: u32,
+    mut comps: xb_nbt.NbtCompound,
+) {
+    ip_normalize_patch_in_place(mut comps)
+    if comps.is_empty() {
+        return
+    }
+    let .Some(defaults) = srv.item_components.get_view(item_id.to_u64()) else {
+        return
+    }
+    if defaults.is_empty() {
+        return
+    }
+    let drop: Vec<str> = []
+    let keys = comps.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("!") {
+            let base = k[1u64..k.len()]
+            if defaults.get_view(base).is_none() {
+                drop.push(k.clone())
+            }
+        } else if defaults.get_view(k) is .Some(def_tag) {
+            if comps.get_view(k) is .Some(cur_tag) {
+                if xb_nbt.eq_tag(cur_tag, def_tag) {
+                    drop.push(k.clone())
+                }
+            }
+        }
+    }
+    for i in 0..drop.len() {
+        let _ = comps.remove(drop[i])
+    }
+}
+
+priv fn ip_typed_enchant_compound(st: xb_menu.ItemStack) -> xb_nbt.NbtCompound {
+    let ec = xb_nbt.NbtCompound.new()
+    for i in 0..st.enchants.len() {
+        if st.enchants.get_view(i) is .Some(e) {
+            if e.level > 0u8 {
+                let prev = match ec.get_view(e.name) {
+                    .Some(pv) => ip_nbt_level_u8(pv),
+                    .None => 0u8,
+                }
+                if e.level > prev {
+                    ec.put_int(e.name.clone(), e.level.to_i32())
+                }
+            }
+        }
+    }
+    ec
+}
+
+/// Resolves the effective value of one data component key on `st`, honoring
+/// explicit `!` removals, typed stack fields, explicit patch entries, and the
+/// item's prototype defaults.
+pub fn ip_effective_component_tag(
+    srv: ServerState,
+    st: xb_menu.ItemStack,
+    key: str,
+) -> Option<xb_nbt.NbtTag> {
+    let canon = if key.contains(":") { key.clone() } else { "minecraft:$key" }
+    if st.components.contains("!$canon") {
+        return .None
+    }
+    if canon == "minecraft:damage" {
+        if st.damage > 0u16 {
+            return .Some(.Int(st.damage.to_i32()))
+        }
+        if st.components.get_cloned(canon) is .Some(t) {
+            return .Some(move t)
+        }
+        return match srv.item_components.get_view(st.item_id.to_u64()) {
+            .Some(defaults) => defaults.get_cloned(canon),
+            .None => .None,
+        }
+    }
+    if canon == "minecraft:max_stack_size" {
+        if st.components.get_cloned(canon) is .Some(t) {
+            return .Some(move t)
+        }
+        if srv.item_components.get_view(st.item_id.to_u64()) is .Some(defaults) {
+            if defaults.get_cloned(canon) is .Some(def_tag) {
+                return .Some(move def_tag)
+            }
+        }
+        return if st.max_stack > 0u8 { .Some(.Int(st.max_stack.to_i32())) } else { .None }
+    }
+    if canon == "minecraft:max_damage" {
+        if st.components.get_cloned(canon) is .Some(t) {
+            return .Some(move t)
+        }
+        if srv.item_components.get_view(st.item_id.to_u64()) is .Some(defaults) {
+            if defaults.get_cloned(canon) is .Some(def_tag) {
+                return .Some(move def_tag)
+            }
+        }
+        return if st.max_damage > 0u16 { .Some(.Int(st.max_damage.to_i32())) } else { .None }
+    }
+    if canon == "minecraft:enchantments" || canon == "minecraft:stored_enchantments" {
+        if st.components.get_cloned(canon) is .Some(t) {
+            return .Some(move t)
+        }
+        let iname = item_name_by_id(srv, st.item_id)
+        if !st.enchants.is_empty() && canon == ip_enchant_key_for_name(iname) {
+            let ec = ip_typed_enchant_compound(st)
+            if !ec.is_empty() {
+                return .Some(.Compound(move ec))
+            }
+        }
+        return match srv.item_components.get_view(st.item_id.to_u64()) {
+            .Some(defaults) => defaults.get_cloned(canon),
+            .None => .None,
+        }
+    }
+    if canon == "minecraft:potion_contents" {
+        if st.components.get_cloned(canon) is .Some(t) {
+            if st.potion_id > 0u8 {
+                let pname = xb_menu.potion_name_of(st.potion_id)
+                if !pname.is_empty() {
+                    return match move t {
+                        .Compound(existing) => {
+                            if !existing.contains("potion") {
+                                let pc = xb_nbt.clone_compound(existing)
+                                pc.put_str("potion", move pname)
+                                .Some(.Compound(move pc))
+                            } else {
+                                .Some(.Compound(move existing))
+                            }
+                        },
+                        other => .Some(move other),
+                    }
+                }
+            }
+            return .Some(move t)
+        }
+        if st.potion_id > 0u8 {
+            let pname = xb_menu.potion_name_of(st.potion_id)
+            if !pname.is_empty() {
+                let pc = xb_nbt.NbtCompound.new()
+                pc.put_str("potion", move pname)
+                return .Some(.Compound(move pc))
+            }
+        }
+        return match srv.item_components.get_view(st.item_id.to_u64()) {
+            .Some(defaults) => defaults.get_cloned(canon),
+            .None => .None,
+        }
+    }
+    if st.components.get_cloned(canon) is .Some(t) {
+        return .Some(move t)
+    }
+    match srv.item_components.get_view(st.item_id.to_u64()) {
+        .Some(defaults) => defaults.get_cloned(canon),
+        .None => .None,
+    }
+}
+
+/// Tests exact equality of one component key against a stack's effective
+/// prototype+patch value.
+pub fn ip_exact_component_matches(
+    srv: ServerState,
+    st: xb_menu.ItemStack,
+    key: str,
+    expected: view xb_nbt.NbtTag,
+) -> bool {
+    let .Some(actual) = ip_effective_component_tag(srv, st, key) else { return false }
+    if key == "minecraft:pot_decorations" || key == "pot_decorations" {
+        return xb_menu.pot_decorations_canonical_eq(expected, actual, items_reg_view(srv))
+    }
+    xb_nbt.eq_tag(expected, actual)
+}
+
+/// Tests a `DataComponentExactPredicate` compound against a stack's effective
+/// prototype+patch values.
+pub fn ip_exact_components_match(
+    srv: ServerState,
+    st: xb_menu.ItemStack,
+    expected: xb_nbt.NbtCompound,
+) -> bool {
+    if expected.is_empty() {
+        return true
+    }
+    let keys = expected.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("!") {
+            return false
+        }
+        let .Some(val) = expected.get_view(k) else { return false }
+        if !ip_exact_component_matches(srv, st, k, val) {
+            return false
+        }
+    }
+    true
+}
+
 /// Projects an `xb_menu.ItemStack` into a clean, conflict-free saved component
 /// compound suitable for both wire encoding and nested NBT templates (bundles).
 pub fn ip_project_stack_components(
@@ -829,7 +1032,7 @@ pub fn ip_project_stack_components(
     custom_name: str,
 ) -> xb_nbt.NbtCompound {
     let comps = xb_nbt.clone_compound(st.components)
-    ip_normalize_patch_in_place(mut comps)
+    ip_normalize_patch_for_item(srv, st.item_id, mut comps)
     let eff_dmg = ip_effective_damage(st)
     if eff_dmg > 0u16 {
         ip_set_component(mut comps, "minecraft:damage", .Int(eff_dmg.to_i32()))

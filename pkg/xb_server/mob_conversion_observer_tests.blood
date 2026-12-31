@@ -1,0 +1,449 @@
+/// Consumer-visible tests for husk/zombie drowning conversion, zombie-villager
+/// curing, zombie-family villager conversion, and multi-observer packet parity.
+namespace xb_server
+
+priv const MCO_AIR: u32 = 0u32
+priv const MCO_STONE: u32 = 1u32
+priv const MCO_WATER: u32 = 2u32
+
+priv fn mco_setup_server(difficulty: u8) -> (bool, ServerState) {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 4u8
+    cfg.difficulty = difficulty
+    let srv = ServerState.minimal(move cfg)
+    srv.difficulty = difficulty
+    srv.stage8.difficulty = difficulty
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.stage7.gamerules.do_mob_loot = false
+    srv.stage7.gamerules.drowning_damage = true
+    srv.stage7.world_time.day_time = 18000i64
+    let blocks_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[
+    {"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},
+    {"name":"minecraft:stone","id":1,"item":"minecraft:stone","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":6.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":false},
+    {"name":"minecraft:water","id":2,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":100.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":2,"state_max":2,"default_state":2,"has_block_entity":false}],
+    "states":[
+    [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+    [[],1.5,6.0,0,15,true,true,true,false,false,false,false,1],
+    [[],100.0,100.0,0,1,false,false,false,false,false,true,true,2]]}
+    """
+    let breg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(blocks_json).view_of(), "mem:mco_blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    let .Some(breg) = move breg_opt else { return (false, move srv) }
+    let bview: Option<view xb_data.BlockRegistry> = .Some(breg)
+    srv.stage6 = Stage6State.new_seeded(bview, 0i64)
+    srv.stage8.node_table = xb_ai.PathNodeTable.from_registry(breg)
+    srv.block_registry = .Some(move breg)
+    let cx: i32 = -1
+    while cx <= 1 {
+        let cz: i32 = -1
+        while cz <= 1 {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24u64, MCO_AIR))
+            cz += 1
+        }
+        cx += 1
+    }
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(20, 0), -64, 24u64, MCO_AIR))
+    let x: i32 = -12
+    while x <= 12 {
+        let z: i32 = -12
+        while z <= 12 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(x, 63, z), MCO_STONE)
+            z += 1
+        }
+        x += 1
+    }
+    (true, move srv)
+}
+
+priv fn mco_set_pos(mut srv: ServerState, conn_raw: u64, x: f64, y: f64, z: f64) {
+    if srv.sessions.remove(conn_raw) is .Some(ps) {
+        ps.x = x
+        ps.y = y
+        ps.z = z
+        srv.sessions.insert(conn_raw, move ps)
+    }
+}
+
+priv fn mco_mark_chunk(mut srv: ServerState, conn_raw: u64, cx: i32, cz: i32) {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    srv.streamer.restore_loaded_keys(conn_raw, [key])
+}
+
+priv fn mco_place_water_column(mut srv: ServerState, bx: i32, by: i32, bz: i32) {
+    let dy: i32 = 0
+    while dy < 3 {
+        let _ = srv.world.set_block(xb_math.BlockPos.new(bx, by + dy, bz), MCO_WATER)
+        dy += 1
+    }
+}
+
+priv fn mco_collect_events(frames: [Vec<u8>]) -> Vec<(i32, i32, i32)> fails { xb_proto.ProtoError } {
+    let out: Vec<(i32, i32, i32)> = []
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let add = xb_proto.AddEntity.decode(mut r)?
+            out.push((pid, add.id, add.entity_type))
+        } else if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+            let rem = xb_proto.RemoveEntities.decode(mut r)?
+            for j in 0..rem.entity_ids.len() {
+                out.push((pid, rem.entity_ids[j], 0i32))
+            }
+        } else if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let ev = xb_proto.EntityEvent.decode(mut r)?
+            if ev.event_id == xb_proto.ENTITY_EVENT_DEATH || ev.event_id == 60i8 {
+                out.push((pid, ev.entity_id, ev.event_id.to_i32()))
+            }
+        }
+    }
+    out
+}
+
+priv fn mco_first_remove_idx(evs: [(i32, i32, i32)], want_eid: i32) -> Option<u64> {
+    for i in 0..evs.len() {
+        if evs[i].0 == xb_proto.PLAY_CB_REMOVE_ENTITIES && evs[i].1 == want_eid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mco_first_add_idx(evs: [(i32, i32, i32)], want_eid: i32, want_tid: i32) -> Option<u64> {
+    for i in 0..evs.len() {
+        if evs[i].0 == xb_proto.PLAY_CB_ADD_ENTITY && evs[i].1 == want_eid && evs[i].2 == want_tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mco_first_add_by_type(evs: [(i32, i32, i32)], want_tid: i32) -> Option<(u64, i32)> {
+    for i in 0..evs.len() {
+        if evs[i].0 == xb_proto.PLAY_CB_ADD_ENTITY && evs[i].2 == want_tid {
+            return .Some((i, evs[i].1))
+        }
+    }
+    .None
+}
+
+priv fn mco_has_death_event(evs: [(i32, i32, i32)], want_eid: i32) -> bool {
+    for i in 0..evs.len() {
+        if evs[i].0 == xb_proto.PLAY_CB_ENTITY_EVENT && evs[i].1 == want_eid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mco_assert_retrack_for_observers(
+    evs_a: [(i32, i32, i32)],
+    evs_b: [(i32, i32, i32)],
+    evs_far: [(i32, i32, i32)],
+    old_eid: i32,
+    new_tid: i32,
+    require_new_id: bool,
+) -> i32 {
+    let rem_a = mco_first_remove_idx(evs_a, old_eid)
+    let rem_b = mco_first_remove_idx(evs_b, old_eid)
+    assert rem_a.is_some()
+    assert rem_b.is_some()
+    assert mco_first_remove_idx(evs_far, old_eid).is_none()
+
+    let add_a_opt = mco_first_add_by_type(evs_a, new_tid)
+    let add_b_opt = mco_first_add_by_type(evs_b, new_tid)
+    assert add_a_opt.is_some()
+    assert add_b_opt.is_some()
+    assert mco_first_add_by_type(evs_far, new_tid).is_none()
+
+    let (add_a_idx, new_eid_a) = add_a_opt ?? (0u64, -1i32)
+    let (add_b_idx, new_eid_b) = add_b_opt ?? (0u64, -1i32)
+    assert new_eid_a == new_eid_b
+    assert (rem_a ?? 999u64) < add_a_idx
+    assert (rem_b ?? 999u64) < add_b_idx
+    if require_new_id {
+        assert new_eid_a != old_eid
+    }
+    new_eid_a
+}
+
+priv fn mco_attach_three_observers(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) -> (xb_net.ConnId, xb_net.ConnId, xb_net.ConnId) needs { std.tasks.Tasks, std.sys.Fs, xb_plugins.HotLoader, xb_net.NetTransport } {
+    let obs_a = join_offline_player(mut srv, hub, "ObsA")
+    let obs_b = join_offline_player(mut srv, hub, "ObsB")
+    let far = join_offline_player(mut srv, hub, "FarObs")
+    mco_set_pos(mut srv, obs_a.raw, 0.5, 64.0, 0.5)
+    mco_set_pos(mut srv, obs_b.raw, 4.5, 64.0, 2.5)
+    mco_set_pos(mut srv, far.raw, 320.5, 64.0, 0.5)
+    mco_mark_chunk(mut srv, obs_a.raw, 0, 0)
+    mco_mark_chunk(mut srv, obs_b.raw, 0, 0)
+    mco_mark_chunk(mut srv, far.raw, 20, 0)
+    (obs_a, obs_b, far)
+}
+
+test "drowning and cure conversions remove original entity before adding new for two observers" {
+    let (ok, srv) = mco_setup_server(2u8)
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+      try {
+        let (obs_a, obs_b, far) = mco_attach_three_observers(mut srv, hub)
+        mco_place_water_column(mut srv, 2, 64, 2)
+        mco_place_water_column(mut srv, 6, 64, 2)
+        s8_sync_next_id_in(mut srv)
+        let husk = srv.stage8.mobs.spawn_mob(.Husk, 2.5, 64.0, 2.5)
+        let dry_husk = srv.stage8.mobs.spawn_mob(.Husk, -2.5, 64.0, 2.5)
+        let zombie = srv.stage8.mobs.spawn_mob(.Zombie, 6.5, 64.0, 2.5)
+        let dry_zombie = srv.stage8.mobs.spawn_mob(.Zombie, -4.5, 64.0, 2.5)
+        let zv = srv.stage8.mobs.spawn_mob(.ZombieVillager, 0.5, 64.0, 4.5)
+        s8_sync_next_id_out(mut srv)
+
+        srv.stage8.mobs.convert_afflict.insert(husk, SMP_DROWN_AFFLICT_TICKS)
+        srv.stage8.mobs.convert_time.insert(husk, 0i32)
+        srv.stage8.mobs.convert_afflict.insert(zombie, SMP_DROWN_AFFLICT_TICKS)
+        srv.stage8.mobs.convert_time.insert(zombie, 0i32)
+        let zv_vd = xb_nbt.NbtCompound.new()
+        zv_vd.put_str("profession", "minecraft:librarian")
+        zv_vd.put_int("level", 3i32)
+        let zv_extra = xb_nbt.NbtCompound.new()
+        zv_extra.put_compound("VillagerData", move zv_vd)
+        zv_extra.put_int("ConversionTime", 1i32)
+        srv.stage8.mob_nbt_extra.insert(zv, move zv_extra)
+
+        tr_reconcile_all_now(mut srv)
+        for conn in [obs_a, obs_b] {
+            assert tr_is_tracked(srv, conn.raw, husk.cast_signed())
+            assert tr_is_tracked(srv, conn.raw, zombie.cast_signed())
+            assert tr_is_tracked(srv, conn.raw, zv.cast_signed())
+            let _ = drain_s2c(hub, conn)
+        }
+        assert !tr_is_tracked(srv, far.raw, husk.cast_signed())
+        let _ = drain_s2c(hub, far)
+
+        s8_smp_tick_zombie_drown(mut srv)
+        s8_smp_tick_zombie_villager(mut srv)
+
+        assert srv.stage8.mobs.kind_of(husk) == .Some(.Zombie)
+        assert srv.stage8.mobs.kind_of(dry_husk) == .Some(.Husk)
+        assert srv.stage8.mobs.kind_of(zombie) == .Some(.Drowned)
+        assert srv.stage8.mobs.kind_of(dry_zombie) == .Some(.Zombie)
+        assert srv.stage8.mobs.kind_of(zv) == .Some(.Villager)
+        assert !tr_mob_dying(srv, husk)
+        assert !tr_mob_dying(srv, zombie)
+        assert !tr_mob_dying(srv, zv)
+        if srv.stage8.mobs.villagers.get_view(zv) is .Some(vd) {
+            assert vd.profession == .Librarian
+            assert vd.level == 3u8
+        } else {
+            assert false
+        }
+
+        let evs_a = mco_collect_events(drain_s2c(hub, obs_a).view_of())?
+        let evs_b = mco_collect_events(drain_s2c(hub, obs_b).view_of())?
+        let evs_far = mco_collect_events(drain_s2c(hub, far).view_of())?
+
+        let _ = mco_assert_retrack_for_observers(
+            evs_a.view_of(), evs_b.view_of(), evs_far.view_of(),
+            husk.cast_signed(), s8_entity_type_id(srv.stage8, .Zombie), false,
+        )
+        let _ = mco_assert_retrack_for_observers(
+            evs_a.view_of(), evs_b.view_of(), evs_far.view_of(),
+            zombie.cast_signed(), s8_entity_type_id(srv.stage8, .Drowned), false,
+        )
+        let _ = mco_assert_retrack_for_observers(
+            evs_a.view_of(), evs_b.view_of(), evs_far.view_of(),
+            zv.cast_signed(), s8_entity_type_id(srv.stage8, .Villager), false,
+        )
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "husk drowned and zombie killing villager on hard convert without stale entity for two observers" {
+    let (ok, srv) = mco_setup_server(3u8)
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+      try {
+        let (obs_a, obs_b, far) = mco_attach_three_observers(mut srv, hub)
+        let zv_tid = s8_entity_type_id(srv.stage8, .ZombieVillager)
+        let attackers: [xb_mobs.MobKind; 3] = [.Husk, .Drowned, .Zombie]
+        for idx in 0u64..3u64 {
+            let offset_x = 1.5 + idx.to_f64() * 2.0
+            s8_sync_next_id_in(mut srv)
+            let att = srv.stage8.mobs.spawn_mob(attackers[idx], offset_x, 64.0, 1.5)
+            let vil = srv.stage8.mobs.spawn_mob(.Villager, offset_x, 64.0, 2.5)
+            s8_sync_next_id_out(mut srv)
+            let vil_eid = vil.cast_signed()
+
+            let vd = xb_mobs.VillagerData.new(.Librarian)
+            vd.level = 2u8
+            vd.xp = 15u32
+            srv.stage8.mobs.villagers.insert(vil, move vd)
+            let vc = xb_nbt.NbtCompound.new()
+            vc.put_str("type", "minecraft:taiga")
+            vc.put_str("profession", "minecraft:librarian")
+            vc.put_int("level", 2i32)
+            let extra = xb_nbt.NbtCompound.new()
+            extra.put_compound("VillagerData", move vc)
+            srv.stage8.mob_nbt_extra.insert(vil, move extra)
+
+            tr_reconcile_all_now(mut srv)
+            assert tr_is_tracked(srv, obs_a.raw, vil_eid)
+            assert tr_is_tracked(srv, obs_b.raw, vil_eid)
+            assert !tr_is_tracked(srv, far.raw, vil_eid)
+            let _ = drain_s2c(hub, obs_a)
+            let _ = drain_s2c(hub, obs_b)
+            let _ = drain_s2c(hub, far)
+
+            let res = hurt_mob(mut srv, vil, MobHit {
+                amount: 40.0f32,
+                kind: .Generic,
+                attacker: att.cast_signed(),
+                direct: att.cast_signed(),
+                from_x: offset_x,
+                from_z: 1.5,
+            })
+            assert res.applied && res.died
+            assert !srv.stage8.mobs.contains(vil)
+            assert !tr_mob_dying(srv, vil)
+            assert !tr_is_tracked(srv, obs_a.raw, vil_eid)
+            assert !tr_is_tracked(srv, obs_b.raw, vil_eid)
+
+            let evs_a = mco_collect_events(drain_s2c(hub, obs_a).view_of())?
+            let evs_b = mco_collect_events(drain_s2c(hub, obs_b).view_of())?
+            let evs_far = mco_collect_events(drain_s2c(hub, far).view_of())?
+            assert !mco_has_death_event(evs_a.view_of(), vil_eid)
+            assert !mco_has_death_event(evs_b.view_of(), vil_eid)
+
+            let new_eid = mco_assert_retrack_for_observers(
+                evs_a.view_of(), evs_b.view_of(), evs_far.view_of(),
+                vil_eid, zv_tid, true,
+            )
+            let new_u = new_eid.cast_unsigned()
+            assert srv.stage8.mobs.kind_of(new_u) == .Some(.ZombieVillager)
+            assert tr_is_tracked(srv, obs_a.raw, new_eid)
+            assert tr_is_tracked(srv, obs_b.raw, new_eid)
+            assert !tr_is_tracked(srv, far.raw, new_eid)
+            if srv.stage8.mob_nbt_extra.get_view(new_u) is .Some(nbt) {
+                assert (nbt.get_int("Xp") ?? -1) == 15
+                if nbt.get_compound("VillagerData") is .Some(nvd) {
+                    assert (nvd.get_str("type") ?? "") == "minecraft:taiga"
+                    assert (nvd.get_str("profession") ?? "") == "minecraft:librarian"
+                    assert (nvd.get_int("level") ?? -1) == 2
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "easy difficulty and non-zombie killers keep normal villager death" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+      try {
+        let cases: [(u8, xb_mobs.MobKind); 2] = [(1u8, .Zombie), (3u8, .Skeleton)]
+        for ci in 0u64..2u64 {
+            let (diff, akind) = cases[ci]
+            let (ok, srv) = mco_setup_server(diff)
+            assert ok
+            let (obs_a, obs_b, far) = mco_attach_three_observers(mut srv, hub)
+            s8_sync_next_id_in(mut srv)
+            let att = srv.stage8.mobs.spawn_mob(akind, 1.5, 64.0, 1.5)
+            let vil = srv.stage8.mobs.spawn_mob(.Villager, 1.5, 64.0, 2.5)
+            s8_sync_next_id_out(mut srv)
+            let vil_eid = vil.cast_signed()
+            tr_reconcile_all_now(mut srv)
+            let _ = drain_s2c(hub, obs_a)
+            let _ = drain_s2c(hub, obs_b)
+            let _ = drain_s2c(hub, far)
+
+            let res = hurt_mob(mut srv, vil, MobHit {
+                amount: 40.0f32,
+                kind: .Generic,
+                attacker: att.cast_signed(),
+                direct: att.cast_signed(),
+                from_x: 1.5,
+                from_z: 1.5,
+            })
+            assert res.applied && res.died
+            assert tr_mob_dying(srv, vil)
+            let zv_tid = s8_entity_type_id(srv.stage8, .ZombieVillager)
+            let evs_a = mco_collect_events(drain_s2c(hub, obs_a).view_of())?
+            let evs_b = mco_collect_events(drain_s2c(hub, obs_b).view_of())?
+            assert mco_has_death_event(evs_a.view_of(), vil_eid)
+            assert mco_has_death_event(evs_b.view_of(), vil_eid)
+            assert mco_first_add_by_type(evs_a.view_of(), zv_tid).is_none()
+            assert mco_first_add_by_type(evs_b.view_of(), zv_tid).is_none()
+        }
+      } catch {
+          err => { let _ = err; err_seen = true },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "husk acquires nearby villager target while cow does not" {
+    let (ok, srv) = mco_setup_server(3u8)
+    assert ok
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        s8_sync_next_id_in(mut srv)
+        let vil = srv.stage8.mobs.spawn_mob(.Villager, 0.5, 64.0, 0.5)
+        let husk = srv.stage8.mobs.spawn_mob(.Husk, 3.5, 64.0, 0.5)
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, -2.5, 64.0, 0.5)
+        s8_sync_next_id_out(mut srv)
+        srv.stage7.entity_no_ai.insert(vil.cast_signed())
+        let acquired = false
+        for _ in 0u64..120u64 {
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+            if srv.stage8.mobs.row_of(husk) is .Some(hr) {
+                let hv = srv.stage8.mobs.hot.view_of()
+                if hv.target_entity_id[hr] == vil {
+                    acquired = true
+                    break
+                }
+            }
+            if !srv.stage8.mobs.contains(vil) {
+                acquired = true
+                break
+            }
+        }
+        assert acquired
+        if srv.stage8.mobs.row_of(cow) is .Some(cr) {
+            let cv = srv.stage8.mobs.hot.view_of()
+            assert cv.target_entity_id[cr] == 0u32
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

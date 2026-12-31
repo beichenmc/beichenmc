@@ -425,12 +425,14 @@ priv fn roll_mob_drops(
     eid: u32,
     killed_by_player: bool,
     on_fire: bool,
+    attacker_type: str,
     loot_reg: xb_loot.LootTableRegistry,
     mut rng: xb_loot.LootRandom,
 ) -> Vec<xb_menu.ItemStack> {
     let ctx = xb_loot.LootContext.default()
     ctx.killed_by_player = killed_by_player
     ctx.on_fire = on_fire
+    ctx.attacker_type = attacker_type.clone()
     let seed = 0i64
     if mobs.death_loot.get_view(eid) is .Some(pair) {
         seed = pair.1
@@ -532,6 +534,24 @@ pub fn damage_mob(
     loot_reg: xb_loot.LootTableRegistry,
     mut rng: xb_loot.LootRandom,
 ) -> DamageMobOutcome {
+    damage_mob_options(
+        mut mobs, entity_id, raw_damage, kind, attacker_id, attacker_x, attacker_z,
+        loot_reg, mut rng, false,
+    )
+}
+
+pub fn damage_mob_options(
+    mut mobs: MobWorld,
+    entity_id: u32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_id: u32,
+    attacker_x: f64,
+    attacker_z: f64,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+    bypasses_cooldown: bool,
+) -> DamageMobOutcome {
     let .Some(row) = mobs.id_to_row.lookup(entity_id) else { return ignored_damage(0.0f32) }
     if row >= mobs.hot.len() {
         return ignored_damage(0.0f32)
@@ -626,7 +646,9 @@ pub fn damage_mob(
         1.0f32
     }
     let adj_raw = std.f32.max(0.0f32, raw_damage * freeze_mul)
-    let res = xb_combat.apply_hurt_with_iframes(hurt_state, adj_raw, kind, armor, .None)
+    let res = xb_combat.apply_hurt_with_iframes_options(
+        hurt_state, adj_raw, kind, armor, xb_combat.BlocksAttacks.default(), .None, bypasses_cooldown,
+    )
     if !res.applied {
         return ignored_damage(hp)
     }
@@ -678,7 +700,15 @@ pub fn damage_mob(
             }
         }
         let on_fire = (mobs.fire_ticks.lookup(entity_id) ?? 0i32) > 0 && !spec.fire_immune
-        let drops = roll_mob_drops(spec.loot_table_id, mobs, entity_id, attacker_id != 0u32, on_fire, loot_reg, mut rng)
+        let attacker_type = if attacker_id != 0u32 {
+            match mobs.kind_of(attacker_id) {
+                .Some(ak) => mob_spec(ak).registry_name,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let drops = roll_mob_drops(spec.loot_table_id, mobs, entity_id, attacker_id != 0u32, on_fire, attacker_type, loot_reg, mut rng)
         let death_motion: Option<(f64, f64, f64, f32, f32, bool)> = {
             let v = mobs.hot.view_of()
             .Some((v.vx[row], v.vy[row], v.vz[row], v.yaw[row], v.pitch[row], v.on_ground[row]))
@@ -1059,7 +1089,7 @@ priv fn find_nearest_target_mob(
     z: f64,
     max_dist: f64,
 ) -> Option<(u32, f64, f64, f64, f64)> {
-    let hunts_villager = self_kind == .Zombie || self_kind == .Drowned || self_kind == .ZombifiedPiglin
+    let hunts_villager = self_kind == .Zombie || self_kind == .Husk || self_kind == .Drowned || self_kind == .ZombifiedPiglin
     let hunts_endermite = self_kind == .Enderman
     if !hunts_villager && !hunts_endermite {
         return .None
@@ -1386,7 +1416,7 @@ priv fn mob_aabb_hazards(
                     if st == 0u32 { continue }
                     let nt = table.get(st)
                     if nt == .Lava { in_lava = true }
-                    else if nt == .DamageFire { in_fire = true }
+                    else if nt == .DamageFire && (table.nav_flags_of(st) & xb_ai.NAV_FLAG_CAMPFIRE) == 0u16 { in_fire = true }
                     else if nt == .Water { in_water = true }
                     if in_lava && in_fire && in_water { return (true, true, true) }
                 }
@@ -1400,10 +1430,14 @@ priv fn mob_aabb_hazards(
         while by <= y1 {
             let bz = z0
             while bz <= z1 {
-                let nt = xb_ai.classify_raw(world, table, xb_math.BlockPos.new(bx, by, bz))
-                if nt == .Lava { in_lava = true }
-                else if nt == .DamageFire { in_fire = true }
-                else if nt == .Water { in_water = true }
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                if world.contains_chunk(pos.chunk_pos()) {
+                    let st = world.get_block(pos)
+                    let nt = table.get(st)
+                    if nt == .Lava { in_lava = true }
+                    else if nt == .DamageFire && (table.nav_flags_of(st) & xb_ai.NAV_FLAG_CAMPFIRE) == 0u16 { in_fire = true }
+                    else if nt == .Water { in_water = true }
+                }
                 if in_lava && in_fire && in_water { return (true, true, true) }
                 bz += 1
             }
@@ -2831,7 +2865,7 @@ pub fn step_mobs_tick_with_nav_no_ai_dim_suppressed(
     for i in 0..to_dragon_dead.len() {
         let (deid, dx, dy, dz, killer, xp) = to_dragon_dead[i]
         let drops = roll_mob_drops(
-            mob_spec(.EnderDragon).loot_table_id, mobs, deid, killer != 0u32, false, loot_reg, mut rng,
+            mob_spec(.EnderDragon).loot_table_id, mobs, deid, killer != 0u32, false, "", loot_reg, mut rng,
         )
         if mobs.despawn_mob(deid) {
             out.events.push(.MobDied {
@@ -2857,7 +2891,7 @@ pub fn step_mobs_tick_with_nav_no_ai_dim_suppressed(
     }
     for i in 0..to_burn_die.len() {
         let bd = to_burn_die[i]
-        let drops = roll_mob_drops(mob_spec(bd.kind).loot_table_id, mobs, bd.entity_id, false, true, loot_reg, mut rng)
+        let drops = roll_mob_drops(mob_spec(bd.kind).loot_table_id, mobs, bd.entity_id, false, true, "", loot_reg, mut rng)
         if mobs.despawn_mob(bd.entity_id) {
             out.events.push(.MobDied {
                 entity_id: bd.entity_id, kind: bd.kind, pos: (bd.x, bd.y, bd.z),

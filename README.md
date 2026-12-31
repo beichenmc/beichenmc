@@ -12,7 +12,7 @@
 
 **A Minecraft server, rewritten in Rust, now re-rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.8) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
+[Alpha release downloads](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.9) · [Archived Rust v0.5.8](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
 
 This Blood alpha targets **Minecraft: Java Edition 26.4.1** (protocol `779`). Use a disposable local world. It is not a production or migration build, and full Vanilla parity is not established. The standalone launcher generates a protocol `779` proxy configuration; a separately configured proxy may have a different backend default.
 
@@ -71,7 +71,7 @@ python3 tools/perf_v2_bench.py --self-test
 
 ## Quickstart
 
-Download the matching archive and checksum from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.8) into a new private directory. Use an unprivileged account. The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction.
+Download the matching archive and checksum from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.9) into a new private directory. Use an unprivileged account. The prebuilt binaries require **glibc 2.38+**, **Bash 5.1+**, **OpenSSL 3** (libraries and CLI) and **JDK 25+** for one-time local extraction.
 
 > **Explicit Preexisting Agreement Required:** Before extracting Mojang data or starting BeichenMC, you must **already** have read and agreed to the [Minecraft EULA](https://aka.ms/MinecraftEULA). Nothing in this repository, the launchers, or the release archive auto-accepts it. On first run without `eula=true` in `<work-dir>/eula.txt` (or explicit `--accept-eula`), `./beichenmc --standalone` writes `eula=false` and exits `2` without generating `forwarding.secret`/`proxy.toml` or starting either process. `xbeichen` and `xbeichen_proxy` enforce their own `eula.txt` gates independently when run directly (or via `--backend` / `--proxy`).
 
@@ -85,7 +85,7 @@ case "$(uname -m)" in
   aarch64) arch=linux-arm64;  sums=SHA256SUMS-linux-arm64 ;;
   *) echo "Unsupported CPU" >&2; exit 1 ;;
 esac
-bundle="beichenmc-v1.0.0-alpha.8-$arch"
+bundle="beichenmc-v1.0.0-alpha.9-$arch"
 sha256sum --strict --check "$sums" &&
 tar -xzf "$bundle.tar.gz" &&
 cd "$bundle" || exit 1
